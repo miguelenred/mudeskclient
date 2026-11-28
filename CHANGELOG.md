@@ -2,7 +2,7 @@
 
 [Español](CHANGELOG.es.md)
 
-## Unreleased
+## 1.4.0 — 2026-11-28
 
 - **A session cut off by the hosting comes back without a word:** when the hosting ends the session's PHP process (its time limit, a restart) or a proxy cuts its stream, the page connects again at once instead of saying "Reconnecting" and waiting a second; the desktop's picture stays, the keys typed meanwhile (up to 400) are sent first, in order, once the new connection takes them, and a try the hosting refuses while it starts PHP again (its proxy's 502) is made again at once. The new connection gives the cut one's place back at once (its id and input token, for the same user and web session): before, it counted toward the user's limit for a minute. Measured on Windows 11 with its PHP process killed: connected again 0.6–1.1 s after the cut, the first new picture at 1.5–2.2 s, most of it Windows giving the session to the new connection (with or without H.264 alike) (before, "Reconnecting" over the desktop, the keys typed lost, 1.8 s to connect again).
 - **A cut of the network is told apart from the hosting's:** the browser offline, or nothing from the gateway for 4 s (its keep-alive now comes every 2 s; before, every 10 s, and a network gone without a word left the desktop still until the browser gave up). It is tried again quietly too (at once when the browser is back online); not back 5 s after the cut, "Reconnecting" is shown with the configured tries, as before. A network silent for 3 s is not even connected again.

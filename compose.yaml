@@ -7,7 +7,7 @@ services:
   mudesk:
     # the image of this version: it does not change by itself ("latest" would bring each new version without asking); to
     # update, put the new version's number here, then `docker compose pull` and `docker compose up -d`
-    image: ghcr.io/miguelenred/mudeskclient:1.3.0
+    image: ghcr.io/miguelenred/mudeskclient:1.4.0
     # build: .
     container_name: mudesk
     restart: unless-stopped

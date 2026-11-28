@@ -8,7 +8,7 @@ Por favor, no abras una incidencia pública. Usa el **aviso privado de vulnerabi
 
 ## Versiones con soporte
 
-Solo la última versión publicada (ahora la 1.3.0) recibe correcciones de seguridad.
+Solo la última versión publicada (ahora la 1.4.0) recibe correcciones de seguridad.
 
 ## Exención de responsabilidad
 

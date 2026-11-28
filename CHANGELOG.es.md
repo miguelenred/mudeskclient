@@ -2,7 +2,7 @@
 
 [English](CHANGELOG.md)
 
-## Sin publicar
+## 1.4.0 — 2026-11-28
 
 - **Una sesión que corta el hosting vuelve sin decir nada:** cuando el hosting termina el proceso PHP de la sesión (su límite de tiempo, un reinicio) o un proxy corta su flujo, la página vuelve a conectar en el acto en lugar de decir «Reconectando» y esperar un segundo; la imagen del escritorio se queda, las teclas pulsadas mientras tanto (hasta 400) se envían primero, en orden, en cuanto la conexión nueva las admite, y un intento que el hosting rechaza mientras arranca PHP de nuevo (el 502 de su proxy) se repite en el acto. La conexión nueva devuelve en el acto el sitio de la cortada (su id y su token de entrada, para el mismo usuario y la misma sesión web): antes, contaba en el límite del usuario durante un minuto. Medido en Windows 11 matando su proceso PHP: conectada de nuevo 0,6–1,1 s después del corte, la primera imagen nueva a los 1,5–2,2 s, casi todo lo que tarda Windows en dar la sesión a la conexión nueva (igual con H.264 que sin él) (antes, «Reconectando» sobre el escritorio, las teclas pulsadas perdidas, 1,8 s en volver a conectar).
 - **Un corte de la red se distingue del del hosting:** el navegador sin conexión, o nada de la pasarela en 4 s (su aviso de vida llega ahora cada 2 s; antes, cada 10 s, y una red caída sin avisar dejaba el escritorio quieto hasta que el navegador se rendía). También se reintenta en silencio (en el acto cuando el navegador vuelve a tener conexión); si no ha vuelto 5 s después del corte, se muestra «Reconectando» con los reintentos configurados, como antes. Una red muda 3 s ni siquiera se reconecta.

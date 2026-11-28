@@ -2930,18 +2930,13 @@ $chEnd  = static fn(int $f, int $size): int => $st($c1, $dirp($f, 75, 0x06, pack
 $c3Seen = [$chEnd($chBig, $chFar), filesize(MuDesk\Files::root('chantest') . '/grande.bin'), $chEnd($chBig, 1000)];
 $st($c1, $dirp(0, 76, 0x00, $open('\\', 0x100001, 1, 0x21)));
 $c3Seen[] = $chEnd($fid(), 10);                                           // (a folder has no end of file to set)
-// (a write the disk refuses: Linux's /dev/full, where it refuses them: not in WSL 1, which takes them)
-$chFull = PHP_OS_FAMILY !== 'Windows' && is_writable('/dev/full') ? @fopen('/dev/full', 'w') : false;
-if ($chFull !== false && in_array(@fwrite($chFull, 'x'), [false, 0], true)) {
-    $chH = (new ReflectionProperty(Rdpdr::class, 'handles'))->getValue($c1);
-    $chH[$chBig]['fh'] = fopen('/dev/full', 'w');
-    $chH[$chBig]['write'] = true;
-    (new ReflectionProperty(Rdpdr::class, 'handles'))->setValue($c1, $chH);
-    $c3Seen[] = $st($c1, $dirp($chBig, 77, 0x04, pack('VP', 5, 0) . str_repeat("\0", 20) . 'hello'));
-} else {
-    $c3Seen[] = 0xC000007F;
-}
-$chFull !== false && fclose($chFull);
+// (a write the system refuses, as a full disk does: here, through a handle that can only read the file)
+$chH = (new ReflectionProperty(Rdpdr::class, 'handles'))->getValue($c1);
+is_resource($chH[$chBig]['fh']) && fclose($chH[$chBig]['fh']);
+$chH[$chBig]['fh'] = fopen(MuDesk\Files::root('chantest') . '/grande.bin', 'rb');
+$chH[$chBig]['write'] = true;
+(new ReflectionProperty(Rdpdr::class, 'handles'))->setValue($c1, $chH);
+$c3Seen[] = $st($c1, $dirp($chBig, 77, 0x04, pack('VP', 5, 0) . str_repeat("\0", 20) . 'hello'));
 check('drive: with no quota, no file past the disk\'s free space; a size or a write not made said so', $c3Seen, [0xC000007F, 0, 0, 0xC0000001, 0xC000007F]);
 // ... an entry this session made and deleted no longer counted in its 20,000 (before, a session's temporary files used them
 // up); the limits of the session carried to its next connection (a guest joining, a broker's late redirection), its print

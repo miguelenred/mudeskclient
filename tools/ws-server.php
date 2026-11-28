@@ -17,7 +17,7 @@ declare(strict_types=1);
  * Guests, files, recordings and everything else stay HTTP. A connection whose Origin is not the site's is refused. Nothing a
  * connection sends or leaves unread is kept past a few MB, and nothing waits on one session.
  */
-use MuDesk\{Config, Sessions, WebSocket};
+use MuDesk\{Config, Secret, Sessions, WebSocket};
 
 if (PHP_SAPI !== 'cli') {
     exit;
@@ -89,13 +89,34 @@ function codePrint(): string
     return md5($h);
 }
 
-/** A session's process for connection $c, given its request. */
-function startSession(array &$c, string $csrf, string $body): void
+/**
+ * The browser's first message, its frame's text ($frame) and its JSON ($msg), and the request made of it ($body) overwritten
+ * (a password typed on a page without WebCrypto comes in the clear: see Secret): in the session's copy of the service, before
+ * rdp.php runs, and in the service once the session has it. Before, those copies stayed in the session's memory for as long
+ * as it lasted, and only the gateway's own one was overwritten.
+ */
+function forgetRequest(string &$frame, array &$msg, string &$body): void
+{
+    Secret::wipe($frame);
+    foreach (['password', 'password_sealed'] as $k) {
+        if (is_string($msg['body'][$k] ?? null)) {
+            Secret::wipe($msg['body'][$k]);
+        }
+    }
+    Secret::wipe($body);
+}
+
+/** A session's process for connection $c, given its request (see forgetRequest). */
+function startSession(array &$c, string $csrf, string &$body, string &$frame, array &$msg): void
 {
     global $forking, $srv, $conns, $codeAt;
     static $told = false;
     $in = json_decode($body, true);
     $c['sid'] = is_array($in) && is_string($in['sid'] ?? null) ? $in['sid'] : '';
+    foreach (['password', 'password_sealed'] as $k) {   // (only its id is wanted here)
+        is_array($in) && is_string($in[$k] ?? null) && Secret::wipe($in[$k]);
+    }
+    unset($in);
     $mem    = WebSocket::sessionMemory((string)ini_get('memory_limit'));   // (the command line's PHP has no limit by default)
     $server = $c['server'] + ['HTTP_X_CSRF' => $csrf];
     $copy   = $forking && codePrint() === $codeAt;
@@ -123,13 +144,14 @@ function startSession(array &$c, string $csrf, string $body): void
                 }
             }
             $conns = [];                              // (nor the other connections' buffers and cookies)
-            runForked($server, $body, $mem, $pin[1], $pout[1]);
+            runForked($server, $body, $mem, $pin[1], $pout[1], $frame, $msg);
         }
         if ($pid > 0) {
             fclose($pin[1]);
             fclose($pout[1]);
             stream_set_blocking($pout[0], false);
             [$c['proc'], $c['pid'], $c['pipes'], $c['mode']] = [true, $pid, [$pin[0], $pout[0]], null];
+            forgetRequest($frame, $msg, $body);
             return;
         }
         foreach ([$pin, $pout] as $pair) {            // (no copy made: a PHP started for it, below)
@@ -157,9 +179,12 @@ function startSession(array &$c, string $csrf, string $body): void
         return;
     }
     // (bytes of the browser's headers that are not UTF-8, a cookie or a user agent: replaced, never the request lost)
-    fwrite($pipes[0], json_encode(['server' => $server, 'body' => $body], JSON_INVALID_UTF8_SUBSTITUTE) . "\n");
+    $line = json_encode(['server' => $server, 'body' => $body], JSON_INVALID_UTF8_SUBSTITUTE) . "\n";
+    fwrite($pipes[0], $line);
+    Secret::wipe($line);
     stream_set_blocking($pipes[1], false);
     [$c['proc'], $c['pid'], $c['pipes'], $c['mode']] = [$proc, null, $pipes, null];
+    forgetRequest($frame, $msg, $body);
 }
 
 /**
@@ -169,7 +194,7 @@ function startSession(array &$c, string $csrf, string $body): void
  * @param resource $in
  * @param resource $out
  */
-function runForked(array $server, string $body, string $mem, mixed $in, mixed $out): never
+function runForked(array $server, string &$body, string $mem, mixed $in, mixed $out, string &$frame, array &$msg): never
 {
     $ino = (int)(fstat($out)['ino'] ?? 0);
     fclose(STDOUT);                                   // (fd 1 free: the next opened takes it)
@@ -193,6 +218,8 @@ function runForked(array $server, string $body, string $mem, mixed $in, mixed $o
     Config::load(dirname(__DIR__) . '/config.php');   // (read now, as a session started anew reads them)
     \MuDesk\Settings::forget();
     WebSocket::asRequest($server, $body, $in);
+    forgetRequest($frame, $msg, $body);              // (the gateway's own copy: Http::takePassword overwrites it)
+    unset($frame, $msg, $body);
     require __DIR__ . '/../public/rdp.php';
     exit(0);
 }
@@ -361,7 +388,11 @@ for (;;) {
         }
         if ($c['sock'] !== null && $c['up'] && !$c['closing']) {
             try {
-                foreach (WebSocket::read($c['buf'], $c['frag'], $c['proc'] === null ? FIRST_MAX : WebSocket::MAX_MESSAGE) as [$op, $data]) {
+                // (walked by key, not by value: a copy of the list kept by foreach would keep the frame's text from being
+                // overwritten in place, see forgetRequest)
+                $frames = WebSocket::read($c['buf'], $c['frag'], $c['proc'] === null ? FIRST_MAX : WebSocket::MAX_MESSAGE);
+                foreach (array_keys($frames) as $fk) {
+                    [$op, $data] = $frames[$fk];
                     if ($c['closing']) {
                         break;                        // (nothing after its close)
                     }
@@ -377,7 +408,10 @@ for (;;) {
                                 closeWith($c, WebSocket::frame(WebSocket::CLOSE, pack('n', 1008)));
                                 break;
                             }
-                            startSession($c, $m['csrf'], (string)json_encode($m['body']));
+                            $body = (string)json_encode($m['body']);
+                            unset($data);             // (the frame's text overwritten in place: see forgetRequest)
+                            startSession($c, $m['csrf'], $body, $frames[$fk][1], $m);
+                            unset($body);
                         } elseif (is_array($m) && is_string($m['token'] ?? null)) {
                             [$c['token'], $c['verified']] = [$m['token'], false];
                         }

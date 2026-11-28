@@ -247,7 +247,7 @@ Measured on the test computer (Windows 11 Pro, PHP 8.3's built-in server, graphi
 
 | What | Measured |
 |---|---|
-| The PHP process that holds a session | 17 MB (13 MB of its own; 7–9 MB for a PHP process with nothing open); no CPU with the desktop still |
+| The PHP process that holds a session | 17 MB (13 MB of its own; 7–9 MB for a PHP process with nothing open); no CPU with the desktop still. Of PHP's memory, 0.5 MB is the session's with OPcache, 4 MB without it (its compiled code, then in each process: measured after 1.3.0) |
 | The same, text scrolling without pause | 2.7 % of one core at about 100 KB/s |
 | AVC444's two pictures joined in full colour (the browser's worker) | 25–35 ms of CPU for a whole 1920 × 1080 picture (Node.js 24 on this computer: 25 ms with a desktop's colours, 33–35 ms with random ones); an update is usually a few small rectangles |
 | An input request the hosting refused (508, twice) | sent again with its number, taken at 179 ms; nothing typed lost |

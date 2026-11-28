@@ -28,6 +28,9 @@ final class Config
             'ipc'            => 'auto', // 'auto' (Unix socket if possible) or 'file' (queue file, for restricted hostings)
             'drawing_orders'   => true,   // copy/fill commands and caches instead of bitmaps (less bandwidth); validated with xrdp and Windows 11
             'bulk_compression' => 'rdp61', // highest bulk compression offered: 'rdp61' (XCRUSH), 'rdp6' (NCRUSH), 'mppc' or false
+            // remote sessions one user may start in a minute (0: no limit): an account taken over that opens and closes its
+            // sessions in a loop holds PHP processes and connections; reconnections count too, so not too low
+            'session_starts_per_minute' => 60,
         ];
         // the proxies trusted with X-Forwarded-For: addresses, kept as PHP writes them (compared with the request's as such).
         // Before, an entry that was none (a range, a name) matched nothing, and nobody was told: every client had the

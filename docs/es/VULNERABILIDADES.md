@@ -1,5 +1,7 @@
 # Vulnerabilidades conocidas de los clientes RDP, revisadas
 
+[English](../VULNERABILITIES.md)
+
 MuDeskClient implementa el protocolo de Escritorio remoto por sí mismo (la puerta de enlace en PHP; las imágenes, el sonido y los archivos en el navegador), así que los fallos encontrados con los años en otros clientes RDP podían estar también en él. En noviembre de 2026 se buscaron en su código, uno a uno, todos los publicados por fuentes oficiales: las vulnerabilidades de clientes RDP que recogen INCIBE-CERT, CISA, CERT-UA, Microsoft y la NVD, las investigaciones de las que salieron (*Reverse RDP* de Check Point, las de CyberArk) y todos los avisos de seguridad de FreeRDP (348, de 2020 a noviembre de 2026: FreeRDP es el cliente RDP de código abierto más usado, y sus avisos cubren todas las partes del protocolo).
 
 Cada una está aquí con lo que era y cómo queda MuDeskClient: **no aplica** (código que MuDeskClient no tiene: un servidor, un proxy, un canal que nunca implementa), **cubierta** (su código ya lo impide: dónde) o **corregida en esta revisión** (estaba, o algo parecido: corregida para la versión posterior a 1.2.0, cada arreglo con una prueba que falla sin él). La corrupción de memoria como tal (desbordamientos de búfer, uso tras liberar) no puede darse en PHP ni en JavaScript; sus equivalentes aquí son leer más allá de los datos, reservas de memoria o bucles sin límite y nombres o rutas que salen de su carpeta, y eso es lo que se buscó.
@@ -34,7 +36,7 @@ En octubre de 2024 CERT-UA y CISA avisaron de miles de correos con ficheros .rdp
 
 ## Debilidades del propio equipo remoto
 
-CVE-2022-21893 y CVE-2022-24533 (CyberArk): en un equipo que usan varias personas a la vez, sin las actualizaciones de enero y abril de 2022, otro usuario conectado allí podía quedarse con lo que redirige una sesión (portapapeles, unidades). Ningún cliente puede arreglarlo: mantén actualizados los equipos remotos y desactiva las redirecciones en los que no mantengas al día o en los que no confíes ([SECURITY](../../SECURITY.md)).
+CVE-2022-21893 y CVE-2022-24533 (CyberArk): en un equipo que usan varias personas a la vez, sin las actualizaciones de enero y abril de 2022, otro usuario conectado allí podía quedarse con lo que redirige una sesión (portapapeles, unidades). Ningún cliente puede arreglarlo: mantén actualizados los equipos remotos y desactiva las redirecciones en los que no mantengas al día o en los que no confíes ([SECURITY](../../SECURITY.es.md)).
 
 ## Los 348 avisos de seguridad de FreeRDP
 

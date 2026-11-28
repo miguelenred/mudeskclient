@@ -24,6 +24,10 @@ return [
     // 'websocket' => true,
     // 'websocket_listen' => '127.0.0.1:8091',
 
+    // Remote sessions one user may start in a minute, reconnections included (0: no limit). Past it, "Too many sessions
+    // opened in a short time": an account taken over cannot open and close its sessions in a loop.
+    // 'session_starts_per_minute' => 60,
+
     // Reverse proxies whose X-Forwarded-For / X-Forwarded-Proto headers are trusted: only the exact addresses of your own
     // proxies, never a public range (anyone there could then pass any address and get past the allowed clients and the
     // sign-in locks).

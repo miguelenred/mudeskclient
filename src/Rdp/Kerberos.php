@@ -4,7 +4,7 @@ declare(strict_types=1);
 
 namespace MuDesk\Rdp;
 
-use MuDesk\{Access, Config, Settings};
+use MuDesk\{Access, Config, Secret, Settings};
 
 /**
  * Kerberos 5 client (RFC 4120, MS-KILE), in plain PHP: the user's ticket from the domain's KDC (AS exchange, with
@@ -55,10 +55,14 @@ final class Kerberos
      * $user (without realm), $realm (the domain's DNS name, upper case), the service principal ('HTTP/rdg.empresa.local',
      * 'TERMSRV/rdsh1.empresa.local'). $kdc: [host, port] list to try; empty: found in the configuration or the DNS.
      */
-    public function __construct(private string $user, string $realm, #[\SensitiveParameter] private string $password, private string $spn,
+    /** The password, sealed for as long as this is held (its tickets are asked for again when they expire): see Secret. */
+    private Secret $password;
+
+    public function __construct(private string $user, string $realm, #[\SensitiveParameter] string|Secret $password, private string $spn,
                                 private array $kdc = [])
     {
-        $this->realm = strtoupper($realm);
+        $this->password = Secret::from($password);
+        $this->realm    = strtoupper($realm);
         if ($this->kdc === []) {
             $this->kdc = self::kdcs($this->realm);
         }
@@ -146,6 +150,17 @@ final class Kerberos
     private static function str(string $s): string
     {
         return Der::tlv(0x1B, $s);                     // KerberosString: GeneralString (IA5 in practice)
+    }
+
+    /** The user's key of a type, from the password (in the clear only while it is made). */
+    private function userKey(int $etype, string $salt, int $iter): string
+    {
+        $pw = $this->password->reveal();
+        try {
+            return KerberosCrypto::userKey($etype, $pw, $salt, $iter);
+        } finally {
+            Secret::wipe($pw);
+        }
     }
 
     private static function time(int $t): string
@@ -410,6 +425,7 @@ final class Kerberos
         $nonce   = random_int(1, 0x7FFFFFFF);
         $rep     = $this->kdcCall($req('', $nonce));
         $info    = $userKey = $keyInfo = null;
+        try {
         for ($try = 0; ($err = self::krbError($rep)) !== null; $try++) {
             [$code, $edata, $stime, $crealm] = $err;
             if ($try >= 3) {
@@ -436,7 +452,8 @@ final class Kerberos
             // the key of the type and salt the last PREAUTH_REQUIRED named (before, the first one's stayed when a later one named
             // others), made again only when they change (a clock corrected asks with the same one)
             if ($keyInfo !== $info) {
-                [$userKey, $keyInfo] = [KerberosCrypto::userKey($etype, $this->password, $salt, $iter), $info];
+                Secret::wipe($userKey);
+                [$userKey, $keyInfo] = [$this->userKey($etype, $salt, $iter), $info];
             }
             $ts  = Der::seq(Der::ctx(0, self::time($this->now())), Der::ctx(1, Der::int(random_int(0, 999999))));
             $enc = Der::seq(Der::ctx(1, Der::int(2)), Der::ctx(2, Der::octet(self::encrypted($etype, KerberosCrypto::encryptFor($etype, $userKey, 1, $ts)))));
@@ -451,7 +468,8 @@ final class Kerberos
         }
         if ($userKey === null || $info[0] !== $etype) {  // no pre-authentication asked (the salt in the reply, if any), or the reply in another key
             [, $salt, $iter] = self::etypeInfo($f[2] ?? '', $salt0, $etype) ?? [$etype, $info[1] ?? $salt0, $info[2] ?? 4096];
-            $userKey = KerberosCrypto::userKey($etype, $this->password, $salt, $iter);
+            Secret::wipe($userKey);
+            $userKey = $this->userKey($etype, $salt, $iter);
         }
         try {
             $plain = KerberosCrypto::decryptFor($etype, $userKey, 3, $cipher);
@@ -464,6 +482,9 @@ final class Kerberos
             $this->cname = $f[4];
         }
         return null;
+        } finally {
+            Secret::wipe($userKey);
+        }
     }
 
     /**
@@ -553,6 +574,19 @@ final class Kerberos
     private function tgsExchange(): void
     {
         [$ticket, $key, $etype] = $this->tgt;
+        try {
+            $this->tgsAsk($ticket, $key, $etype);
+        } finally {
+            // the user's ticket and its key not kept once the service's is asked for (good for any service of the domain,
+            // forwardable and renewable for days: before, a dump of this process's memory gave it for the whole session)
+            Secret::wipe($key);
+            Secret::wipe($this->tgt[1]);
+            $this->tgt = null;
+        }
+    }
+
+    private function tgsAsk(string $ticket, string $key, int $etype): void
+    {
         $parts = explode('/', $this->spn, 2);
         $nonce = random_int(1, 0x7FFFFFFF);
         $body  = $this->body(0x40810000, null, self::principal(2, ...$parts), $nonce);
@@ -578,6 +612,26 @@ final class Kerberos
         }
     }
 
+    /**
+     * Its keys overwritten and dropped once it is no longer needed (the gateway signed in with it): a dump of the process's
+     * memory must not give them.
+     */
+    public function forget(): void
+    {
+        if ($this->service !== null) {
+            Secret::wipe($this->service[1]);
+            $this->service = null;
+        }
+        if ($this->subkey !== null) {
+            Secret::wipe($this->subkey);
+            $this->subkey = null;
+        }
+        if ($this->key !== null) {
+            Secret::wipe($this->key);
+            $this->key = null;
+        }
+    }
+
     /** The tickets: the user's, then the service's (a second call does nothing). */
     public function tickets(): void
     {
@@ -594,9 +648,10 @@ final class Kerberos
      * turns Kerberos off ('kerberos' => false). The KDC's answers about the user (a wrong password...) are thrown: NTLM would
      * count another failed attempt against the account.
      */
-    public static function forService(string $user, string $domain, #[\SensitiveParameter] string $password, string $service, string $host): ?self
+    public static function forService(string $user, string $domain, #[\SensitiveParameter] string|Secret $password, string $service, string $host): ?self
     {
-        if (Config::get('kerberos') === false || $password === '') {
+        $password = Secret::from($password);
+        if (Config::get('kerberos') === false || $password->isEmpty()) {
             return null;
         }
         foreach (self::realmsFor($user, $domain, $host) as $realm) {
@@ -849,14 +904,18 @@ final class Kerberos
             // header, a confounder and the data with its one byte of padding; confounder and data sealed in one RC4 stream
             $hdr  = "\x02\x01\x11\x00\x10\x00\xFF\xFF";
             $conf = random_bytes(8);
-            $data = $plain . "\x01";
-            $ck   = $this->rc4Sign(13, $hdr . $conf . $data);
+            $data = $conf . $plain . "\x01";
+            $ck   = $this->rc4Sign(13, $hdr . $data);
             $n    = $this->seq++;
-            return self::framed($hdr . $this->rc4Seq($ck, self::seqBytes($n, false)) . $ck . $this->rc4Seal(pack('N', $n & 0xFFFFFFFF))->crypt($conf . $data));
+            $out  = self::framed($hdr . $this->rc4Seq($ck, self::seqBytes($n, false)) . $ck . $this->rc4Seal(pack('N', $n & 0xFFFFFFFF))->crypt($data));
+            Secret::wipe($data);                            // (the plaintext may hold the password: see CredSsp)
+            return $out;
         }
         $seq = pack('J', $this->seq++);
         $f   = chr($this->flags(false, true));
-        $c   = KerberosCrypto::encrypt($this->key, 24, $plain . "\x05\x04" . $f . "\xFF" . pack('nn', 0, 0) . $seq);
+        $p   = $plain . "\x05\x04" . $f . "\xFF" . pack('nn', 0, 0) . $seq;
+        $c   = KerberosCrypto::encrypt($this->key, 24, $p);
+        Secret::wipe($p);                                   // (the plaintext may hold the password: see CredSsp)
         return "\x05\x04" . $f . "\xFF" . pack('nn', 0, 28) . $seq . substr($c, -28) . substr($c, 0, -28);
     }
 

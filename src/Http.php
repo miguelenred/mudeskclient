@@ -197,7 +197,7 @@ final class Http
      */
     public static function body(): string
     {
-        static $raw = null;
+        $raw = &self::$raw;
         if ($raw === null && self::$serviceBody !== null) {   // (a session's request handed over by the WebSocket service)
             $raw = strlen(self::$serviceBody) > self::BODY_MAX ? self::fail('too_large', 413) : self::$serviceBody;
         }
@@ -232,11 +232,42 @@ final class Http
     /** The request's JSON object or list ([] when it is not one), decoded once. */
     public static function input(): array
     {
-        static $in = null;
-        if ($in === null) {
-            $in = json_decode(self::body(), true);
-            $in = is_array($in) ? $in : [];
+        if (self::$in === null) {
+            $in       = json_decode(self::body(), true);
+            self::$in = is_array($in) ? $in : [];
         }
-        return $in;
+        return self::$in;
+    }
+
+    /** The request's body and its JSON, kept once read (see takePassword). */
+    private static ?string $raw = null;
+    private static ?array $in = null;
+
+    /**
+     * The request's RDP password, sealed (see Secret), and taken out of what is kept of the request: its JSON decoded and its
+     * body (overwritten). The page sends it sealed with a key of its web session's CSRF token, $csrf
+     * (password_sealed: AES-256-GCM, see session.js sealPassword), so that what the server keeps of the request for as long
+     * as the session lasts (PHP's own copy of its body too) holds no password in the clear either; one sent in the clear
+     * (password) is taken as well. The caller removes it from its own copy of input() first (else that copy is not wiped).
+     */
+    public static function takePassword(string $csrf): Secret
+    {
+        self::input();
+        $sealed = self::$in['password_sealed'] ?? null;
+        $pw     = self::$in['password'] ?? '';
+        unset(self::$in['password'], self::$in['password_sealed']);
+        Secret::wipe(self::$raw);
+        self::$raw = '';
+        if (self::$serviceBody !== null) {
+            Secret::wipe(self::$serviceBody);
+            self::$serviceBody = null;
+        }
+        if (is_string($sealed) && ($b = base64_decode($sealed, true)) !== false && strlen($b) >= 28) {
+            Secret::wipe($pw);                        // (one in the clear sent with it: not left in memory)
+            $pw = openssl_decrypt(substr($b, 12, -16), 'aes-256-gcm', hash('sha256', 'MuDeskClient RDP password|' . $csrf, true),
+                OPENSSL_RAW_DATA, substr($b, 0, 12), substr($b, -16));
+        }
+        $pw = is_string($pw) ? $pw : '';              // (one that does not open: none, the user is asked for it)
+        return Secret::of($pw);
     }
 }

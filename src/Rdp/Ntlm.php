@@ -4,7 +4,7 @@ declare(strict_types=1);
 
 namespace MuDesk\Rdp;
 
-use MuDesk\Text;
+use MuDesk\{Secret, Text};
 
 /** NTLMv2 client with session security (MS-NLMP), as used inside CredSSP. */
 final class Ntlm
@@ -36,8 +36,12 @@ final class Ntlm
     /** MD5 of the channel bindings (RFC 5929 tls-server-end-point) when NTLM goes over TLS to an HTTP server; '' for none */
     public string $bindings = '';
 
-    public function __construct(private string $user, public string $domain, #[\SensitiveParameter] private string $password, private string $spn = '')
+    /** The password, sealed for as long as this is held (see Secret): in the clear only while the response is made. */
+    private Secret $password;
+
+    public function __construct(private string $user, public string $domain, #[\SensitiveParameter] string|Secret $password, private string $spn = '')
     {
+        $this->password = Secret::from($password);
     }
 
     public function negotiate(): string
@@ -116,14 +120,20 @@ final class Ntlm
 
         $time       = $test['time'] ?? $timestamp ?? pack('P', (time() + 11644473600) * 10000000);
         $clientChal = $test['client'] ?? random_bytes(8);
-        $ntowf      = hash_hmac('md5', self::upper(Text::toUtf16($this->user)) . Text::toUtf16($this->domain),
-                          hash('md4', Text::toUtf16($this->password), true), true);
+        $pw         = $this->password->reveal();
+        $pw16       = Text::toUtf16($pw);
+        $ntHash     = hash('md4', $pw16, true);
+        $ntowf      = hash_hmac('md5', self::upper(Text::toUtf16($this->user)) . Text::toUtf16($this->domain), $ntHash, true);
+        Secret::wipe($pw);
+        Secret::wipe($pw16);
+        Secret::wipe($ntHash);
         $temp       = "\x01\x01" . str_repeat("\0", 6) . $time . $clientChal . "\0\0\0\0" . $info . "\0\0\0\0";
         $proof      = hash_hmac('md5', $serverChallenge . $temp, $ntowf, true);
         $nt         = $proof . $temp;
         $lm         = $useMic ? str_repeat("\0", 24) : hash_hmac('md5', $serverChallenge . $clientChal, $ntowf, true) . $clientChal;
 
         $this->sessionBaseKey = hash_hmac('md5', $proof, $ntowf, true);
+        Secret::wipe($ntowf);
         $encKey               = '';
         $this->exportedKey    = $this->sessionBaseKey;
         if ($this->flags & self::KEY_EXCH) {
@@ -224,7 +234,10 @@ final class Ntlm
     {
         $enc = $this->sendSeal->crypt($msg);
         $seq = pack('V', $this->sendSeq++);
-        $sum = substr(hash_hmac('md5', $seq . $msg, $this->sendSign, true), 0, 8);
+        $mac = hash_init('md5', HASH_HMAC, $this->sendSign);   // (no copy of the message: it may hold the password, see CredSsp)
+        hash_update($mac, $seq);
+        hash_update($mac, $msg);
+        $sum = substr(hash_final($mac, true), 0, 8);
         if ($this->flags & self::KEY_EXCH) {
             $sum = $this->sendSeal->crypt($sum);
         }

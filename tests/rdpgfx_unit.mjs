@@ -584,14 +584,16 @@ let ops = [];
 attempt(() => new GfxPipeline((o) => ops.push(o.op)).onData(msg(create(1), w2s(1, 8, badClear), end(5))));
 check('a faulty PDU does not drop the rest of the message', ops.join() === 'create,log,end', ops.join());
 
-// uncompressed pixels (B, G, R, A, read a word at a time): alpha kept on an ARGB surface, 255 on the others; data cut in
-// the middle of a pixel gives what the bytes there say (the missing ones 0)
+// uncompressed pixels (B, G, R, A, read a word at a time): alpha kept on an ARGB surface, 255 on the others; data shorter
+// than its rectangle (4 bytes a pixel, as MS-RDPEGFX says) refused (before, a message of a few bytes had the whole
+// rectangle made, each time: a 4K one from 20 bytes)
 {
-  const px = [];
-  const raw3 = (id) => { const b = Buffer.alloc(17); b.writeUInt16LE(id, 0); b[4] = 0x20; b.writeUInt16LE(3, 9); b.writeUInt16LE(1, 11); b.writeUInt32LE(10, 13); return pdu(1, Buffer.concat([b, Buffer.from([1, 2, 3, 4, 5, 6, 7, 8, 9, 10])])); };
-  new GfxPipeline((o) => { if (o.op === 'px') px.push([...o.px].map((v) => v.toString(16)).join(' ')); })
-    .onData(msg(pdu(9, [1, 0, 3, 0, 1, 0, 0x20]), pdu(9, [2, 0, 3, 0, 1, 0, 0x21]), raw3(1), raw3(2)));
-  check('uncompressed pixels, with and without alpha, data cut short', px.join(' | ') === 'ff010203 ff050607 ff090a00 | 4010203 8050607 90a00', px.join(' | '));
+  const px = [], logs = [];
+  const raw3 = (id, n) => { const b = Buffer.alloc(17); b.writeUInt16LE(id, 0); b[4] = 0x20; b.writeUInt16LE(3, 9); b.writeUInt16LE(1, 11); b.writeUInt32LE(n, 13); return pdu(1, Buffer.concat([b, Buffer.from([1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12].slice(0, n))])); };
+  new GfxPipeline((o) => { if (o.op === 'px') px.push([...o.px].map((v) => v.toString(16)).join(' ')); if (o.op === 'log') logs.push(o.msg); })
+    .onData(msg(pdu(9, [1, 0, 3, 0, 1, 0, 0x20]), pdu(9, [2, 0, 3, 0, 1, 0, 0x21]), raw3(1, 12), raw3(2, 12), raw3(1, 10)));
+  check('uncompressed pixels, with and without alpha; data shorter than its rectangle refused',
+    px.join(' | ') === 'ff010203 ff050607 ff090a0b | 4010203 8050607 c090a0b' && logs.join() === 'gfx: GFX: uncompressed 3 x 1 in 10 bytes', JSON.stringify({ px, logs }));
 }
 
 // sizes from the data: surfaces and output up to 32766 a side (RDP), each rectangle within its surface (one of 65535 x 65535
@@ -599,9 +601,10 @@ check('a faulty PDU does not drop the rest of the message', ops.join() === 'crea
 ops = [];
 const logs = [], le32 = (v) => [v & 255, (v >> 8) & 255, (v >> 16) & 255, v >>> 24];
 const surface = (id, w, h) => pdu(9, [id, 0, w & 255, w >> 8, h & 255, h >> 8, 0x20]);
-const raw = (l, t, r, b) => { const x = Buffer.alloc(17); x.writeUInt16LE(2, 0); x[4] = 0x20; [l, t, r, b].forEach((v, i) => x.writeUInt16LE(v, 5 + 2 * i)); return pdu(1, x); };
+// (n: bytes of data, 4 a pixel)
+const raw = (l, t, r, b, n = 0) => { const x = Buffer.alloc(17 + n); x.writeUInt16LE(2, 0); x[4] = 0x20; [l, t, r, b].forEach((v, i) => x.writeUInt16LE(v, 5 + 2 * i)); x.writeUInt32LE(n, 13); return pdu(1, x); };
 new GfxPipeline((o) => { ops.push(o.op); if (o.op === 'log') logs.push(o.msg); }).onData(msg(surface(1, 40000, 10), pdu(14, [...le32(40000), ...le32(10), ...le32(0)]),
-  surface(2, 64, 64), raw(10, 0, 5, 4), raw(0, 0, 65, 4), raw(0, 0, 4, 4)));
+  surface(2, 64, 64), raw(10, 0, 5, 4), raw(0, 0, 65, 4), raw(0, 0, 4, 4, 64)));
 check('surfaces, output and rectangles within the limits', ops.join() === 'log,log,create,log,log,px' && logs.join(' | ') ===
   'gfx: GFX: surface of 40000 x 10 | gfx: GFX: output of 40000 x 10 | gfx: GFX: rectangle outside the surface | gfx: GFX: rectangle outside the surface', `${ops} ${logs.join(' | ')}`);
 
@@ -680,6 +683,14 @@ check('H.264: SPS in the last bytes', avcLogs.length === 0, avcLogs.join());
     && ops.join() === 'reset,create,s2c,log,evict,s2c,s2c,log,log,log,log' && logs.join(' | ') === 'gfx: GFX: bitmap cache over 100 MB | '
       + 'gfx: GFX: cache rectangle outside its surface | gfx: GFX: cache rectangle outside its surface | gfx: GFX: cache rectangle outside its surface | gfx: GFX: output of 8192 x 8193',
     JSON.stringify({ surfaces, ops, logs }));
+}
+// ... each no larger than the output (before, one of 16384 x 16384, a gigabyte, passed within the 4 times of a 4K output)
+{
+  const ops = [], logs = [];
+  const g = new GfxPipeline((o) => { ops.push(o.op); if (o.op === 'log') logs.push(o.msg); });
+  g.onData(msg(pdu(14, [...le32(3840), ...le32(2160), ...le32(0)]), surface(7, 3840, 2160), surface(8, 7680, 2160)));
+  check('GFX: each surface no larger than the output', [ops.join(), logs.join()].join(' / ') === 'reset,create,log / gfx: GFX: surface of 7680 x 2160 larger than the output',
+    [ops.join(), logs.join()].join(' / '));
 }
 
 // ZGFX: a match reaches 2.5 MB back at most, the history (its tokens reach 33 MB: it read before the ring, giving zeros)

@@ -247,12 +247,12 @@ Medido en el equipo de pruebas (Windows 11 Pro, el servidor integrado de PHP 8.3
 
 | Qué | Medido |
 |---|---|
-| El proceso PHP que mantiene una sesión | 17 MB (13 MB propios; 7–9 MB un proceso PHP sin nada abierto); nada de CPU con el escritorio quieto |
+| El proceso PHP que mantiene una sesión | 17 MB (13 MB propios; 7–9 MB un proceso PHP sin nada abierto); nada de CPU con el escritorio quieto. De la memoria de PHP, 0,5 MB son de la sesión con OPcache, 4 MB sin él (su código compilado, entonces en cada proceso: medido después de 1.3.0) |
 | Lo mismo, con texto desplazándose sin parar | 2,7 % de un núcleo a unos 100 KB/s |
 | Las dos imágenes de AVC444 unidas en color completo (el worker del navegador) | 25–35 ms de CPU para una imagen entera de 1920 × 1080 (Node.js 24 en este equipo: 25 ms con los colores de un escritorio, 33–35 ms con colores al azar); una actualización suele ser unos pocos rectángulos pequeños |
 | Una petición de entrada que el hosting rechazó (508, dos veces) | enviada de nuevo con su número, recibida a los 179 ms; no se perdió nada de lo escrito |
 
-Medido de nuevo tras la revisión de velocidad y memoria (el mismo equipo; *Priorizar el modo de gráficos H.264/AVC 444* de Windows activado):
+Medido de nuevo tras la revisión de velocidad y memoria (el mismo equipo; *Establecer prioridades en el modo gráfico H.264/AVC 444* de Windows activado):
 
 | Qué | Medido |
 |---|---|

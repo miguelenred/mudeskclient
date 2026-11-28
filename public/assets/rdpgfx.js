@@ -707,6 +707,8 @@ export class GfxPipeline {
         if (w > OUTPUT_MAX || h > OUTPUT_MAX) throw new Error(`GFX: surface of ${w} x ${h}`);
         // all the surfaces together within 4 times the output (each monitor has one; Windows adds a few more): a hostile
         // server could otherwise ask for any number of them, each up to 32766 x 32766
+        // each no larger than the output (a monitor's: before, one of 16384 x 16384, a gigabyte, passed within the 4 times)
+        if (w * h > Math.max(this.outArea, 1920 * 1080)) throw new Error(`GFX: surface of ${w} x ${h} larger than the output`);
         const [ow, oh] = this.sizes.get(id) || [0, 0];
         let area = w * h - ow * oh;
         for (const [sw, sh] of this.sizes.values()) area += sw * sh;
@@ -819,11 +821,12 @@ export class GfxPipeline {
     let px;
     switch (codec) {
       case 0x0000: {                                   // uncompressed 32 bpp (B, G, R, A): a word at a time, red and blue swapped
+        // (its 4 bytes a pixel, as MS-RDPEGFX says: before, a message of a few bytes had the whole rectangle made, each time)
+        if (data.length < w * h * 4) throw new Error(`GFX: uncompressed ${w} x ${h} in ${data.length} bytes`);
         px = new Uint32Array(w * h);
-        const whole = Math.min(px.length, data.length >> 2), dv = new DataView(data.buffer, data.byteOffset, data.byteLength);
-        if (argb) for (let i = 0; i < whole; i++) { const v = dv.getUint32(4 * i, true); px[i] = (v & 0xff00ff00) | ((v >> 16) & 0xff) | ((v & 0xff) << 16); }
-        else for (let i = 0; i < whole; i++) { const v = dv.getUint32(4 * i, true); px[i] = 0xff000000 | (v & 0xff00) | ((v >> 16) & 0xff) | ((v & 0xff) << 16); }
-        for (let i = whole, o = 4 * whole; i < px.length; i++, o += 4) px[i] = ((argb ? data[o + 3] << 24 : 0xff000000) | data[o + 2] | (data[o + 1] << 8) | (data[o] << 16)) >>> 0;
+        const dv = new DataView(data.buffer, data.byteOffset, data.byteLength);
+        if (argb) for (let i = 0; i < px.length; i++) { const v = dv.getUint32(4 * i, true); px[i] = (v & 0xff00ff00) | ((v >> 16) & 0xff) | ((v & 0xff) << 16); }
+        else for (let i = 0; i < px.length; i++) { const v = dv.getUint32(4 * i, true); px[i] = 0xff000000 | (v & 0xff00) | ((v >> 16) & 0xff) | ((v & 0xff) << 16); }
         break;
       }
       case 0x000a:                                     // planar, rows top-down

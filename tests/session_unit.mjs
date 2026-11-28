@@ -13,6 +13,8 @@ const testClock = (o = {}) => {
   let now = 0;
   const base = performance.now();
   if (o.now) performance.now = () => base + now;           // (opt-in: performance.now on the same clock)
+  const date0 = Date.now, dateBase = Date.now();
+  if (o.date) Date.now = () => dateBase + now;             // (opt-in: Date.now too)
   const due = [];
   globalThis.setTimeout = (f, ms = 0, ...a) => {
     if (!(+ms > 0)) return real[0](f, 0, ...a);
@@ -37,7 +39,7 @@ const testClock = (o = {}) => {
       now = end;
       await settle();
     },
-    restore() { [globalThis.setTimeout, globalThis.clearTimeout] = real; if (o.now) performance.now = real[2]; },
+    restore() { [globalThis.setTimeout, globalThis.clearTimeout] = real; if (o.now) performance.now = real[2]; if (o.date) Date.now = date0; },
   };
 };
 
@@ -1339,6 +1341,388 @@ const leftHeld = (ev) => ev.filter((e) => e === 'mouse:9000').length > ev.filter
   s.stop();
 }
 
+// ------------------------------------------------------------ a session cut off by the hosting, or by the network
+
+/** A session test's recorder of its states: "connecting (quiet)", "reconnecting 2"...; and its next worker, once made. */
+const cutWatch = (s) => {
+  const seen = [], on0 = s.onState;
+  s.onState = (st, i) => { seen.push(st + (i.quiet ? ' (quiet)' : '') + (i.attempt ? ' ' + i.attempt : '')); on0(st, i); };
+  const next = async (old) => {                          // (a try made in a timer of 0 ms: a real one)
+    for (let i = 0; i < 200 && (!s.worker || s.worker === old); i++) await new Promise((r) => setTimeout(r, 0));
+    return s.worker === old ? null : s.worker;
+  };
+  return { seen, next };
+};
+{
+  // a running session cut off with no reason from its server (the hosting ended its PHP process): connected again at once and
+  // quietly (no "Reconnecting", no wait), the cut session's id and token sent so that the gateway gives its place back; a
+  // try the hosting refused (its proxy's 502 while it started PHP again) made again at once, quietly too; the keys typed
+  // meanwhile sent first, in order, once the new connection takes input; the new stream watched once connected. Before:
+  // "Reconnecting" over the desktop, a second's wait, and the keys typed meanwhile lost
+  const clock = testClock();
+  const { s, keyboard: k, wk } = await session();
+  const { seen, next } = cutWatch(s);
+  const oldSid = s.sid;
+  s.connectedAt = Date.now() - 4000;                   // (it ran 4 s)
+  wk.onmessage({ data: { t: 'end' } });
+  await clock.advance(0);
+  const w2 = await next(wk);                           // (its own: another test's session may connect again meanwhile)
+  const body = JSON.parse(w2?.msgs[0]?.body || '{}');
+  w2?.onmessage({ data: { t: 'end', err: 'http 502' } });   // refused by the hosting
+  await clock.advance(150);
+  const w3 = await next(w2);
+  tap(k, 'KeyA');
+  tap(k, 'KeyB');                                      // typed while cut off
+  const from = sent.length;
+  const say = (w, j) => w?.onmessage({ data: { t: 'frame', type: 3, d: new TextEncoder().encode(JSON.stringify(j)) } });
+  say(w3, { token: 't2' });
+  await tick();
+  const typed = events(from);
+  say(w3, { connected: true });
+  await tick();
+  const watched = !!w3?.msgs.some((m) => m.cmd === 'watch' && m.ms === 4000);
+  clock.restore();
+  s.stop();
+  check('reconnection: cut off by the hosting, connected again at once and quietly (a refused try again at once), its place asked back, the keys typed meanwhile sent',
+    JSON.stringify([!!w2 && !!w3, body.replaces === oldSid, body.rtoken === 't', seen, typed, watched])
+      === JSON.stringify([true, true, true, ['connecting (quiet)', 'connecting (quiet)', 'connected'], ['KeyA↓', 'KeyA↑', 'KeyB↓', 'KeyB↑'], true]),
+    JSON.stringify({ made: [!!w2, !!w3], replaces: body.replaces === oldSid, rtoken: body.rtoken, seen, typed, watched }));
+}
+{
+  // cut off by the network, the browser offline: no try until it is back ('online'), then one at once, quietly; not back 5 s
+  // after the cut: "Reconnecting", the first of the configured tries, the next ones as always
+  const clock = testClock();
+  const handlers = [];
+  globalThis.addEventListener = (type, f) => { if (type === 'online') handlers.push(f); };
+  const { s, wk } = await session();
+  delete globalThis.addEventListener;
+  const { seen, next } = cutWatch(s);
+  Object.defineProperty(navigator, 'onLine', { value: false, configurable: true });
+  s.connectedAt = Date.now() - 4000;
+  wk.onmessage({ data: { t: 'end', err: 'Failed to fetch' } });
+  await clock.advance(2000);
+  const offline = [!s.worker, seen.length];
+  Object.defineProperty(navigator, 'onLine', { value: true, configurable: true });
+  handlers.forEach((f) => f());                        // the network back
+  const w2 = await next(wk);
+  const atOnline = [...seen];
+  w2?.onmessage({ data: { t: 'end', err: 'Failed to fetch' } });   // ... the gateway not yet
+  await clock.advance(0);
+  const w3 = await next(w2);
+  await clock.advance(2850);                           // (4.85 s after the cut: still quiet)
+  const at49 = seen.filter((x) => !x.includes('quiet'));
+  await clock.advance(250);                            // (5.1 s)
+  const at51 = seen.at(-1);
+  w3?.onmessage({ data: { t: 'end', err: 'Failed to fetch' } });
+  await clock.advance(0);
+  const then = seen.at(-1);
+  delete navigator.onLine;
+  clock.restore();
+  s.stop();
+  check('reconnection: cut off by the network, no try while offline, one at once when it is back, quietly; said after 5 s, with the configured tries',
+    JSON.stringify([offline, atOnline, !!w3, at49, at51, then])
+      === JSON.stringify([[true, 0], ['connecting (quiet)'], true, [], 'reconnecting 1', 'reconnecting 2']),
+    JSON.stringify({ offline, atOnline, w3: !!w3, at49, at51, then }));
+}
+{
+  // ... the stream stalled (nothing came for 4 s, the worker says since when): said 5 s after the last thing that came
+  const clock = testClock();
+  const { s, wk } = await session();
+  const { seen, next } = cutWatch(s);
+  s.connectedAt = Date.now() - 10000;
+  wk.onmessage({ data: { t: 'end', err: 'aborted', stalled: Date.now() - 4000 } });
+  await next(wk);
+  await clock.advance(850);
+  const at49 = seen.filter((x) => !x.includes('quiet'));
+  await clock.advance(250);
+  const at51 = seen.at(-1);
+  clock.restore();
+  s.stop();
+  check('reconnection: a stalled stream tried again quietly, said 5 s after the last thing that came',
+    JSON.stringify([seen[0], at49, at51]) === JSON.stringify(['connecting (quiet)', [], 'reconnecting 1']), JSON.stringify({ seen, at49, at51 }));
+}
+
+// ------------------------------------------------------------ connected again before the hosting's cut
+
+{
+  // the gateway says the hosting's cut comes in 100 s (rdp_renew on, a limit seen): from 75 s on, at the first 3 s the user
+  // leaves keyboard and mouse alone, connected again quietly (the cut session's place asked back, its picture kept); not
+  // while the user types; and 10 s before the cut whatever the user does
+  const run = async (typing, watched = 0) => {         // (watched: guests watching until that ms)
+    const clock = testClock({ date: true });
+    const { s, keyboard: k, wk } = await session();
+    const { seen, next } = cutWatch(s);
+    const oldSid = s.sid;
+    const say = (j) => wk.onmessage({ data: { t: 'frame', type: 3, d: new TextEncoder().encode(JSON.stringify(j)) } });
+    if (watched) say({ viewers: 1 });
+    wk.onmessage({ data: { t: 'frame', type: 3, d: new TextEncoder().encode(JSON.stringify({ connected: true, renew_in: 100 })) } });
+    await tick();
+    seen.length = 0;
+    let at = 0, w2 = null;
+    const until = async (ms) => {                        // the clock moved on to ms, typing each second when asked
+      while (at < ms && !w2) {
+        const step = Math.min(500, ms - at);
+        await clock.advance(step);
+        at += step;
+        if (typing(at)) tap(k, 'KeyA');
+        if (watched && at === watched) say({ viewers: 0 });
+        if (s.worker !== wk) w2 = await next(wk);
+      }
+      return w2 ? at : null;
+    };
+    const before = await until(74500);
+    const renewed = before ?? await until(95000);
+    const body = JSON.parse(w2?.msgs[0]?.body || '{}');
+    clock.restore();
+    s.stop();
+    return [before, renewed, body.replaces === oldSid, seen.slice(0, 1)];
+  };
+  const idleLate = await run((ms) => ms <= 76000);       // typing until 76 s: connected again 3 s after the last key
+  const busy = await run(() => true);                    // typing all the time: 10 s before the cut
+  check('reconnection: before the hosting\'s cut, at the first moment the user leaves keyboard and mouse alone (from 75 % of the time), or 10 s before it',
+    JSON.stringify([idleLate, busy]) === JSON.stringify([[null, 79000, true, ['connecting (quiet)']], [null, 90000, true, ['connecting (quiet)']]]),
+    JSON.stringify({ idleLate, busy }));
+  // ... never while guests watch (a new connection ends them, and the limit may be none): once they left, as before
+  const guests = await run(() => false, 85000);
+  check('reconnection: not before the hosting\'s cut while guests watch; once they left, as before', JSON.stringify(guests) === JSON.stringify([null, 86000, true, ['connecting (quiet)']]),
+    JSON.stringify(guests));
+}
+
+// ------------------------------------------------------------ the sharpest picture
+
+{
+  // a screen that enlarges to 125 % (devicePixelRatio 1.25): the remote desktop asked for by itself in the screen's own pixels
+  // (scale 125 in the request), its canvas exactly on them (a CSS size not rounded: before, resampled); the gateway giving
+  // 100 % (no room): its sizes from then on in the page's own pixels. On a screen at 100 %, as before
+  const dpr0 = globalThis.devicePixelRatio;
+  const make = async (dpr, app) => {
+    globalThis.devicePixelRatio = dpr;
+    const container = new El();
+    container.getBoundingClientRect = () => ({ left: 0, top: 0, width: 1537.6, height: 900 });
+    const s = new RdpSession({ container, canvas: new El(), keyboard: new El(), conn: { id: 'c', resize: 'fit', app }, csrf: 'x', retries: 3, onState: () => {} });
+    s.start({});
+    for (let i = 0; i < 200 && !s.worker; i++) await new Promise((r) => setTimeout(r, 0));
+    return s;
+  };
+  const s = await make(1.25), wk = s.worker;
+  const body = JSON.parse(wk.msgs[0].body);
+  const frame = (type, d) => wk.onmessage({ data: { t: 'frame', type, d } });
+  frame(2, Uint8Array.of(body.w & 0xff, body.w >> 8, body.h & 0xff, body.h >> 8, 32));   // the desktop, as asked
+  s.fit();
+  const css = [s.canvas.style.width, s.canvas.style.height];
+  frame(3, new TextEncoder().encode(JSON.stringify({ token: 't' })));
+  frame(3, new TextEncoder().encode(JSON.stringify({ connected: true, scale: 100 })));   // the gateway had no room
+  const after = s.viewSize();
+  s.stop();
+  const plain = await make(1);
+  const plainBody = JSON.parse(plain.worker.msgs[0].body);
+  plain.stop();
+  const rail = await make(1.25, 'notepad');               // (RemoteApp: its windows placed over the page in its own pixels)
+  const railScale = JSON.parse(rail.worker.msgs[0].body).scale ?? null;
+  rail.stop();
+  globalThis.devicePixelRatio = dpr0;
+  check('sharpest picture: by itself, the desktop in the screen\'s own pixels at its scale, the canvas exactly on them; 100 % when the gateway gives it; at 100 %, as before',
+    JSON.stringify([[body.w, body.h, body.scale], css, after, [plainBody.w, plainBody.h, plainBody.scale ?? null], railScale])
+      === JSON.stringify([[1922, 1125, 125], ['1537.6px', '900px'], { w: 1536, h: 900 }, [1536, 900, null], null]),
+    JSON.stringify({ body: [body.w, body.h, body.scale], css, after, plain: [plainBody.w, plainBody.h, plainBody.scale], railScale }));
+}
+
+// ------------------------------------------------------------ from the code audit (after 1.3.0)
+
+{
+  // text drawn as its glyphs' pixel runs, 10 million a second at most (a hostile server's big glyphs placed thousands of times
+  // froze the page): past it, left out and said once; the next second, drawn again
+  const { s, wk } = await session();
+  const fills = () => s.sctx.calls.filter(([k]) => k === 'fill').length;
+  s.sctx = new El().getContext();
+  s.gcache.set(1, { runs: 4e6 });
+  const text = () => wk.onmessage({ data: { t: 'op', cmd: { op: 'text', color: 0, glyphs: [1, 0, 0], x: 0, y: 0, w: 8, h: 8 } } });
+  const warn0 = console.warn, warned = [];
+  console.warn = (m) => warned.push(String(m));
+  const seen = [];
+  for (let i = 0; i < 4; i++) { text(); seen.push(fills()); }
+  s.textAt = performance.now() - 1001;                // (a second later)
+  text();
+  seen.push(fills());
+  console.warn = warn0;
+  s.stop();
+  check('drawing: text within 10 million pixel runs a second, past it left out and said once; drawn again the next second',
+    JSON.stringify([seen, warned.filter((w) => w.includes('10 million')).length]) === JSON.stringify([[1, 2, 2, 2, 3], 1]), JSON.stringify({ seen, warned }));
+}
+{
+  // RemoteApp: 512 windows at most (each order and screen update walks them all: a hostile server's thousands froze the page);
+  // one already there still updated
+  const { s, wk } = await session({ conn: { id: 'c', resize: 'fit', app: '||Notepad' } });
+  wk.onmessage({ data: { t: 'frame', type: 2, d: new Uint8Array([0x00, 0x04, 0x00, 0x03, 16]) } });
+  const op = (cmd) => wk.onmessage({ data: { t: 'op', cmd } });
+  for (let i = 1; i <= 600; i++) op({ op: 'window', id: i, new: true, owner: 0, show: 5, title: 'w' + i, x: 0, y: 0, w: 10, h: 10 });
+  op({ op: 'window', id: 3, title: 'cambiada' });
+  const wins = s.rail.wins;
+  s.stop();
+  check('RemoteApp: 512 windows at most, one already there still updated', JSON.stringify([wins.size, wins.get(3)?.title, wins.has(513)]) === JSON.stringify([512, 'cambiada', false]),
+    JSON.stringify([wins.size, wins.get(3)?.title]));
+}
+{
+  // a session the page has left never starts (a Connect still waiting meanwhile for a permission, or for the password's
+  // sealing: before, it connected for a page that was gone)
+  const w0 = workers.length;
+  const mk = () => new RdpSession({ container: new El(), canvas: new El(), keyboard: new El(), conn: { id: 'c', resize: 'fit' }, csrf: 'x', retries: 3, onState: () => {} });
+  const a = mk();
+  a.start({ password: 'Clave-1' });                     // (sealed first: a moment)
+  a.dispose();
+  const b = mk();
+  b.dispose();
+  b.start({});
+  for (let i = 0; i < 50; i++) await tick();
+  check('session: one the page left never starts, also while its password was being sealed', workers.length === w0, `${workers.length - w0} workers`);
+}
+{
+  // a drawing order that throws leaves no clip behind (before, its clip stayed on the desktop for good: only that rectangle drew)
+  const { s, wk } = await session();
+  const ctx = new El().getContext();
+  ctx.fillRect = () => { throw new Error('broken'); };
+  s.sctx = ctx;
+  let thrown = false;
+  try {
+    wk.onmessage({ data: { t: 'op', cmd: { op: 'fill', x: 0, y: 0, w: 4, h: 4, color: 0, clip: { l: 0, t: 0, r: 1, b: 1 } } } });
+  } catch { thrown = true; }
+  const saves = ctx.calls.filter(([k]) => k === 'save').length, restores = ctx.calls.filter(([k]) => k === 'restore').length;
+  s.stop();
+  check('drawing: an order that throws leaves no clip behind', saves === 1 && restores === 1, JSON.stringify({ thrown, saves, restores }));
+}
+{
+  // while connecting again quietly, a key released is kept even when the keys kept are at their limit (its press was: before,
+  // dropped, the key stayed down on the remote computer)
+  const { s, keyboard: k } = await session();
+  s.token = null;
+  s.hushKeys = new Array(400).fill(null).map(() => ({ kept: true }));
+  key(k, 'keydown', 'KeyQ');
+  key(k, 'keyup', 'KeyQ');
+  const n = s.hushKeys.length;
+  s.hushKeys = null;
+  s.stop();
+  check('reconnection: a key released kept even with the keys kept at their limit (not its press)', n === 401, String(n));
+}
+{
+  // a screenshot of an area of RemoteApp on another screen than the first: its area in this window's own pixels (before, in the
+  // whole desktop's: another part of the picture, or none)
+  const { s } = await session({ conn: { id: 'c', resize: 'fit', app: '||Notepad' } });
+  s.views[0].x = 1920;
+  const made = [], ce = document.createElement;
+  document.createElement = () => { const e = new El(); made.push(e); e.toBlob = (f) => f(new Blob(['png'])); return e; };
+  await s.capture([2000, 100, 50, 40]);
+  document.createElement = ce;
+  const draw = made[0]?.ctx?.calls.find(([k]) => k === 'drawImage');
+  s.stop();
+  check('RemoteApp: a screenshot of an area in this window\'s own pixels', JSON.stringify(draw?.slice(2, 6)) === '[80,100,50,40]', JSON.stringify(draw?.slice(2, 6)));
+}
+{
+  // the sharpest picture kept for the whole session: connected again, it asks for what the first connection was given (the
+  // gateway gave 100 %: 100 % again, not 125 % the next time; before, the remote session switched sizes of its text and icons)
+  const clock = testClock();
+  const dpr0 = globalThis.devicePixelRatio;
+  globalThis.devicePixelRatio = 1.25;
+  const { s, wk } = await session();
+  const first = JSON.parse(wk.msgs[0].body).scale ?? null;
+  wk.onmessage({ data: { t: 'frame', type: 3, d: new TextEncoder().encode(JSON.stringify({ connected: true, scale: 100 })) } });
+  const { next } = cutWatch(s);
+  s.connectedAt = Date.now() - 4000;
+  wk.onmessage({ data: { t: 'end' } });
+  await clock.advance(0);
+  const w2 = await next(wk);
+  const again = JSON.parse(w2?.msgs[0]?.body || '{}').scale ?? null;
+  clock.restore();
+  globalThis.devicePixelRatio = dpr0;
+  s.stop();
+  check('sharpest picture: kept for the session, its reconnections ask for what the first connection was given', JSON.stringify([first, again]) === '[125,null]',
+    JSON.stringify([first, again]));
+}
+{
+  // text of a phone keyboard while connecting again quietly: kept with the keys, sent first once back, in order (before, lost);
+  // any input (that text too) counts as the session in use for the early reconnection (before, the keys and mouse only)
+  const clock = testClock();
+  const { s, keyboard: k, wk } = await session();
+  const { next } = cutWatch(s);
+  s.inputAt = 0;
+  s.pasteText?.('pegado');
+  const pasted = s.inputAt > 0;
+  s.connectedAt = Date.now() - 4000;
+  wk.onmessage({ data: { t: 'end' } });
+  await clock.advance(0);
+  const w2 = await next(wk);
+  tap(k, 'KeyA');
+  s.typeText('hola');
+  tap(k, 'KeyB');
+  const from = sent.length;
+  w2?.onmessage({ data: { t: 'frame', type: 3, d: new TextEncoder().encode(JSON.stringify({ token: 't2' })) } });
+  await tick();
+  const order = sent.slice(from).map((x, i) => (x.payload[0] === 1 ? events(from + i).filter((e) => !e.startsWith('msg')).slice(0, 2).join(' ') : 'msg' + x.payload[0]));
+  clock.restore();
+  s.stop();
+  check('reconnection: text typed while connecting again quietly kept and sent in order with the keys; any input counts as in use',
+    pasted && JSON.stringify(order) === JSON.stringify(['KeyA↓ KeyA↑', 'msg8', 'KeyB↓ KeyB↑']), JSON.stringify({ pasted, order }));
+}
+
+{
+  // connected again quietly with several screens: the picture kept as it is (before, every screen black until the server drew
+  // it all again); RemoteApp: its windows shown until the new connection's take their place (before, gone at once)
+  const clock = testClock();
+  const { s, wk } = await session();
+  s.setMonitors([{ vx: 0, vy: 0, w: 1920, h: 1080, primary: true }, { vx: 1920, vy: 0, w: 1280, h: 1024, primary: false }], 0);
+  const other = new El();
+  other.ownerDocument = { defaultView: { innerWidth: 1280, innerHeight: 1024, addEventListener() {} } };
+  s.addView(other, new El(), 1);
+  s.setMonitors(s.screens, 0);                            // (both monitors in the layout before the cut)
+  const { next } = cutWatch(s);
+  const blank = () => s.sctx.calls.filter(([k]) => k === 'fillRect').length;
+  const b0 = blank();
+  const width0 = s.surface.width;
+  s.connectedAt = Date.now() - 4000;
+  wk.onmessage({ data: { t: 'end' } });
+  await clock.advance(0);
+  const w2 = await next(wk);
+  const multi = [!!w2, blank() - b0, width0 === 3200];
+  s.stop();
+  const r = await session({ conn: { id: 'c', resize: 'fit', app: '||Notepad' } });
+  r.wk.onmessage({ data: { t: 'frame', type: 2, d: new Uint8Array([0x00, 0x04, 0x00, 0x03, 16]) } });
+  r.wk.onmessage({ data: { t: 'op', cmd: { op: 'window', id: 1, new: true, owner: 0, show: 5, title: 'Bloc de notas', x: 100, y: 50, w: 300, h: 200 } } });
+  const rw = cutWatch(r.s);
+  r.s.connectedAt = Date.now() - 4000;
+  r.wk.onmessage({ data: { t: 'end' } });
+  await clock.advance(0);
+  const r2 = await rw.next(r.wk);
+  const kept = r.s.rail.wins.size;
+  r2?.onmessage({ data: { t: 'op', cmd: { op: 'desktop', began: true } } });
+  const after = r.s.rail.wins.size;
+  clock.restore();
+  r.s.stop();
+  check('reconnection: quietly with several screens, the picture kept; RemoteApp, its windows until the new connection\'s come',
+    JSON.stringify([multi, !!r2, kept, after]) === JSON.stringify([[true, 0, true], true, 1, 0]), JSON.stringify({ multi, r2: !!r2, kept, after }));
+}
+
+// ------------------------------------------------------------ the password sealed
+
+{
+  // the RDP password given to the session sealed before anything is sent, with a key of the web session's CSRF token (as the
+  // gateway opens it, Http::takePassword): neither its stream's request nor what the session keeps for connecting again
+  // carries it in the clear (before, the tab held it so for the session's whole length, and sent it so)
+  const s = new RdpSession({ container: new El(), canvas: new El(), keyboard: new El(), conn: { id: 'c', resize: 'fit' }, csrf: 'csrf-de-prueba', retries: 3, onState: () => {} });
+  s.start({ password: 'Contraseña-1', user: 'ana' });
+  for (let i = 0; i < 200 && !s.worker; i++) await new Promise((r) => setTimeout(r, 0));
+  const body = s.worker?.msgs[0]?.body || '';
+  const sealed = JSON.parse(body || '{}').password_sealed;
+  let opened = null;
+  try {
+    const enc = new TextEncoder(), b = Uint8Array.from(atob(sealed), (c) => c.charCodeAt(0));
+    const key = await crypto.subtle.importKey('raw', await crypto.subtle.digest('SHA-256', enc.encode('MuDeskClient RDP password|csrf-de-prueba')), 'AES-GCM', false, ['decrypt']);
+    opened = new TextDecoder().decode(await crypto.subtle.decrypt({ name: 'AES-GCM', iv: b.subarray(0, 12) }, key, b.subarray(12)));
+  } catch (e) { opened = 'not opened: ' + e.message; }
+  s.stop();
+  check('password: sealed with the web session\'s key before it is sent; neither the request nor the session keeps it in the clear',
+    JSON.stringify([body.includes('Contrase'), JSON.stringify(s.extra).includes('Contrase'), 'password' in s.extra, opened, JSON.parse(body || '{}').user])
+      === JSON.stringify([false, false, false, 'Contraseña-1', 'ana']), JSON.stringify({ inBody: body.includes('Contrase'), extra: Object.keys(s.extra), opened }));
+}
+
 // ------------------------------------------------------------ reconnection waits
 
 {
@@ -1839,7 +2223,7 @@ const leftHeld = (ev) => ev.filter((e) => e === 'mouse:9000').length > ev.filter
   vw.onmessage({ data: { t: 'frame', type: 13, d: Uint8Array.of(1, 0x80, 0xbb, 0, 0, 1), ms: 1300 } });
   vw.onmessage({ data: { t: 'frame', type: 32, d: Uint8Array.of(9, 9), ms: 1310 } });
   const liveMic = [];
-  s.mic = { onMessage: (d) => liveMic.push(d[0]) };
+  s.mic = { onMessage: (d) => liveMic.push(d[0]), stop() {} };   // (stopped above: its end by force, 3 s later on a slow computer, stops it)
   s.audio = { micFormat: () => liveMic.push('replay only'), onMessage: () => {} };
   wk.onmessage({ data: { t: 'frame', type: 13, d: Uint8Array.of(1, 0x80, 0xbb, 0, 0, 1) } });
   v.onCapture = () => Promise.reject(new Error('encoder'));

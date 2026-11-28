@@ -11,7 +11,7 @@ declare(strict_types=1);
  *  POST ?a=replay JSON {sid}   -> a session's recording, for an administrator or an auditor, or for its user one they started (see Recording)
  */
 
-use MuDesk\{Access, Audit, Auth, Config, Connections, Files, Http, Recording, Sessions, Settings, Users, WakeOnLan};
+use MuDesk\{Access, Audit, Auth, Config, Connections, Files, Http, Recording, Secret, Sessions, Settings, Users, WakeOnLan};
 use MuDesk\Rdp\{Bulk, Client, Cliprdr, Drdynvc, Gateway, ProtocolException, Rail, Rdpdr, Rdpsnd, Redirection, Trace, Transport};
 
 require_once __DIR__ . '/../src/bootstrap.php';   // PHP's messages to the log only: a warning printed into the binary stream broke it
@@ -73,6 +73,13 @@ if ($a === 'send') { // hot path for input: no PHP session, authorised by the pe
 if ($a === 'watch') { // a guest's view of a shared session: no account, the secret of the link (in the body: URLs are logged)
     $in    = Http::input();
     $share = is_string($in['link'] ?? null) ? Sessions::findShare($in['link']) : null;
+    // a guest holds a PHP process as a session does: within the limit of all users (before, not counted)
+    $total = Settings::get('max_sessions_total');
+    if ($share !== null && $total > 0 && Sessions::inUse() >= $total) {
+        Audit::log('share_join', ['sid' => $share[0], 'conn' => $share[3]['conn'] ?? '', 'owner' => $share[3]['user'] ?? '', 'share' => $share[1], 'reason' => 'busy'], null, false);
+        Http::$auditFailures = false;
+        Http::fail('busy', 503);
+    }
     $c     = $share === null ? null : Sessions::watch($share[0], $share[1]);
     if ($c === null) {
         Http::fail('share_ended', 404);
@@ -84,7 +91,7 @@ if ($a === 'watch') { // a guest's view of a shared session: no account, the sec
     $st = json_encode(['watch' => $mode, 'owner' => $info['user'] ?? '', 'conn' => $info['conn'] ?? '', 'sid' => $sid, 'recording' => !empty($info['record'])]);
     echo pack('CV', 0, 2048), str_repeat("\0", 2048), pack('CV', Client::F_STATUS, strlen($st)), $st;   // (padding, as the owner's)
     flush();
-    // the session's frames as they come, from its next connection (its arrival brings one); a keep-alive every 10 s
+    // the session's frames as they come, from its next connection (its arrival brings one); a keep-alive every 2 s
     // comes with them, so a guest that left is noticed. It ends with the session, or when the link is revoked.
     $started = time();
     stream_set_blocking($c, false);
@@ -219,7 +226,7 @@ if ($a !== 'stream') {
 }
 
 $in   = Http::input();
-foreach (['sid', 'c', 'password', 'user', 'w', 'h', 'tz', 'trust', 'lang'] as $k) {
+foreach (['sid', 'c', 'password', 'password_sealed', 'user', 'w', 'h', 'tz', 'trust', 'lang', 'replaces', 'rtoken'] as $k) {
     if (is_array($in[$k] ?? null)) {          // a text or a number: a list was the password "Array", with a PHP warning
         Http::fail('invalid_input');
     }
@@ -249,11 +256,18 @@ $token = bin2hex(random_bytes(16));
 $sess  = !Sessions::validSid($sid) || Sessions::info($sid) !== null || $conn === null ? 'invalid_request'
        : Sessions::register($sid, ['uid' => $user['id'], 'user' => $user['username'], 'conn' => $conn['name'], 'host' => $conn['host'],
                                    'ip' => Http::clientIp(), 'token' => hash('sha256', $token), 'wid' => Auth::wid(), 'app' => ($conn['app'] ?? '') !== '', 'record' => !empty($conn['record']),
-                                   'record_by' => empty($conn['record']) ? null : 'policy', 'mem_limit' => (string)ini_get('memory_limit')], $limit, $total);
-if ($sess === 'busy') {
-    Audit::log('rdp_denied', ['conn' => $conn['name'], 'reason' => 'busy', 'limit' => $total] + $occasional, null, false);
+                                   'record_by' => empty($conn['record']) ? null : 'policy', 'mem_limit' => (string)ini_get('memory_limit')], $limit, $total,
+                                   // (the session this browser had before it was cut off: its place given back, see Sessions::register)
+                                   isset($in['replaces']) ? ['sid' => (string)$in['replaces'], 'token' => (string)($in['rtoken'] ?? '')] : null);
+// the session cut off before ended without saying so (its process gone): said in the audit now (one still running says it)
+if ($sess instanceof Sessions && $sess->replaced !== null && !$sess->replaced['running']) {
+    Audit::log('rdp_end', ['conn' => (string)($sess->replaced['conn'] ?? ''), 'host' => (string)($sess->replaced['host'] ?? ''), 'reason' => 'lost',
+        'sid' => (string)($sess->replaced['sid'] ?? '')], null, false);
+}
+if ($sess === 'busy' || $sess === 'register_failed') {   // (the limit of all users reached; its registration not written)
+    Audit::log('rdp_denied', ['conn' => $conn['name'], 'reason' => $sess] + ($sess === 'busy' ? ['limit' => $total] : []) + $occasional, null, false);
     Http::$auditFailures = false;             // logged just above
-    Http::fail('busy', 503);
+    Http::fail($sess, 503);
 }
 
 // ---------------------------------------------------------------- streaming response
@@ -295,7 +309,8 @@ $flush();
 
 if (is_string($sess)) {
     Audit::log('rdp_denied', ($sess === 'too_many_sessions' ? ['conn' => $conn['name'], 'reason' => $sess, 'limit' => $limit]
-        : ['reason' => $conn === null ? 'unknown_connection' : 'invalid_session_id']) + $occasional, null, false);
+        : ($sess === 'too_many_starts' ? ['conn' => $conn['name'], 'reason' => $sess, 'limit' => (int)Config::get('session_starts_per_minute')]
+        : ['reason' => $conn === null ? 'unknown_connection' : 'invalid_session_id'])) + $occasional, null, false);
     $status(['end' => $sess]);
     exit;
 }
@@ -362,8 +377,14 @@ if (in_array(Http::int($opts['bpp'] ?? 0), [15, 16, 24, 32], true)) {
 }
 // phone keyboard through the clipboard: 'auto' is decided by the browser (phones and tablets)
 $paste    = isset($opts['paste']) ? (bool)$opts['paste'] : Connections::pasteMode($conn['paste'] ?? 'auto') === 'on';
-$saved    = Settings::get('save_passwords') ? Connections::password($conn, $dek) : null;   // none used once the administrator forbids them
-$password = $saved ?? (string)($in['password'] ?? '');
+// the password sealed at once (see Secret) and taken out of what the request keeps (Http::takePassword): always, also when a
+// saved one is used. Before, it stayed in the clear in the session's process for its whole length (its body, its JSON,
+// this variable, the classes that sign in with it)
+unset($in['password'], $in['password_sealed']);
+$typed     = Http::takePassword((string)($_SERVER['HTTP_X_CSRF'] ?? ''));
+$saved     = Settings::get('save_passwords') ? Connections::password($conn, $dek) : null;   // none used once the administrator forbids them
+$fromSaved = $saved !== null;
+$password  = $saved !== null ? Secret::of($saved) : $typed;
 [$login, $domain] = Connections::splitUser($conn['user'] !== '' ? $conn['user'] : (string)($in['user'] ?? ''), $conn['domain']);
 $p        = $conn['perf'];
 $perf     = ($p['wallpaper'] ? 0 : 0x1) | ($p['drag'] ? 0 : 0x2) | ($p['animations'] ? 0 : 0x4) | ($p['themes'] ? 0 : 0x8)
@@ -407,6 +428,16 @@ $tr = !$trace ? null : new Trace($sid, ['version' => MuDesk\VERSION, 'php' => PH
         'client' => array_slice((array)($in['diag'] ?? []), 0, 20)]);
 
 // the client and its channels; made again, for the desktop as it is then, when a guest joins a shared session
+// the sharpest picture on a screen that enlarges what it shows (125 %, 150 %...: the page asks for it by itself): the remote
+// desktop with every pixel of the screen, Windows told to enlarge its text and icons as much (see Client::scale), so that it
+// shows as large and sharp. More pixels: more bandwidth and more work for the remote computer, so only while this server has
+// room (Sessions::roomForMore), on one screen and not for RemoteApp; else the size asked for taken back to the page's own pixels, at 100 % (the
+// page then tells its user why it looks less sharp)
+$askedScale = Http::int($in['scale'] ?? 100);
+$scale      = in_array($askedScale, [125, 150, 175, 200], true) && !$monitors && ($conn['app'] ?? '') === '' && Sessions::roomForMore() ? $askedScale : 100;
+if ($askedScale > 100 && $scale === 100) {
+    [$in['w'], $in['h']] = [intdiv(Http::int($in['w'] ?? 1024) * 100, $askedScale), intdiv(Http::int($in['h'] ?? 768) * 100, $askedScale)];
+}
 $size  = [Http::int($in['w'] ?? 1024), Http::int($in['h'] ?? 768), $monitors];
 $client = $dvc = $rail = $clip = $snd = null;
 // the certificate of another computer than the connection's (a broker's redirection target, its gateway): pinned on its first
@@ -443,6 +474,23 @@ $pinFor = static function (string $host, string $fp, ?string $vouched = null, bo
 // when a guest joins, or a broker sends it elsewhere: the user would have had to accept them again, ten minutes at most)
 $held     = [];
 $accepted = [];
+// why a message 5 (the user closed it) or 9 (ended: by an administrator, a sign-out, the same browser's next connection) ends it
+$endOf    = static fn(string $m): string => ord($m[0] ?? "\0") === 5 ? 'user'
+    : (in_array(substr($m, 1), ['signed_out', 'replaced'], true) ? substr($m, 1) : 'killed');
+// the session's messages while it connects (Transport::$waiting): its end at once, the others kept for the main loop (8 MB
+// of them at most; past that they wait where they are). Before, read only once connected: an administrator's end, a
+// disabled account's, waited through a wake-on-LAN (two minutes) and the sign-in, the password still sent to Windows
+$keep     = static function () use ($sess, &$held, $endOf): void {
+    if (array_sum(array_map('strlen', $held)) > 8 << 20) {
+        return;
+    }
+    foreach ($sess->read() as $m) {
+        if (in_array(ord($m[0] ?? "\0"), [5, 9], true)) {
+            throw new ProtocolException('Ended while connecting', $endOf($m));
+        }
+        $held[] = $m;
+    }
+};
 $consent  = static function (string $text) use ($status, $sess, $audit, &$held, &$accepted): bool {
     if (isset($accepted[hash('sha256', $text)])) {
         Audit::log('gateway_consent', $audit + ['accepted' => true, 'again' => true], null, true);
@@ -450,19 +498,22 @@ $consent  = static function (string $text) use ($status, $sess, $audit, &$held, 
     }
     $status(['gateway_message' => $text, 'consent' => true]);
     for ($end = microtime(true) + 600, $ok = null, $why = 'timeout'; $ok === null && microtime(true) < $end;) {
-        (Transport::$waiting)();
-        foreach ($sess->read() as $m) {
-            $type = ord($m[0] ?? "\0");
-            if ($type === 17) {
+        try {
+            (Transport::$waiting)();                    // (the session's messages read there: see $keep)
+        } catch (ProtocolException $e) {
+            // closed, or ended meanwhile: said so, as the session's end (before, as terms not accepted: gateway_consent)
+            $e->key === 'browser_closed' || Audit::log('gateway_consent', $audit + ['accepted' => false, 'why' => $e->key === 'user' ? 'closed' : 'ended'], null, false);
+            throw $e;
+        }
+        foreach ($held as $k => $m) {
+            if (ord($m[0] ?? "\0") === 17) {            // the page's answer
                 $ok  = ($m[1] ?? "\0") === "\x01";
                 $why = $ok ? 'accepted' : 'declined';
-                continue;
+                unset($held[$k]);
+                break;
             }
-            if ($type === 5 || $type === 9) {           // closed, or ended meanwhile (kept: the main loop says why)
-                [$ok, $why] = [false, $type === 5 ? 'closed' : 'ended'];
-            }
-            $held[] = $m;
         }
+        $held = array_values($held);
         if ($ok === null) {
             $r = $sess->streams();
             $w = $e = null;
@@ -479,12 +530,12 @@ $gwOpen = $gw === null ? null : static function (string $target, int $port) use 
         static fn(string $fp, string $sha1 = '') => $pinFor($gw[0], $fp, null, true, $sha1), $consent);
 };
 $redirect = null;                             // a connection broker's redirection being followed: [info, host, ip]
-$build = static function () use (&$client, &$dvc, &$rail, &$clip, &$snd, &$drive, &$size, &$redirect, &$localDir, $tr, $conn, $ip, $gw, $gwOpen, $login, $domain, $password, $perf, $channels, $app, $in, $emit, $sid, $user): void {
+$build = static function () use (&$client, &$dvc, &$rail, &$clip, &$snd, &$drive, &$size, &$redirect, &$localDir, $tr, $conn, $ip, $gw, $gwOpen, $login, $domain, $password, $perf, $channels, $app, $in, $emit, $sid, $user, $scale): void {
     [$w, $h, $mons] = $size;
     $co = [
         'host' => $conn['host'], 'ip' => $gw === null ? $ip : '', 'port' => $conn['port'], 'lb' => $conn['lb'], 'gateway' => $gwOpen, 'user' => $login, 'domain' => $domain, 'password' => $password,
         'width' => max(200, min($mons ? 32766 : 8192, $w & ~1)), 'height' => max(200, min($mons ? 32766 : 8192, $h)),
-        'monitors' => $mons,
+        'monitors' => $mons, 'scale' => $mons ? 100 : $scale,
         'bpp' => $conn['bpp'], 'kbd' => $conn['kbd'], 'audio' => $conn['audio'], 'mic' => $conn['mic'], 'orders' => (bool)Config::get('drawing_orders'), 'gfx' => $conn['gfx'], 'compression' => Bulk::level(Config::get('bulk_compression')), 'perf' => $perf, 'security' => $conn['security'],
         'tzBias' => max(-840, min(840, Http::int($in['tz'] ?? 0))), 'clientName' => Rdpdr::CLIENT_NAME, 'channels' => $channels, 'app' => $app,
         'vm' => $conn['vm'] !== '' ? $conn['vm'] . ($conn['vm_enhanced'] ? ';EnhancedMode=1' : '') : '',
@@ -508,8 +559,10 @@ $build = static function () use (&$client, &$dvc, &$rail, &$clip, &$snd, &$drive
         $client->paster = $clip->typeText(...);         // pastes text through the remote clipboard (see Client::pasteText)
     }
     if ($conn['drive'] || $conn['printer']) {
+        $before = $drive;
         $client->addChannel($drive = new Rdpdr($client, $user['id'], $conn['drive'], $conn['printer'], Cliprdr::tmpDir($sid), $sid, $conn['name'],
             ($in['lang'] ?? '') === 'en' ? 'Shared folder' : 'Carpeta compartida'));   // in the language of the page
+        $before !== null && $drive->carry($before);     // (the session's limits: see carry)
         $localDir !== null && $drive->addLocal(...$localDir);   // (this computer's folder, shared before a connection made again)
     }
     $snd = $conn['audio'] ? new Rdpsnd($client) : null;   // (its confirms sent as each block is played: see Rdpsnd::tick)
@@ -539,19 +592,20 @@ if (!empty($conn['record'])) {
     $recBy = 'policy';
 }
 Audit::log('rdp_connect', $audit + ['host' => $conn['host'], 'target_ip' => $ip, 'port' => $conn['port'], 'rdp_user' => ($domain !== '' ? "$domain\\" : '') . $login,
-    'password' => $saved !== null ? 'saved' : 'typed', 'security' => $conn['security'], 'gateway' => $gw[0] ?? null, 'routing_token' => $conn['lb'] !== '',
+    'password' => $fromSaved ? 'saved' : 'typed', 'security' => $conn['security'], 'gateway' => $gw[0] ?? null, 'routing_token' => $conn['lb'] !== '',
     'size' => ($in['w'] ?? 0) . 'x' . ($in['h'] ?? 0), 'monitors' => max(1, count($monitors)), 'bpp' => $conn['bpp'],
     'audio' => $conn['audio'], 'mic' => $conn['mic'], 'clipboard' => $conn['clipboard'], 'paste' => $paste, 'drive' => $conn['drive'], 'printer' => $conn['printer'],
     'gfx' => $conn['gfx'], 'h264' => !empty($in['avc']), 'compression' => Bulk::level(Config::get('bulk_compression')), 'orders' => (bool)Config::get('drawing_orders'), 'trace' => $trace]
     + ($rec !== null ? ['recording' => true] : []));
 // while the host is slow to answer, a browser that left gives the worker back at once (PHP only sees it when writing: an
 // empty keep-alive frame each second of waiting); the session also stays fresh in the registry meanwhile
-Transport::$waiting = static function () use ($emit, $flush, $sess): void {
+Transport::$waiting = static function () use ($emit, $flush, $sess, $keep): void {
     $sess->heartbeat();
     $emit(6, '');
     if (!$flush()) {
         throw new ProtocolException('Browser closed during the connection', 'browser_closed');
     }
+    $keep();                                  // (an end asked for meanwhile: now, not once connected)
 };
 try {
     // Wake-on-LAN: a computer with a MAC address that does not answer is sent the packet and waited for (up to two minutes,
@@ -713,8 +767,14 @@ try {
         'server' => $client->serverVersion ? implode('.', $client->serverVersion) : null] + ($rec !== null ? ['recording' => true] : [])
         + ($redirect !== null ? ['redirected_to' => $redirect[1]] : []) + ($client->denied !== [] ? ['gateway_denied' => $client->denied] : [])
         + ($client->kerberos ? ['nla' => 'kerberos'] : []) + ($client->rdpSecurity !== null ? ['rdp_security' => $client->rdpSecurity] : [])
+        + ($client->scale() > 100 ? ['scale' => $client->scale()] : [])   // (the sharpest picture: more pixels sent)
         + (($g = $client->t->gw) !== null ? ['gateway_transport' => $g->transport, 'gateway_sign_in' => $g->auth] : []), null, true);
-    $status(['connected' => true, 'cert' => $client->certFingerprint]);
+    // reconnecting before the hosting's cut (rdp_renew): the seconds left before this process reaches the time the hosting
+    // let the last ones last (Sessions::cutLimit), for the page to connect again quietly before then
+    // (not through the WebSocket service: the hosting does not end its sessions so)
+    $cutAt = Settings::get('rdp_renew') && Http::$serviceIn === null ? Sessions::cutLimit() : null;
+    $status(['connected' => true, 'cert' => $client->certFingerprint, 'scale' => $client->scale()]
+        + ($cutAt !== null ? ['renew_in' => max(0, (int)round($cutAt - (microtime(true) - (float)($_SERVER['REQUEST_TIME_FLOAT'] ?? microtime(true)))))] : []));
 
     // a recording started in the session (an administrator from the active sessions, or its user when allowed: see
     // api.php): made at once in the user's browser, of what its page shows and plays (no new connection: the stream's
@@ -757,7 +817,8 @@ try {
         }
     };
     $idle     = Settings::get('rdp_idle_minutes') * 60;
-    $lastIn   = $lastPing = $lastBeat = time();
+    $lastIn   = $lastBeat = time();
+    $lastPing = microtime(true);
     $lastMem  = 0;                           // (its memory noted at the first heartbeat, then once a minute)
     $controlAt = [];                         // the shares with control: when their guests last used it (or came)
     $visible  = true;                        // the owner's page is seen (else the server stops drawing, unless guests watch)
@@ -818,8 +879,8 @@ try {
                     $m    = substr($m, 17);          // a guest given control: its keyboard, mouse and touch, as the owner's
                     $type = ord($m[0]);
                     $guestUsed = true;
-                    if (($type === 7 || $type === 8) && $client->queued() > 64) {
-                        continue;                    // typed text waiting already: a guest cannot queue minutes of it
+                    if (($type === 7 || $type === 8) && !$client->takesGuestText($m, $paste)) {
+                        continue;                    // a guest cannot queue minutes of typed text (see takesGuestText)
                     }
                 } else {
                     if ($type === 0x21) {            // a guest came: shown the session once connected again (below)
@@ -945,7 +1006,7 @@ try {
             } elseif ($type === 11) {               // diagnostic note from the browser (decoder errors, statistics)
                 $client->trace?->log('browser', (array)json_decode(substr($m, 1, 4000), true));
             } elseif ($type === 5 || $type === 9) {
-                $reason = $type === 5 ? 'user' : (substr($m, 1) === 'signed_out' ? 'signed_out' : 'killed');
+                $reason = $endOf($m);
                 break 2;
             }
         }
@@ -1002,9 +1063,11 @@ try {
         }
         $now = time();
         $rail?->tick();                          // RemoteApp: the program asked for if the browser did not report the desktop
-        if ($now - $lastPing >= 10) {
+        // a keep-alive every 2 s: the page takes a stream with nothing for 4 s as cut off by the network and connects again
+        // (before, every 10 s: a network gone without a word left the desktop still until the browser gave up)
+        if (microtime(true) - $lastPing >= 2) {
             $emit(6, '');
-            $lastPing = $now;
+            $lastPing = microtime(true);
         }
         if ($now - $lastBeat >= 15) {
             if (!$sess->heartbeat()) {           // its file removed as stale (the worker was held over a minute): ended,
@@ -1077,7 +1140,7 @@ try {
     try {
         Audit::log('rdp_end', $audit + ['reason' => $reason, 'errorInfo' => $client->errorInfo, 'seconds' => time() - $started,
                                'in' => $bytesIn + (isset($client->t) ? $client->t->bytesIn : 0), 'out' => $bytesOut + (isset($client->t) ? $client->t->bytesOut : 0)],
-                   null, in_array($reason, ['user', 'browser_closed', 'disconnected', 'idle', 'closed'], true));
+                   null, in_array($reason, ['user', 'browser_closed', 'disconnected', 'idle', 'closed', 'replaced'], true));
     } finally {
         $cleanup();
     }

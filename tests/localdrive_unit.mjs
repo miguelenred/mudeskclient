@@ -7,7 +7,7 @@
 let failed = 0;
 const check = (name, ok, info = '') => { console.log((ok ? 'OK   ' : 'FAIL ') + name + (info ? ' ' + info : '')); if (!ok) failed++; };
 globalThis.window = {};
-const { LocalFolder, HandleFs, ListFs } = await import('../public/assets/localdrive.js');
+const { LocalFolder, HandleFs, ListFs, matches } = await import('../public/assets/localdrive.js');
 
 // ------------------------------------------------------------ a folder in memory, as File System Access gives one
 const err = (name) => new DOMException(name, name);
@@ -167,6 +167,33 @@ check('a folder listed one name at a time (FileBothDirectoryInformation: ".", ".
   JSON.stringify(names) === JSON.stringify(['./', '../', 'old.txt', 'a.txt', 'fotos/', '0x80000006']) && JSON.stringify(txt) === JSON.stringify(['old.txt', 'a.txt'])
   && md.bytes[4] === 2, JSON.stringify({ names, txt }));
 
+// from the code audit (after 1.3.0): a listing's pattern with the DOS wildcards Windows' own programs send (MS-FSCC 2.1.4.4:
+// "*.txt" from cmd comes as "<.txt", "file?.doc" as "file>.doc", "*.*" as '<"*'; before, taken as themselves), in any case;
+// matched going back only to the last * (a regular expression of four .* took half a second for each long name: a hostile
+// server's listing froze the page for minutes)
+{
+  const names = ['a.txt', 'B.TXT', 'c.doc', 'file1.doc', 'file.doc', 'file12.doc', 'ÉTÉ.txt', 'noext', 'a.txt.bak'];
+  const got = ['<.txt', 'file>.doc', '<"*', 'été.TXT', '?.txt'].map((m) => names.filter((n) => matches(n, m)));
+  const long = 'a'.repeat(250) + 'z', t0 = performance.now();
+  let hits = 0;
+  for (let i = 0; i < 200; i++) hits += matches(long, '*a*a*a*a*b') ? 1 : 0;
+  const ms = performance.now() - t0;
+  check('a listing\'s pattern: the DOS wildcards (<.txt, file>.doc, <"*), any case; a long name against four * at once',
+    JSON.stringify(got) === JSON.stringify([['a.txt', 'B.TXT', 'ÉTÉ.txt'], ['file1.doc', 'file.doc'], names, ['ÉTÉ.txt'], ['a.txt', 'B.TXT']]) && hits === 0 && ms < 200,
+    JSON.stringify({ got, ms: Math.round(ms) }));
+}
+// a write's end, or a size set, past 64 GB: the disk full (before, one request at a terabyte had the browser fill the gap with
+// zeros in the user's own folder)
+{
+  const big = await ask(0, 0x00, create('\\docs\\grande.bin', 0x10002, 2, 0x1040));
+  const far = await ask(id(big), 0x04, rw(1, 2 ** 36, new Uint8Array(1)));
+  const end = await ask(id(big), 0x06, info(20, le([8, 2 ** 37])));
+  const near = await ask(id(big), 0x04, rw(1, 10, new Uint8Array(1)));
+  await ask(id(big), 0x02);                              // (deleted when closed: the listings after it as before)
+  check('a write\'s end or a size set past 64 GB: the disk full; one near, written', JSON.stringify([hex(far.status), hex(end.status), hex(near.status)]) === '["0xc000007f","0xc000007f","0x0"]',
+    JSON.stringify([hex(far.status), hex(end.status), hex(near.status)]));
+}
+
 // with the gateway's help: the first name of a listing comes with all the others, written as the next requests would have
 // them (the gateway answers those itself)
 {
@@ -281,9 +308,10 @@ check('renamed (not over another unless asked), shortened, deleted when closed; 
 const vh = await ask(0, 0x00, create('\\', 0x1, 1, 0x1));
 const vol = await ask(id(vh), 0x0A, info(1)), attr = await ask(id(vh), 0x0A, info(5)), devi = await ask(id(vh), 0x0A, info(4));
 const ioctl = await ask(id(vh), 0x0E), lock = await ask(id(vh), 0x11);
-const label = new TextDecoder('utf-16le').decode(vol.bytes.subarray(4 + 18, 4 + 18 + vol.v.getUint32(4 + 12, true)));
+// (the label right after SupportsObjects, no Reserved byte: Windows reads it so, the label came one byte off)
+const label = new TextDecoder('utf-16le').decode(vol.bytes.subarray(4 + 17, 4 + 17 + vol.v.getUint32(4 + 12, true)));
 check('the drive: its label the folder\'s name, NTFS, a disk; device controls not supported, locks taken',
-  label === 'Fotos' && attr.v.getUint32(4, true) === 7 && devi.v.getUint32(4, true) === 7 && devi.v.getUint32(8, true) === 0
+  label === 'Fotos' && vol.v.getUint32(0, true) === 17 + 10 && attr.v.getUint32(4, true) === 7 && devi.v.getUint32(4, true) === 7 && devi.v.getUint32(8, true) === 0
   && hex(ioctl.status) === '0xc00000bb' && lock.status === 0, JSON.stringify({ label }));
 
 // another folder chosen while requests wait here: those left out (the gateway answered them: no longer waited for), never

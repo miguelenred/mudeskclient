@@ -293,7 +293,9 @@ final class LegacyTls
         $r = new Reader($b);
         $r->skip(3);                                            // the list's length
         $der  = $r->bytes(unpack('N', "\0" . $r->bytes(3))[1]);
-        $cert = openssl_x509_read("-----BEGIN CERTIFICATE-----\n" . chunk_split(base64_encode($der), 64, "\n") . "-----END CERTIFICATE-----\n");
+        // (one that is not a certificate, a hostile server's or a man in the middle's: said by the exception below, not by a PHP
+        // warning too)
+        $cert = @openssl_x509_read("-----BEGIN CERTIFICATE-----\n" . chunk_split(base64_encode($der), 64, "\n") . "-----END CERTIFICATE-----\n");
         if ($cert === false) {
             throw new ProtocolException('TLS: the server certificate cannot be read', 'tls');
         }

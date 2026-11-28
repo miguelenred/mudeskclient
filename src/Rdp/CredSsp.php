@@ -4,7 +4,7 @@ declare(strict_types=1);
 
 namespace MuDesk\Rdp;
 
-use MuDesk\{Config, Text};
+use MuDesk\{Config, Secret, Text};
 
 /** Network Level Authentication (MS-CSSP) over the TLS connection, using NTLM. */
 final class CredSsp
@@ -68,9 +68,10 @@ final class CredSsp
      * $delegate the credentials are not sent: the server's answer to the NTLM authentication (its key, bound) already says
      * the user name and password are right, which is all a sign-in check needs (WindowsLogin).
      */
-    public static function authenticate(Transport $t, string $pubKey, string $user, string $domain, #[\SensitiveParameter] string $password, string $host,
+    public static function authenticate(Transport $t, string $pubKey, string $user, string $domain, #[\SensitiveParameter] string|Secret $password, string $host,
                                         bool $delegate = true, bool $kerberos = true): ?array
     {
+        $password = Secret::from($password);
         self::$kerberos = false;
         // Kerberos first (as Windows' Negotiate), when this server can get a ticket for TERMSRV/<host>; else NTLM. The
         // server refusing the ticket throws 'kerberos': the caller connects again and signs in with NTLM ($kerberos false)
@@ -102,10 +103,35 @@ final class CredSsp
             return $ntlm->serverVersion;
         }
 
-        $creds = Der::seq(Der::ctx(0, Der::octet(Text::toUtf16($ntlm->domain))), Der::ctx(1, Der::octet(Text::toUtf16($user))),
-                          Der::ctx(2, Der::octet(Text::toUtf16($password))));
-        $t->send(self::request($version, null, $ntlm->seal(Der::seq(Der::ctx(0, Der::int(1)), Der::ctx(1, Der::octet($creds))))));
+        $t->send(self::request($version, null, self::sealedCreds($ntlm->domain, $user, $password, $ntlm->seal(...))));
         return $ntlm->serverVersion;
+    }
+
+    /**
+     * The credentials (TSCredentials with TSPasswordCreds, MS-CSSP 2.2.1.2) sealed by $seal: the password in the clear only
+     * while they are made, its copies wiped (see Secret).
+     */
+    private static function sealedCreds(string $dom, string $name, Secret $password, callable $seal): string
+    {
+        $pw    = $password->reveal();
+        $pw16  = Text::toUtf16($pw);
+        Secret::wipe($pw);
+        // DER built around it, its headers from the lengths: the password copied once, into $ts (before, each step of Der::
+        // made another copy of it, left in memory)
+        $n     = strlen($pw16);
+        $last  = "\xA2" . Der::len(1 + strlen(Der::len($n)) + $n) . "\x04" . Der::len($n);   // [2] OCTET STRING: the password
+        $first = Der::ctx(0, Der::octet(Text::toUtf16($dom))) . Der::ctx(1, Der::octet(Text::toUtf16($name)));
+        $creds = strlen($first) + strlen($last) + $n;                                            // TSPasswordCreds' content
+        $credsLen = 1 + strlen(Der::len($creds)) + $creds;                                       // ... as a SEQUENCE
+        $inner = "\xA1" . Der::len(1 + strlen(Der::len($credsLen)) + $credsLen) . "\x04" . Der::len($credsLen) . "\x30" . Der::len($creds);
+        $head  = Der::ctx(0, Der::int(1));
+        $ts    = "\x30" . Der::len(strlen($head) + strlen($inner) + strlen($first) + strlen($last) + $n) . $head . $inner . $first . $last . $pw16;
+        Secret::wipe($pw16);
+        try {
+            return $seal($ts);
+        } finally {
+            Secret::wipe($ts);
+        }
     }
 
     /** Whether the last authenticate() signed in with Kerberos (it gives no Windows version, as NTLM's challenge does). */
@@ -115,7 +141,7 @@ final class CredSsp
      * CredSSP with Kerberos (MS-CSSP 3.1.5): the SPNEGO token with the AP-REP, the server's AP-REP (and mechListMIC) checked,
      * then the public key binding and the credentials sealed with GSS Wrap (the context's key), as with NTLM.
      */
-    private static function withKerberos(Transport $t, Kerberos $krb, string $pubKey, string $user, string $domain, #[\SensitiveParameter] string $password,
+    private static function withKerberos(Transport $t, Kerberos $krb, string $pubKey, string $user, string $domain, Secret $password,
                                          bool $delegate): void
     {
         try {
@@ -153,8 +179,6 @@ final class CredSsp
         } else {
             [$name, $dom] = [$user, $domain];
         }
-        $creds = Der::seq(Der::ctx(0, Der::octet(Text::toUtf16($dom))), Der::ctx(1, Der::octet(Text::toUtf16($name))),
-                          Der::ctx(2, Der::octet(Text::toUtf16($password))));
-        $t->send(self::request($version, null, $krb->wrap(Der::seq(Der::ctx(0, Der::int(1)), Der::ctx(1, Der::octet($creds))))));
+        $t->send(self::request($version, null, self::sealedCreds($dom, $name, $password, $krb->wrap(...))));
     }
 }

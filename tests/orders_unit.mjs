@@ -1,6 +1,6 @@
 // MuDeskClient - https://miguelenred.es/mudeskclient - Apache License 2.0
 // Unit tests for the drawing order parser (encodings built by hand following MS-RDPEGDI 2.2.2.2.1.1).
-import { OrderParser, orderColor, rop3 } from '../public/assets/orders.js';
+import { OrderParser, drawPattern, orderColor, rop3 } from '../public/assets/orders.js';
 
 let fail = 0;
 const eq = (name, got, want) => {
@@ -76,6 +76,14 @@ eq('GlyphIndex', r.out, [{ op: 'fill', x: 98, y: 40, w: 52, h: 12, color: orderC
 // 11) fragments: add the bytes "5 0 5 10" as fragment 1, then use it 30 px further (its own first delta is 0)
 r = run({ count: 1, data: gi([5, 0, 5, 10, 0xff, 1, 4, 0xfe, 1, 30]) }, 32, g);
 eq('fragment add and use', r.out[1].glyphs, [517, 100, 42, 517, 110, 42, 517, 140, 42, 517, 150, 42]);
+
+// 11b) glyphs one text order places, 1024 at most: a fragment of 95 glyphs used 20 times placed 1995 (before, fragments
+// used again and again made some 32,000 of a single order of 255 bytes, each a path filled on the page)
+{
+  const frag = Array.from({ length: 95 }, () => [5, 0]).flat();
+  r = run({ count: 1, data: gi([...frag, 0xff, 2, 190, ...Array.from({ length: 20 }, () => [0xfe, 2, 0]).flat()]) }, 32, g);
+  eq('a text order places 1024 glyphs at most', r.out[1]?.glyphs.length, 3 * 1024);
+}
 
 // 12) FastGlyph: defines glyph 7 of cache 2 (offset 1,-4 with the 2-byte encodings, 2x1) and draws it; opaque rect from bk
 r = run({ count: 1, data: [0x09, 0x18, 0xff, 0x7f, 2, 0, 0x02, 0x11, 0x22, 0x33, 0x44, 0x55, 0x66, ...i16(10), ...i16(20), ...i16(30), ...i16(29),
@@ -200,6 +208,11 @@ eq('oversized FastGlyph', r.out.filter((o) => o.op === 'glyph'), []);
     { op: 'window', id: 0x20004, new: false, show: 2 }, { op: 'window', id: 0x20008, deleted: true }, { op: 'desktop', active: 0x20004, order: [0x20004, 0x20008] }]);
   eq('alternate secondary orders other than windowing: not negotiated', run({ count: 1, data: [0x02, 4, 0, 1, 2] }).ok, false);
   const arcs = run({ count: 3, data: [...order(0x04000000 | 0x02 | 0x08, []), ...order(0x04000000 | 0x02 | 0x04, []), ...order(0x04000001, [])] }).out;
+  // a window's more than 64 rectangles: their bounding box (each was walked at every update of the screen: thousands a window
+  // froze the page); 64, as they are
+  const many = (n) => order(WIN | NEW | 0x1000 | 0x200, [...u32(0x30001), ...u32(0), ...u32(0), ...i16(n), ...Array.from({ length: n }, (_, i) => rect(i, i * 2, i + 10, i * 2 + 5)).flat()]);
+  const vis = (n) => run({ count: 1, data: many(n) }).out[0]?.vis;
+  eq('windowing orders: more than 64 rectangles of a window as their bounding box', [vis(64)?.length, vis(100)], [64, [[0, 0, 109, 203]]]);
   eq('desktop orders: the server sending its windows again, all sent, not monitored', arcs,
     [{ op: 'desktop', began: true }, { op: 'desktop', completed: true }, { op: 'desktop', none: true }]);
 }
@@ -245,5 +258,55 @@ const patBlt = [0x01, 0x0f, ...i16(1), ...i16(2), ...i16(3), ...i16(4)];   // no
   globalThis.fetch = fetch0;
   eq('stream worker: the orders\' history anew at a Demand Active (frame 2)', posted.filter((m) => m.t === 'op').map((m) => m.cmd.clip),
     [{ l: 390, t: 0, r: 1023, b: 22 }, { l: 0, t: 23, r: 22, b: 348 }]);
+}
+// ... and a live stream that stops coming once the page watches it (the network gone without a word: the browser kept
+// waiting, the desktop still, until it gave up): ended as stalled, with the time of the last thing that came, once two of
+// the gateway's keep-alives came in time; one without keep-alives (a proxy holding them back, say) is not ended so
+{
+  const posted = [], fetch0 = globalThis.fetch;
+  globalThis.postMessage = (m) => posted.push(m);
+  const frame = (type, d) => { const b = Buffer.alloc(5); b[0] = type; b.writeUInt32LE(d.length, 1); return new Uint8Array(Buffer.concat([b, Buffer.from(d)])); };
+  const run = async (reads) => {                         // [ms, chunk]...; then nothing, until ended
+    posted.length = 0;
+    globalThis.fetch = async (u, o) => ({ ok: true, body: { getReader: () => ({ read: () => new Promise((res, rej) => {
+      const next = reads.shift();
+      if (next) setTimeout(() => res({ value: next[1], done: false }), next[0]);
+      else o.signal.addEventListener('abort', () => rej(new Error('aborted')), { once: true });
+    }) }) } });
+    const done = globalThis.onmessage({ data: { url: 'https://gateway.test/rdp.php?a=stream', headers: {}, body: '' } });
+    globalThis.onmessage({ data: { cmd: 'watch', ms: 300 } });
+    const last = await Promise.race([done.then(() => 'ended'), new Promise((r) => setTimeout(() => r('waiting'), 1600))]);
+    const at = Date.now();
+    if (last === 'waiting') { globalThis.onmessage({ data: { cmd: 'stop' } }); await done; }
+    const end = posted.find((m) => m.t === 'end');
+    return [last, end?.stalled ? (at - end.stalled > 250 && at - end.stalled < 1600 ? 'stalled since the last' : at - end.stalled) : null];
+  };
+  const got = [await run([[0, frame(6, [])], [100, frame(6, [])]]), await run([[0, frame(1, [2, 0, 0])], [100, frame(1, [2, 0, 0])]])];
+  // ... not while the connection is made again inside the session (a guest joining: frame 14), silent for seconds, until it
+  // draws again (before, taken for a cut: the page connected again, ending the process that was doing it)
+  const again = [await run([[0, frame(6, [])], [100, frame(6, [])], [10, frame(14, [])], [10, frame(6, [])], [100, frame(6, [])]]),
+    await run([[0, frame(6, [])], [100, frame(6, [])], [10, frame(14, [])], [10, frame(1, [2, 0, 0])], [10, frame(6, [])], [100, frame(6, [])]])];
+  globalThis.fetch = fetch0;
+  eq('stream worker: not watched while the connection is made again inside the session, until it draws again', again,
+    [['waiting', null], ['ended', 'stalled since the last']]);
+  eq('stream worker: a live stream that stops coming ended as stalled once its keep-alives were seen in time; not without them',
+    got, [['ended', 'stalled since the last'], ['waiting', null]]);
+}
+// a pattern brush where the browser has no OffscreenCanvas (Safari before 16.4): its tile on a canvas of the page (before,
+// the drawing threw, and its clip stayed on the desktop)
+{
+  const saved = ['document', 'ImageData', 'DOMMatrix'].map((k) => [k, globalThis[k]]);
+  const tile = [];
+  globalThis.document = { createElement: (t) => { tile.push(t); return { getContext: () => ({ putImageData() {} }) }; } };
+  globalThis.ImageData = class { constructor(d, w, h) { Object.assign(this, { d, w, h }); } };
+  globalThis.DOMMatrix = class { constructor(m) { this.m = m; } };
+  let filled = null;
+  let thrown = null;
+  try {
+    drawPattern({ createPattern: () => ({ setTransform() {} }), fillRect: (...a) => { filled = a; } },
+      { x: 1, y: 2, w: 3, h: 4, rows: [0xaa, 0x55, 0xaa, 0x55, 0xaa, 0x55, 0xaa, 0x55], ox: 0, oy: 0, set: 0xffffffff, clear: 0xff000000 });
+  } catch (e) { thrown = String(e); }
+  for (const [k, v] of saved) globalThis[k] = v;
+  eq('a pattern brush without OffscreenCanvas: its tile on a canvas of the page', [thrown, tile, filled], [null, ['canvas'], [1, 2, 3, 4]]);
 }
 process.exit(fail ? 1 : 0);

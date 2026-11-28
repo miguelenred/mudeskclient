@@ -27,7 +27,7 @@ jobs:
         php: ['8.1', '8.2', '8.3', '8.4', '8.5']
     runs-on: ${{ matrix.os }}
     steps:
-      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       - uses: shivammathur/setup-php@eb7c497e18156a6bbabfef1d3a82760b9eda3962 # v2
         with:
           php-version: ${{ matrix.php }}
@@ -48,7 +48,7 @@ jobs:
   docker:
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       - name: Image built and started; it answers over HTTPS with the setup screen, keeps the private folders out of reach, refuses a body over 8 MB and has no local files
         run: |
           docker build -t mudesk .
@@ -123,8 +123,8 @@ jobs:
   helm:
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
-      - uses: azure/setup-helm@1a275c3b69536ee54be43f2070a358922e12c8d4 # v4
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: azure/setup-helm@2f5e7bc67f1f9972ab16657bb795f36d8f04de0e # v5.1.0
       - name: The chart lints and renders (as it comes; with an ingress, your certificate, a config.php, a load balancer and MUDESK_WORKERS)
         run: |
           helm lint deploy/helm/mudeskclient
@@ -140,7 +140,7 @@ jobs:
           grep -q 'subPath: config.php' all.yaml
           grep -q 'externalTrafficPolicy: Local' all.yaml
           grep -A1 'name: MUDESK_WORKERS' all.yaml | grep -c '"300"' > /dev/null
-      - uses: helm/kind-action@ef37e7f390d99f746eb8b610417061a60e82a6cc # v1
+      - uses: helm/kind-action@ea822c7bf1874f08e5a491df991c228edffc3376 # v1.15.2
       - name: Installed in a cluster from the image of this code; the pod becomes ready (health.php) and answers with the setup screen
         run: |
           docker build -t mudesk:ci .
@@ -159,7 +159,7 @@ jobs:
   install:
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       - name: deploy/lxc/install.sh on Ubuntu (systemd) answers over HTTPS with the setup screen, serves only public/, sends plain HTTP to HTTPS; run again, it keeps the data
         run: |
           sudo bash deploy/lxc/install.sh --from "$PWD" --hostname ci.test --workers 300
@@ -208,8 +208,8 @@ jobs:
         node: ['lts/-1', 'lts/*']
     runs-on: ${{ matrix.os }}
     steps:
-      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
-      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
         with:
           node-version: ${{ matrix.node }}
       - name: Unit tests (bitmaps, compression, drawing orders, graphics pipeline, input, clipboard, session, interface, microphone, .rdp files)

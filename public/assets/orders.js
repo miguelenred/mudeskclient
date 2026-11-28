@@ -19,6 +19,9 @@ const TEXT = () => ({ cacheId: 0, flAccel: 0, ulCharInc: 0, fOpRedundant: 0, bac
   opl: 0, opt: 0, opr: 0, opb: 0, x: 0, y: 0, data: new Uint8Array(0) });
 const CBR2_BPP = { 3: 8, 4: 16, 5: 24, 6: 32 };
 const GLYPH_MAX = 2048;                                    // largest glyph cache cell the client offers (bytes of bitmap)
+// glyphs one text order places, at most: fragments of up to 254 glyphs used again and again made some 32,000 of a single
+// order of 260 bytes (a line of text has a few hundred at most)
+const GLYPHS_PER_ORDER = 1024;
 // the glyph caches as the gateway offers them (Client.php, capability 16): [entries, bytes of bitmap a cell holds]
 const GLYPH_CACHES = [[254, 4], [254, 4], [254, 8], [254, 8], [254, 16], [254, 32], [254, 64], [254, 128], [254, 256], [64, 2048]];
 const SOLID = [0, 0, 0, 0, 0, 0, 0, 0];                   // solid brush as a pattern: all in the clear colour (foreground field)
@@ -41,9 +44,10 @@ export function orderColor(raw, bpp, palette = null) {
   return (0xff000000 | raw) >>> 0;                         // TS_COLOR: red, green, blue bytes = the canvas byte order
 }
 
-/** Main thread: a 1 bpp glyph ({w, h, bits}) as a path of its pixel runs, to be filled in any colour. */
+/** Main thread: a 1 bpp glyph ({w, h, bits}) as a path of its pixel runs, to be filled in any colour (runs: how many). */
 export function glyphPath(o) {
   const path = new Path2D(), stride = (o.w + 7) >> 3;
+  let runs = 0;
   const on = (x, y) => (o.bits[y * stride + (x >> 3)] << (x & 7)) & 0x80;
   for (let y = 0; y < o.h; y++) {
     for (let x = 0; x < o.w;) {
@@ -51,8 +55,10 @@ export function glyphPath(o) {
       const x0 = x;
       while (x < o.w && on(x, y)) x++;
       path.rect(x0, y, x - x0, 1);
+      runs++;
     }
   }
+  path.runs = runs;
   return path;
 }
 
@@ -110,7 +116,7 @@ export function drawRop(ctx, o, b) {
 
 /** Main thread: a 'pattern' operation (8x8 brush rows, set/clear colours, brush origin) filling a rectangle (PATCOPY). */
 export function drawPattern(ctx, o) {
-  const tile = new OffscreenCanvas(8, 8);
+  const tile = typeof OffscreenCanvas === 'function' ? new OffscreenCanvas(8, 8) : Object.assign(document.createElement('canvas'), { width: 8, height: 8 });
   tile.getContext('2d').putImageData(new ImageData(new Uint8ClampedArray(brushTile(o).buffer), 8, 8), 0, 0);
   const pat = ctx.createPattern(tile, 'repeat');
   pat.setTransform(new DOMMatrix([1, 0, 0, 1, o.ox, o.oy]));
@@ -162,7 +168,9 @@ function windowOrder(dv, draw) {
     const rects = () => {                                // TS_RECTANGLE_16: left, top, right, bottom
       const n = u16();
       if (p + n * 8 > dv.byteLength) throw new RangeError('window rectangles');
-      return Array.from({ length: n }, () => [u16(), u16(), u16(), u16()]);
+      const all = Array.from({ length: n }, () => [u16(), u16(), u16(), u16()]);
+      // more than 64: their bounding box (each was walked at every update of the screen: thousands a window froze the page)
+      return n <= 64 ? all : [all.reduce((b, r) => [Math.min(b[0], r[0]), Math.min(b[1], r[1]), Math.max(b[2], r[2]), Math.max(b[3], r[3])])];
     };
     if (f & 0x00000002) w.owner = u32();
     if (f & 0x00000008) { w.style = u32(); w.exStyle = u32(); }
@@ -265,6 +273,7 @@ export class OrderParser {
         if (variable) move(delta());                     // delta to this glyph's origin
         const g = this.glyphs.get(id * 256 + op);
         if (!g) continue;
+        if (run.length >= 3 * GLYPHS_PER_ORDER) return;   // (the rest of this order left out: see GLYPHS_PER_ORDER)
         run.push(id * 256 + op, x + g.x, y + g.y);
         if (t.flAccel & SO_CHAR_INC_EQUAL_BM_BASE) x += g.w;
         else if (t.ulCharInc) x += t.ulCharInc;

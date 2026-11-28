@@ -12,12 +12,14 @@ if (PHP_SAPI !== 'cli') {
     exit;
 }
 ini_set('display_errors', 'stderr');
-$ctx = json_decode((string)fgets(STDIN, 1 << 20), true);
+$line = (string)fgets(STDIN, 1 << 20);
+$ctx  = json_decode($line, true);
 if (!is_array($ctx) || !is_array($ctx['server'] ?? null) || !is_string($ctx['body'] ?? null)) {
     fwrite(STDERR, "MuDeskClient WebSocket: a session without its request\n");
     exit(1);
 }
 require_once __DIR__ . '/../src/bootstrap.php';
+MuDesk\Secret::wipe($line);                           // (it may hold a password in the clear: see Secret)
 MuDesk\WebSocket::asRequest($ctx['server'], $ctx['body'], STDIN);
 unset($ctx);
 require __DIR__ . '/../public/rdp.php';

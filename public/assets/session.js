@@ -16,6 +16,19 @@ const FATAL = new Set(['app_not_opened', 'auth_failed', 'password_expired', 'acc
 // while reconnecting: the lost session may still count for a minute on the gateway, the computer may be restarting
 const RETRY_ON_RECONNECT = new Set(['too_many_sessions', 'unreachable', 'gateway_unreachable']);
 const NO_RECONNECT_ERRORINFO = new Set([0x1, 0x2, 0x3, 0x4, 0x5, 0x6, 0x7, 0x9, 0xa, 0xb, 0xc]);
+// a running session cut off with no reason from its server: connected again at once and without saying so, its picture kept
+// and the keys typed meanwhile (up to HUSH_KEYS) sent once it is back. Cut by the server's side (the hosting ended its PHP
+// process, a proxy cut its stream: the gateway still answers) it is back in well under a second, a try the hosting refused
+// made again at once (HUSH_TRY); cut by the network (the browser offline, or nothing from the gateway for STALL_MS: its
+// keep-alive comes every 2 s), tried again as soon as the network is back. Not back HUSH_MS after the cut: "Reconnecting",
+// the configured tries. Only after it ran HUSH_AFTER_MS (one cut again at once waits as before). Before, the page said
+// "Reconnecting" over the desktop, waited a second before the first try, and what was typed was lost
+const HUSH_MS = 5000, HUSH_AFTER_MS = 3000, HUSH_KEYS = 400, STALL_MS = 4000;
+const HUSH_TRY = [0, 150, 300, 600, 1000];               // ms before each quiet try (the last one again until HUSH_MS)
+// connected again before the hosting's cut (the administrator's rdp_renew; the gateway says when it comes, renew_in): from
+// RENEW_FROM of the time left, at the first RENEW_IDLE ms its user leaves keyboard and mouse alone, so that the pause of a
+// new connection (about 2 s, most of it Windows) goes by unseen; RENEW_LAST ms before the cut, whatever the user does
+const RENEW_FROM = 0.75, RENEW_IDLE = 3000, RENEW_LAST = 10000;
 // H.264 decoding in this browser (WebCodecs): the server only gets AVC420 offered when it works
 const AVC = typeof VideoDecoder === 'undefined' ? Promise.resolve(false)
   : VideoDecoder.isConfigSupported({ codec: 'avc1.42e01f', optimizeForLatency: true }).then((r) => !!r.supported, () => false);
@@ -52,9 +65,25 @@ function screenBox(c) {
   return { left: x + r.left, top: y + r.top, width: r.width, height: r.height };
 }
 
-/** CSS size of a canvas shown whole in a w x h box, in proportion (letterboxed); 1:1 when within 2 %. */
+/**
+ * How much this screen enlarges what it shows, in steps of 25 % from 100 to 200 (devicePixelRatio: 1.25 is 125). The
+ * sharpest picture asks the remote desktop for that many more pixels (see scaleNow).
+ */
+export const screenScale = () => Math.max(100, Math.min(200, Math.round((globalThis.devicePixelRatio || 1) * 4) * 25));
+
+/**
+ * CSS size of a canvas shown whole in a w x h box, in proportion (letterboxed); 1:1 when within 2 %: a remote pixel to a
+ * CSS pixel or, with the sharpest picture (its canvas the screen's own pixels), to a pixel of the screen, exactly (a size
+ * rounded to CSS pixels was resampled, blurred again).
+ */
 function contain(c, w, h) {
+  const dpr = (c.ownerDocument?.defaultView || globalThis).devicePixelRatio || 1;
   const s = Math.min(1e3, w / c.width, h / c.height);
+  if (dpr > 1 && Math.abs(s * dpr - 1) < 0.02) {
+    c.style.width = c.width / dpr + 'px';
+    c.style.height = c.height / dpr + 'px';
+    return;
+  }
   const scale = Math.abs(s - 1) < 0.02 ? 1 : s;
   c.style.width = Math.floor(c.width * scale) + 'px';
   c.style.height = Math.floor(c.height * scale) + 'px';
@@ -71,6 +100,26 @@ const INPUT_RETRY = [50, 100, 200, 400, 800];            // ms before each new t
 const REFUSED = new Set([429, 503, 508]);                // answered without being run (a hosting's limit of processes at once, its own rate limit)
 const REFUSED_QUIET = 5000;                              // ms after the last of those with one input request at a time
 const PASTE_CAP = 2500;                                  // ms a paste holds the keys typed after it, at most (see the paste event)
+
+/**
+ * The RDP password sealed for the gateway with a key of the web session's CSRF token (AES-256-GCM; base64 of its iv and
+ * the sealed text), as Http::takePassword opens it: the page keeps and sends only this, never the password in the clear
+ * (before, the tab's memory held it for as long as the session lasted, and so did the request the server keeps). Null
+ * without WebCrypto (a page not on HTTPS): the password then goes as before.
+ */
+export async function sealPassword(pw, csrf) {
+  if (!globalThis.crypto?.subtle || typeof pw !== 'string') return null;
+  const enc = new TextEncoder();
+  const key = await crypto.subtle.importKey('raw', await crypto.subtle.digest('SHA-256', enc.encode('MuDeskClient RDP password|' + csrf)), 'AES-GCM', false, ['encrypt']);
+  const iv = crypto.getRandomValues(new Uint8Array(12));
+  const box = new Uint8Array(await crypto.subtle.encrypt({ name: 'AES-GCM', iv }, key, enc.encode(pw)));
+  const all = new Uint8Array(12 + box.length);
+  all.set(iv);
+  all.set(box, 12);
+  let s = '';
+  for (const b of all) s += String.fromCharCode(b);
+  return btoa(s);
+}
 
 export class RdpSession {
   /**
@@ -143,16 +192,24 @@ export class RdpSession {
   // ------------------------------------------------------------ connection
 
   start(extra = {}) {
-    this.extra = extra;
+    if (this.disposed) return;                           // the page left it (a Connect still waiting for a permission meanwhile)
+    // a password given in the clear: sealed before anything is sent, and not kept so (see sealPassword)
+    const { password, ...rest } = extra;
+    this.extra = rest;
+    const sealed = typeof password === 'string' ? sealPassword(password, this.csrf).catch(() => null).then((s) => { this.extra = { ...this.extra, ...(s ? { password_sealed: s } : { password }) }; }) : null;
     this.stopped = false;
     this.appClosed = false;
-    Object.assign(this, { quiet: false, railSince: 0, appNotOpened: false });   // RemoteApp: a new wait for its program
+    Object.assign(this, { quiet: false, railSince: 0, appNotOpened: false, cut: null, scaleGiven: 0 });   // RemoteApp: a new wait for its program
     this.attempt = 0;
-    AVC.then((avc) => { this.avc = avc; this.#run(); });
+    Promise.all([AVC, sealed]).then(([avc]) => { if (this.disposed || this.stopped) return; this.avc = avc; this.#run(); });
   }
 
   stop() {
     this.stopped = true;
+    clearTimeout(this.renewTimer);
+    clearTimeout(this.hushTimer);
+    this.hushSince = 0;
+    this.hushKeys = null;
     this.recorder?.dispose();                            // (the gateway closes its recording with the session)
     this.recorder = null;
     this.mic?.stop();
@@ -182,6 +239,7 @@ export class RdpSession {
 
   /** The page is done with this session: its window listeners go, and its worker (no more memory held by the tab). */
   dispose() {
+    this.disposed = true;                                // (never started again: see start)
     this.recorder?.dispose();                            // (the page left the session: nothing more drawn, recorded or sent)
     this.recorder = null;
     this.leaveWindow?.abort();
@@ -190,16 +248,25 @@ export class RdpSession {
     if (this.stopped) { this.worker?.terminate(); this.worker = null; }
   }
 
+  /** The remote desktop's size for this window: its CSS pixels or, with the sharpest picture (scaleNow), the screen's own. */
   viewSize() {
-    const r = this.container.getBoundingClientRect();
-    return { w: Math.max(200, Math.min(8192, Math.floor(r.width) & ~1)), h: Math.max(200, Math.min(8192, Math.floor(r.height))) };
+    const r = this.container.getBoundingClientRect(), k = (this.scaleNow || 100) / 100;
+    return { w: Math.max(200, Math.min(8192, Math.floor(r.width * k) & ~1)), h: Math.max(200, Math.min(8192, Math.floor(r.height * k))) };
   }
 
   #run() {
     const sid = [...crypto.getRandomValues(new Uint8Array(16))].map((b) => b.toString(16).padStart(2, '0')).join('');
     this.nextMons = null;
     this.pendingLayout = false;
-    if (this.multi) this.#setLayout(this.#wanted());     // the screens whose window is open now
+    // the screens whose window is open now; the same as before (connected again quietly, or before the hosting's cut): the
+    // picture kept as it is (before, every screen went black until the server drew it all again)
+    if (this.multi) { const next = this.#wanted(); if (!this.#sameLayout(next)) this.#setLayout(next); }
+    // the sharpest picture, by itself on a screen that enlarges what it shows (one screen): the remote desktop asked for in the
+    // screen's own pixels at its scale; the gateway says what it gives (scale in "connected": 100 when it has no room for it,
+    // see scaleAsked)
+    // (not RemoteApp: its windows and taskbar are placed over the page in its own pixels). Connected again, what the first
+    // connection was given (scaleGiven): the remote session does not switch between two sizes of its text and icons
+    this.scaleNow = this.scaleAsked = this.multi || this.replay || this.guest || this.rail ? 100 : this.scaleGiven || screenScale();
     const one = this.multi && this.mons.length === 1 ? this.mons[0] : null;   // only this window's: a plain one-monitor session
     const { w, h } = one ? { w: one.w, h: one.h } : this.viewSize();
     // (gen: requests of the connection before still in flight no longer count; locks: synced again on the next key; down,
@@ -211,12 +278,13 @@ export class RdpSession {
     if (this.rail) {                                     // the server sends its windows again
       clearTimeout(this.rail.closing);
       Object.assign(this.rail, { active: 0, ready: false, seen: false, closing: 0, asked: 0 });
-      this.rail.wins.clear();
+      // (connected again quietly: shown until it does, its "began" takes them away; before, gone at once, the page empty)
+      if (!this.hushSince) this.rail.wins.clear();
     }
     this.resumed = !!(this.rail && this.hadApp);
     this.#newGfx();
     this.pendingSid = sid;
-    this.onState(this.attempt ? 'reconnecting' : 'connecting', { attempt: this.attempt, quiet: this.quiet || undefined });
+    this.onState(this.attempt ? 'reconnecting' : 'connecting', { attempt: this.attempt, quiet: this.quiet || !!this.hushSince || undefined });
     this.worker?.terminate();
     const wk = this.worker = new Worker(new URL('./stream-worker.js', import.meta.url), { type: 'module' });
     let spoke = false;                                   // (whether it ever said anything: see onerror)
@@ -248,8 +316,11 @@ export class RdpSession {
       else if (m.t === 'end') {
         wk.terminate();
         this.worker = null;
+        // (this connection's id and input token: the next one gives its place back on the gateway, see Sessions::register)
+        if (this.sid && this.token && !this.guest) this.lost = { replaces: this.sid, rtoken: this.token };
         this.sid = this.token = null;
-        if (!this.ended) this.ended = { end: m.end || (this.stopped ? 'user' : 'network'), reason: m.reason };   // m.end: the gateway's refusal ('auth', 'csrf'...)
+        // m.end: the gateway's refusal ('auth', 'csrf'...); m.stalled: nothing came for STALL_MS, since then (the network's cut)
+        if (!this.ended) this.ended = { end: m.end || (this.stopped ? 'user' : 'network'), reason: m.reason, stalled: m.stalled };
         this.#finish();
       }
     };
@@ -282,7 +353,8 @@ export class RdpSession {
       body: JSON.stringify({ c: this.conn.id, sid, w, h, tz: new Date().getTimezoneOffset(), lang: document.documentElement?.lang, avc: this.avc, diag: this.#browserInfo(), ...this.extra, mons: this.multi && !one ? this.mons.map((m) => [m.vx, m.vy, m.w, m.h, m.primary ? 1 : 0]) : undefined,
         // RemoteApp: again, reconnected after the connection dropped; resume, the program was open in this page: either way
         // it is started only if its windows do not come back (no second one)
-        again: this.rail && this.connectedOnce ? true : undefined, resume: this.resumed || undefined }),
+        again: this.rail && this.connectedOnce ? true : undefined, resume: this.resumed || undefined, ...this.lost,
+        scale: this.scaleNow > 100 ? this.scaleNow : undefined }),
     });
   }
 
@@ -308,7 +380,9 @@ export class RdpSession {
     });
   }
 
-  #finish() {
+  /** What went with the connection that ended: let go of here (its recording, microphone, camera, open files). */
+  #dropConnection() {
+    clearTimeout(this.renewTimer);
     if (this.recorder) {                                 // the gateway closed its recording with the session (a new one, connected
       this.recorder.dispose();                           // again, is not recorded unless started again): no longer said
       this.recorder = null;
@@ -320,6 +394,51 @@ export class RdpSession {
     this.folder?.reset();                                // its open files went with the connection (the folder stays chosen)
     this.lane.cam = null;
     this.lane.folder = [];
+  }
+
+  /**
+   * The hosting ends this connection's PHP process in about ms (the time it let the last ones last: the gateway's renew_in):
+   * connected again before then, quietly, at the first moment its user leaves keyboard and mouse alone from RENEW_FROM of
+   * that time on, or RENEW_LAST before it whatever the user does (see the constants). Never while a recording is made in
+   * this page or guests watch: a new connection ends them, and the limit seen may be no limit (the cut, if it comes, as
+   * without this). Before, they were ended at three quarters of the time, the owner only away from the keyboard.
+   */
+  #planRenew(ms) {
+    clearTimeout(this.renewTimer);
+    const t0 = Date.now(), from = t0 + ms * RENEW_FROM, last = Math.max(from, t0 + ms - RENEW_LAST);
+    const look = () => {
+      if (this.stopped || !this.token) return;
+      const now = Date.now();
+      if (this.recorder || this.viewers > 0) {           // (looked at again while the cut has not come)
+        if (now < t0 + ms) this.renewTimer = setTimeout(look, 1000);
+        return;
+      }
+      if (now >= last || (now >= from && now - (this.inputAt || 0) >= RENEW_IDLE)) { this.#renew(); return; }
+      this.renewTimer = setTimeout(look, Math.min(1000, Math.max(50, last - now)));
+    };
+    this.renewTimer = setTimeout(look, Math.max(0, from - t0));
+  }
+
+  /**
+   * Connected again now, quietly, as after a cut (see HUSH_MS): a new connection, whose time with the hosting starts anew,
+   * gives the old one's place back (its id and input token) and tells its process to end; the picture stays, the keys typed
+   * meanwhile go once it takes input.
+   */
+  #renew() {
+    if (this.stopped || !this.token || this.guest || this.replay) return;
+    this.lost = { replaces: this.sid, rtoken: this.token };
+    this.#dropConnection();
+    this.hushSince = Date.now();
+    this.hushKeys = [];
+    this.hushTry = 0;
+    this.cut = { why: 'renewed before the hosting\'s cut', at: this.hushSince };
+    clearTimeout(this.hushTimer);
+    this.hushTimer = setTimeout(() => this.#unhush(true), HUSH_MS);
+    this.#run();                                         // (the old connection's worker ended there)
+  }
+
+  #finish() {
+    this.#dropConnection();
     // the program closed: said so, and the next connection is a new one (the program is started again there)
     let e = this.appClosed ? { end: 'app_closed' } : this.appNotOpened ? { end: 'app_not_opened' } : this.ended || { end: 'network' };
     if (this.appClosed) this.connectedOnce = false;
@@ -341,6 +460,27 @@ export class RdpSession {
     this.quiet = false;
     const fatal = this.stopped || (FATAL.has(e.end) && !(this.connectedOnce && RETRY_ON_RECONNECT.has(e.end)))
       || NO_RECONNECT_ERRORINFO.has(e.errorInfo);
+    // cut off with no reason from the server after running a while: connected again at once and quietly, until HUSH_MS after
+    // the cut (a stalled stream: since the last thing that came); a quiet try that did not get through (the hosting refused
+    // it, the network still down) is made again, quietly too. One cut again at once, or a refusal, goes on as before
+    // (attempt: the configured tries under way, said: no new quiet wait until connected again)
+    const quiet = !fatal && this.connectedOnce && this.retries > 0
+      && (this.hushSince || (!this.attempt && e.end === 'network' && !e.errorInfo && Date.now() - (this.connectedAt || 0) >= HUSH_AFTER_MS));
+    if (quiet && !this.hushSince) {
+      this.hushSince = Math.min(Date.now(), e.stalled || Infinity);
+      this.hushKeys = [];
+      this.hushTry = 0;
+      this.cut = { why: e.stalled ? 'stalled' : navigator.onLine === false ? 'offline' : 'stream ended', at: this.hushSince };   // (diagnostic mode: said once back)
+      clearTimeout(this.hushTimer);
+      this.hushTimer = setTimeout(() => this.#unhush(true), Math.max(0, this.hushSince + HUSH_MS - Date.now()));
+    }
+    if (quiet && Date.now() - this.hushSince < HUSH_MS) {
+      // (the browser offline: tried again when it is back, see the 'online' listener; at HUSH_MS, said as reconnecting)
+      const wait = navigator.onLine === false ? this.hushSince + HUSH_MS - Date.now() : HUSH_TRY[Math.min(this.hushTry++, HUSH_TRY.length - 1)];
+      this.again = setTimeout(() => !this.stopped && this.#run(), wait);
+      return;
+    }
+    this.#unhush(false);
     if (!fatal && this.connectedOnce && this.attempt < this.retries) {   // waits 1, 2, 3, 5, 8, then 10 s (see below)
       this.attempt++;
       this.onState('reconnecting', { attempt: this.attempt, ...e });
@@ -351,6 +491,25 @@ export class RdpSession {
       return;
     }
     this.onState('ended', e);
+  }
+
+  /**
+   * The quiet reconnection is over: connected (the keys typed meanwhile already sent), or it ended without connecting (the
+   * usual tries from here), or not back HUSH_MS after the cut ($say): "Reconnecting", the first of the configured tries (the
+   * one under way, or one now), the next ones as always. The keys typed meanwhile are dropped: the user sees it was cut off.
+   */
+  #unhush(say) {
+    clearTimeout(this.hushTimer);
+    if (!this.hushSince) return;
+    this.hushSince = 0;
+    this.hushKeys = null;
+    if (!say || this.stopped || this.token) return;
+    this.attempt = Math.max(1, this.attempt);
+    this.onState('reconnecting', { attempt: this.attempt });
+    if (!this.worker) {                                  // (waiting for its next quiet try, or for the network: made now)
+      clearTimeout(this.again);
+      this.again = setTimeout(() => !this.stopped && this.#run(), 0);
+    }
   }
 
   /** A frame of the stream (ms: its time in a recording). */
@@ -397,6 +556,9 @@ export class RdpSession {
       this.token = s.token;
       this.sid = this.pendingSid;
       if (this.viaWs) this.worker?.postMessage({ cmd: 'token', token: s.token });   // (the service takes the input with it)
+      this.lost = null;                                  // (its place was given back: not asked for again)
+      for (const k of this.hushKeys || []) k.text !== undefined ? this.typeText(k.text) : this.#input(k);   // typed while cut off: first, in order
+      if (this.hushKeys) this.hushKeys = [];
       this.#pump();
       this.#lanePump();
       if (this.pendingLayout) { this.pendingLayout = false; this.#sizeSoon(); }   // a window opened, closed or resized while connecting
@@ -414,7 +576,7 @@ export class RdpSession {
       const consent = !!s.consent;                     // before connecting (its answer sent), or one to read
       Promise.resolve(this.onGatewayMessage?.(String(s.gateway_message), consent)).then((ok) => consent && this.#post([MSG.GW_CONSENT, ok === true ? 1 : 0]));
     }
-    if ('viewers' in s) this.onViewers?.(s.viewers);   // the owner: how many guests watch
+    if ('viewers' in s) { this.viewers = s.viewers; this.onViewers?.(s.viewers); }   // the owner: how many guests watch (see #planRenew)
     if (s.local_folder === 'refused') this.folder?.refused();   // no shared folder in this session (or the gateway's policy)
     // recorded (by the connection, an administrator, or its user): said; who started it ('policy', 'admin', 'owner'); a
     // recording started in the session that could not be written
@@ -436,8 +598,17 @@ export class RdpSession {
       if (!this.touchOn) this.contacts.clear();
     }
     if (s.connected) {
+      if (s.scale) this.scaleNow = this.scaleGiven = s.scale;   // (the sharpest picture: what the gateway gave, its sizes from now on)
       this.attempt = 0;
       this.connectedOnce = true;
+      this.connectedAt = Date.now();
+      this.#unhush(false);
+      // a stream that stops coming (the network gone without a word: the browser keeps waiting) is taken as cut off after
+      // STALL_MS without anything, once the gateway's keep-alives are seen to come in time (a proxy holding them back is no cut)
+      if (!this.guest && !this.replay) this.worker?.postMessage({ cmd: 'watch', ms: STALL_MS });
+      if (this.cut) this.diag({ note: `cut off (${this.cut.why}): connected again in ${Date.now() - this.cut.at} ms` });
+      this.cut = null;
+      if (s.renew_in > 0 && !this.guest && !this.replay) this.#planRenew(s.renew_in * 1000);   // (before the hosting's cut)
       this.onState('connected', s);
       this.inView = this.#seen();                        // (kept: connected while hidden, coming back said it; it was not)
       this.#post([MSG.VISIBLE, this.inView ? 1 : 0]);
@@ -627,7 +798,8 @@ export class RdpSession {
   /** A PNG of the remote desktop (with several monitors, all of them) or of its area [x, y, w, h]: its pixels only, no page around. */
   capture(area = null) {
     const src = this.rail ? this.canvas : this.surface;   // RemoteApp: its windows, not what the desktop behind them kept
-    const [x, y, w, h] = area || [0, 0, src.width, src.height];
+    let [x, y, w, h] = area || [0, 0, src.width, src.height];
+    if (area && this.rail) [x, y] = [x - (this.views[0].x || 0), y - (this.views[0].y || 0)];   // (areaOf: desktop pixels)
     const c = document.createElement('canvas');
     c.width = w;
     c.height = h;
@@ -677,9 +849,11 @@ export class RdpSession {
       this.bcache.set(o.id * 65536 + o.idx, b);
       return;
     }
-    if (o.op === 'text') { drawText(this.sctx, o, this.gcache); this.#dirty(o.x, o.y, o.w, o.h); return; }
+    if (o.op === 'text') { if (this.#textOk(o)) drawText(this.sctx, o, this.gcache); this.#dirty(o.x, o.y, o.w, o.h); return; }
     const c = this.sctx;
     if (o.clip) { c.save(); c.beginPath(); c.rect(o.clip.l, o.clip.t, o.clip.r - o.clip.l + 1, o.clip.b - o.clip.t + 1); c.clip(); }
+    // (restored also when a drawing throws: before, its clip stayed on the desktop for good, and only that rectangle drew)
+    try {
     if (o.op === 'copy') this.#selfCopy(o.sx, o.sy, o.w, o.h, o.x, o.y);
     else if (o.op === 'mem') {
       const b = this.bcache.get(o.id * 65536 + o.idx);
@@ -697,7 +871,9 @@ export class RdpSession {
       c.fillRect(o.x, o.y, o.w, o.h);
       c.restore();
     }
-    if (o.clip) c.restore();
+    } finally {
+      if (o.clip) c.restore();
+    }
     this.#dirty(o.x, o.y, o.w, o.h);
   }
 
@@ -792,6 +968,19 @@ export class RdpSession {
     return false;
   }
 
+  /**
+   * Text drawn as the glyphs' pixel runs, 10 million a second at most (a whole screen of text is a few hundred thousand): a
+   * hostile server's glyphs of a few hundred runs each, placed thousands of times an order, froze the page.
+   */
+  #textOk(o) {
+    const now = performance.now();
+    if (now - (this.textAt || 0) > 1000) { this.textAt = now; this.textRuns = 0; }
+    for (let i = 0; i < o.glyphs.length; i += 3) this.textRuns += this.gcache.get(o.glyphs[i])?.runs || 0;
+    if (this.textRuns <= 1e7) return true;
+    if (!this.textSaid) { this.textSaid = true; this.#log('drawing: text past 10 million runs a second left out'); }
+    return false;
+  }
+
   #log(msg) {
     console.warn(msg);
     this.diag({ error: msg });
@@ -822,7 +1011,8 @@ export class RdpSession {
     } else if (o.deleted) r.wins.delete(o.id);
     else {
       const { op, new: fresh, ...f } = o;
-      r.wins.set(o.id, { ...(fresh ? {} : r.wins.get(o.id)), ...f });
+      // 512 windows at most (every order and screen update walks them all: a hostile server's thousands froze the page)
+      if (r.wins.has(o.id) || r.wins.size < 512) r.wins.set(o.id, { ...(fresh ? {} : r.wins.get(o.id)), ...f });
     }
     // the program's last window closed: the session ends a moment later (Windows keeps it, as for Remote Desktop
     // Connection); not while the server sends its windows again
@@ -1245,6 +1435,7 @@ export class RdpSession {
   #input(e, isMove = false) {
     if (!this.token) return;
     this.inputSeen = true;
+    this.inputAt = Date.now();                           // (in use: not connected again before the hosting's cut now, see #planRenew)
     if (isMove) this.move = e;
     else {
       if (this.move) { this.events.push(this.move); this.move = null; }
@@ -1255,7 +1446,13 @@ export class RdpSession {
 
   key(code, up) {
     const sc = SCANCODES[code];
-    if (sc) this.#input(ev.key(sc, up));
+    if (!sc) return;
+    // cut off and connecting again quietly: kept, and sent as soon as the new connection takes input (see #status)
+    if (!this.token && this.hushKeys) {
+      if (this.hushKeys.length < HUSH_KEYS || up) this.hushKeys.push(ev.key(sc, up));   // (a release always: see #up)
+      return;
+    }
+    this.#input(ev.key(sc, up));
   }
 
   /** Sends a key combination (array of KeyboardEvent codes), pressing in order and releasing in reverse. */
@@ -1270,8 +1467,13 @@ export class RdpSession {
    * mix up injected characters whatever the pause (see Client::pasteText).
    */
   typeText(text) {
+    if (!this.token && this.hushKeys && text) {          // connecting again quietly: kept with the keys (see #status)
+      if (this.hushKeys.length < HUSH_KEYS) this.hushKeys.push({ text });
+      return;
+    }
     if (!this.token || !text) return;
     this.inputSeen = true;
+    this.inputAt = Date.now();                           // (in use: see #planRenew)
     while (this.events.length || this.move) this.#packEvents();   // input typed before the text goes first
     this.#post(new Uint8Array([...text].length > 1 ? [MSG.PASTE, ...new TextEncoder().encode(text)] : [MSG.TEXT, ...typedText(text)]));
     if (this.sticky.size) this.#releaseSticky();
@@ -1282,6 +1484,7 @@ export class RdpSession {
   pasteText(text) {
     if (!this.token || !text) return;
     this.inputSeen = true;
+    this.inputAt = Date.now();                           // (in use: see #planRenew)
     while (this.events.length || this.move) this.#packEvents();   // input typed before the text goes first
     const b = new TextEncoder().encode(text), m = new Uint8Array(b.length + 1);
     m[0] = MSG.CLIP_PASTE;
@@ -1325,6 +1528,7 @@ export class RdpSession {
   /** A left click at a remote desktop point (where files were dropped, before they are pasted there). */
   clickAt([x, y]) {
     this.inputSeen = true;
+    this.inputAt = Date.now();                           // (in use: see #planRenew)
     this.#input(ev.mouse(0x0800, x, y), true);
     this.#input(ev.mouse(0x1000 | 0x8000, x, y));
     this.#input(ev.mouse(0x1000, x, y));
@@ -1462,6 +1666,7 @@ export class RdpSession {
    */
   #touch(e, state) {
     this.inputSeen = true;                              // in use: the web session is kept alive
+    this.inputAt = Date.now();                           // (in use: see #planRenew)
     let c = this.contacts.get(e.pointerId);
     const p = this.#pos(e);
     if (state === 0) {
@@ -1561,6 +1766,12 @@ export class RdpSession {
   #bindWindow() {
     const signal = (this.leaveWindow = new AbortController()).signal;
     document.addEventListener('visibilitychange', () => this.#visibility(), { signal });
+    // the network back while waiting to connect again (quietly, or between the tries): tried now
+    globalThis.addEventListener?.('online', () => {
+      if (this.stopped || this.worker || !this.again || !this.connectedOnce) return;
+      clearTimeout(this.again);
+      this.again = setTimeout(() => !this.stopped && this.#run(), 0);
+    }, { signal });
     // the phone keyboard hidden without leaving the field (Android's Back): once the view, shrunk by the keyboard, is as
     // tall as before again, the desktop follows the window's size again (it stayed as it was until the field lost focus)
     globalThis.visualViewport?.addEventListener('resize', () => {
@@ -1787,6 +1998,12 @@ export class RdpSession {
   }
 
   /** The remote monitors now (their screens, sizes and places): the desktop surface and every window's canvas follow. */
+  /** Whether the monitors $next are those of the layout in place (each the same screen, place and size). */
+  #sameLayout(next) {
+    return !!this.mons && this.mons.length === next.length
+      && next.every((m, k) => ['i', 'vx', 'vy', 'w', 'h', 'primary'].every((p) => m[p] === this.mons[k][p]));
+  }
+
   #setLayout(next) {
     const minX = Math.min(...next.map((m) => m.vx)), minY = Math.min(...next.map((m) => m.vy));
     // RemoteApp: what the remote desktop had is kept, moved where it now is (the server moves its windows copying from there)

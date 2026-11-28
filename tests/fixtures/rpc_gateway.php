@@ -108,12 +108,13 @@ $rts  = static function (int $flags, array $cmds) use ($hdr): string {
 };
 $uuid = static fn(string $id): string => strrev((string)hex2bin(substr($h = str_replace('-', '', $id), 0, 8))) . strrev((string)hex2bin(substr($h, 8, 4)))
     . strrev((string)hex2bin(substr($h, 12, 4))) . hex2bin(substr($h, 16));
-// a response of call $call: its stub, padded to 16 bytes as Windows pads it, signed with the server's keys
-$resp = static function (array &$vc, int $call, string $stub, int $flags = 0x03) use ($hdr): string {
+// a response of call $call: its stub, padded to 16 bytes as Windows pads it, signed with the server's keys as it is sent (in
+// the order sent, as Windows signs them: the client checks each one's sequence number)
+$resp = static function (array &$vc, int $call, string $stub, int $flags = 0x03) use ($hdr): array {
     $pad  = (16 - strlen($stub) % 16) % 16;
     $data = $hdr(0x02, $flags, 24 + strlen($stub) + $pad + 8 + 16, 16, $call) . pack('VvCC', strlen($stub), 0, 0, 0) . $stub . str_repeat("\0", $pad)
           . pack('CCCCV', 0x0A, 5, $pad, 0, 0);
-    return $data . $vc['srv']->sign($data);
+    return [$data];
 };
 
 /** @var array<int,array> $conns  socket id => [s, buf, w, kind, ch, vc, method] */
@@ -534,11 +535,14 @@ for ($idle = microtime(true); microtime(true) - $idle < 60;) {
         }
         while ($vc['q'] !== []) {
             [$pdu, $counted, $say] = $vc['q'][0] + [2 => null];
-            if ($counted && $vc['sent'] - $vc['acked'] + strlen($pdu) > 65536) {
+            if ($counted && $vc['sent'] - $vc['acked'] + (is_array($pdu) ? strlen($pdu[0]) + 16 : strlen($pdu)) > 65536) {
                 $vc['stalled'] = true;                           // (a client that never acknowledges stops here)
                 break;
             }
             array_shift($vc['q']);
+            if (is_array($pdu)) {                                // (a response: signed now, see $resp)
+                $pdu = $pdu[0] . $vc['srv']->sign($pdu[0]);
+            }
             $conns[$vc['out']]['w'] .= $pdu;
             $say !== null && print("$say\n");
             if ($counted) {

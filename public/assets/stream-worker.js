@@ -14,6 +14,22 @@ let ctrl = null, bpp = 16, diag = 0, received = 0, rate = 0;
 // the most pixels of a bitmap (update or cached): the desktop (sent before any update) rounded up to whole 64 x 64 tiles
 let maxBitmap = 0;
 let bulk = new CompressedStream();
+// a live session's stream watched (the page's 'watch', once connected): nothing for `ms` (the gateway's keep-alive comes every
+// 2 s) and it is taken as cut off by the network, `stalled` the time of the last thing that came. Only once two keep-alives
+// came in time (armed): a proxy that holds them back is no cut. A look that comes late (the worker busy, the computer asleep)
+// waits for the next one. The connection made again inside the session (a guest joining, a broker's late redirection: frame
+// 14) not watched until it draws again (held): its sign-in can be silent for seconds (a slow KDC, a computer slow to answer),
+// and taken for a cut, the page connected again and ended the very process doing it, at every guest
+const watch = { ms: 0, timer: 0, data: 0, ping: 0, armed: false, held: false, look: 0, stalled: 0 };
+const PING_GAP = 3500;                                   // ms between two keep-alives that came in time, at most
+function look() {
+  const now = Date.now(), late = now - watch.look > 1500;
+  watch.look = now;
+  if (late || !watch.armed || now - watch.data < watch.ms || watch.stalled) return;
+  watch.stalled = watch.data;
+  ctrl?.abort();
+  ws?.close();
+}
 const gfxOut = (op, transfer) => postMessage({ t: 'gfx', op }, transfer);
 let gfx = new GfxPipeline(gfxOut);
 
@@ -82,7 +98,16 @@ function diagTick() {
 }
 
 function frame(type, d) {
-  if (type === 14) reset();                              // (and told to the page, below)
+  if (type === 6 && !play.on && !watch.held) {           // a keep-alive: in time after the one before, the stream is watched
+    const now = Date.now();
+    if (watch.ping && now - watch.ping <= PING_GAP) watch.armed = true;
+    watch.ping = now;
+  }
+  if (type === 14) {                                     // (and told to the page, below)
+    reset();
+    Object.assign(watch, { armed: false, held: true, ping: 0 });   // (watched again once it draws: see watch)
+  }
+  if (watch.held && (type === 1 || type === 9 || type === 10 || type === 11)) watch.held = false;
   if (type === 10) {                                     // bulk compression: decompress and reassemble
     const u = bulk.update(d);
     if (u) frame(1, u);
@@ -142,6 +167,7 @@ async function read(reader) {
       return;
     }
     received += value.length;
+    watch.data = Date.now();
     if (len + value.length > buf.length) {
       const nb = new Uint8Array(Math.max(buf.length * 2, len + value.length));
       nb.set(buf.subarray(0, len));
@@ -212,7 +238,8 @@ function wsReader(s) {
 let ws = null;                                           // the session's WebSocket, when it came through the service
 
 onmessage = async ({ data }) => {
-  if (data.cmd === 'stop') { ctrl?.abort(); ws?.close(); play.ack?.(); for (const r of gfx.idlers.splice(0)) r(); clearInterval(diag); clearInterval(rate); return; }
+  if (data.cmd === 'stop') { ctrl?.abort(); ws?.close(); play.ack?.(); for (const r of gfx.idlers.splice(0)) r(); clearInterval(diag); clearInterval(rate); clearInterval(watch.timer); return; }
+  if (data.cmd === 'watch') { watch.ms = data.ms; watch.look = Date.now(); watch.timer ||= setInterval(look, 500); return; }
   if (data.cmd === 'send') { if (ws?.readyState === 1) ws.send(data.body); return; }   // (input, through the service)
   if (data.cmd === 'token') { if (ws?.readyState === 1) ws.send(JSON.stringify({ token: data.token })); return; }
   if (data.cmd === 'diag') { gfx.stats = {}; diag ||= setInterval(diagTick, 10000); return; }
@@ -224,6 +251,7 @@ onmessage = async ({ data }) => {
       .then((r) => !!r.supported, () => false) ?? false);
   }
   ctrl = new AbortController();
+  Object.assign(watch, { ms: 0, data: Date.now(), ping: 0, armed: false, stalled: 0 });
   rate ||= setInterval(() => postMessage({ t: 'bytes', n: received, at: Date.now() }), 1000);   // for the quality indicator
   let err = null, end, reason;
   try {
@@ -264,5 +292,7 @@ onmessage = async ({ data }) => {
     ctrl.abort();                                        // a broken stream: the gateway stops writing it
     ws?.close();                                         // (through the WebSocket service: the same)
   }
-  postMessage({ t: 'end', err, end, reason });
+  clearInterval(watch.timer);
+  watch.timer = 0;
+  postMessage({ t: 'end', err, end, reason, stalled: watch.stalled || undefined });
 };

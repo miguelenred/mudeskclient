@@ -4,7 +4,9 @@
 
 let failed = 0;
 const check = (name, ok, info = '') => { console.log((ok ? 'OK   ' : 'FAIL ') + name + (info ? ' ' + info : '')); if (!ok) failed++; };
-const settle = async () => { for (let i = 0; i < 20; i++) await new Promise((r) => setImmediate(r)); };
+// (and the page's WebCrypto work meanwhile: a password typed is sealed, three steps one after another, before its session
+// starts; each round waits for one of this own, which comes after the page's in the same pool)
+const settle = async () => { for (let k = 0; k < 4; k++) { for (let i = 0; i < 20; i++) await new Promise((r) => setImmediate(r)); await crypto.subtle.digest('SHA-256', new Uint8Array(1)); } };
 
 // ------------------------------------------------------------ document double
 class Node0 {}
@@ -285,27 +287,42 @@ await settle();
 
 {
   const status = (wk, j) => wk.onmessage({ data: { t: 'frame', type: 3, d: new TextEncoder().encode(JSON.stringify(j)) } });
+  // (the password is sealed first, with WebCrypto, before the session starts: see sealPassword)
+  const newWorker = async (n) => { for (let i = 0; i < 5000 && workers.length <= n; i++) await new Promise((r) => setImmediate(r)); return workers.at(-1); };
+  const opened = async (sealed) => {                     // a password sealed by the page, opened as the gateway does
+    try {
+      const enc = new TextEncoder(), b = Uint8Array.from(atob(sealed), (c) => c.charCodeAt(0));
+      const key = await crypto.subtle.importKey('raw', await crypto.subtle.digest('SHA-256', enc.encode('MuDeskClient RDP password|x')), 'AES-GCM', false, ['decrypt']);
+      return new TextDecoder().decode(await crypto.subtle.decrypt({ name: 'AES-GCM', iv: b.subarray(0, 12) }, key, b.subarray(12)));
+    } catch { return null; }
+  };
   await go('#/s/c1');
   let form = appEl.querySelector('form');
   form.querySelector('[name=password]').value = 'wrong';
   form.querySelector('[name=save_pw]').checked = true;
+  let n0 = workers.length;
   submit(form);
+  let wk = await newWorker(n0);
   await settle();
-  let wk = workers.at(-1);
   status(wk, { token: 't' });
   status(wk, { end: 'auth_failed' });
   wk.onmessage({ data: { t: 'end' } });
   await settle();
   form = appEl.querySelector('.overlay').querySelector('form');   // asks again
   form.querySelector('[name=password]').value = 'right';
+  n0 = workers.length;
   submit(form);
+  wk = await newWorker(n0);
   await settle();
-  wk = workers.at(-1);
+  const body = JSON.parse(wk.sent?.[0]?.body || '{}');
   status(wk, { token: 't2' });
   status(wk, { connected: true });
+  for (let i = 0; i < 5000 && !calls.some((c) => c.action === 'conns.password'); i++) await new Promise((r) => setImmediate(r));
   await settle();
   const saved = calls.find((c) => c.action === 'conns.password');
-  check('session: "save password" keeps the password that worked', saved?.password === 'right', JSON.stringify(saved));
+  // ... and the page never sends or keeps it in the clear: sealed with its web session's key, as the gateway opens it
+  check('session: "save password" keeps the password that worked; sealed, never sent in the clear', [await opened(saved?.password_sealed), 'password' in (saved || {}),
+    await opened(body.password_sealed), JSON.stringify(body).includes('right')].join() === 'right,false,right,false', JSON.stringify({ saved, body: Object.keys(body) }));
 
   const root = appEl.querySelector('.session');
   check('session: sound can start from a tap (pointerup / touchend)', !!(root.l.pointerup && root.l.touchend), Object.keys(root.l).join(' '));
@@ -1525,6 +1542,53 @@ await settle();
   Object.assign(CONN, { ask: true, has_pass: false, full: true, multi: undefined });
 }
 
+// ------------------------------------------------------------ the sharpest picture
+
+{
+  // a screen that enlarges to 125 %: nothing to choose in the connect dialog, the session asks for it by itself (scale 125);
+  // the server with no room for it (it gives 100 %): the user told why the desktop looks less sharp, once (not again when the
+  // session connects again); given, nothing said. On a screen at 100 %, not asked for
+  const dpr0 = globalThis.devicePixelRatio;
+  const toasts = () => document.body.querySelector('.toasts')?.textContent || '';
+  const connect = async (dpr) => {
+    globalThis.devicePixelRatio = dpr;
+    Object.assign(CONN, { ask: true, has_pass: false });
+    document.body.querySelector('.toasts')?.replaceChildren();
+    await go('#/conns');
+    await go('#/s/c1');
+    await settle();
+    const form = appEl.querySelector('.overlay')?.querySelector('form');
+    const box = !!form?.querySelector('[name=hidpi]');
+    form.querySelector('[name=password]').value = 'pw';
+    const n0 = workers.length;
+    submit(form);
+    for (let i = 0; i < 5000 && workers.length <= n0; i++) await new Promise((r) => setImmediate(r));
+    await settle();
+    const wk = workers.at(-1);
+    return { box, wk, scale: JSON.parse(wk.sent.find((m) => m.body)?.body || '{}').scale ?? null };
+  };
+  const status = (wk, j) => wk.onmessage({ data: { t: 'frame', type: 3, d: new TextEncoder().encode(JSON.stringify(j)) } });
+  let c = await connect(1);
+  const at100 = [c.box, c.scale];
+  c = await connect(1.25);
+  status(c.wk, { token: 't' });
+  status(c.wk, { connected: true, scale: 100 });             // the server had no room
+  await settle();
+  const told = [c.box, c.scale, toasts().includes(t('hidpi_busy'))];
+  document.body.querySelector('.toasts')?.replaceChildren();
+  status(c.wk, { connected: true, scale: 100 });             // (connected again: not said twice)
+  await settle();
+  const once = !toasts().includes(t('hidpi_busy'));
+  c = await connect(1.25);
+  status(c.wk, { token: 't' });
+  status(c.wk, { connected: true, scale: 125 });             // given
+  await settle();
+  const given = !toasts().includes(t('hidpi_busy'));
+  globalThis.devicePixelRatio = dpr0;
+  check('sharpest picture: asked for by itself on a screen that enlarges, nothing to choose; the user told once when the server has no room for it; not at 100 %',
+    JSON.stringify([at100, told, once, given]) === JSON.stringify([[false, null], [false, 125, true], true, true]), JSON.stringify({ at100, told, once, given }));
+}
+
 // ------------------------------------------------------------ several screens without the API (Firefox, Safari)
 
 {
@@ -1595,6 +1659,83 @@ await settle();
     JSON.stringify({ first, hint, asked, same, later }));
   globalThis.matchMedia = media;
   window.open = open0;
+}
+
+{
+  // without the API, more than two screens, one click each (Screens -> "Look for another screen"): this window on the left
+  // screen (B), the system's primary one on its right (A, at the desktop's origin: B is left of it) and a third right of A
+  // (C). Connecting finds A (the side where the others must be); A is the primary monitor although found second. The button
+  // then opens a window past the right of the rightmost screen the session has (A, not this window's): it lands on C, which
+  // the remote server is asked to add (no reconnection); both are remembered. One more lands on a screen the session has
+  // (A): taken there by hand, not taken twice
+  const media = globalThis.matchMedia;
+  globalThis.matchMedia = () => ({ matches: false });
+  const screen0 = { ...screen };
+  const store = new Map();
+  globalThis.localStorage = { getItem: (k) => store.get(k) ?? null, setItem: (k, v) => store.set(k, String(v)), removeItem: (k) => store.delete(k) };
+  const A = { availLeft: 0, availTop: 0, availWidth: 1920, availHeight: 1040, width: 1920, height: 1080 };
+  const B = { availLeft: -1280, availTop: 0, availWidth: 1280, availHeight: 984, width: 1280, height: 1024 };
+  const C = { availLeft: 1920, availTop: 0, availWidth: 1280, availHeight: 984, width: 1280, height: 1024 };
+  Object.assign(screen, B);
+  const mkPopup = (sc) => {
+    const doc = { title: '', body: new El('body'), documentElement: new El('html'), addEventListener() {} };
+    const w = { document: doc, screen: sc, innerWidth: 400, innerHeight: 300, addEventListener() {}, setTimeout: () => 0, clearTimeout() {},
+      screenX: sc.availLeft, screenY: sc.availTop, resizeTo(a, b) { this.size = [a, b]; } };
+    doc.defaultView = w;
+    doc.createElement = (tag) => Object.assign(new El(tag), { ownerDocument: doc });
+    return w;
+  };
+  let popup = mkPopup(A);
+  const opened = [], open0 = window.open;
+  window.open = (url, name, features) => { opened.push([name.replace(/^mudesk-[^-]+-/, ''), features]); return popup; };
+  Object.assign(CONN, { clipboard: false, ask: true, kbd: 0x040A });
+  await go('#/conns');
+  await go('#/s/c1');
+  const form = appEl.querySelector('.overlay').querySelector('form');
+  form.querySelector('[name=password]').value = 'pw';
+  const box = form.querySelector('[name=multi]');
+  if (box) box.checked = true;
+  submit(form);
+  await settle();
+  const wk = workers.at(-1), n0 = workers.length;
+  const status = (j) => wk.onmessage({ data: { t: 'frame', type: 3, d: new TextEncoder().encode(JSON.stringify(j)) } });
+  status({ token: 't31' });
+  status({ connected: true });
+  wk.onmessage({ data: { t: 'frame', type: 5, d: new Uint8Array(0) } });   // (display control: monitors changed without reconnecting)
+  await settle();
+  const firstProbe = opened[0];
+  const screensPanel = () => {
+    appEl.querySelector('.bar').querySelectorAll('button').find((b) => b.getAttribute('title') === t('screens'))?.click();
+    return appEl.querySelector('.panel');
+  };
+  let panel = screensPanel();
+  const offered = !!byText(t('screens_find_more'), panel) && panel.textContent.includes(t('screens_more_hint'));
+  const primaryFirst = panel.textContent.includes(t('screen_label', 2, 1920, 1080) + ' ★');
+  const third = mkPopup(C);
+  popup = third;
+  byText(t('screens_find_more'), panel)?.click();
+  await settle();
+  const thirdProbe = opened.at(-1);
+  const asked = rdpSent.filter((m) => m[0] === 13).map((m) => JSON.parse(new TextDecoder().decode(Uint8Array.from(m.slice(1))))).at(-1);
+  panel = appEl.querySelector('.panel');
+  const listed = [1, 2, 3].map((i) => panel.textContent.includes(t('screen_label', i, ...(i === 1 ? [1280, 1024] : i === 2 ? [1920, 1080] : [1280, 1024]))));
+  const shown = !!third.document.body.querySelector('canvas'), sameSession = workers.length === n0;
+  const kept = JSON.parse(store.get('mudesk-other-screens') || '[]').map((r) => r.x).sort((a, b) => a - b);
+  popup = mkPopup(A);                                    // a fourth looked for: the window lands on a screen the session has
+  byText(t('screens_find_more'), appEl.querySelector('.panel'))?.click();
+  await settle();
+  const byHand = popup.document.body.textContent.includes(t('screen_not_found'));
+  popup.document.body.querySelectorAll('button').find((b) => b.textContent === t('screen_use_this'))?.click();
+  const sameSaid = popup.document.body.textContent.includes(t('screen_same'));
+  delete globalThis.localStorage;
+  Object.assign(screen, screen0);
+  globalThis.matchMedia = media;
+  window.open = open0;
+  check('several screens without the API: a third and more, one click each, past the screens the session has; the primary the one at the desktop\'s origin; remembered; else by hand',
+    JSON.stringify([firstProbe, offered, primaryFirst, thirdProbe, asked, listed, shown, sameSession, kept, byHand, sameSaid])
+      === JSON.stringify([['1', 'popup,left=0,top=0,width=400,height=300'], true, true, ['2', 'popup,left=1920,top=0,width=400,height=300'],
+        [[-1280, 0, 1280, 1024, 0], [0, 0, 1920, 1080, 1], [1920, 0, 1280, 1024, 0]], [true, true, true], true, true, [0, 1920], true, true]),
+    JSON.stringify({ firstProbe, offered, primaryFirst, thirdProbe, asked, listed, shown, sameSession, kept, byHand, sameSaid }));
 }
 
 // ------------------------------------------------------------ ZIP of remote files
@@ -1742,6 +1883,20 @@ await settle();
   check('admin: the time zone of the sign-in hours, empty meaning the server one (shown), sent', tzShown && sent?.timezone === '', JSON.stringify({ tzShown, tz: sent?.timezone }));
   check('admin: sent, and 2FA for everyone refused while the administrator has none, said so', sent?.max_sessions_total === 20
     && appEl.querySelectorAll('.error').some((e) => e.textContent === t('e_totp_required_self')), JSON.stringify(sent));
+  // reconnecting before the hosting's cut: off by default, explained, with the limit seen (none yet, then 5 minutes); sent
+  const renewBox = () => appEl.querySelector('input[name=rdp_renew]');
+  const renewOff = [!!renewBox(), !!renewBox()?.checked, appEl.textContent.includes(t('s_rdp_renew_help') + ' ' + t('s_rdp_renew_none'))];
+  const answer0 = answers['admin.settings'];
+  answers['admin.settings'] = (b) => (b.settings ? answer0(b) : { ...answer0(b), renew_limit: 300 });
+  await go('#/admin/users');
+  await go('#/admin/settings');
+  const renewSeen = appEl.textContent.includes(t('s_rdp_renew_seen_min', 5));
+  if (renewBox()) renewBox().checked = true;
+  byText(t('save')).click();
+  await settle();
+  answers['admin.settings'] = answer0;
+  check('admin: reconnecting before the hosting\'s cut, off by default, explained with the limit seen; sent',
+    JSON.stringify([renewOff, renewSeen, sent?.rdp_renew]) === JSON.stringify([[true, false, true], true, true]), JSON.stringify({ renewOff, renewSeen, sent: sent?.rdp_renew }));
 }
 
 // ------------------------------------------------------------ administration: an auditor reads the audit and the sessions only
@@ -3288,13 +3443,16 @@ await settle();
     globalThis.history = { replaceState: (s, n, url) => { linkCleaned.push(url); location.search = ''; location.hash = url.includes('#') ? url.slice(url.indexOf('#')) : ''; } };
     const u0 = { ...STATE.user };
     Object.assign(STATE.user, { oidc_link: 'Prueba', oidc_linked: false });
-    let asked = 0;
-    answers['oidc.link'] = () => { asked++; return { url: 'https://idp.test/authorize?state=s' }; };
+    let asked = 0, pwSent = null;
+    answers['oidc.link'] = (b) => { asked++; pwSent = b.password; return { url: 'https://idp.test/authorize?state=s' }; };
     await go('#/profile');
     const card = appEl.textContent.includes(t('oidc_account')) && appEl.textContent.includes(t('oidc_account_help', 'Prueba'));
+    // (with the password again: see api.php)
+    const oidcPw = [...appEl.querySelectorAll('.card')].find((c) => c.textContent.includes(t('oidc_account')))?.querySelector('input[type=password]');
+    if (oidcPw) oidcPw.value = 'Mi-clave-1';
     byText(t('oidc_account_link', 'Prueba'))?.click();
     await settle();
-    const sent = [asked, location.href];
+    const sent = [asked, location.href, pwSent];
     Object.assign(location, { search: '?oidc_link=ok', pathname: '/mudesk/' });
     await go('#/profile');
     await tick();
@@ -3316,7 +3474,7 @@ await settle();
     globalThis.history = hist0;
     Object.assign(location, { search: '', href: href0 });
     check('company account: linked from the profile (its card, to the provider and back, said once); an error at the provider while signed in said in the profile, never as given; a linked user told so',
-      JSON.stringify([card, sent, ok, denied, madeUp, linked]) === JSON.stringify([true, [1, 'https://idp.test/authorize?state=s'], true, ['#/profile', true, true, '/mudesk/#/profile'], true, true]),
+      JSON.stringify([card, sent, ok, denied, madeUp, linked]) === JSON.stringify([true, [1, 'https://idp.test/authorize?state=s', 'Mi-clave-1'], true, ['#/profile', true, true, '/mudesk/#/profile'], true, true]),
       JSON.stringify({ card, sent, ok, denied, madeUp, linked }));
   }
   // signed out: the provider's button; back from it without signing in, the reason said once and the address cleaned

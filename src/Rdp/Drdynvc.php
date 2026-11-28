@@ -110,7 +110,8 @@ final class Drdynvc implements Channel
                 $name = strstr($r->rest(), "\0", true);
                 $ok   = $name === self::DISP || ($this->c->gfx && $name === self::GFX) || ($this->mic && $name === Audin::NAME)
                      || ($this->touch && $name === Rdpei::NAME)
-                     || ($this->cam && ($name === Rdpecam::ENUMERATOR || ($name === Rdpecam::DEVICE && $this->camEnumId !== null))
+                     // (a camera's device channels: 8 at most, Windows opens two; a server's hundreds of thousands held the memory)
+                     || ($this->cam && ($name === Rdpecam::ENUMERATOR || ($name === Rdpecam::DEVICE && $this->camEnumId !== null && count($this->camIds) < 8))
                          && !in_array('pnp', $this->c->denied, true));   // (a gateway's policy without Plug and Play devices: no camera, as Windows' client)
                 if ($ok && $name === Rdpecam::DEVICE) {
                     $this->camIds[$id] = true;          // (another one may be open: Windows 11 opens two, each answered apart)
@@ -292,12 +293,14 @@ final class Drdynvc implements Channel
         if ($this->dispId === null || !$mons) {
             return false;
         }
-        $body = '';
-        $log  = [];
+        $body  = '';
+        $log   = [];
+        $scale = $this->c->scale();                    // (the sharpest picture: Windows enlarges as the page's screen does)
+        $mm    = static fn(int $px): int => $scale > 100 ? (int)round($px * 25.4 / (0.96 * $scale)) : 0;
         foreach ($mons as [$x, $y, $w, $h, $primary]) {
             $w      = max(200, min(8192, $w & ~1));
             $h      = max(200, min(8192, $h));
-            $body  .= pack('VllVVVVVVV', $primary ? 1 : 0, $x, $y, $w, $h, 0, 0, 0, 100, 100);
+            $body  .= pack('VllVVVVVVV', $primary ? 1 : 0, $x, $y, $w, $h, $mm($w), $mm($h), 0, $scale, Client::deviceScale($scale));
             $log[]  = "$x,$y {$w}x$h";
         }
         $this->c->trace?->log('display control layout', ['monitors' => $log]);

@@ -4,7 +4,7 @@ declare(strict_types=1);
 
 namespace MuDesk\Rdp;
 
-use MuDesk\Text;
+use MuDesk\{Secret, Text};
 
 /**
  * The RPC transport of a Remote Desktop Gateway (MS-TSGU over MS-RPCH, RPC over HTTP v2): what Windows Server 2008 and
@@ -46,7 +46,7 @@ trait GatewayRpc
     private array $rpcWaiting = [];
     /** @var array<int,array{0:?string,1:?int}> answers kept: [stub, fault status] */
     private array $rpcDone = [];
-    /** @var array{0:string,1:string,2:string,3:int,4:string,5:string,6:string,7:string,8:string} [host header, gateway, ip, port, user, domain, password, bindings, session id] */
+    /** @var array{0:string,1:string,2:string,3:int,4:string,5:string,6:Secret,7:string,8:string} [host header, gateway, ip, port, user, domain, password (sealed), bindings, session id] */
     private array $rpcHttp = [];
     private $succ = null;                    // the OUT channel being made again: its socket
     private string $succCookie = '';
@@ -152,7 +152,7 @@ trait GatewayRpc
      * bind, then as the HTTP transport's open(): tunnel (its consent message), authorization (the device policy), channel
      * to $target:$port; the pipe of its bytes asked for.
      */
-    private function rpcOpen(string $hostHeader, string $gwHost, string $ip, int $port, string $user, string $domain, #[\SensitiveParameter] string $password,
+    private function rpcOpen(string $hostHeader, string $gwHost, string $ip, int $port, string $user, string $domain, Secret $password,
                              string $bindings, string $target, int $targetPort, string $clientName, ?callable $consent): void
     {
         [$this->rpc, $this->transport, $this->auth] = [true, 'rpc', 'ntlm'];
@@ -254,7 +254,7 @@ trait GatewayRpc
      * The bind to TsProxyRpcInterface 1.3 (NDR, and bind-time feature negotiation) with NTLM at packet integrity: the bind
      * with its NEGOTIATE, the bind_ack with the CHALLENGE, rpc_auth_3 with the AUTHENTICATE (not answered).
      */
-    private function rpcBind(string $user, string $domain, #[\SensitiveParameter] string $password): void
+    private function rpcBind(string $user, string $domain, Secret $password): void
     {
         $ntlm = new Ntlm($user, $domain, $password);
         $neg  = $ntlm->negotiate();
@@ -362,7 +362,8 @@ trait GatewayRpc
         }
         if ($certPtr !== 0) {                                // (the certificate chain for quarantine: not used)
             $p->skip(8);
-            $p->skip(min($p->left(), 2 * $p->u32()));
+            $n = 2 * $p->u32();                              // (read first: in min()'s arguments, what was left before it)
+            $p->skip(min($p->left(), $n));
             $p->skip((4 - $p->pos % 4) % 4);
         }
         if ($vcPtr !== 0) {
@@ -505,6 +506,11 @@ trait GatewayRpc
         }
         $auth = unpack('v', $p, 10)[1];
         $end  = strlen($p);
+        // signed by the gateway (packet integrity, the bind's NTLM: the PDU before its signature, MS-RPCE 2.2.2.11), each one
+        // checked once the bind is done (before, taken unchecked: only the pinned TLS kept an answer from being changed)
+        if ($this->rpcSign !== null && ($auth !== 16 || strlen($p) < 24 + 8 + 16 || !$this->rpcSign->verify(substr($p, 0, -16), substr($p, -16)))) {
+            throw new ProtocolException('Gateway: an RPC answer without its signature', 'gateway');
+        }
         if ($auth > 0) {                                     // (its sec_trailer, signature and padding left out)
             $tr  = $end - $auth - 8;
             $end = $tr >= 24 ? $tr - ord($p[$tr + 2]) : 24;

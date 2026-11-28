@@ -1262,6 +1262,7 @@ set_error_handler(static function (int $no, string $msg, string $file, int $line
 $show = static function (string $status, string $text, string $name, int $case, array $o, array $msgs) use ($seed, $one): void {
     echo "$status $name case $case: $text\n     replay: php tests/fuzz.php --seed=$seed --target=$name --case=$case\n     options: " . json_encode($o) . "\n";
     foreach ($msgs as $i => $m) {
+        $m   = is_string($m) ? $m : serialize($m);   // (a target's input given in parts, a list: before, the report itself failed)
         $hex = bin2hex($m);
         echo '     input ', $i + 1, ': ', $one !== null || strlen($hex) <= 400 ? $hex : substr($hex, 0, 400) . '... (' . strlen($m) . ' bytes)', "\n";
     }

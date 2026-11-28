@@ -17,6 +17,9 @@ const LIST_BYTES = 3 << 20;                              // a listing sent whole
 const HANDLES_MAX = 1024;
 const WRITE_ACCESS = 0x40000000 | 0x2 | 0x4 | 0x10000;   // GENERIC_WRITE, FILE_WRITE_DATA, FILE_APPEND_DATA, DELETE
 const SIZE = 2 ** 40;                                    // the drive's size and free space: the browser cannot know them
+// largest file the server may make here (a write's end, a size it sets): one request with a position of a terabyte had the
+// browser fill the gap with zeros, in the user's own folder
+const FILE_MAX = 2 ** 36;
 const FT = (ms) => BigInt(Math.max(0, Math.floor(ms))) * 10000n + 116444736000000000n;   // a FILETIME
 const enc = (s) => { const b = new Uint8Array(s.length * 2); for (let i = 0; i < s.length; i++) { b[2 * i] = s.charCodeAt(i) & 0xff; b[2 * i + 1] = s.charCodeAt(i) >> 8; } return b; };
 const dec = (b) => { let s = ''; for (let i = 0; i + 1 < b.length; i += 2) s += String.fromCharCode(b[i] | (b[i + 1] << 8)); return s.replace(/\0+$/, ''); };
@@ -136,11 +139,27 @@ class ListFs {
   async read(st, off, len) { return new Uint8Array(await st.node.file.slice(off, off + len).arrayBuffer()); }
 }
 
-/** Whether a name matches a pattern of * and ? (as the server asks: case aside). */
-function matches(name, mask) {
+/**
+ * Whether a name matches a pattern (as the server asks: case aside), going back only to the last * (a regular expression of
+ * four .* took half a second for each long name: a hostile server's listing froze the page for minutes). * and ?, and the
+ * DOS wildcards Windows' own programs send (MS-FSCC 2.1.4.4: "*.txt" from cmd comes as "<.txt", "file?.doc" as
+ * "file>.doc"): < any characters, > one that is not a dot (or none before a dot or the end), " a dot (or none at the end).
+ * Before, those three were taken as themselves: "dir *.txt" in the folder found nothing (as in Rdpdr::maskRegex).
+ */
+export function matches(name, mask) {
   if (mask === '*' || mask === '*.*') return true;
-  const re = new RegExp('^' + mask.replace(/[.+^${}()|[\]\\]/g, '\\$&').replace(/\*/g, '.*').replace(/\?/g, '.') + '$', 'i');
-  return re.test(name);
+  const n = name.toLowerCase(), m = mask.toLowerCase();
+  let i = 0, j = 0, star = -1, back = 0;
+  while (i < n.length) {
+    const c = j < m.length ? m[j] : '';
+    if (c === '?' || (c === '>' && n[i] !== '.') || (c === '"' && n[i] === '.') || (c !== '' && c === n[i] && !'*<>"'.includes(c))) { i++; j++; }
+    else if (c === '>') j++;                         // (none before a dot)
+    else if (c === '*' || c === '<') { star = j++; back = i; }
+    else if (star >= 0) { j = star + 1; i = ++back; }
+    else return false;
+  }
+  while (j < m.length && '*<>"'.includes(m[j])) j++;   // (none at the end)
+  return j === m.length;
 }
 
 export class LocalFolder {
@@ -362,6 +381,7 @@ export class LocalFolder {
     if (c.fs.readonly) return out(ST.WRITE_PROTECTED);
     if (!h || h.st.dir) return out(ST.ACCESS_DENIED);
     if (off > Number.MAX_SAFE_INTEGER) return out(ST.INVALID_PARAMETER);
+    if (off + len > FILE_MAX) return out(ST.DISK_FULL);
     const data = d.subarray(52, 52 + len), f = await this.#writing(c, h);
     await f.writer.write({ type: 'write', position: off, data });
     f.size = Math.max(f.size, off + data.length);
@@ -392,6 +412,7 @@ export class LocalFolder {
       if (buf.length < 8) return out(ST.INVALID_PARAMETER);
       if (!h.file) return out(ST.ACCESS_DENIED);
       const size = Number(bv.getBigUint64(0, true)), cur = h.file.writer ? h.file.size : (await fs.stat(h.parts))?.size ?? 0;
+      if (size > FILE_MAX && size > cur) return out(ST.DISK_FULL);
       if (cls === 20 || size < cur) {
         const f = await this.#writing(c, h);
         await f.writer.truncate(size);
@@ -430,7 +451,7 @@ export class LocalFolder {
     const cls = v.getUint32(20, true), label = enc(c.fs.name || 'Folder'), fsName = enc('NTFS');
     const units = Math.floor(SIZE / 4096), free = c.fs.readonly ? 0 : units;
     const buf = {
-      1: () => new Out().u64(FT(c.fs.at)).u32(0x4D554446).u32(label.length).u8(0).u8(0).bytes(label).done(),
+      1: () => new Out().u64(FT(c.fs.at)).u32(0x4D554446).u32(label.length).u8(0).bytes(label).done(),   // (no Reserved byte: as Rdpdr's)
       3: () => new Out().u64(units).u64(free).u32(8).u32(512).done(),
       5: () => new Out().u32(0x00000007 | (c.fs.readonly ? 0x00080000 : 0)).u32(255).u32(fsName.length).bytes(fsName).done(),   // FILE_READ_ONLY_VOLUME
       7: () => new Out().u64(units).u64(free).u64(free).u32(8).u32(512).done(),
@@ -452,7 +473,7 @@ export class LocalFolder {
     if (initial || !h.list) {
       const path = dec(d.subarray(52, 52 + plen)), i = path.lastIndexOf('\\');
       const mask = path.slice(i + 1) || '*';
-      if (mask.length > 255 || (mask.match(/\*/g) || []).length > 4) { h.list = { names: [], i: 0 }; return none(ST.NO_MORE_FILES); }
+      if (mask.length > 255 || (mask.match(/[*<]/g) || []).length > 4) { h.list = { names: [], i: 0 }; return none(ST.NO_MORE_FILES); }
       const dir = LocalFolder.parts(path.slice(0, Math.max(0, i)));
       const all = [{ name: '.', dir: true, size: 0, time: c.fs.at }, { name: '..', dir: true, size: 0, time: c.fs.at }, ...await c.fs.list(dir)];
       for (const x of all) {

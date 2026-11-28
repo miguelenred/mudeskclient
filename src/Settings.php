@@ -22,6 +22,9 @@ final class Settings
         'files_quota_mb'        => 500,
         'trace_all'             => false,  // diagnostic trace of every RDP session (data/trace/, kept 7 days)
         'reconnect_attempts'    => 10,     // automatic reconnections after the connection is lost (0 = none)
+        // a session connected again quietly, at a moment its user leaves keyboard and mouse alone, before the hosting ends its
+        // PHP process at the time limit seen on this server (Sessions::cutLimit): off by default
+        'rdp_renew'             => false,
         'save_passwords'        => true,   // users may save the password of their RDP connections; turned off, those saved are erased
         'record_days'           => 0,      // session recordings are kept this long (Recording); 0: until deleted by hand
         'record_users'          => false,  // users who are not administrators may record their own sessions (start and stop it)
@@ -109,7 +112,7 @@ final class Settings
     }
 
     /** The settings that are a yes or a no. */
-    private const YES_NO = ['ad_create', 'oidc_create', 'totp_required', 'trace_all', 'save_passwords', 'users_create_conns', 'kerberos_rc4', 'record_users'];
+    private const YES_NO = ['ad_create', 'oidc_create', 'totp_required', 'trace_all', 'save_passwords', 'users_create_conns', 'kerberos_rc4', 'record_users', 'rdp_renew'];
 
     /**
      * Validates and stores the given values; returns the new settings, or 'invalid_input' (nothing stored) for a JSON

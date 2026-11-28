@@ -4,7 +4,7 @@ declare(strict_types=1);
 
 namespace MuDesk\Rdp;
 
-use MuDesk\Text;
+use MuDesk\{Secret, Text};
 
 /**
  * RDP client core (MS-RDPBCGR): connection sequence, capabilities, fast-path I/O and static virtual channels.
@@ -125,8 +125,24 @@ final class Client
     /** @param callable(int,string):void $sink */
     public function __construct(private array $o, private $sink)
     {
+        $this->o['password'] = Secret::from($o['password'] ?? '');   // (sealed while the session lasts: see Secret)
         $this->width  = $o['width'];
         $this->height = $o['height'];
+    }
+
+    /**
+     * The scale of the desktop in percent (100: as it comes): above it, the page asked for the screen's own pixels and Windows
+     * is told to enlarge its text and icons that much (125, 150, 175 or 200), so that the desktop shows as large and sharp.
+     */
+    public function scale(): int
+    {
+        return (int)($this->o['scale'] ?? 100);
+    }
+
+    /** The device scale factor Windows takes with a desktop scale (MS-RDPBCGR: 100, 140 or 180). */
+    public static function deviceScale(int $scale): int
+    {
+        return $scale < 140 ? 100 : ($scale < 180 ? 140 : 180);
     }
 
     public function emit(int $type, string $payload): void
@@ -502,6 +518,13 @@ final class Client
                . pack('VVV', 4, 0, 12) . str_repeat("\0", 64)
                . pack('vvVvvv', 0xCA01, 1, 0, $color, 0x000F, $this->earlyFlags())
                . str_repeat("\0", 64) . pack('CCV', 6, 0, $protocol);   // connection type LAN: Windows gives about 20 % more frames
+        // the sharpest picture (the page's screen enlarges what it shows: see scale()): the desktop's physical size as a screen
+        // of 96 dpi at that scale would have it, and its scale factors (MS-RDPBCGR 2.2.1.3.2), so that Windows enlarges its text
+        // and icons as much
+        if (($scale = $this->scale()) > 100) {
+            $mm    = static fn(int $px): int => (int)round($px * 25.4 / (0.96 * $scale));
+            $core .= pack('VVvVV', $mm($this->width), $mm($this->height), 0, $scale, self::deviceScale($scale));
+        }
         $net   = pack('V', count($o['channels']));
         foreach ($o['channels'] as $i => [$chName, $opt]) {
             $net .= str_pad($chName, 8, "\0") . pack('V', $opt);
@@ -593,8 +616,11 @@ final class Client
         $flags = $vm ? $flags & ~0x8 : $flags;
         $dom   = $u16z($vm ? '' : $o['domain']);
         $usr   = $u16z($vm ? '' : $o['user']);
-        $pwd   = $u16z($vm ? '' : $o['password']);
+        $pw    = $vm ? '' : $o['password']->reveal();
+        $pwd   = $u16z($pw);
+        Secret::wipe($pw);
         if (isset($o['redirectCookie']) && strlen($o['redirectCookie']) >= 2) {   // after a broker's redirection: its cookie, as it gave it
+            Secret::wipe($pwd);
             $pwd = substr($o['redirectCookie'], -2) === "\0\0" ? $o['redirectCookie'] : $o['redirectCookie'] . "\0\0";
         }
         $info  = pack('VVvvvvv', 0, $flags, strlen($dom) - 2, strlen($usr) - 2, strlen($pwd) - 2, 0, 0)
@@ -604,6 +630,8 @@ final class Client
         $tz    = pack('l', $o['tzBias']) . str_repeat("\0", 64 + 16 + 4 + 64 + 16 + 4);
         $info .= pack('vv', 2, strlen($addr)) . $addr . pack('v', strlen($dir)) . $dir . $tz . pack('VVv', 0, $o['perf'], 0);
         $this->mcsSend($this->ioChannel, $info, RdpSecurity::SEC_INFO_PKT);
+        Secret::wipe($pwd);                       // (the password's copies in the clear overwritten)
+        Secret::wipe($info);
     }
 
     /**
@@ -920,8 +948,8 @@ final class Client
         $o['user']   = ($info['user'] ?? '') !== '' ? $info['user'] : $o['user'];
         $o['domain'] = ($info['domain'] ?? '') !== '' || $upn ? $info['domain'] : $o['domain'];
         $o['redirectCookie'] = $info['cookie'] ?? null;
-        if (($o['password'] ?? '') === '' && ($p = self::cookiePassword($info['cookie'] ?? null)) !== null) {
-            $o['password'] = $p;
+        if (Secret::from($o['password'] ?? '')->isEmpty() && ($p = self::cookiePassword($info['cookie'] ?? null)) !== null) {
+            $o['password'] = Secret::of($p);
         }
         // a password encrypted with the target's key (LB_PASSWORD_IS_PK_ENCRYPTED): given to it with RDSTLS, as it came,
         // with the redirection's GUID (MS-RDPBCGR 2.2.17)
@@ -1299,6 +1327,25 @@ final class Client
     public function queued(): int
     {
         return count($this->inputQueue);
+    }
+
+    /**
+     * Whether a guest's typed text (message 7: [pause ms, event count, length, events] each; 8: several characters, pasted
+     * with $paste, else typed one at a time 100 ms apart) is taken: whole, while what waits stays within 64 inputs and its
+     * pauses within 2 s. Before, only what was waiting already was looked at: one guest's message of 4 KB queued some 1,300
+     * pauses (minutes) or 2,000 characters, and the owner's keys and mouse waited behind them.
+     */
+    public function takesGuestText(string $m, bool $paste): bool
+    {
+        [$adds, $pause] = [0, 0];
+        if (($m[0] ?? '') === "\x07") {
+            for ($o = 1; $o + 3 <= strlen($m); $o += 3 + ord($m[$o + 2])) {
+                [$adds, $pause] = [$adds + 1, $pause + ord($m[$o])];
+            }
+        } elseif (($m[0] ?? '') === "\x08") {
+            $adds = $paste && $this->paster !== null ? 1 : (int)preg_match_all('/./su', substr($m, 1));
+        }
+        return $this->queued() + $adds <= 64 && $pause <= 2000;
     }
 
     /** Releases Ctrl, Shift, Alt and Win (both sides): a guest given control left with one of them held. */

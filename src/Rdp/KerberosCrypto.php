@@ -4,7 +4,7 @@ declare(strict_types=1);
 
 namespace MuDesk\Rdp;
 
-use MuDesk\Text;
+use MuDesk\{Secret, Text};
 
 /**
  * Kerberos encryption types aes128-cts-hmac-sha1-96 (17) and aes256-cts-hmac-sha1-96 (18), RFC 3961 and RFC 3962, in plain
@@ -83,7 +83,11 @@ final class KerberosCrypto
             throw new ProtocolException('Kerberos: invalid iteration count', 'kerberos');
         }
         $tkey = hash_pbkdf2('sha1', $password, $salt, $iterations, self::keyLength($etype), true);
-        return self::derive($tkey, 'kerberos');
+        try {
+            return self::derive($tkey, 'kerberos');
+        } finally {
+            Secret::wipe($tkey);                            // (as good as the password)
+        }
     }
 
     /** The keys of a key usage: [Ke, Ki] (RFC 3961 5.3: the usage as 4 bytes and 0xAA, 0x55). */
@@ -102,6 +106,7 @@ final class KerberosCrypto
         }
         $padded = str_pad($plain, (int)ceil($n / self::BLOCK) * self::BLOCK, "\0");
         $c      = (string)openssl_encrypt($padded, $cipher, $key, OPENSSL_RAW_DATA | OPENSSL_ZERO_PADDING, str_repeat("\0", 16));
+        Secret::wipe($padded);
         $last   = $n % self::BLOCK ?: self::BLOCK;
         $blocks = str_split($c, self::BLOCK);
         $k      = count($blocks);
@@ -137,7 +142,11 @@ final class KerberosCrypto
     {
         [$ke, $ki] = self::usageKeys($key, $usage);
         $p = ($confounder ?? random_bytes(self::BLOCK)) . $plain;
-        return self::ctsEncrypt($ke, $p) . substr(hash_hmac('sha1', $p, $ki, true), 0, self::MAC);
+        try {
+            return self::ctsEncrypt($ke, $p) . substr(hash_hmac('sha1', $p, $ki, true), 0, self::MAC);
+        } finally {
+            Secret::wipe($p);                               // (the plaintext may hold the password: see CredSsp)
+        }
     }
 
     /** Decrypts what encrypt() made with the same key and usage; throws when its integrity check fails. */
@@ -163,7 +172,15 @@ final class KerberosCrypto
     /** The user's key of a type: rc4-hmac's (RFC 4757 2: the MD4 of the password in UTF-16LE), else AES's from its salt. */
     public static function userKey(int $etype, #[\SensitiveParameter] string $password, string $salt, int $iterations = 4096): string
     {
-        return $etype === self::RC4 ? hash('md4', Text::toUtf16($password), true) : self::stringToKey($etype, $password, $salt, $iterations);
+        if ($etype !== self::RC4) {
+            return self::stringToKey($etype, $password, $salt, $iterations);
+        }
+        $pw16 = Text::toUtf16($password);
+        try {
+            return hash('md4', $pw16, true);
+        } finally {
+            Secret::wipe($pw16);
+        }
     }
 
     /** RFC 4757's key usage number: the AS-REP's part (3) as Windows encrypts it, with the TGS-REP's (8). */

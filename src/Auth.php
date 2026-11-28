@@ -191,7 +191,50 @@ final class Auth
     /** Which lock refuses this attempt: 'ip', 'user', 'global' or null. */
     private static function lockedFor(array $keys): ?string
     {
-        $rl  = Store::read('ratelimit');
+        return self::lockIn(Store::read('ratelimit'), $keys);
+    }
+
+    /**
+     * Whether a password or code may be tried, said and counted at once under the lock of the store: refused, its lock
+     * ('ip', 'user', 'global'); else null, the attempt counted as a failure from now on (given back by giveBack() when it
+     * is not one: the right password, a code of a step already used, a domain that could not check it). Before, looked at
+     * first and counted after the check: requests at the same time all passed the look, and the five attempts of a lock
+     * were as many as an attacker sent at once.
+     */
+    private static function reserve(array $keys): ?string
+    {
+        $max  = Settings::get('login_max_attempts');
+        $lock = Settings::get('login_lock_minutes') * 60;
+        return Store::update('ratelimit', static function (array &$rl) use ($keys, $max, $lock): ?string {
+            if (($why = self::lockIn($rl, $keys)) !== null) {
+                return $why;
+            }
+            self::tally($rl, $keys, $max, $lock);
+            return null;
+        });
+    }
+
+    /** An attempt reserve() counted given back (it was no failure): a count left at none goes, as if never counted. */
+    private static function giveBack(array $keys): void
+    {
+        $max = Settings::get('login_max_attempts');
+        Store::update('ratelimit', static function (array &$rl) use ($keys, $max): void {
+            foreach ($keys as $k) {
+                if (isset($rl[$k])) {
+                    $rl[$k]['n'] = max(0, $rl[$k]['n'] - 1);
+                    if ($rl[$k]['n'] === 0) {
+                        unset($rl[$k]);
+                    } elseif ($rl[$k]['n'] < $max) {
+                        $rl[$k]['until'] = 0;
+                    }
+                }
+            }
+        });
+    }
+
+    /** lockedFor() of the store's data $rl. */
+    private static function lockIn(array $rl, array $keys): ?string
+    {
         $now = time();
         if (($rl[$keys[0]]['until'] ?? 0) > $now) {
             return 'ip';
@@ -212,19 +255,25 @@ final class Auth
         $max  = Settings::get('login_max_attempts');
         $lock = Settings::get('login_lock_minutes') * 60;
         Store::update('ratelimit', static function (array &$rl) use ($keys, $max, $lock): void {
-            $now = time();
-            $rl  = array_filter($rl, static fn($r) => $r['until'] > $now || $r['first'] > $now - $lock);
-            foreach ($keys as $k) {
-                $r = $rl[$k] ?? ['n' => 0, 'first' => $now, 'until' => 0];
-                if ($r['first'] < $now - $lock) {
-                    $r = ['n' => 0, 'first' => $now, 'until' => 0];
-                }
-                if (++$r['n'] >= $max) {
-                    $r['until'] = $now + $lock;
-                }
-                $rl[$k] = $r;
-            }
+            self::tally($rl, $keys, $max, $lock);
         });
+    }
+
+    /** A failure counted in $rl for each of $keys (locked at $max within $lock seconds); old entries dropped. */
+    private static function tally(array &$rl, array $keys, int $max, int $lock): void
+    {
+        $now = time();
+        $rl  = array_filter($rl, static fn($r) => $r['until'] > $now || $r['first'] > $now - $lock);
+        foreach ($keys as $k) {
+            $r = $rl[$k] ?? ['n' => 0, 'first' => $now, 'until' => 0];
+            if ($r['first'] < $now - $lock) {
+                $r = ['n' => 0, 'first' => $now, 'until' => 0];
+            }
+            if (++$r['n'] >= $max) {
+                $r['until'] = $now + $lock;
+            }
+            $rl[$k] = $r;
+        }
     }
 
     private static function success(array $keys): void
@@ -347,8 +396,10 @@ final class Auth
      */
     public static function setupAllowed(string $code): bool
     {
-        $keys = ['ip:' . Http::clientIp(), 'u:#setup'];
-        if (self::lockedFor($keys) !== null) {
+        // locked by the address that tries it only: the code cannot be guessed (some 100 bits), and the locks of the name and
+        // of everybody (failures from anywhere) kept the administrator out of the first run for as long as anyone liked
+        $keys = ['ip:' . Http::clientIp()];
+        if ((Store::read('ratelimit')[$keys[0]]['until'] ?? 0) > time()) {
             Audit::anonymous() && Audit::log('setup_fail', ['reason' => 'locked'], null, false);
             return false;
         }
@@ -481,7 +532,7 @@ final class Auth
             $u    = Users::byName($name);
         }
         $keys    = self::keys($pending['name'] ?? $name, $u);
-        if (($lock = self::lockedFor($keys)) !== null) {
+        if (($lock = self::reserve($keys)) !== null) {   // (counted as a failure from here: given back when it is not one)
             Audit::anonymous() && Audit::log('login_fail', ['method' => $pending !== null ? 'totp' : 'password', 'reason' => 'locked_' . $lock], $pending['name'] ?? $name, false);
             return $lock === 'ip' ? 'locked_ip' : 'invalid';
         }
@@ -493,7 +544,6 @@ final class Auth
                 }
                 $u = $w;
             } elseif (!password_verify($password, $u['pass'] ?? self::DUMMY_HASH) || $u === null || !$u['enabled']) {
-                self::failure($keys);
                 Audit::log('login_fail', ['method' => 'password', 'reason' => $u === null ? 'unknown_user'
                     : ($u['enabled'] ? 'bad_password' : 'disabled')], $name, false);
                 return 'invalid';
@@ -501,10 +551,10 @@ final class Auth
             $dek = Crypto::unwrapKey($password, $u['dek'], $u['id']);
             if ($dek === null && (strlen($password) > 72 || str_contains($password, "\0"))) {
                 // bcrypt only checks 72 bytes (up to a NUL): another password that starts the same, not the user's
-                self::failure($keys);
                 Audit::log('login_fail', ['method' => 'password', 'reason' => 'bad_password'], $name, false);
                 return 'invalid';
             }
+            self::giveBack($keys);            // (the user's password: no failure)
             if (!Users::withinHours($u)) {   // said before the second step, which could not open a session either
                 Audit::log('login_fail', ['method' => 'password', 'reason' => 'outside_hours'], $u['username'], false);
                 return 'outside_hours';
@@ -540,6 +590,7 @@ final class Auth
             return self::finish($u, $keys, 'password');
         }
         if ($u === null || empty($u['totp']['enabled'])) {
+            self::giveBack($keys);                         // (no code to try: not counted)
             return 'invalid';
         }
         $secret = Crypto::decrypt(Crypto::appKey(), $u['totp']['secret'], 'totp:' . $u['id']);
@@ -558,12 +609,13 @@ final class Auth
             // with the phone's clock ahead): refused and said apart, so the user waits for the next code; not counted as
             // a failure (it is the right code: counted, a few of them locked the user's own address for 15 minutes)
             $used = $step !== null || ($secret !== null && Totp::verify($secret, $code) !== null);
-            if (!$used) {
-                self::failure($keys);
+            if ($used) {
+                self::giveBack($keys);
             }
             Audit::log('login_fail', ['method' => 'totp', 'reason' => $used ? 'code_used' : 'bad_code'], $u['username'], false);
             return $used ? 'code_used' : 'invalid';
         }
+        self::giveBack($keys);
         return self::finish($u, $keys, 'totp');
     }
 
@@ -577,32 +629,35 @@ final class Auth
         $login = WindowsLogin::userName($name);
         $u   ??= Users::byName($login);
         if ($u !== null && ($u['source'] ?? '') !== 'ad') {
+            self::giveBack($keys);
             return 'invalid';                      // a local user typed as DOMAIN\name: never checked against Windows
         }
         $r = $login === '' || $password === '' ? 'auth_failed' : WindowsLogin::check($login, $password);
         if (in_array($r, ['unreachable', 'timeout', 'nla_unavailable', 'ad_cert', 'mitm', 'protocol', 'kerberos', 'kerberos_integrity', 'credssp_unpatched'], true)) {
             // the computer that checks them did not (down, not the one pinned, or its CredSSP without the 2018 update): not
             // the user's failure, so not counted
+            self::giveBack($keys);
             Audit::log('login_fail', ['method' => 'windows', 'reason' => $r], $name, false);
             return 'ad_unavailable';
         }
-        if ($r !== 'ok' || ($u !== null && !$u['enabled'])) {
-            self::failure($keys);
+        if ($r !== 'ok' || ($u !== null && !$u['enabled'])) {   // (counted: see reserve)
             Audit::log('login_fail', ['method' => 'windows', 'reason' => $r === 'ok' ? 'disabled' : ($u === null && $r === 'auth_failed' ? 'unknown_user' : $r)], $name, false);
             return 'invalid';
         }
         if ($u === null) {
-            if (!Settings::get('ad_create')) {
-                self::failure($keys);
+            if (!Settings::get('ad_create')) {   // (counted: see reserve)
                 Audit::log('login_fail', ['method' => 'windows', 'reason' => 'no_user'], $name, false);
                 return 'invalid';
             }
+            self::giveBack($keys);                // (the domain's password: no failure)
             $made = Users::createExternal($login, 'ad', $password);
             $u    = $made ?? Users::byName($login);              // (made meanwhile by another request: it must be a Windows one too)
             if ($u === null || ($u['source'] ?? '') !== 'ad') {
                 return 'invalid';
             }
             $made && Audit::log('user_create', ['target' => $login, 'role' => 'user', 'source' => 'ad'], $login, true);
+        } else {
+            self::giveBack($keys);                // (the domain's password: no failure)
         }
         if (Crypto::unwrapKey($password, $u['dek'], $u['id']) === null) {   // the Windows password changed since the last time
             // a new data key, under the users' lock and only if no other sign-in replaced it meanwhile; the copies the passkeys

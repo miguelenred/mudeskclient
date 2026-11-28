@@ -5,7 +5,7 @@
 import { t, setLang, getLang, browserLang, LANGS } from './i18n.js';
 import { qrSvg } from './qr.js';
 import { checkDataFolder } from './datacheck.js';
-import { RdpSession } from './session.js';
+import { RdpSession, sealPassword } from './session.js';
 import { ClipboardBridge } from './clipboard.js';
 import { AudioPlayer } from './audio.js';
 import { canMakeVideo, recordingVideo, videoEstimate } from './recvideo.js';
@@ -769,7 +769,8 @@ const PASTE_MODES = () => ({ auto: t('paste_auto'), on: t('paste_on'), off: t('p
 const touchOnly = () => matchMedia('(pointer: coarse)').matches && !matchMedia('(any-pointer: fine)').matches;
 /** Chrome, Edge: the Window Management API lists the screens. Firefox and Safari: the other screen is looked for (probeScreen). */
 const hasScreenApi = () => 'getScreenDetails' in window;
-const OTHER_SCREEN = 'mudesk-other-screen';             // localStorage: the other screen found before in this browser
+const OTHER_SCREEN = 'mudesk-other-screen';             // localStorage: the other screen found before in this browser (before 1.4)
+const OTHER_SCREENS = 'mudesk-other-screens';           // localStorage: the screens found before in this browser, where and how large
 /**
  * "Start in full screen", for one window of a session (win): el (the session, or the page of another screen's window) asked
  * for full screen. Browsers allow it only from a click in that same window (measured in Edge 158, Brave 158 and Firefox 160:
@@ -1899,11 +1900,14 @@ function viewProfile() {
     setTimeout(() => toast(t(linked === 'ok' ? 'oidc_link_ok' : 'oidc_link_failed'), linked !== 'ok'), 0);
   }
   // a local account is linked to it by its user, signed in here (never by a name the provider gives: see oidc.php)
+  // (with the password again, as a passkey or an authenticator app: see api.php)
   const oidcErr = errBox();
+  const oidcPw = h('input', { type: 'password', placeholder: t('current_password'), autocomplete: 'current-password' });
   const oidcCard = (u.oidc_link || u.oidc_linked) && h('div', { class: 'card' }, h('h2', {}, t('oidc_account')),
     u.oidc_linked ? h('p', { class: 'muted' }, t('oidc_account_linked'))
       : [h('p', { class: 'small muted' }, t('oidc_account_help', u.oidc_link)),
-        btn(t('oidc_account_link', u.oidc_link), () => attempt(async () => { location.href = (await api('oidc.link')).url; }, oidcErr), 'primary'), oidcErr]);
+        h('div', { class: 'row' }, oidcPw, btn(t('oidc_account_link', u.oidc_link),
+          () => attempt(async () => { location.href = (await api('oidc.link', { password: oidcPw.value })).url; }, oidcErr), 'primary')), oidcErr]);
   const twofa = h('div', {});
   const draw2fa = () => {
     if (S.user.totp) {
@@ -2354,7 +2358,7 @@ function editUser(u) {
 function adminSettings() {
   const box = h('div', {}, t('loading'));
   attempt(async () => {
-    const { settings: s, server_timezone: serverTz, oidc_redirect: oidcRedirect } = await api('admin.settings');
+    const { settings: s, server_timezone: serverTz, oidc_redirect: oidcRedirect, renew_limit: renewLimit } = await api('admin.settings');
     const zones = typeof Intl.supportedValuesOf === 'function' ? Intl.supportedValuesOf('timeZone') : [];
     const err = errBox();
     const list = (k) => h('div', { class: 'card' }, h('h2', {}, t(k + '_list')),
@@ -2371,6 +2375,9 @@ function adminSettings() {
       h('div', { class: 'card' }, h('div', { class: 'cols' }, nums.map((k) => field(t('s_' + k), h('input', { name: k, type: 'number', value: s[k] }), help[k]))),
         check(t('s_totp_required'), { name: 'totp_required', checked: s.totp_required }),
         check(t('s_trace_all'), { name: 'trace_all', checked: s.trace_all }),
+        // reconnecting before the hosting's cut: what it does, and the limit seen so far (it does nothing without one)
+        check(t('s_rdp_renew'), { name: 'rdp_renew', checked: !!s.rdp_renew }),
+        h('small', { class: 'muted' }, t('s_rdp_renew_help') + ' ' + (!renewLimit ? t('s_rdp_renew_none') : renewLimit >= 120 ? t('s_rdp_renew_seen_min', Math.round(renewLimit / 60)) : t('s_rdp_renew_seen_s', renewLimit))),
         check(t('s_save_passwords'), { name: 'save_passwords', checked: s.save_passwords }), h('small', { class: 'muted' }, t('s_save_passwords_help')),
         check(t('s_users_create_conns'), { name: 'users_create_conns', checked: !!s.users_create_conns }), h('small', { class: 'muted' }, t('s_users_create_conns_help')),
         check(t('s_record_users'), { name: 'record_users', checked: !!s.record_users }), h('small', { class: 'muted' }, t('s_record_users_help')),
@@ -2401,7 +2408,7 @@ function adminSettings() {
         const lines = (k) => d[k + '_list'].split(/[\r\n,]+/).map((x) => x.trim()).filter(Boolean);
         const settings = {
           clients: { mode: d.clients_mode, list: lines('clients') }, targets: { mode: d.targets_mode, list: lines('targets') },
-          totp_required: !!d.totp_required, trace_all: !!d.trace_all, save_passwords: !!d.save_passwords, users_create_conns: !!d.users_create_conns,
+          totp_required: !!d.totp_required, trace_all: !!d.trace_all, rdp_renew: !!d.rdp_renew, save_passwords: !!d.save_passwords, users_create_conns: !!d.users_create_conns,
           record_users: !!d.record_users,
           kerberos_rc4: !!d.kerberos_rc4,
           timezone: (d.timezone || '').trim(),
@@ -2675,12 +2682,15 @@ async function viewSession(id) {
     watching.classList.toggle('hidden', !n);
     if (panelOpen === 'share') showShare();
   };
-  let panelOpen = null, extra = {}, clip = null, savePw = null, statsTimer = 0;
+  let panelOpen = null, extra = {}, clip = null, savePw = null, statsTimer = 0, sharpSaid = false;
   endRdp();                                              // a session left by a previous view of this page
   currentRdp = s;
   s.leave = new AbortController();                       // the window's listeners of this view go with it
   s.leave.signal.addEventListener('abort', () => mainFull.stop());
   forgetRdp = () => { extra = {}; s.extra = {}; savePw = null; };
+  // the password typed for the session, sealed with the web session's key (see sealPassword): {password_sealed}, or as it
+  // was where the page has no WebCrypto (not on HTTPS); whichever it is replaces the other in extra
+  const sealedPw = async (pw) => { delete extra.password; delete extra.password_sealed; const x = await sealPassword(pw ?? '', s.csrf).catch(() => null); return x ? { password_sealed: x } : { password: pw ?? '' }; };
   const popups = screenWindows = [], clipHistory = [];  // the clipboard history lives as long as this window
   let osk = null;                                        // the on-screen keyboard, while it is shown
   let oskAt = null;                                      // where the user left it: [left, top] in px, while this window lasts
@@ -2981,34 +2991,75 @@ async function viewSession(id) {
   /** Where a window's screen is on the desktop (Firefox: screen.left/top; Safari: availLeft/availTop) and its size. */
   const screenRect = (win) => { const sc = win.screen; return { x: sc.left ?? sc.availLeft ?? 0, y: sc.top ?? sc.availTop ?? 0, w: sc.width, h: sc.height }; };
   const sameScreen = (a, b) => a.x === b.x && a.y === b.y && a.w === b.w && a.h === b.h;
-  const knownScreen = () => { try { return JSON.parse(localStorage.getItem(OTHER_SCREEN) || 'null'); } catch { return null; } };
+  /** The screens found before in this browser (OTHER_SCREENS; the one other screen kept before 1.4 too). */
+  const knownScreens = () => {
+    try {
+      const l = JSON.parse(localStorage.getItem(OTHER_SCREENS) || 'null'), one = JSON.parse(localStorage.getItem(OTHER_SCREEN) || 'null');
+      return (Array.isArray(l) ? l : one ? [one] : []).filter((r) => r && [r.x, r.y, r.w, r.h].every(Number.isFinite));
+    } catch { return []; }
+  };
+  /** A screen found before other than this window's (the box "Use all my screens" is ticked once there is one). */
+  const knownScreen = () => knownScreens().find((r) => !sameScreen(r, screenRect(window))) || null;
+  /** Screen r found: kept for next time (the last eight). */
+  const rememberScreen = (r) => {
+    try { localStorage.setItem(OTHER_SCREENS, JSON.stringify([...knownScreens().filter((k) => !sameScreen(k, r)), r].slice(-8))); } catch { /* found again next time */ }
+  };
+  /** The screens of the session without the API, where they are on the desktop: their monitors (see monitorsOf). */
+  const screenRects = () => s.screens.map((m) => ({ x: m.sc.availLeft, y: m.sc.availTop, w: m.sc.availWidth, h: m.sc.availHeight }));
   /**
-   * Firefox and Safari have no Window Management API to list the screens. A window opened just past an edge of this screen
+   * The monitors of screens on the desktop, this window's first: the primary one is the screen at the desktop's origin (the
+   * operating system's own, wherever it is: a primary screen on the right is at 0,0 too), else this window's.
+   */
+  const monitorsOf = (rects) => {
+    const pri = rects.find((r) => r.x === 0 && r.y === 0) || rects[0];
+    return rects.map((r) => ({ vx: r.x, vy: r.y, w: r.w, h: r.h, primary: r === pri, sc: { availLeft: r.x, availTop: r.y, availWidth: r.w, availHeight: r.h } }));
+  };
+  /**
+   * Firefox and Safari have no Window Management API to list the screens. A window opened just past an edge of a screen
    * lands on the screen there, if there is one (Firefox puts it back on this screen otherwise), and its window.screen says
    * at once where that screen is and its size (measured in Firefox 160 with two screens). Browsers allow one new window per
-   * click, so one place is tried: where the other screen was found before, else the side where the others must be (when
-   * this screen is not at the desktop origin), else the right; at the corner of that screen when it can be known, because
-   * Firefox keeps window.moveTo inside the first screen. Returns [window, its screen, or null if it stayed here].
+   * click, so one place is tried, outside the screens the session has ($known, this window's first): where a screen was
+   * found before; else, with only this screen, the side where the others must be (when it is not at the desktop origin), else
+   * its right; with more, past the right of the rightmost, the left of the leftmost, below, then above. At the corner of that
+   * screen when it can be known, because Firefox keeps window.moveTo inside the first screen. Returns [window, its screen,
+   * or null if it landed on one the session has].
    */
-  function probeScreen() {
-    const a = screenRect(window), k = knownScreen();
-    const [x, y] = k && !sameScreen(k, a) ? [k.x, k.y] : a.x > 0 ? [a.x - 400, a.y] : a.y > 0 ? [a.x, a.y - 300]
-      : a.x < 0 ? [a.x + a.w, a.y] : a.y < 0 ? [a.x, a.y + a.h] : [a.x + a.w, a.y];
-    const w = window.open('', `mudesk-${conn.id}-1`, `popup,left=${x},top=${y},width=400,height=300`);
+  function probeScreen(known = [screenRect(window)]) {
+    const inside = ([x, y]) => known.some((r) => x >= r.x && x < r.x + r.w && y >= r.y && y < r.y + r.h);
+    const a = known[0], right = known.reduce((m, r) => (r.x + r.w > m.x + m.w ? r : m)), left = known.reduce((m, r) => (r.x < m.x ? r : m));
+    const low = known.reduce((m, r) => (r.y + r.h > m.y + m.h ? r : m)), high = known.reduce((m, r) => (r.y < m.y ? r : m));
+    const sides = known.length > 1 ? [[right.x + right.w, right.y], [left.x - 400, left.y], [low.x, low.y + low.h], [high.x, high.y - 300]]
+      : [a.x > 0 ? [a.x - 400, a.y] : a.y > 0 ? [a.x, a.y - 300] : a.x < 0 ? [a.x + a.w, a.y] : a.y < 0 ? [a.x, a.y + a.h] : [a.x + a.w, a.y]];
+    const [x, y] = [...knownScreens().map((r) => [r.x, r.y]), ...sides].find((p) => !inside(p)) || sides[0];
+    const w = window.open('', `mudesk-${conn.id}-${known.length}`, `popup,left=${x},top=${y},width=400,height=300`);
     if (!w) { toast(t('popup_blocked'), true); return [null, null]; }
     const o = screenRect(w);
-    return [w, sameScreen(o, a) ? null : o];
+    return [w, known.some((r) => sameScreen(r, o)) ? null : o];
   }
-  /** The session on this screen and screen o, as they are on the desktop (primary: the one at its origin); window w shows o. */
-  function twoScreens(w, o) {
-    const a = screenRect(window), pri = o.x === 0 && o.y === 0 ? o : a;
-    try { localStorage.setItem(OTHER_SCREEN, JSON.stringify(o)); } catch { /* found again next time */ }
-    const mon = (r) => ({ vx: r.x - pri.x, vy: r.y - pri.y, w: r.w, h: r.h, primary: r === pri, sc: { availLeft: r.x, availTop: r.y, availWidth: r.w, availHeight: r.h } });
-    s.setMonitors([mon(a), mon(o)], 0);
+  /**
+   * Screen o (shown by window w) added to the session: a second one, then the session reconnects with a monitor on each
+   * (twoScreens: true), or one more, added to the remote desktop as a window of a screen opened again is (no reconnection).
+   * The primary monitor is the screen at the desktop's origin, also when it is found later (see monitorsOf).
+   */
+  function takeScreen(w, o) {
+    rememberScreen(o);
+    const was = s.multi ? screenRects() : [screenRect(window)], i = was.length, mons = monitorsOf([...was, o]);
+    if (s.multi) mons.forEach((m, j) => (j < i ? Object.assign(s.screens[j], { primary: m.primary }) : s.screens.push(m)));
+    else s.setMonitors(mons, 0);
     if (w.screenX === o.x && w.screenY === o.y) w.resizeTo(o.w, o.h);   // at its corner: the whole screen (then "Full screen")
-    screenView(w, 1);
+    screenView(w, i);
     popups.push(w);
-    if (panelOpen === 'screens') toggle('screens', null);
+    if (panelOpen === 'screens') { if (i === 1) toggle('screens', null); else showScreens(); }
+    return i === 1;
+  }
+  /** The session on this screen and screen o (window w shows o), as they are on the desktop. */
+  const twoScreens = (w, o) => takeScreen(w, o);
+  /** Firefox, Safari: one more screen looked for, past those the session has (Screens -> Look for another screen). */
+  function anotherScreen() {
+    const [w, o] = probeScreen(screenRects());
+    if (!w) return;
+    if (!o) { screenByHand(w); return; }
+    takeScreen(w, o);
   }
   /**
    * Without the API, "use all my screens": the other screen looked for (probeScreen); not found, its window says how. With
@@ -3032,7 +3083,8 @@ async function viewSession(id) {
   /** Not found beside this screen: the user takes the window to the other one; its place is remembered for next time. */
   function screenByHand(w) {
     const d = w.document, el = (tag, css, text = '') => { const e = d.createElement(tag); e.style.cssText = css; e.textContent = text; return e; };
-    d.title = `${conn.name} · 2`;
+    const known = () => (s.multi ? screenRects() : [screenRect(window)]);   // (the screens the session has)
+    d.title = `${conn.name} · ${known().length + 1}`;
     d.body.replaceChildren();
     d.body.style.cssText = 'margin:0;height:100vh;display:grid;place-items:center;background:#0f141d;color:#e5e9f2;font:16px/1.45 system-ui,sans-serif;text-align:center';
     const box = el('div', 'max-width:30rem;padding:1.5rem'), note = el('p', 'color:#f59e0b;min-height:1.5em');
@@ -3040,9 +3092,8 @@ async function viewSession(id) {
       t('screen_use_this'));
     use.addEventListener('click', () => {
       const o = screenRect(w);
-      if (sameScreen(o, screenRect(window))) { note.textContent = t('screen_same'); return; }
-      twoScreens(w, o);
-      if (s.sid) { restartAll = true; s.stop(); }         // connected on one screen: back with both
+      if (known().some((r) => sameScreen(r, o))) { note.textContent = t('screen_same'); return; }
+      if (takeScreen(w, o) && s.sid) { restartAll = true; s.stop(); }   // connected on one screen: back with both
     });
     box.append(el('p', '', t('screen_not_found')), note, use);
     d.body.append(box);
@@ -3053,8 +3104,10 @@ async function viewSession(id) {
       fill(panel, panelHead(t('screens')), h('p', { class: 'small muted' }, t('screens_find_hint')), btn(t('screens_find'), () => findScreensNow(startFull), 'small primary'));
       return;
     }
-    // a screen is part of the remote desktop only while its window is open (closing it brings its windows to the others)
+    // a screen is part of the remote desktop only while its window is open (closing it brings its windows to the others);
+    // without the API (Firefox, Safari), one more screen looked for at each press
     fill(panel, panelHead(t('screens')), h('p', { class: 'small muted' }, t('screens_hint')),
+      !hasScreenApi() && [h('p', { class: 'small muted' }, t('screens_more_hint')), btn(t('screens_find_more'), anotherScreen, 'small')],
       s.screens.map((m, i) => {
         const open = s.views.find((v) => v.mon === i);
         return h('div', { class: 'row', style: 'margin:.4rem 0' },
@@ -3317,15 +3370,18 @@ async function viewSession(id) {
         // found (its box comes unticked then), not: ticked by default once it is
         const multiKept = !!form.querySelector('[name=multi]') && (hasScreenApi() || !!knownScreen() || !!d.multi);
         if (d.remember) attempt(() => api('conns.options', { id: conn.id, opts: { ...opts, paste, ...(fullOk ? { full: !!d.full } : {}), ...(multiKept ? { multi: !!d.multi } : {}), ask: false } }));
-        savePw = ask && d.save_pw ? d.password : null;
         // all the screens (without the API, a window opened in this click, then full screen), in full screen if chosen; else
         // this one only. First, before waiting for anything: Firefox and Safari let the click open a window or go to full
         // screen only while it is being handled
         startFull = fullOk && !!d.full;
         if (d.multi && !hasScreenApi()) findScreens(startFull);
         else if (!(d.multi && await useAllScreens(startFull)) && startFull) mainFull.start();
-        extra = { ...extra, opts: { ...opts, trace: !!d.trace }, ...(ask ? { password: d.password, ...(d.user ? { user: d.user } : {}) } : {}),
+        if (s.leave.signal.aborted) return;              // (the page was left while a permission was asked)
+        const pw = ask ? await sealedPw(d.password) : null;   // (sealed now: the page keeps no password in the clear)
+        savePw = ask && d.save_pw ? pw : null;
+        extra = { ...extra, opts: { ...opts, trace: !!d.trace }, ...(ask ? { ...pw, ...(d.user ? { user: d.user } : {}) } : {}),
           cam: opts.mic && await CamCapture.present() };   // (a camera offered to the remote computer only if this one has one)
+        if (s.leave.signal.aborted) return;
         setup(opts);
         s.start(extra);
       },
@@ -3413,11 +3469,12 @@ async function viewSession(id) {
       }, 'primary')]);
   }
   function askCredentials() {
-    const form = h('form', { onsubmit: (e) => {
+    const form = h('form', { onsubmit: async (e) => {
       e.preventDefault();
-      const d = formData(form);
-      if (savePw !== null) savePw = d.password;          // "save password" was ticked: keep the one tried now
-      extra = { ...extra, ...d };
+      const { password, ...d } = formData(form);
+      const pw = await sealedPw(password);
+      if (savePw !== null) savePw = pw;                  // "save password" was ticked: keep the one tried now
+      extra = { ...extra, ...d, ...pw };
       s.start(extra);
     } },
       h('h2', {}, t('ask_credentials', conn.host)), credentialFields(),
@@ -3433,7 +3490,7 @@ async function viewSession(id) {
       made = null;
       s.onViewers(0);
     }
-    if (taskbar) drawTaskbar(state === 'connected' ? s.railWindows() : []);   // RemoteApp: opening it (a spinner) until its window comes
+    if (taskbar && !info.quiet) drawTaskbar(state === 'connected' ? s.railWindows() : []);   // RemoteApp: opening it (a spinner) until its window comes
     if (state === 'ended' && ['auth', 'csrf', 'signed_out'].includes(info.end)) {   // the web session is over: said so
       popups.splice(0).forEach((w) => w.close());        // (the other screens' windows too)
       sessionEnded(info.reason);
@@ -3441,10 +3498,13 @@ async function viewSession(id) {
     }
     if (state === 'ended') watchSession();               // checked now if it should be over
     if (state === 'connected') {
+      // the sharpest picture asked for (this screen enlarges what it shows) and not given: the server is close to the limit of
+      // its resources; said once
+      if (s.scaleAsked > 100 && info.scale === 100 && !sharpSaid) { sharpSaid = true; toast(t('hidpi_busy'), false, 8000); }
       if (savePw) {                                      // "save password" ticked in the connect dialog: stored once it worked
-        const password = savePw;
+        const pw = savePw;
         savePw = null;
-        attempt(async () => { await api('conns.password', { id: conn.id, password }); conn.has_pass = true; });
+        attempt(async () => { await api('conns.password', { id: conn.id, ...pw }); conn.has_pass = true; });
       }
       bar.classList.add('tucked');
       s.focus();
@@ -3691,6 +3751,9 @@ function viewWatch(link) {
     }
     if (state === 'connecting' || state === 'reconnecting') return box(h('div', { class: 'spinner' }), t('share_joining'));
     badge.classList.add('hidden');
+    if (info?.end === 'busy') {                          // the limit of all users reached (a guest counts in it): said as such
+      return box(h('p', { class: 'error' }, t('r_busy')), h('div', { class: 'row end' }, btn(t('retry'), () => s.start(), 'primary')));
+    }
     box(h('h2', {}, t('share_over')), h('p', {}, t('share_over_text')), h('div', { class: 'row end' }, btn(t('retry'), () => s.start(), 'primary')));
   }
   s.start();

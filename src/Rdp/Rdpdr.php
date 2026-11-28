@@ -40,6 +40,10 @@ final class Rdpdr implements Channel
     private const PRINT_MAX = 200 * 1048576;   // all the print jobs of a session together (kept until it ends; in the quota too)
     /** Quota taken from the user's counter at a time (shared with the other sessions and the file manager: a lock at every write was slow) */
     private const BATCH = 8 * 1048576;
+    /** With no quota: what a file may not grow into of the disk's free space (the gateway's own data, its logs, the system) */
+    private const DISK_RESERVE = 256 * 1048576;
+    /** @var array{0: float, 1: int}|null with no quota: when the disk's free space was looked at, and what is left of it since */
+    private ?array $free = null;
 
     private string $root;
     /** @var array{0: float, 1: int}|null when the folder's bytes were counted, and how many (volumeInfo()) */
@@ -50,7 +54,8 @@ final class Rdpdr implements Channel
     private int $audited = 0;                     // audit lines of this session
     private const MAX_HANDLES = 1024, MAX_STREAMS = 64, MAX_CREATED = 20000, MAX_AUDIT = 2000;
     private const TOO_MANY_FILES = 0xC000011F;    // STATUS_TOO_MANY_OPENED_FILES
-    private bool $announced = false;
+    /** @var array<int, true> the devices the server took (Device Reply with STATUS_SUCCESS), by DeviceId */
+    private array $accepted = [];
     private int $minor = 0x000C;             // the protocol's minor version in use: ours (1.12), or the server's when older
     private int $quota;                  // bytes this session took in advance and may still write (PHP_INT_MAX: no quota)
     private int $device = self::DRIVE;
@@ -102,6 +107,15 @@ final class Rdpdr implements Channel
         $this->quota = Files::quotaLeft($uid) === PHP_INT_MAX ? PHP_INT_MAX : 0;
     }
 
+    /**
+     * What this session's connection before counted (a guest joining, a broker's late redirection make it again): the entries
+     * it made and the audit lines it wrote go on being counted against their limits (before, counted again from 0 at each).
+     */
+    public function carry(self $before): void
+    {
+        [$this->created, $this->audited] = [$before->created, $before->audited];
+    }
+
     /** Gives back the quota taken in advance beyond $keep bytes (all of it when the session ends). */
     public function release(int $keep = 0): void
     {
@@ -134,6 +148,7 @@ final class Rdpdr implements Channel
         }
         switch ($id) {
             case 0x496E: // server announce
+                $this->restart();
                 $this->drive   = $this->drive && !in_array('drive', $this->c->denied, true);       // (forbidden by the
                 $this->printer = $this->printer && !in_array('printer', $this->c->denied, true);   // gateway's policy)
                 // answered in the server's version when it is older than ours (1.10: Windows XP, Server 2003), with an id
@@ -159,8 +174,10 @@ final class Rdpdr implements Channel
             case 0x554C: // user logged on
                 $this->announce();
                 break;
-            case 0x6472: // device reply
-                $this->announced = true;
+            case 0x6472: // device reply: DeviceId, ResultCode (the device taken only with STATUS_SUCCESS)
+                if (strlen($data) >= 12 && unpack('V', $data, 8)[1] === 0) {
+                    $this->accepted[unpack('V', $data, 4)[1]] = true;
+                }
                 break;
             case 0x4952: // I/O request
                 if (strlen($data) >= 24 && unpack('V', $data, 4)[1] === self::LOCAL) {
@@ -172,29 +189,55 @@ final class Rdpdr implements Channel
         }
     }
 
+    /**
+     * The devices the server has not taken yet: at Client ID Confirm, and again at User Logged On (one refused before the
+     * logon, or not answered, is announced again). Before, any Device Reply, an error too, kept every device from being
+     * announced again: no shared folder in the session.
+     */
     private function announce(): void
     {
-        if ($this->announced) {
-            return;
-        }
         $list = [];
-        if ($this->drive) {
+        if ($this->drive && !isset($this->accepted[self::DRIVE])) {
             $label  = $this->driveName . "\0";   // drive name: 8-bit text (Windows showed the UTF-16 name as "M")
             $list[] = pack('VV', 0x08, self::DRIVE) . str_pad('MUDESK', 8, "\0") . pack('V', strlen($label)) . $label;
         }
-        if ($this->printer) {
+        if ($this->printer && !isset($this->accepted[self::PRINTER])) {
             $driver = Text::toUtf16(self::PRINT_DRIVER) . "\0\0";
             $name   = Text::toUtf16('MuDeskPDF') . "\0\0";
             $data   = pack('VVVVVV', 0, 0, 0, strlen($driver), strlen($name), 0) . $driver . $name;
             $list[] = pack('VV', 0x04, self::PRINTER) . str_pad('PRN2', 8, "\0") . pack('V', strlen($data)) . $data;
         }
-        if ($this->drive && $this->local !== null) {
+        if ($this->drive && $this->local !== null && !isset($this->accepted[self::LOCAL])) {
             $list[] = $this->localEntry();
         }
         if ($list) {
             $this->send(0x4441, pack('V', count($list)) . implode('', $list));
             $this->listSent = true;
         }
+    }
+
+    /**
+     * A Server Announce again on the same connection (Windows does so when it moves from its sign-in screen to the user's
+     * session that was left open): the channel starts again, its devices to be announced again, the files the server had
+     * open gone (audited as when closed). Before, nothing was announced again (no shared folder in the session), and the
+     * old files still counted in the limits.
+     */
+    private function restart(): void
+    {
+        foreach ($this->handles as $h) {
+            if ($h['fh']) {
+                fclose($h['fh']);
+            }
+            if ($h['read'] || $h['written'] || $h['new'] || $h['truncated']) {
+                $this->audit('drive_file', ['path' => $this->rel($h['path']), 'created' => $h['new'], 'overwritten' => $h['truncated'],
+                                            'read' => $h['read'], 'written' => $h['written'], 'size' => (int)@filesize($h['path'])]);
+            }
+        }
+        foreach ($this->localFiles as $f) {
+            $this->localAudit($f);
+        }
+        [$this->handles, $this->listed, $this->accepted, $this->listSent] = [[], 0, [], false];
+        [$this->localWaiting, $this->localNotify, $this->localFiles, $this->localLists, $this->localListed, $this->localListBytes] = [[], [], [], [], 0, 0];
     }
 
     // ------------------------------------------------------------ this computer's folder (answered by the browser)
@@ -250,6 +293,7 @@ final class Rdpdr implements Channel
         }
         $this->audit('local_folder_unshared', ['folder' => $this->local['name']]);
         [$this->local, $this->localWaiting, $this->localNotify, $this->localFiles, $this->localLists, $this->localListed, $this->localListBytes] = [null, [], [], [], [], 0, 0];
+        unset($this->accepted[self::LOCAL]);
     }
 
     /**
@@ -448,6 +492,26 @@ final class Rdpdr implements Channel
     private function charge(int $bytes): bool
     {
         if ($this->quota === PHP_INT_MAX) {
+            // a quota the administrator set since: taken up from now on (looked for every 30 s; before, never in this session)
+            if ($bytes > 0 && microtime(true) - ($this->free[0] ?? 0) > 30) {
+                Settings::forget();                          // (the settings read again: this process has run for hours)
+                if (Files::quotaLeft($this->uid) !== PHP_INT_MAX) {
+                    $this->quota = 0;
+                    return $this->charge($bytes);
+                }
+            }
+            // none: not past the disk's free space less a reserve (looked at every 30 s, what was written counted meanwhile).
+            // Before, any size: one write at 500 GB, or a file's end set there, filled the gateway's disk at once
+            if ($bytes > 0) {
+                if ($this->free === null || microtime(true) - $this->free[0] > 30 || $bytes > $this->free[1]) {
+                    $df = @disk_free_space($this->root);
+                    $this->free = [microtime(true), $df === false ? PHP_INT_MAX : (int)max(0, min($df, PHP_INT_MAX) - self::DISK_RESERVE)];
+                }
+                if ($bytes > $this->free[1]) {
+                    return false;
+                }
+                $this->free[1] -= $this->free[1] === PHP_INT_MAX ? 0 : $bytes;
+            }
             return true;
         }
         if ($bytes > $this->quota) {
@@ -610,7 +674,7 @@ final class Rdpdr implements Channel
         }
         $id                 = $this->nextId++;
         $this->handles[$id] = ['path' => $p, 'fh' => null, 'write' => (bool)($access & 0x40000006), 'delete' => (bool)($options & 0x1000) && !$this->isRoot($p), 'list' => null,
-                               'new' => !$exists && !$wantDir, 'truncated' => $info === 3, 'read' => 0, 'written' => 0];
+                               'new' => !$exists && !$wantDir, 'made' => !$exists, 'truncated' => $info === 3, 'read' => 0, 'written' => 0];
         $this->reply($cid, self::OK, pack('VC', $id, $info));
     }
 
@@ -647,6 +711,8 @@ final class Rdpdr implements Channel
                 $size = $dir ? 0 : (int)@filesize($h['path']);
                 $ok   = $dir ? @rmdir($h['path']) : @unlink($h['path']);
                 $this->charge($ok ? -$size : 0);
+                // (one this session made: no longer counted in MAX_CREATED; before, a session's temporary files used it up)
+                $ok && $h['made'] && $this->created = max(0, $this->created - 1);
                 $this->audit($dir ? 'drive_rmdir' : 'drive_delete', ['path' => $this->rel($h['path'])], $ok);
             } elseif ($h['read'] || $h['written'] || $h['new'] || $h['truncated']) {   // metadata-only opens (Explorer browsing) are not logged
                 $this->audit('drive_file', ['path' => $this->rel($h['path']), 'created' => $h['new'], 'overwritten' => $h['truncated'],
@@ -703,7 +769,8 @@ final class Rdpdr implements Channel
             $this->reply($cid, self::INVALID_PARAMETER, pack('VC', 0, 0));
             return;
         }
-        $grow = $fh === null ? 0 : max(0, $off + strlen($data) - (int)fstat($fh)['size']);
+        $was  = $fh === null ? 0 : (int)fstat($fh)['size'];
+        $grow = $fh === null ? 0 : max(0, $off + strlen($data) - $was);
         if ($fh === null || !$this->charge($grow)) {
             if ($fh !== null && empty($this->handles[$id]['full'])) {   // once per file: a server repeating it wrote MB/s of log
                 $this->handles[$id]['full'] = true;
@@ -712,8 +779,13 @@ final class Rdpdr implements Channel
             $this->reply($cid, $fh === null ? self::ACCESS_DENIED : self::DISK_FULL, pack('VC', 0, 0));
             return;
         }
-        $n            = (int)fwrite($fh, $data);
-        $this->handles[$id]['written'] += $n;
+        $n = @fwrite($fh, $data);
+        $this->handles[$id]['written'] += (int)$n;
+        if ($n !== strlen($data)) {                         // (the host's disk full, say: before, said done, its quota kept)
+            $this->charge(-($grow - max(0, (int)fstat($fh)['size'] - $was)));
+            $this->reply($cid, self::DISK_FULL, pack('VC', (int)$n, 0));
+            return;
+        }
         $this->reply($cid, self::OK, pack('VC', $n, 0));
     }
 
@@ -766,7 +838,8 @@ final class Rdpdr implements Channel
                 if ($size < 0 || ($set && !$this->charge($size - $cur))) {
                     $status = self::DISK_FULL;
                 } elseif ($set && !(($fh = $this->fh($this->handles[$id], true)) && ftruncate($fh, $size))) {
-                    $this->charge($cur - $size);           // not changed: the quota goes back
+                    $this->charge($cur - $size);           // not changed: the quota goes back, and said (before, as done)
+                    $status = self::UNSUCCESSFUL;
                 }
                 break;
             case 13: // disposition (delete)
@@ -839,7 +912,9 @@ final class Rdpdr implements Channel
         $label = Text::toUtf16($this->driveName);       // the volume label (the drive's properties)
         $fs    = Text::toUtf16('NTFS');
         $buf   = match ($class) {
-            1       => pack('PVVCx', self::filetime(time()), 0x4D554445, strlen($label), 0) . $label,
+            // (no Reserved byte after SupportsObjects: Windows reads it this way, as FileBothDirectoryInformation's below; with
+            // it, the label came one byte off)
+            1       => pack('PVVC', self::filetime(time()), 0x4D554445, strlen($label), 0) . $label,
             3       => pack('PPVV', intdiv($total, 4096), intdiv($free, 4096), 8, 512),
             5       => pack('VVV', 0x00000007, 255, strlen($fs)) . $fs,
             7       => pack('PPPVV', intdiv($total, 4096), intdiv($free, 4096), intdiv($free, 4096), 8, 512),
@@ -867,14 +942,15 @@ final class Rdpdr implements Channel
         if ($initial || $this->handles[$id]['list'] === null) {
             $norm   = str_replace('\\', '/', $pattern);
             $mask   = basename($norm) ?: '*';
-            if (strlen($mask) > 255 || substr_count($mask, '*') > 4) {   // a regular expression that would backtrack for every name
+            if (strlen($mask) > 255 || substr_count($mask, '*') + substr_count($mask, '<') > 4) {   // (backtracking for every name)
                 $mask = "\0";
             }
             $dir    = $this->local(dirname($norm) === '.' ? '' : dirname($norm));
             $names  = $dir !== null && is_dir($dir) ? (@scandir($dir) ?: []) : [];
-            $regex  = '/^' . str_replace(['\*', '\?'], ['.*', '.'], preg_quote($mask, '/')) . '$/iD';
+            $regex  = self::maskRegex($mask);
             $this->listed -= count($this->handles[$id]['list']['names'] ?? []);
-            $list   = array_values(array_filter($names, static fn($n) => (bool)preg_match($regex, $n)));
+            // (a name that is not UTF-8: compared byte by byte, ASCII letters in any case)
+            $list   = array_values(array_filter($names, static fn($n) => (bool)(@preg_match($regex . 'u', $n) ?: preg_match($regex, $n))));
             if ($this->listed + count($list) > self::LIST_MAX) {   // listings kept across handles: a server listing one big folder
                 $this->handles[$id]['list'] = null;              // on 1,000 handles held gigabytes
                 $this->reply($cid, self::TOO_MANY_FILES, pack('VC', 0, 0));
@@ -910,15 +986,27 @@ final class Rdpdr implements Channel
         $buf === null ? $this->reply($cid, self::NOT_SUPPORTED, pack('VC', 0, 0)) : $this->reply($cid, self::OK, pack('V', strlen($buf)) . $buf);
     }
 
+    /**
+     * A listing's pattern as a regular expression (case aside; 'u' added for names in UTF-8): * and ?, and the DOS wildcards
+     * that Windows' own programs send (MS-FSCC 2.1.4.4: "*.txt" from cmd comes as "<.txt", "file?.doc" as "file>.doc", "*."
+     * as '<"'): < any characters, > one that is not a dot (or none before a dot or the end), " a dot (or none at the end).
+     * Before, those three were taken as themselves: "dir *.txt" or "del *.tmp" in the shared folder found nothing.
+     */
+    private static function maskRegex(string $mask): string
+    {
+        return '/^' . strtr(preg_quote($mask, '/'), ['\*' => '.*', '\?' => '.', '\<' => '.*', '\>' => '(?:[^.]|(?=\.|$))', '"' => '(?:\.|$)']) . '$/iD';
+    }
+
     // ------------------------------------------------------------ printer
 
     private function printIo(Reader $r, int $fileId, int $cid, int $major): void
     {
         switch ($major) {
             case 0x00: // create: a new print job
-                if ($this->jobNo === 0) {               // numbered after those of this session before a reconnection (not overwritten)
-                    foreach (glob($this->printDir . '/print-*') ?: [] as $f) {
-                        $this->jobNo = max($this->jobNo, (int)substr((string)strrchr($f, '-'), 1));
+                if ($this->jobNo === 0) {               // numbered after those of this session before a reconnection (not overwritten),
+                    foreach (glob($this->printDir . '/print-*') ?: [] as $f) {   // their bytes counted in PRINT_MAX (before, from 0)
+                        $this->jobNo    = max($this->jobNo, (int)substr((string)strrchr($f, '-'), 1));
+                        $this->printed += (int)@filesize($f);
                     }
                 }
                 if (count($this->jobs) >= 32 || $this->jobNo >= self::JOBS_MAX) {

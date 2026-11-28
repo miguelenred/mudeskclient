@@ -27,8 +27,11 @@ final class Store
         return $h;
     }
 
-    /** Stores that can start again empty when their file is damaged (failed sign-ins, how TLS went with each computer): the others stop with an error. */
-    private const REBUILT = ['ratelimit', 'tls'];
+    /**
+     * Stores that can start again empty when their file is damaged (failed sign-ins, how TLS went with each computer, the
+     * sessions' starts of the last minute and the cuts seen): the others stop with an error.
+     */
+    private const REBUILT = ['ratelimit', 'tls', 'run/starts', 'run/cuts'];
 
     /** Stores written often (failed sign-ins, refused requests): compact JSON. */
     private const COMPACT = ['ratelimit', 'auditlimit'];
@@ -109,8 +112,15 @@ final class Store
             } catch (\JsonException $e) {               // (written, "false" was an empty file that replaced the store)
                 throw new RuntimeException('Cannot encode store ' . $name . ': ' . $e->getMessage(), 0, $e);
             }
-            $ok = file_put_contents($tmp, $json) === strlen($json);   // (a full disk: a part written is no store)
-            @chmod($tmp, 0600);                       // before it takes the file's place: never readable by others, even for a moment
+            // made this account's only (umask), not only after it is written: before, another account of a shared server could
+            // open it in the moment between (the users' store, password hashes and two-step secrets) and read it whole
+            $old = umask(0077);
+            try {
+                $ok = file_put_contents($tmp, $json) === strlen($json);   // (a full disk: a part written is no store)
+            } finally {
+                umask($old);
+            }
+            @chmod($tmp, 0600);                       // (also where umask is not honoured) before it takes the file's place
             // on Windows a file another process has open cannot be replaced ("Access denied"): a reader that does not take the
             // lock (a backup being made, an antivirus) made the update fail at once (500). Tried again for up to half a second
             for ($i = 0; $ok && !@rename($tmp, $file); $i++) {   // (said by the exception below, not by a warning as well)

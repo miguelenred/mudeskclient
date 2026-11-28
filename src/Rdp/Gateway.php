@@ -4,7 +4,7 @@ declare(strict_types=1);
 
 namespace MuDesk\Rdp;
 
-use MuDesk\Text;
+use MuDesk\{Secret, Text};
 
 /**
  * Remote Desktop Gateway (MS-TSGU, HTTP transport), in plain PHP: TLS to the gateway, the user signed in over HTTP (Kerberos
@@ -112,9 +112,10 @@ final class Gateway
      * NTLM nor a Kerberos this server can get, or one that wants a capability this client lacks), the KDC's answers about the
      * user (auth_failed, account_locked...), gateway (anything else).
      */
-    public function __construct(string $gwHost, string $ip, int $port, string $user, string $domain, #[\SensitiveParameter] string $password,
+    public function __construct(string $gwHost, string $ip, int $port, string $user, string $domain, #[\SensitiveParameter] string|Secret $password,
                                 string $target, int $targetPort, string $clientName, ?callable $verifyCert = null, ?callable $consent = null)
     {
+        $password = Secret::from($password);                 // (sealed while this connection is held: see Secret)
         [$this->sock, $cert] = self::connect($gwHost, $ip, $port);
         $this->certFingerprint = (string)openssl_x509_fingerprint($cert, 'sha256');
         if ($verifyCert !== null) {
@@ -164,6 +165,9 @@ final class Gateway
         }
         $this->open($target, $targetPort, $clientName, $consent);
         $this->pair();
+        // its Kerberos keys not kept for the session (signed in: nothing asks for them again)
+        $this->krb instanceof Kerberos && $this->krb->forget();
+        $this->krb = null;
     }
 
     /**
@@ -219,7 +223,8 @@ final class Gateway
 
     /**
      * The pair: the client's end connected to the listener, and the connection it accepted as this side's. Only that one:
-     * another process of this computer connecting to the listener meanwhile is let go.
+     * another process of this computer connecting to the listener meanwhile is let go, as many as come within 2 s (before, 4:
+     * another account of a shared server that left a few connections waiting there made each later pair fail).
      */
     private function pair(): void
     {
@@ -231,8 +236,8 @@ final class Gateway
             'allow_self_signed' => true, 'capture_peer_cert' => true, 'security_level' => Transport::SECURITY_LEVEL, 'SNI_enabled' => false]]);   // (as Transport's)
         $in = self::$listener !== null ? @stream_socket_client('tcp://' . stream_socket_get_name(self::$listener, false), $en, $es, 2, STREAM_CLIENT_CONNECT, $ctx) : false;
         $out = false;
-        for ($i = 0; $in !== false && $i < 4; $i++) {
-            $c = @stream_socket_accept(self::$listener, 2, $peer);
+        for ($until = microtime(true) + 2; $in !== false && microtime(true) < $until;) {
+            $c = @stream_socket_accept(self::$listener, max(0.01, $until - microtime(true)), $peer);
             if ($c === false) {
                 break;
             }
@@ -255,7 +260,9 @@ final class Gateway
     /**
      * The channel binding of the gateway's certificate (RFC 5929 tls-server-end-point: the certificate hashed with its
      * signature's hash, SHA-256 for MD5 and SHA-1; MD5 of the GSS structure, as NTLM and Kerberos carry it): a gateway with
-     * Extended Protection refuses a sign-in without it. An RSASSA-PSS signature names its hash in its parameters.
+     * Extended Protection refuses a sign-in without it. An RSASSA-PSS signature names its hash in its parameters: those of
+     * the certificate's signatureAlgorithm (before, of the first RSASSA-PSS found in it: a key of that kind signed otherwise
+     * gave its own hash, a binding the gateway refused).
      */
     public static function bindings(\OpenSSLCertificate $cert): string
     {
@@ -263,9 +270,20 @@ final class Gateway
         $der  = (string)base64_decode((string)preg_replace('~-----[^-]+-----|\s+~', '', $pem));
         $sig  = (string)(openssl_x509_parse($cert)['signatureTypeSN'] ?? '');
         $algo = preg_match('~sha-?(224|384|512)(?![\d/-])~i', $sig, $m) ? 'sha' . $m[1] : 'sha256';
+        // Certificate ::= SEQUENCE { tbsCertificate, signatureAlgorithm, signature }: the second's content
+        $tlv = static function (int $p) use ($der): array {     // [content start, end] of the DER element at $p
+            [$len, $at] = [ord($der[$p + 1] ?? "\0"), $p + 2];
+            if ($len & 0x80) {
+                for ($n = $len & 0x7F, $len = 0; $n > 0; $n--) {
+                    $len = ($len << 8) | ord($der[$at++] ?? "\0");
+                }
+            }
+            return [$at, $at + $len];
+        };
+        [$alg]  = $tlv($tlv($tlv(0)[0])[1]);
         // RSASSA-PSS (OID 1.2.840.113549.1.1.10): its parameters, SEQUENCE { [0] AlgorithmIdentifier { the hash's OID } ... }
-        $pss = strpos($der, "\x06\x09\x2A\x86\x48\x86\xF7\x0D\x01\x01\x0A");
-        if ($pss !== false && preg_match('~^\x30.\xA0.\x30.\x06\x09\x60\x86\x48\x01\x65\x03\x04\x02([\x01-\x04])~s', substr($der, $pss + 11, 24), $m)) {
+        if (substr($der, $alg, 11) === "\x06\x09\x2A\x86\x48\x86\xF7\x0D\x01\x01\x0A"
+            && preg_match('~^\x30.\xA0.\x30.\x06\x09\x60\x86\x48\x01\x65\x03\x04\x02([\x01-\x04])~s', substr($der, $alg + 11, 24), $m)) {
             $algo = [1 => 'sha256', 2 => 'sha384', 3 => 'sha512', 4 => 'sha224'][ord($m[1])];
         }
         $app  = 'tls-server-end-point:' . hash($algo, $der, true);
@@ -284,7 +302,7 @@ final class Gateway
      * The cookies it sets go back with each request. Returns 101 (a WebSocket) or 200 (the older transport; the IN channel).
      */
     private function signIn(string $verb, string $hostHeader, bool $upgrade, string $gwHost, string $user, string $domain,
-                            #[\SensitiveParameter] string $password, string $bindings): int
+                            Secret $password, string $bindings): int
     {
         $key     = base64_encode(random_bytes(16));
         $request = fn(string $auth): string => "$verb " . self::PATH . " HTTP/1.1\r\nHost: $hostHeader\r\nAccept: */*\r\nCache-Control: no-cache\r\nPragma: no-cache\r\n"

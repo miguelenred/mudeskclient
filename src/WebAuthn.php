@@ -15,6 +15,8 @@ final class WebAuthn
 {
     /** PRF input sent by the browser (any fixed value works: the authenticator mixes it with its own secret). */
     public const PRF_SALT = 'MuDeskClient passkey data key v1';
+    /** Passkeys a user may have (each is offered and looked for at every sign-in of theirs, and kept in the users' file). */
+    public const MAX_PASSKEYS = 20;
     private const TIMEOUT = 120000;
 
     public static function rpId(): string
@@ -164,6 +166,9 @@ final class WebAuthn
                 return null;
             }
             $n = unpack('n', substr($d, 53, 2))[1];
+            if ($n < 1 || $n > 1023) {                  // (WebAuthn's limit: before, one of 64 KB was kept, and sent at each sign-in)
+                return null;
+            }
             $r['credId'] = substr($d, 55, $n);
             $pos         = 55 + $n;
             $r['key']    = Cbor::decode($d, $pos);
@@ -180,7 +185,10 @@ final class WebAuthn
         if (($k[1] ?? null) === 2 && ($k[3] ?? null) === -7 && ($k[-1] ?? null) === 1
             && is_string($k[-2] ?? null) && is_string($k[-3] ?? null) && strlen($k[-2]) === 32 && strlen($k[-3]) === 32) {
             $der = hex2bin('3059301306072a8648ce3d020106082a8648ce3d030107034200') . "\x04" . $k[-2] . $k[-3];
-        } elseif (($k[1] ?? null) === 3 && ($k[3] ?? null) === -257 && is_string($k[-1] ?? null) && is_string($k[-2] ?? null)) {
+        } elseif (($k[1] ?? null) === 3 && ($k[3] ?? null) === -257 && is_string($k[-1] ?? null) && is_string($k[-2] ?? null)
+            // a modulus of 2048 to 4096 bits, an exponent of 4 bytes at most: before, any (one of 1024 bits was weak, one of
+            // 64 KB had each of its owner's sign-ins check a signature for seconds)
+            && strlen(ltrim($k[-1], "\0")) >= 256 && strlen(ltrim($k[-1], "\0")) <= 512 && strlen(ltrim($k[-2], "\0")) <= 4) {
             $int = static function (string $b): string {
                 $b = ltrim($b, "\0");
                 return Der::tlv(0x02, ($b === '' || ord($b[0]) & 0x80 ? "\0" : '') . $b);

@@ -37,6 +37,8 @@ final class Sessions
     private array $events = [];
     /** register() holds the registry's lock: a dead session found meanwhile is removed under it (see bury) */
     private static bool $registering = false;
+    /** The session this one took the place of (see register()'s $replaces): its registration, and whether it still ran. */
+    public ?array $replaced = null;
 
     public const MAX_VIEWERS = 5;              // guests at once on one session
     public const MAX_SHARES  = 10;             // links of one session at once
@@ -99,9 +101,96 @@ final class Sessions
     /** Whether session $sid runs: registered, and its file touched within STALE seconds (a process killed leaves it behind). */
     public static function alive(string $sid): bool
     {
+        return self::touchedWithin($sid, self::STALE);
+    }
+
+    /** Whether session $sid is registered and its file was touched within $s seconds. */
+    private static function touchedWithin(string $sid, int $s): bool
+    {
+        if (!self::validSid($sid)) {
+            return false;
+        }
         $f = self::file($sid, 'json');
         clearstatcache(true, $f);
-        return self::validSid($sid) && is_file($f) && (int)@filemtime($f) >= time() - self::STALE;
+        return is_file($f) && (int)@filemtime($f) >= time() - $s;
+    }
+
+    /**
+     * Whether this server has room for sessions that ask more of it (the sharpest picture: more pixels sent): under three
+     * quarters of max_sessions_total in use (when one is set) and, where PHP can tell (Linux), its processors under three
+     * quarters busy (the load of the last minute against how many there are). Its bandwidth is not known here.
+     */
+    public static function roomForMore(): bool
+    {
+        $load = function_exists('sys_getloadavg') ? @sys_getloadavg() : false;
+        return self::roomFor(self::inUse(), Settings::get('max_sessions_total'), is_array($load) ? (float)$load[0] : null, self::cpus());
+    }
+
+    /** roomForMore() of these figures: the PHP processes in use, their limit (0: none), the load and the processors (null, 0: unknown). */
+    public static function roomFor(int $inUse, int $total, ?float $load, int $cpus): bool
+    {
+        return !($total > 0 && $inUse >= 0.75 * $total) && !($load !== null && $cpus > 0 && $load >= 0.75 * $cpus);
+    }
+
+    /** The processors of this server (Linux's /proc/cpuinfo), 0 when PHP cannot tell (another system, or a hosting that hides it). */
+    private static function cpus(): int
+    {
+        static $n = null;
+        return $n ??= @is_readable('/proc/cpuinfo') ? (int)preg_match_all('/^processor\s*:/m', (string)@file_get_contents('/proc/cpuinfo')) : 0;
+    }
+
+    /**
+     * How long the hosting lets a session's stream last, as seen on this server: the ages of the last sessions whose process
+     * was gone when their browser connected again (ended by the hosting: PHP-FPM's request_terminate_timeout, LiteSpeed's
+     * and IIS's limits of a request's time), noted by register(). The shortest of the last three when they are within a
+     * tenth of each other (three at least, each past a minute, at different moments of the last week); null while no limit
+     * is seen so (no cuts, or cuts at any time). The page connects again before it, quietly, when the administrator turns
+     * rdp_renew on. Before, two were enough, of any time: a restart of PHP that ended two sessions opened together taught a
+     * limit the hosting does not have, and one the hosting no longer has was kept for good.
+     */
+    public static function cutLimit(): ?int
+    {
+        $ages = array_slice(array_column(self::recentCuts(Store::read('run/cuts')), 1), -3);
+        if (count($ages) < 3) {
+            return null;
+        }
+        return max($ages) - min($ages) <= max(10, intdiv(min($ages), 10)) ? min($ages) : null;
+    }
+
+    /**
+     * A cut session's age noted, in seconds (the last 8 kept; one under a minute is no hosting's limit). Those noted within
+     * 10 s of one already noted are one cut: sessions that the same event ended (PHP restarted), not a limit seen again.
+     */
+    private static function noteCut(int $age): void
+    {
+        if ($age < 60) {
+            return;
+        }
+        Store::update('run/cuts', static function (array &$c) use ($age): void {
+            $now  = time();
+            $cuts = self::recentCuts($c);
+            if (array_filter($cuts, static fn(array $x): bool => abs($now - $x[0]) < 10) === []) {
+                $cuts = array_slice([...$cuts, [$now, $age]], -8);
+            }
+            $c = ['cuts' => $cuts];
+        });
+    }
+
+    /** The cuts noted in the last week, [when, age] each (older ones: the hosting may have changed its limit since). */
+    private static function recentCuts(array $c): array
+    {
+        return array_values(array_filter((array)($c['cuts'] ?? []), static fn($x): bool => is_array($x) && array_keys($x) === [0, 1]
+            && is_int($x[0]) && is_int($x[1]) && $x[0] > time() - 7 * 86400));
+    }
+
+    /**
+     * The PHP processes the sessions hold: one each, and one for each guest watching one (before, the guests were not counted
+     * in the limit of all users: three shared sessions of one user held up to 18 processes). $all: running(), when at hand.
+     */
+    public static function inUse(?array $all = null): int
+    {
+        $all ??= self::running();
+        return count($all) + array_sum(array_map(static fn(array $s): int => max(0, (int)($s['viewers'] ?? 0)), $all));
     }
 
     /** Running sessions (stale entries are cleaned up), without their input token: only the session's browser has it. */
@@ -197,25 +286,81 @@ final class Sessions
     }
 
     /**
-     * Registers a running session unless a limit is reached (0 = none): its user's ('too_many_sessions') or that of all the
-     * users together ('busy': each session holds a PHP worker). Counting and registering share one lock, so that requests
-     * at the same time can not both take the last place.
+     * Registers a running session unless a limit is reached (0 = none): its user's ('too_many_sessions'), the sessions its user
+     * may start in a minute ('too_many_starts', config.php's session_starts_per_minute) or that of all the users together
+     * ('busy': each session holds a PHP worker, and so does each guest watching one, counted too: see inUse());
+     * 'register_failed' when its registration cannot be written (the
+     * data folder not writable, a full disk: before, said as the limit). Counting and registering share one lock, so that
+     * requests at the same time can not both take the last place.
+     *
+     * $replaces ['sid', 'token']: the same browser connecting again after that session was cut off (its process ended without
+     * saying so: the hosting killed it, a proxy cut its stream). Its place is given back at once, as its end would have done:
+     * before, its registration counted until it went stale (60 s), and a user at their limit was refused meanwhile. Only with
+     * its input token, for the same user and web session; one still running is told to end (before the lock, and 30 ms at
+     * most: a process gone took 2 s to find so on Windows, where a closed local port is tried again, and the lock held every
+     * other session's start meanwhile; a running one answers within a millisecond, and one not told ends anyway once the
+     * remote computer gives its session to the new connection).
      */
-    public static function register(string $sid, array $info, int $perUser = 0, int $total = 0): self|string
+    public static function register(string $sid, array $info, int $perUser = 0, int $total = 0, ?array $replaces = null): self|string
     {
+        $old = (string)($replaces['sid'] ?? '');
+        $o   = $replaces !== null && $old !== $sid && self::validSid($old) ? self::info($old) : null;
+        if ($o !== null && !(($o['uid'] ?? null) === ($info['uid'] ?? '') && ($info['wid'] ?? '') !== '' && ($o['wid'] ?? null) === $info['wid']
+            && hash_equals((string)($o['token'] ?? ''), hash('sha256', (string)($replaces['token'] ?? ''))))) {
+            $o = null;
+        }
+        // (a process still there ends, saying so). Its queue file (ipc 'file') takes the message whether a process reads it or
+        // not: there, running while its registration was touched by the loop's heartbeat (every 15 s) lately
+        $running = $o !== null && self::send($old, pack('V', 0xFFFFFFFF) . "\x09replaced", 0.03)
+            && (@file_get_contents(self::file($old, 'mode')) !== 'file' || self::touchedWithin($old, 20));
         $lock = fopen(Config::dir('run/register.lock'), 'c');
         flock($lock, LOCK_EX);
         self::$registering = true;
+        $replaced = null;
         try {
-            $all = self::active();
+            // the session replaced gives its place to this one: not counted in the limits, and touched only once this one is
+            // registered (before, removed first: a refusal after it, too many starts, left it neither running nor audited)
+            $there = $o !== null && self::info($old) !== null;   // (one still there may have ended meanwhile: its own end did this)
+            $all   = array_filter(self::active(), static fn(array $s): bool => !$there || $s['sid'] !== $old);
             if ($perUser > 0 && count(array_filter($all, static fn($s) => $s['uid'] === $info['uid'])) >= $perUser) {
                 return 'too_many_sessions';
             }
-            if ($total > 0 && count($all) >= $total) {
+            if ($total > 0 && self::inUse($all) >= $total) {
                 return 'busy';
             }
+            // (before, how many at once only: an account taken over could open and close its sessions in a loop)
+            $perMin = max(0, (int)Config::get('session_starts_per_minute'));
+            $uid    = (string)($info['uid'] ?? '');
+            $starts = $perMin > 0 ? Store::read('run/starts') : [];
+            $recent = array_values(array_filter((array)($starts[$uid] ?? []), static fn($t): bool => is_int($t) && $t > time() - 60));
+            if ($perMin > 0 && count($recent) >= $perMin) {
+                return 'too_many_starts';
+            }
             if (!self::put($sid, $info + ['sid' => $sid, 'started' => date('c')])) {
-                return 'busy';
+                return 'register_failed';
+            }
+            if ($there) {
+                $replaced = $o + ['running' => $running];
+                if ($running) {
+                    // its process ends (told above) and gives back its own files and their quota: only unregistered here.
+                    // Before, given back here as well, without a lock it respects: twice when both counted them first
+                    @unlink(self::file($old, 'json'));
+                } else {
+                    Files::charge($o['uid'], -self::quotaBytes($old));
+                    self::cleanup($old);
+                    self::noteCut(time() - (int)strtotime((string)($o['started'] ?? 'now')));   // how long it lasted (see cutLimit)
+                }
+            }
+            if ($perMin > 0) {
+                Store::update('run/starts', static function (array &$s) use ($uid): void {
+                    foreach ($s as $u => $ts) {                  // (those of a minute ago go)
+                        $s[$u] = array_values(array_filter((array)$ts, static fn($t): bool => is_int($t) && $t > time() - 60));
+                        if ($s[$u] === []) {
+                            unset($s[$u]);
+                        }
+                    }
+                    $s[$uid][] = time();
+                });
             }
         } finally {
             self::$registering = false;
@@ -223,6 +368,7 @@ final class Sessions
             fclose($lock);
         }
         $s    = new self($sid);
+        $s->replaced = $replaced;
         $path = self::sockPath($sid);
         @unlink($path);
         // its socket, mode file (on Windows the secret of its TCP port) and queue: this account's only
@@ -308,7 +454,9 @@ final class Sessions
                 // started with the session's secret, as soon as its 32 bytes are there. Before, such a connection was kept until
                 // its 10 s, 128 at once with up to 4 MB each, and one that said it was a guest never: a local process held the
                 // session's input and memory (a guest's whole is taken out of these at once, below)
-                if (strlen($b) > 4 * 1048576 + 64 || isset($this->since[$i]) && microtime(true) - $this->since[$i] > 10
+                // (the 10 s only for one not yet at its end: one whole by now, its last part come while the loop was held, a
+                // reconnection, a redirect, was dropped with it)
+                if (strlen($b) > 4 * 1048576 + 64 || isset($this->since[$i]) && microtime(true) - $this->since[$i] > 10 && !feof($c)
                     || $this->secret !== null && strlen($b) >= 32 && !hash_equals($this->secret, substr($b, 0, 32))) {
                     fclose($c);
                     unset($this->conns[$i], $this->parts[$i], $this->since[$i]);
@@ -451,8 +599,11 @@ final class Sessions
         return [$c, $frame];
     }
 
-    /** Delivers a message to a running session. */
-    public static function send(string $sid, string $msg): bool
+    /**
+     * Delivers a message to a running session; $wait: seconds to reach its process at most (on Windows a process gone took
+     * them all: a connection to a closed local port is tried again there for 2 s, see register()).
+     */
+    public static function send(string $sid, string $msg, float $wait = 2.0): bool
     {
         if (!self::validSid($sid)) {            // its callers check it, but a path from elsewhere must never be written
             return false;
@@ -460,7 +611,7 @@ final class Sessions
         $frame = pack('V', strlen($msg)) . $msg;
         $mode  = (string)@file_get_contents(self::file($sid, 'mode'));
         if (preg_match('/^tcp:(\d{1,5}):([0-9a-f]{32})$/', $mode, $t)) {
-            $c = @stream_socket_client('tcp://127.0.0.1:' . $t[1], $en, $es, 2);
+            $c = @stream_socket_client('tcp://127.0.0.1:' . $t[1], $en, $es, $wait);
             if ($c === false) {
                 return false;
             }
@@ -469,7 +620,7 @@ final class Sessions
             return $ok;
         }
         if ($mode === 'sock') {
-            $c = @stream_socket_client('unix://' . self::sockPath($sid), $en, $es, 2);
+            $c = @stream_socket_client('unix://' . self::sockPath($sid), $en, $es, $wait);
             if ($c === false) {
                 return false;
             }
@@ -509,7 +660,7 @@ final class Sessions
         if (!self::validSid($sid)) {            // nothing removed out of the folder of the sessions
             return;
         }
-        foreach (['json', 'mode', 'q'] as $ext) {
+        foreach (['mode', 'json', 'q'] as $ext) {        // (the mode file first: see rewrite)
             @unlink(self::file($sid, $ext));
         }
         @unlink(self::sockPath($sid));
@@ -732,7 +883,17 @@ final class Sessions
                 return false;
             }
             $fn($info);
-            return self::put($sid, $info);
+            if (!self::put($sid, $info)) {
+                return false;
+            }
+            // ended while it was written (its end, without this lock, removes the mode file first: see cleanup): its file not
+            // left behind. Before, made again after its end: counted in the limits and listed as running for up to a minute
+            clearstatcache(true, self::file($sid, 'mode'));
+            if (!is_file(self::file($sid, 'mode'))) {
+                @unlink(self::file($sid, 'json'));
+                return false;
+            }
+            return true;
         } finally {
             flock($lock, LOCK_UN);
             fclose($lock);

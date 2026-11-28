@@ -165,6 +165,9 @@ switch ($action) {
 
     case 'passkey.create.begin':
         $u = reauth($raw('password'));
+        if (count($u['passkeys'] ?? []) >= WebAuthn::MAX_PASSKEYS) {   // (said before one is made in the authenticator)
+            Http::fail('passkey_limit');
+        }
         Http::json(['options' => WebAuthn::createOptions($u)]);
 
     case 'passkey.create':
@@ -174,9 +177,15 @@ switch ($action) {
             Http::fail('passkey_invalid');
         }
         $pk['name'] = trim(Text::cut($str('name'), 40)) ?: 'Passkey';
-        Users::update($u['id'], static function (array &$x) use ($pk): void {
-            $x['passkeys'] = [...($x['passkeys'] ?? []), $pk];
+        $full       = false;
+        Users::update($u['id'], static function (array &$x) use ($pk, &$full): void {
+            if (!($full = count($x['passkeys'] ?? []) >= WebAuthn::MAX_PASSKEYS)) {   // (checked again under the lock)
+                $x['passkeys'] = [...($x['passkeys'] ?? []), $pk];
+            }
         });
+        if ($full) {
+            Http::fail('passkey_limit');
+        }
         Audit::log('passkey_add', ['name' => $pk['name']], null, true);
         Http::json(['id' => $pk['id'], 'options' => WebAuthn::getOptions([$pk], 'prf:' . $u['id'])]);
 
@@ -413,7 +422,9 @@ switch ($action) {
     case 'conns.password':         // saves the password typed in the connect dialog (the user ticked "save", not recommended)
         $u   = Auth::require();
         $old = Connections::all($u['id'])[$str('id')] ?? Http::fail('not_found', 404);
-        $r   = Connections::save($u['id'], ['id' => $old['id'], 'password' => $raw('password')] + $old, Auth::dek());
+        // (sealed by the page with its web session's key, as for a session: see Http::takePassword)
+        $pw  = array_key_exists('password_sealed', Http::input()) ? Http::takePassword((string)($_SERVER['HTTP_X_CSRF'] ?? ''))->reveal() : $raw('password');
+        $r   = Connections::save($u['id'], ['id' => $old['id'], 'password' => $pw] + $old, Auth::dek());
         if (is_string($r)) {
             Http::fail($r);
         }
@@ -503,8 +514,14 @@ switch ($action) {
             Http::fail('weak_password');
         }
         Users::setPassword($target['id'], $raw('password'), null, true);
+        // its link to the single sign-on provider's account undone too (a password reset is how an account taken over is
+        // given back: the link someone else made would have kept them in); the user links it again from their profile
+        Users::update($target['id'], static function (array &$x): void {
+            unset($x['oidc']);
+        });
         Sessions::killUser($target['id']);
-        Audit::log('password_reset', ['target' => $target['username'], 'saved_rdp_passwords_removed' => true], null, true);
+        Audit::log('password_reset', ['target' => $target['username'], 'saved_rdp_passwords_removed' => true]
+            + (isset($target['oidc']) ? ['oidc_unlinked' => true] : []), null, true);
         Http::json(['ok' => true]);
 
     case 'admin.user.totp_reset':
@@ -640,7 +657,8 @@ switch ($action) {
                 Audit::log('rdp_passwords_erased', ['connections' => Connections::forgetAllPasswords()], null, true);
             }
         }
-        Http::json(['settings' => Settings::view(), 'server_timezone' => date_default_timezone_get(), 'oidc_redirect' => Oidc::redirectUri()]);
+        Http::json(['settings' => Settings::view(), 'server_timezone' => date_default_timezone_get(), 'oidc_redirect' => Oidc::redirectUri(),
+                    'renew_limit' => Sessions::cutLimit()]);   // (the limit seen of the hosting's cuts, said beside rdp_renew)
 
     case 'admin.audit':            // search; export = the same search with up to 20,000 rows, sent as they are found
         Auth::requireAuditor();
@@ -826,6 +844,9 @@ switch ($action) {
         if (!Oidc::enabled() || ($u['source'] ?? null) !== null || $u['role'] === 'admin' || isset($u['oidc']) || ($_SESSION['via'] ?? '') === 'oidc') {
             Http::fail('oidc_not_linkable', 403);
         }
+        // with the password again, as a passkey or an authenticator app: whoever borrows an open session must not link a
+        // sign-in of their own (before, the session alone was enough)
+        reauth($raw('password'));
         try {
             Http::json(['url' => Oidc::start($u['id'])]);
         } catch (\RuntimeException) {

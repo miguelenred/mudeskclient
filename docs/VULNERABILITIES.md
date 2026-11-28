@@ -1,5 +1,7 @@
 # Known vulnerabilities of RDP clients, checked
 
+[Español](es/VULNERABILIDADES.md)
+
 MuDeskClient implements the Remote Desktop Protocol itself (the gateway in PHP, the pictures, sound and files in the browser), so the faults found over the years in other RDP clients could be in it too. In November 2026 every one published by official sources was looked for in its code, one by one: the vulnerabilities of RDP clients that INCIBE-CERT, CISA, CERT-UA, Microsoft and the NVD list, the research behind them (Check Point's *Reverse RDP*, CyberArk's), and all of FreeRDP's security advisories (348, from 2020 to November 2026: FreeRDP is the most used open-source RDP client, and its advisories cover every part of the protocol).
 
 Each one is here with what it was and how MuDeskClient stands: **not applicable** (code MuDeskClient does not have: a server, a proxy, a channel it never implements), **covered** (its code already prevents it: where), or **fixed in this review** (it was there, or something close to it: fixed for the version after 1.2.0, each fix with a test that fails without it). Memory corruption as such (buffer overflows, use after free) cannot happen in PHP and JavaScript; its equivalents here are reading past the data, allocations or loops without a limit, and names or paths that leave their folder, and those were looked for.

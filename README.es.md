@@ -94,7 +94,7 @@ Cada sesión abierta mantiene una petición PHP en marcha por la que se envía l
 - Si el hosting no permite sockets Unix locales, pon `'ipc' => 'file'` en `config.php`.
 - Activa OPcache (la caché de código de PHP): cada petición corta del teclado, del ratón y de las confirmaciones de fotogramas le cuesta entonces a PHP unos 5 ms en vez de 15 (medido en Windows con el servidor integrado de PHP).
 - Cada sesión abierta cuenta como un proceso PHP, más uno por invitado que vea una sesión compartida, más hasta cuatro peticiones cortas a la vez mientras se escribe o se mueve el ratón (o mientras un programa remoto graba del micrófono), y hasta dos más mientras uno usa la cámara o la carpeta de este equipo, o la sesión se graba en el navegador; revisa el límite de procesos del hosting y deja *Sesiones RDP a la vez (todos los usuarios)* (`max_sessions_total`, 20 por defecto; los invitados que miran también cuentan) por debajo. Al llegar a ese límite, la pasarela dice que se ha alcanzado el límite que fija el administrador, sin conectar.
-- En un servidor propio (Linux: un VPS, la imagen de Docker, el instalador para Debian y Ubuntu) un servicio WebSocket opcional propio de MuDeskClient lleva el flujo y el teclado y el ratón: menos retraso con ellos, ninguna petición corta mientras se escribe (menos procesos) y menos CPU. La página lo prueba y solo lo usa si responde, así que sin él todo funciona como siempre ([HOSTING](docs/es/HOSTING.md#websocket-opcional)).
+- En un servidor propio (Linux: un VPS, la imagen de Docker, el instalador para Debian y Ubuntu) un servicio WebSocket opcional propio de MuDeskClient lleva el flujo y el teclado y el ratón: menos retraso con ellos, ninguna petición corta mientras se escribe (menos procesos) y menos CPU. La página lo prueba y solo lo usa si responde, así que sin él todo funciona como siempre (cómo activarlo y por qué: [manual de WebSocket](docs/es/WEBSOCKET.md)).
 
 ### Seguridad
 
@@ -196,7 +196,7 @@ En GitHub, cada envío (salvo uno solo de documentación) pasa `tests/run.php` y
 
 - [Manual de instalación (todos los niveles)](docs/es/INSTALACION.md)
 - [Guía de uso](docs/es/USO.md)
-- [Hosting y despliegue](docs/es/HOSTING.md)
+- [Hosting y despliegue](docs/es/HOSTING.md) · [WebSocket: por qué activarlo y cómo](docs/es/WEBSOCKET.md)
 - [Cómo funciona, en resumen](docs/es/ARQUITECTURA.md#en-resumen-cómo-funciona) · [Arquitectura y modelo de seguridad](docs/es/ARQUITECTURA.md)
 - [Pruebas y resultados](docs/es/PRUEBAS.md) · [Vulnerabilidades conocidas de los clientes RDP, revisadas](docs/es/VULNERABILIDADES.md)
 - [Rendimiento: ancho de banda, CPU y memoria por códec](docs/es/RENDIMIENTO.md)

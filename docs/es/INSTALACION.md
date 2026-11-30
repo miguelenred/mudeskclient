@@ -187,7 +187,7 @@ Abre `https://IP-DEL-EQUIPO/mudesk/` (la IP se ve con `hostname -I`), acepta el 
 sudo cat /var/www/html/mudesk/data/setup-code.php
 ```
 
-Opcional, para menos retraso con el teclado y el ratón y menos procesos de Apache: el servicio WebSocket de MuDeskClient, montado como dice [HOSTING](HOSTING.md#websocket-opcional) (`deploy/lxc/install.sh`, [apartado 14](#14-opción-f-proxmox-ve-un-contenedor-lxc), lo monta solo).
+Opcional, para menos retraso con el teclado y el ratón y menos procesos de Apache: el servicio WebSocket de MuDeskClient, montado paso a paso como dice el [manual de WebSocket](WEBSOCKET.md) (`deploy/lxc/install.sh`, [apartado 14](#14-opción-f-proxmox-ve-un-contenedor-lxc), lo monta solo).
 
 ## 6. Preparar los equipos Windows a los que te vas a conectar
 

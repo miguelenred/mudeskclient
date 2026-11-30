@@ -187,7 +187,7 @@ Open `https://COMPUTER-ADDRESS/mudesk/` (the address is shown by `hostname -I`),
 sudo cat /var/www/html/mudesk/data/setup-code.php
 ```
 
-Optional, for less delay with the keyboard and the mouse and fewer Apache processes: MuDeskClient's WebSocket service, set up as [HOSTING](HOSTING.md#websocket-optional) says (`deploy/lxc/install.sh`, [section 14](#14-option-f-proxmox-ve-an-lxc-container), sets it up by itself).
+Optional, for less delay with the keyboard and the mouse and fewer Apache processes: MuDeskClient's WebSocket service, set up step by step as the [WebSocket manual](WEBSOCKET.md) says (`deploy/lxc/install.sh`, [section 14](#14-option-f-proxmox-ve-an-lxc-container), sets it up by itself).
 
 ## 6. Prepare the Windows computers you will connect to
 

@@ -146,7 +146,7 @@ The session stream must not be buffered or compressed.
 
 ## WebSocket (optional)
 
-On a server of your own (Linux) a session's stream and its keyboard and mouse can go through one WebSocket, to a small service of MuDeskClient's own, instead of HTTP requests. It is optional: without it everything works the same (shared hostings, Windows, IIS: nothing to set up). The page tries it once when it opens and uses it only when it answers, else HTTP as always; `'websocket' => false` in `config.php` turns it off (the page does not try it and the service ends at once). The first run's checks say whether it answered.
+On a server of your own (Linux) a session's stream and its keyboard and mouse can go through one WebSocket, to a small service of MuDeskClient's own, instead of HTTP requests. It is optional: without it everything works the same (shared hostings, Windows, IIS: nothing to set up). The page tries it once when it opens and uses it only when it answers, else HTTP as always; `'websocket' => false` in `config.php` turns it off (the page does not try it and the service ends at once). The first run's checks say whether it answered. Step by step for each case (your own server, a VPS, a managed server) and why it is worth it: [WEBSOCKET](WEBSOCKET.md).
 
 What it brings when it is there:
 

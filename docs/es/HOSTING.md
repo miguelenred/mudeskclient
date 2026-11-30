@@ -146,7 +146,7 @@ El flujo de la sesión no puede acumularse ni comprimirse.
 
 ## WebSocket (opcional)
 
-En un servidor propio (Linux) el flujo de una sesión y su teclado y ratón pueden ir por un único WebSocket, a un pequeño servicio propio de MuDeskClient, en vez de por peticiones HTTP. Es opcional: sin él todo funciona igual (hostings compartidos, Windows, IIS: nada que montar). La página lo prueba una vez al abrirse y solo lo usa si responde; si no, HTTP como siempre; `'websocket' => false` en `config.php` lo desactiva (la página no lo prueba y el servicio termina en el acto). Las comprobaciones del primer arranque dicen si respondió.
+En un servidor propio (Linux) el flujo de una sesión y su teclado y ratón pueden ir por un único WebSocket, a un pequeño servicio propio de MuDeskClient, en vez de por peticiones HTTP. Es opcional: sin él todo funciona igual (hostings compartidos, Windows, IIS: nada que montar). La página lo prueba una vez al abrirse y solo lo usa si responde; si no, HTTP como siempre; `'websocket' => false` en `config.php` lo desactiva (la página no lo prueba y el servicio termina en el acto). Las comprobaciones del primer arranque dicen si respondió. Paso a paso para cada caso (servidor propio, VPS, servidor administrado) y por qué conviene: [WEBSOCKET](WEBSOCKET.md).
 
 Lo que aporta cuando está:
 

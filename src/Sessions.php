@@ -265,6 +265,7 @@ final class Sessions
      */
     public static function killUser(string $uid, string $keepWid = ''): void
     {
+        RdGateway::revokeUser($uid, $keepWid);           // (the files for native clients of those sign-ins open nothing more)
         foreach (self::running($uid) as $s) {
             if ($keepWid === '' || ($s['wid'] ?? '') !== $keepWid) {
                 self::kill($s['sid'], $keepWid === '' ? '' : 'signed_out');   // (by an administrator: said so)
@@ -272,14 +273,19 @@ final class Sessions
         }
     }
 
-    /** Ends the remote sessions opened from a web session (signed out, expired or closed): none outlives it. */
-    public static function killWeb(string $wid): void
+    /**
+     * Ends the remote sessions opened from a web session (signed out, expired or closed): none outlives it. Those of native
+     * clients through the gateway (RdGateway) and the files' identifiers too, unless $gateway is false: a web session that
+     * only went idle or reached its longest (a native client works on with the page closed, which then expires by itself).
+     */
+    public static function killWeb(string $wid, bool $gateway = true): void
     {
         if ($wid === '') {
             return;
         }
+        $gateway && RdGateway::revokeWeb($wid);
         foreach (self::running() as $s) {
-            if (($s['wid'] ?? '') === $wid) {
+            if (($s['wid'] ?? '') === $wid && ($gateway || ($s['via'] ?? '') !== 'rdg')) {
                 self::kill($s['sid'], 'signed_out');
             }
         }

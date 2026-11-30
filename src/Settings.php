@@ -46,6 +46,10 @@ final class Settings
         'oidc_claim'            => 'email',   // the claim that is the MuDeskClient user name: email or preferred_username
         'oidc_domains'          => [],     // e-mail domains allowed ([] = any)
         'oidc_create'           => false,  // an account of the provider without a MuDeskClient user gets one when it signs in
+        // MuDeskClient as a Remote Desktop Gateway for the native clients (RdGateway): off; when on, only the administrator's
+        // connections marked for it, and the hours a downloaded file's identifier has to open its first tunnel
+        'rdg_enabled'           => false,
+        'rdg_hours'             => 4,
     ];
 
     /** The time zone the sign-in hours are read in: the setting, or PHP's own (date.timezone) when it is empty. */
@@ -112,7 +116,8 @@ final class Settings
     }
 
     /** The settings that are a yes or a no. */
-    private const YES_NO = ['ad_create', 'oidc_create', 'totp_required', 'trace_all', 'save_passwords', 'users_create_conns', 'kerberos_rc4', 'record_users', 'rdp_renew'];
+    private const YES_NO = ['ad_create', 'oidc_create', 'totp_required', 'trace_all', 'save_passwords', 'users_create_conns', 'kerberos_rc4', 'record_users', 'rdp_renew',
+                            'rdg_enabled'];
 
     /**
      * Validates and stores the given values; returns the new settings, or 'invalid_input' (nothing stored) for a JSON
@@ -124,7 +129,7 @@ final class Settings
         $was  = $s;
         $ints = ['login_max_attempts' => [1, 100], 'login_lock_minutes' => [1, 1440], 'login_global_max' => [5, 100000], 'session_idle_minutes' => [5, 1440],
                  'rdp_idle_minutes' => [0, 1440], 'max_sessions_per_user' => [1, 50], 'max_sessions_total' => [0, 10000], 'audit_retention_days' => [0, 36500], 'reconnect_attempts' => [0, 50],
-                 'files_quota_mb' => [0, 100000], 'record_days' => [0, 3650], 'share_control_idle_minutes' => [0, 1440]];
+                 'files_quota_mb' => [0, 100000], 'record_days' => [0, 3650], 'share_control_idle_minutes' => [0, 1440], 'rdg_hours' => [1, 24]];
         foreach (['clients', 'targets'] as $k) {
             $a = $in[$k] ?? [];
             if (!is_array($a) || is_array($a['mode'] ?? null) || array_filter((array)($a['list'] ?? []), 'is_array') !== []) {

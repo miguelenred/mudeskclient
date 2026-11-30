@@ -101,7 +101,9 @@ if ($mode === '--back') {
     $line = (string)fgets(STDIN, 1 << 20);
 }
 $ctx = json_decode($line, true);
-if (!is_array($ctx) || !is_array($ctx['server'] ?? null) || !is_string($ctx['body'] ?? null)) {
+// a tunnel of the gateway for native clients ({"rdg": the client's address and agent}): its bytes come on the same input
+$rdg = is_array($ctx) && is_array($ctx['rdg'] ?? null) ? $ctx['rdg'] : null;
+if ($rdg === null && (!is_array($ctx) || !is_array($ctx['server'] ?? null) || !is_string($ctx['body'] ?? null))) {
     fwrite(STDERR, "MuDeskClient WebSocket: a session without its request\n");
     exit(1);
 }
@@ -127,6 +129,11 @@ if ($mode === '--back') {
         return '';
     }, 1);
     MuDesk\Http::$serviceBuffers = ob_get_level();
+}
+if ($rdg !== null) {
+    stream_set_blocking($sock, false);
+    MuDesk\RdGateway::serve($sock, $rdg);
+    exit(0);
 }
 MuDesk\WebSocket::asRequest($ctx['server'], $ctx['body'], $sock);
 unset($ctx);

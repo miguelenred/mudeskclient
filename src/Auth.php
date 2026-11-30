@@ -47,7 +47,8 @@ final class Auth
             };
             if ($why !== null) {
                 Audit::log('session_closed', ['reason' => $why], $_SESSION['username'] ?? null, $why !== 'other_browser');
-                Sessions::killWeb((string)($_SESSION['wid'] ?? ''));   // its remote sessions end too
+                // its remote sessions end too; a native client's through the gateway only when the cookie was not this browser's
+                Sessions::killWeb((string)($_SESSION['wid'] ?? ''), $why === 'other_browser');
                 self::clear();
                 self::$closed = $why;
             }

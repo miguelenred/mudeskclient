@@ -31,6 +31,8 @@ const FIRST_TIME = 30;               // seconds for the session's request after 
 const FIRST_MAX = 65536;             // bytes of a message before the session is open (its request is small)
 const OUT_HIGH = 8 << 20;            // bytes waiting for the browser past which neither the session nor the browser is read
 const IN_HIGH = 8 << 20;             // bytes of the browser's waiting for the session past which the browser is not read
+const RDG_MESSAGE_MAX = 262144;      // bytes of a native client's message through the gateway (its data packets are 64 KB at most)
+const RDG_PRE_PER_IP = 10;           // native clients from one address not yet past their identifier, at once
 const CLOSE_TIME = 5;                // seconds a closing connection has to take its last bytes
 const DRAIN_MAX = 16 << 20;          // bytes read and dropped from a closing connection, at most
 const STOP_AFTER = 15;               // seconds a session has to end once its browser left
@@ -114,6 +116,13 @@ if (WINDOWS && function_exists('sapi_windows_set_ctrl_handler')) {
     });
 }
 
+/** Whether the gateway for native clients is on (read anew: the administrator may turn it on or off while the service runs). */
+function gatewayOn(): bool
+{
+    \MuDesk\Settings::forget();
+    return (bool)\MuDesk\Settings::get('rdg_enabled');
+}
+
 /** (Windows) A message to the spawner: a session to start or to stop; false when it is gone. */
 function spawner(array $m): bool
 {
@@ -156,7 +165,7 @@ function forgetRequest(string &$frame, array &$msg, string &$body): void
 /** A session's process for connection $c, given its request (see forgetRequest). */
 function startSession(array &$c, string $csrf, string &$body, string &$frame, array &$msg): void
 {
-    global $forking, $srv, $conns, $codeAt;
+    global $forking, $codeAt;
     static $told = false;
     $in = json_decode($body, true);
     $c['sid'] = is_array($in) && is_string($in['sid'] ?? null) ? $in['sid'] : '';
@@ -176,21 +185,9 @@ function startSession(array &$c, string $csrf, string &$body, string &$frame, ar
         $pout = stream_socket_pair(STREAM_PF_UNIX, STREAM_SOCK_STREAM, STREAM_IPPROTO_IP);   // leaving closes it) and its output
         $pid  = $pin && $pout ? pcntl_fork() : -1;
         if ($pid === 0) {                             // the session: nothing of the service's kept, then rdp.php
-            if (function_exists('pcntl_signal')) {
-                pcntl_signal(SIGTERM, SIG_DFL);       // (stopped as any process: the service's way of stopping is not its own)
-                pcntl_signal(SIGINT, SIG_DFL);
-            }
             fclose($pin[0]);
             fclose($pout[0]);
-            fclose($srv);
-            foreach ($conns as $o) {
-                $o['sock'] !== null && @fclose($o['sock']);
-                foreach ([...($o['pipes'] ?? []), ...array_filter($o['inq'], 'is_array')] as $p) {
-                    $p = is_array($p) ? $p[0] : $p;
-                    is_resource($p) && @fclose($p);
-                }
-            }
-            $conns = [];                              // (nor the other connections' buffers and cookies)
+            forgetService();
             runForked($server, $body, $mem, $pin[1], $pout[1], $frame, $msg);
         }
         if ($pid > 0) {
@@ -222,20 +219,7 @@ function startSession(array &$c, string $csrf, string &$body, string &$frame, ar
         forgetRequest($frame, $msg, $body);
         return;
     }
-    // PHP marks none of its sockets and files to be closed when a program starts (only its own ends of proc_open's pipes):
-    // so that a session does not hold the others' browsers and the listening port (a browser that left not let go, a
-    // service started again unable to listen), each of them is /dev/null in the session (one handle for all, put at those
-    // numbers by proc_open). Before, a shell closed them, but Debian's sh cannot name a descriptor past 9: with a few
-    // connections open, no session started at all
-    $spec = [0 => ['pipe', 'r'], 1 => ['pipe', 'w'], 2 => STDERR];
-    $null = fopen('/dev/null', 'r');
-    foreach (scandir('/proc/self/fd') ?: [] as $n) {
-        if (ctype_digit($n) && (int)$n > 2 && !str_starts_with((string)@readlink("/proc/self/fd/$n"), 'pipe:')) {
-            $spec[(int)$n] = $null;
-        }
-    }
-    $proc = proc_open([PHP_BINARY, '-d', "memory_limit=$mem", __DIR__ . '/ws-session.php'], $spec, $pipes);
-    fclose($null);
+    $proc = startPhp($mem, $pipes);
     if (!is_resource($proc)) {
         closeWith($c, WebSocket::frame(WebSocket::TEXT, '{"error":"internal"}') . WebSocket::frame(WebSocket::CLOSE, pack('n', 1011)));
         return;
@@ -250,13 +234,164 @@ function startSession(array &$c, string $csrf, string &$body, string &$frame, ar
 }
 
 /**
- * The session in the copy of the service (see FORK): its output to $out (made the standard output, which rdp.php writes
- * to), its input's end said by $in closing, the request given to rdp.php as tools/ws-session.php gives it; never returns.
- *
- * @param resource $in
- * @param resource $out
+ * A tunnel of the gateway for native clients (MuDesk\RdGateway::serve) for connection $c, whose identifier the service
+ * found usable: a process of its own, as a session's (a copy of the service, the spawner's PHP on Windows, or a PHP started
+ * for it), given the client's address and agent; the client's bytes so far ($c['rbuf']) and those that follow go to its
+ * input ($c['toProc']), its output to the client as binary messages. It checks everything again itself.
  */
-function runForked(array $server, string &$body, string $mem, mixed $in, mixed $out, string &$frame, array &$msg): never
+function startGateway(array &$c): void
+{
+    global $forking, $codeAt, $backPort;
+    $ctx = ['ip' => (string)($c['server']['REMOTE_ADDR'] ?? ''), 'agent' => (string)($c['server']['HTTP_USER_AGENT'] ?? '')];
+    $mem = WebSocket::sessionMemory((string)ini_get('memory_limit'));
+    [$c['toProc'], $c['rbuf'], $c['mode']] = [$c['rbuf'], '', 'rdg'];
+    if ($forking && codePrint() === $codeAt) {
+        $pin  = stream_socket_pair(STREAM_PF_UNIX, STREAM_SOCK_STREAM, STREAM_IPPROTO_IP);   // the client's bytes (its end: the
+        $pout = stream_socket_pair(STREAM_PF_UNIX, STREAM_SOCK_STREAM, STREAM_IPPROTO_IP);   // client left) and the tunnel's
+        $pid  = $pin && $pout ? pcntl_fork() : -1;
+        if ($pid === 0) {
+            fclose($pin[0]);
+            fclose($pout[0]);
+            forgetService();
+            takeStdout($pout[1]);
+            asNewProcess($mem);
+            stream_set_blocking($pin[1], false);
+            \MuDesk\RdGateway::serve($pin[1], $ctx);
+            exit(0);
+        }
+        if ($pid > 0) {
+            fclose($pin[1]);
+            fclose($pout[1]);
+            stream_set_blocking($pin[0], false);
+            stream_set_blocking($pout[0], false);
+            [$c['proc'], $c['pid'], $c['pipes']] = [true, $pid, [$pin[0], $pout[0]]];
+            return;
+        }
+        foreach ([$pin, $pout] as $pair) {
+            foreach ($pair ?: [] as $p) {
+                fclose($p);
+            }
+        }
+    }
+    $line = json_encode(['rdg' => $ctx], JSON_INVALID_UTF8_SUBSTITUTE) . "\n";
+    if (WINDOWS) {
+        $token = bin2hex(random_bytes(16));
+        if (!spawner(['start' => $token, 'port' => $backPort, 'mem' => $mem])) {
+            fwrite(STDERR, "MuDeskClient WebSocket: its sessions' spawner is gone\n");
+            closeWith($c, WebSocket::frame(WebSocket::CLOSE, pack('n', 1011)));
+            return;
+        }
+        [$c['req'], $c['proc'], $c['pid'], $c['pipes'], $c['back'], $c['stopToken'], $c['asked']] = [$line, 'spawned', null, null, $token, $token, time()];
+        return;
+    }
+    $proc = startPhp($mem, $pipes);
+    if (!is_resource($proc)) {
+        closeWith($c, WebSocket::frame(WebSocket::CLOSE, pack('n', 1011)));
+        return;
+    }
+    fwrite($pipes[0], $line);
+    stream_set_blocking($pipes[0], false);
+    stream_set_blocking($pipes[1], false);
+    [$c['proc'], $c['pid'], $c['pipes']] = [$proc, null, $pipes];
+}
+
+/**
+ * A native client's WebSocket messages (the gateway's path): before its identifier, only its handshake and tunnel request
+ * are read (RdGateway::opening, at most PRE_MAX bytes, PRE_TIME seconds), the identifier looked up (never a name, nothing
+ * reached), and a refusal answered as MS-TSGU says; with one usable, a tunnel of its own (startGateway). Only binary
+ * messages: a text one ends it.
+ */
+function gatewayFrames(array &$c, int $now): void
+{
+    try {
+        $frames = WebSocket::read($c['buf'], $c['frag'], $c['proc'] === null ? \MuDesk\RdGateway::PRE_MAX : RDG_MESSAGE_MAX);
+        foreach ($frames as [$op, $data]) {
+            if ($c['closing']) {
+                break;
+            }
+            if ($op === WebSocket::PING) {
+                $c['out'] .= WebSocket::frame(WebSocket::PONG, $data);
+            } elseif ($op === WebSocket::CLOSE) {
+                closeWith($c, WebSocket::frame(WebSocket::CLOSE, substr($data, 0, 2)));
+            } elseif ($op === WebSocket::TEXT) {
+                closeWith($c, WebSocket::frame(WebSocket::CLOSE, pack('n', 1003)));
+            } elseif ($op === WebSocket::BINARY) {
+                $c['proc'] === null ? $c['rbuf'] .= $data : $c['toProc'] .= $data;
+            }
+        }
+    } catch (RuntimeException) {
+        closeWith($c, WebSocket::frame(WebSocket::CLOSE, pack('n', 1002)));
+    }
+    if ($c['proc'] !== null || $c['closing']) {
+        return;
+    }
+    $refuse = static function (string $answer) use (&$c): void {
+        closeWith($c, ($answer !== '' ? WebSocket::frame(WebSocket::BINARY, $answer) : '') . WebSocket::frame(WebSocket::CLOSE, pack('n', 1008)));
+    };
+    $o = \MuDesk\RdGateway::opening($c['rbuf']);
+    if ($o[0] === 'refuse') {
+        $refuse($o[1]);
+    } elseif ($o[0] === 'ok') {
+        $ip  = (string)($c['server']['REMOTE_ADDR'] ?? '');
+        $rec = \MuDesk\RdGateway::blocked($ip) ? null : \MuDesk\RdGateway::find($o[1]);
+        if ($rec === null || \MuDesk\RdGateway::refusedBecause($rec, time()) !== null) {
+            \MuDesk\RdGateway::failed($ip);           // (a guess, a copy used up, an old file: counted for its address)
+            $refuse(\MuDesk\RdGateway::refusal(\MuDesk\RdGateway::E_COOKIE_DENIED, false));
+        } else {
+            startGateway($c);
+        }
+    } elseif ($now - $c['since'] > \MuDesk\RdGateway::PRE_TIME) {
+        $refuse('');
+    }
+}
+
+/**
+ * In a copy of the service (pcntl_fork), before it runs anything: nothing of the service's kept, neither its listening sockets
+ * nor the other connections (their sockets, their sessions' pipes, their buffers and cookies).
+ */
+function forgetService(): void
+{
+    global $srv, $back, $conns;
+    if (function_exists('pcntl_signal')) {
+        pcntl_signal(SIGTERM, SIG_DFL);               // (stopped as any process: the service's way of stopping is not its own)
+        pcntl_signal(SIGINT, SIG_DFL);
+    }
+    is_resource($srv) && fclose($srv);
+    is_resource($back) && fclose($back);
+    foreach ($conns as $o) {
+        $o['sock'] !== null && @fclose($o['sock']);
+        foreach ([...($o['pipes'] ?? []), ...array_filter($o['inq'], 'is_array')] as $p) {
+            $p = is_array($p) ? $p[0] : $p;
+            is_resource($p) && @fclose($p);
+        }
+    }
+    $conns = [];
+}
+
+/**
+ * A PHP started for a session or a tunnel (tools/ws-session.php), where the service cannot copy itself and is not on
+ * Windows: its pipes in $pipes (0 its input, 1 its output, not blocking), or false.
+ * PHP marks none of its sockets and files to be closed when a program starts (only its own ends of proc_open's pipes): so
+ * that it does not hold the others' browsers and the listening port (a browser that left not let go, a service started
+ * again unable to listen), each of them is /dev/null in it (one handle for all, put at those numbers by proc_open). Before, a
+ * shell closed them, but Debian's sh cannot name a descriptor past 9: with a few connections open, none started at all.
+ */
+function startPhp(string $mem, ?array &$pipes): mixed
+{
+    $spec = [0 => ['pipe', 'r'], 1 => ['pipe', 'w'], 2 => STDERR];
+    $null = fopen('/dev/null', 'r');
+    foreach (scandir('/proc/self/fd') ?: [] as $n) {
+        if (ctype_digit($n) && (int)$n > 2 && !str_starts_with((string)@readlink("/proc/self/fd/$n"), 'pipe:')) {
+            $spec[(int)$n] = $null;
+        }
+    }
+    $proc = proc_open([PHP_BINARY, '-d', "memory_limit=$mem", __DIR__ . '/ws-session.php'], $spec, $pipes);
+    is_resource($null) && fclose($null);
+    return $proc;
+}
+
+/** In a copy of the service: $out made its standard output (descriptor 1), what rdp.php and the gateway's tunnel write to. */
+function takeStdout(mixed $out): void
 {
     $ino = (int)(fstat($out)['ino'] ?? 0);
     fclose(STDOUT);                                   // (fd 1 free: the next opened takes it)
@@ -271,6 +406,11 @@ function runForked(array $server, string &$body, string $mem, mixed $in, mixed $
         exit(1);
     }
     fclose($out);
+}
+
+/** In a copy of the service: its own memory limit, random sequence, configuration and settings, as a PHP started anew has. */
+function asNewProcess(string $mem): void
+{
     gc_collect_cycles();
     if (ini_set('memory_limit', $mem) === false) {
         fwrite(STDERR, "MuDeskClient WebSocket: a session's memory limit could not be set to $mem\n");
@@ -279,6 +419,19 @@ function runForked(array $server, string &$body, string $mem, mixed $in, mixed $
     mt_srand();                                       // (its own sequence, not the service's)
     Config::load(dirname(__DIR__) . '/config.php');   // (read now, as a session started anew reads them)
     \MuDesk\Settings::forget();
+}
+
+/**
+ * The session in the copy of the service (see FORK): its output to $out (made the standard output, which rdp.php writes
+ * to), its input's end said by $in closing, the request given to rdp.php as tools/ws-session.php gives it; never returns.
+ *
+ * @param resource $in
+ * @param resource $out
+ */
+function runForked(array $server, string &$body, string $mem, mixed $in, mixed $out, string &$frame, array &$msg): never
+{
+    takeStdout($out);
+    asNewProcess($mem);
     WebSocket::asRequest($server, $body, $in);
     forgetRequest($frame, $msg, $body);              // (the gateway's own copy: Http::takePassword overwrites it)
     unset($frame, $msg, $body);
@@ -357,7 +510,7 @@ function leave(array &$c): void
     foreach ($c['inq'] as $m) {                       // (nor input to give it)
         is_array($m) && @fclose($m[0]);
     }
-    $c['inq'] = [];
+    [$c['inq'], $c['toProc'], $c['rbuf']] = [[], '', ''];
     if ($c['pipes'] !== null && is_resource($c['pipes'][0])) {
         // (Windows: its connection back, which also brings its output: only its input ends)
         $c['pipes'][0] === $c['pipes'][1] ? @stream_socket_shutdown($c['pipes'][0], STREAM_SHUT_WR) : fclose($c['pipes'][0]);
@@ -426,7 +579,7 @@ for (;;) {
     $w = [];
     foreach ($conns as $c) {
         if ($c['sock'] !== null) {
-            if ((!$c['closing'] && strlen($c['out']) < OUT_HIGH && strlen($c['buf']) < IN_HIGH && waiting($c) < IN_HIGH) || $c['shut']) {
+            if ((!$c['closing'] && strlen($c['out']) < OUT_HIGH && strlen($c['buf']) < IN_HIGH && waiting($c) < IN_HIGH && strlen($c['toProc']) < IN_HIGH) || $c['shut']) {
                 $r[] = $c['sock'];                    // (closing, its sending side closed: read until it ends, see below)
             }
             if ($c['out'] !== '') {
@@ -438,6 +591,9 @@ for (;;) {
         }
         if ($c['pipes'] !== null && is_resource($c['pipes'][1]) && strlen($c['out']) < OUT_HIGH) {
             $r[] = $c['pipes'][1];
+        }
+        if ($c['toProc'] !== '' && $c['pipes'] !== null && is_resource($c['pipes'][0])) {
+            $w[] = $c['pipes'][0];                    // (a native client's bytes for its tunnel)
         }
     }
     if ($back !== null) {
@@ -458,7 +614,7 @@ for (;;) {
             $conns[(int)$s] = ['sock' => $s, 'peer' => (string)$peer, 'buf' => '', 'up' => false, 'frag' => null, 'since' => $now, 'out' => '',
                 'closing' => false, 'closingAt' => null, 'server' => [], 'proc' => null, 'pid' => null, 'pipes' => null, 'mode' => null, 'text' => '',
                 'sid' => '', 'token' => '', 'verified' => false, 'inq' => [], 'left' => null, 'req' => '', 'back' => '', 'asked' => 0,
-                'shut' => false, 'drained' => 0];
+                'shut' => false, 'drained' => 0, 'kind' => null, 'rbuf' => '', 'toProc' => ''];
         }
     }
     // (Windows) the sessions connecting back: each must say a session's token (32 hex and a new line) within 5 s, or is let go
@@ -528,11 +684,19 @@ for (;;) {
             if ($end === false && (strlen($c['buf']) > HANDSHAKE_MAX || $now - $c['since'] > HANDSHAKE_TIME)) {
                 leave($c);
             } elseif ($end !== false) {
-                [$server, $answer] = WebSocket::handshake(substr($c['buf'], 0, $end), $c['peer']);
+                // the gateway's path (native clients, or the page checking it reaches here: RdGateway::handshake), else a page's
+                $head = substr($c['buf'], 0, $end);
+                $g    = \MuDesk\RdGateway::handshake($head, $c['peer'], stripos($head, \MuDesk\RdGateway::PATH) !== false && gatewayOn());
+                [$server, $answer] = $g !== null ? [$g[0] === false ? false : $g[1], $g[2]] : WebSocket::handshake($head, $c['peer']);
+                $c['kind'] = $g !== null && $g[0] !== false ? $g[0] : null;
                 // one client address takes PER_IP connections at most (before, one could take all MAX_CONNS: everybody else
-                // went over HTTP); refused as busy: its page goes over HTTP
-                $ip = $server !== false ? ($server['REMOTE_ADDR'] ?? '') : '';
-                if ($server !== false && count(array_filter($conns, static fn(array $o): bool => $o['up'] && ($o['server']['REMOTE_ADDR'] ?? '') === $ip)) >= PER_IP) {
+                // went over HTTP); refused as busy: its page goes over HTTP. Native clients not past their identifier yet:
+                // RDG_PRE_PER_IP of them from one address, and none from one refused too often
+                $ip   = $server !== false ? ($server['REMOTE_ADDR'] ?? '') : '';
+                $from = static fn(array $o): bool => $o['up'] && ($o['server']['REMOTE_ADDR'] ?? '') === $ip;
+                if ($server !== false && (count(array_filter($conns, $from)) >= PER_IP || ($c['kind'] === 'rdg'
+                    && (count(array_filter($conns, static fn(array $o): bool => $from($o) && $o['kind'] === 'rdg' && $o['proc'] === null)) >= RDG_PRE_PER_IP
+                        || \MuDesk\RdGateway::blocked($ip))))) {
                     [$server, $answer] = [false, "HTTP/1.1 503 Service Unavailable\r\nConnection: close\r\nContent-Length: 0\r\n\r\n"];
                 }
                 $c['buf']    = (string)substr($c['buf'], $end + 4);
@@ -542,10 +706,13 @@ for (;;) {
                     closeWith($c, $answer);
                 } else {
                     $c['out'] .= $answer;
+                    $c['kind'] === 'probe' && closeWith($c, WebSocket::frame(WebSocket::CLOSE, pack('n', 1000)));   // (it answered: that is all)
                 }
             }
         }
-        if ($c['sock'] !== null && $c['up'] && !$c['closing']) {
+        if ($c['sock'] !== null && $c['up'] && !$c['closing'] && $c['kind'] === 'rdg') {
+            gatewayFrames($c, $now);
+        } elseif ($c['sock'] !== null && $c['up'] && !$c['closing']) {
             try {
                 // (walked by key, not by value: a copy of the list kept by foreach would keep the frame's text from being
                 // overwritten in place, see forgetRequest)
@@ -587,12 +754,18 @@ for (;;) {
             }
         }
         deliver($c);
-        // the session's output: its frames as binary messages, or a refusal before them as one text message
+        // a native client's bytes to its tunnel, as it takes them (one that cannot take any: its tunnel ended)
+        if ($c['toProc'] !== '' && $c['pipes'] !== null && is_resource($c['pipes'][0]) && in_array($c['pipes'][0], $w, true)) {
+            $n = @fwrite($c['pipes'][0], $c['toProc']);
+            $c['toProc'] = $n === false ? '' : (string)substr($c['toProc'], $n);
+        }
+        // the session's output: its frames as binary messages, or a refusal before them as one text message (a tunnel's: its
+        // bytes as binary messages, always)
         if ($c['pipes'] !== null && is_resource($c['pipes'][1]) && in_array($c['pipes'][1], $r, true)) {
             $d = (string)@fread($c['pipes'][1], 1 << 20);
             if ($d !== '') {
                 $c['mode'] ??= $d[0] === "\0" ? 'frames' : 'text';   // (a stream's first frame is its padding, type 0)
-                if ($c['mode'] === 'frames') {
+                if ($c['mode'] === 'frames' || $c['mode'] === 'rdg') {
                     $c['sock'] !== null && !$c['closing'] && $c['out'] .= WebSocket::frame(WebSocket::BINARY, $d);
                 } else {
                     $c['text'] .= substr($d, 0, 65536 - strlen($c['text']));

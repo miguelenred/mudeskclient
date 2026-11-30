@@ -84,6 +84,7 @@ final class Connections
         if (is_string($c)) {
             return $c;
         }
+        $c['rdg'] = false;                                 // (never through the gateway for native clients)
         $c = self::defaults(['id' => 'o' . bin2hex(random_bytes(8)), 'uid' => $uid, 'occasional' => true, 'ask' => true] + $c);
         $list            = is_array($_SESSION['occasional'] ?? null) ? $_SESSION['occasional'] : [];
         $list[$c['id']]  = $c;
@@ -255,7 +256,7 @@ final class Connections
     private static function defaults(array $c): array
     {
         return ['gfx' => self::gfxMode($c['gfx'] ?? 'auto')] + $c + ['audio' => true, 'mic' => false, 'printer' => true, 'ask' => true, 'full' => true, 'multi' => true, 'cert' => '', 'paste' => 'auto', 'pass' => null,
-            'wol' => '', 'wol_ip' => '', 'vm' => '', 'vm_enhanced' => false, 'touch' => false, 'record' => false, 'lb' => '', 'gw' => '', 'certs' => []];
+            'wol' => '', 'wol_ip' => '', 'vm' => '', 'vm_enhanced' => false, 'touch' => false, 'record' => false, 'lb' => '', 'gw' => '', 'certs' => [], 'rdg' => false];
     }
 
     /** The user's connections: their own and those of the administrator given to them (with what the user keeps of them). */
@@ -431,6 +432,7 @@ final class Connections
             $c['certs'] = $moved ? [] : $old['certs'] ?? [];   // (its gateway's and its broker's computers': lost on every save)
             // the administrator's to set (also in their own editor): a user cannot start or stop it
             $c['record'] = $setRecord ? (bool)$c['record'] : (bool)($old['record'] ?? false);
+            $c['rdg']    = false;                           // (the gateway for native clients: an administrator's connections only)
             $c['full']   = (bool)($old['full'] ?? true);     // "Start in full screen": set in the connect dialog only
             $c['multi']  = (bool)($old['multi'] ?? true);    // "Use all my screens": the same
             if ($password !== null) {
@@ -461,7 +463,7 @@ final class Connections
         }
         // the yes/no options true or false (Http::yes): "false", "no" or a list were taken as yes
         $perf = $in['perf'] ?? [];
-        foreach (['clipboard', 'drive', 'audio', 'mic', 'touch', 'printer', 'ask', 'vm_enhanced', 'record'] as $k) {
+        foreach (['clipboard', 'drive', 'audio', 'mic', 'touch', 'printer', 'ask', 'vm_enhanced', 'record', 'rdg'] as $k) {
             if (isset($in[$k]) && Http::yes($in[$k]) === null) {
                 return 'invalid_input';
             }
@@ -509,6 +511,9 @@ final class Connections
             'lb'        => trim(preg_replace('~[\x00-\x1f\x7f]~', '', Text::cut((string)($in['lb'] ?? ''), 512))),
             // a Remote Desktop Gateway (host or host:port, 443 by default) the connection goes through
             'gw'        => strtolower(trim((string)($in['gw'] ?? ''))),
+            // the native Remote Desktop client may reach it through MuDeskClient's own gateway (RdGateway): only an
+            // administrator's connection, set by the administrator (a user's own one never: see save() and occasional())
+            'rdg'       => (bool)($in['rdg'] ?? false),
         ];
         if ($c['name'] === '') {
             $c['name'] = $host;

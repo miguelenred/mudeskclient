@@ -2,7 +2,7 @@
 // MuDeskClient - https://miguelenred.es/mudeskclient - Apache License 2.0
 declare(strict_types=1);
 
-use MuDesk\{Access, Audit, Auth, Connections, Crypto, Http, Maintenance, Oidc, Recording, Sessions, Settings, Setup, Text, Totp, Users, WebAuthn, WindowsLogin};
+use MuDesk\{Access, Audit, Auth, Connections, Crypto, Http, Maintenance, Oidc, RdGateway, Recording, Sessions, Settings, Setup, Text, Totp, Users, WebAuthn, WindowsLogin};
 use MuDesk\Rdp\{Trace, Transport};
 
 require __DIR__ . '/../src/bootstrap.php';
@@ -54,6 +54,8 @@ function state(): never
         'version' => $u === null ? null : MuDesk\VERSION,   // (only to a signed-in user: not which version runs to anyone)
         'build'   => Http::build(__DIR__ . '/assets'),   // the page compares it with its own: an older page says so
         'ws'      => MuDesk\Config::get('websocket') === false ? null : 'ws',   // the WebSocket service's path, tried by the page (see tools/ws-server.php)
+        // the gateway for native clients turned on (RdGateway): the connections marked for it offer their .rdp file
+        'rdg'     => $u !== null && Settings::get('rdg_enabled') && MuDesk\Config::get('websocket') !== false,
         'second'  => ($p = $_SESSION['pending'] ?? null) === null || !($pu = Users::get($p['uid'])) ? null
                      : ['totp' => !empty($pu['totp']['enabled']), 'passkey' => !empty($pu['passkeys'])],
         // (signed in with OpenID Connect, the provider's own second step counts: nothing to add here)
@@ -430,6 +432,31 @@ switch ($action) {
         }
         Audit::log('conn_update', ['conn' => $r['name'], 'host' => $r['host'], 'changes' => ['pass' => 'changed'], 'from' => 'connect_dialog'], null, true);
         Http::json(['ok' => true]);
+
+    case 'conns.rdg':              // an .rdp file for the native Remote Desktop client, through MuDeskClient's own gateway (RdGateway):
+        $u    = Auth::require();   // one of the administrator's connections marked for it; a new identifier each time
+        $conn = Connections::all($u['id'])[$str('id')] ?? Http::fail('not_found', 404);
+        if (!Settings::get('rdg_enabled') || MuDesk\Config::get('websocket') === false) {
+            Http::fail('rdg_off', 403);
+        }
+        if (empty($conn['managed']) || empty($conn['rdg'])) {
+            Http::fail('rdg_not_allowed', 403);
+        }
+        if (!Users::withinHours($u)) {
+            Http::fail('outside_hours', 403);
+        }
+        // the gateway's host as clients reach it: config.php's public_url, else the one this page was asked at (its port
+        // only when not HTTPS's own)
+        $pub = MuDesk\Config::publicUrl();
+        $gw  = strtolower($pub !== null ? (string)preg_replace('~^https?://~', '', $pub['origin']) : (string)($_SERVER['HTTP_HOST'] ?? ''));
+        $gw  = (string)preg_replace('~:443$~', '', $gw);
+        if (!preg_match('/^[a-z0-9.:\[\]-]{1,260}$/', $gw)) {
+            Http::fail('rdg_host', 400);
+        }
+        $t = RdGateway::issue($u, $conn, Auth::wid(), Http::clientIp());
+        Audit::log('rdg_file', ['conn' => $conn['name'], 'host' => $conn['host'], 'until' => date('c', $t['until']), 'gateway' => $gw], null, true);
+        header('Cache-Control: no-store');
+        Http::json(['lines' => RdGateway::rdpLines($conn, $gw, $t['token']), 'until' => $t['until']]);
 
     case 'conns.forget_cert':
         $u = Auth::require();

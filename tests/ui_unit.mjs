@@ -110,6 +110,7 @@ Object.assign(globalThis, {
   ImageData: class {},
   requestAnimationFrame: () => 0,
   Worker: class { constructor() { workers.push(this); this.sent = []; } postMessage(m) { this.sent.push(m); } terminate() {} },
+  WebSocket: undefined,                                  // (Node's own: none here, as a browser without it; one is given where tested)
   devicePixelRatio: 1, screen: { width: 1920, height: 1080 },
   setTimeout: (f, ms) => timers.push({ f, ms }), clearTimeout: (i) => { if (timers[i - 1]) timers[i - 1].f = () => {}; },
   setInterval: (f, ms) => timers.push({ f, ms, every: true }), clearInterval: (i) => { if (timers[i - 1]) timers[i - 1].f = () => {}; },
@@ -130,7 +131,7 @@ const runTimers = (maxMs) => timers.filter((x) => x.ms <= maxMs).forEach((x) => 
 
 // ------------------------------------------------------------ API double
 const calls = [];                                        // bodies of the api.php requests
-const STATE = { setup: false, csrf: 'x', second: null,
+const STATE = { setup: false, csrf: 'x', second: null, ws: 'ws',
   user: { id: 'u1', username: 'ana', role: 'admin', lang: 'es', totp: false, totp_required: false, passkeys: [], must_change: false, reconnect: 3, save_passwords: true } };
 const CONN = { id: 'c1', name: 'PC', host: 'pc.test', port: 3389, user: 'ana', domain: '', has_pass: false, ask: true, audio: true, clipboard: false,
   paste: 'auto', drive: false, printer: false, gfx: 'auto', bpp: 16, resize: 'fit' };
@@ -3609,6 +3610,28 @@ await settle();
       && rdpOk === want[1] && rdpNo === want[2] && nextOn && offered.every(Boolean)
       && JSON.stringify(setupCalls) === JSON.stringify([['setup', 'ABCDE-12345', 'jefa'], ['settings', '{"max_sessions_total":1}']]),
     JSON.stringify({ wrong, rows, texts, rdpOk, rdpNo, nextOn, offered, setupCalls }));
+}
+
+// a session opened in a page of its own (a new tab), the WebSocket service answering after the page's connections: it waits
+// for that answer (at the same time as the connections), and its stream goes through the service (before, the session was
+// made before the answer came, and went over HTTP). Last: the service's answer is then kept for the page
+{
+  globalThis.WebSocket = class {
+    constructor(url) { this.url = url; (async () => { for (let i = 0; i < 60; i++) await new Promise((r) => setImmediate(r)); this.onopen?.(); })(); }
+    close() {}
+  };
+  const n0 = workers.length;
+  await go('#/s/c1');
+  for (let i = 0; i < 200 && !appEl.querySelector('form'); i++) await new Promise((r) => setImmediate(r));
+  const form = appEl.querySelector('form');
+  form.querySelector('[name=password]').value = 'x';
+  submit(form);
+  for (let i = 0; i < 5000 && workers.length <= n0; i++) await new Promise((r) => setImmediate(r));
+  await settle();
+  const sent = workers.at(-1)?.sent?.[0] || {};
+  check('a session opened in a page of its own: its stream through the WebSocket service once it answered (before, over HTTP)',
+    workers.length > n0 && sent.ws === 'wss://gateway.test/ws', JSON.stringify({ workers: workers.length - n0, ws: sent.ws }));
+  delete globalThis.WebSocket;
 }
 
 console.log(failed ? `\n${failed} failed` : '\nAll tests passed');

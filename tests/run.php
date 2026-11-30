@@ -1873,7 +1873,9 @@ try {
     $finR = $e->getMessage();
 }
 file_put_contents("$tmp/data/users.json", $usersKeep);
-check('sign-in: the user not written, no session opened', [$finR, array_keys($_SESSION)],
+// (PHP 8.6 adds where the syntax error is: "Syntax error near location 1:9"; the same message otherwise)
+$jsonErr = static fn($m) => is_string($m) ? preg_replace('~^(Data file .*\(Syntax error) near location \d+:\d+\)~', '$1)', $m) : $m;
+check('sign-in: the user not written, no session opened', [$jsonErr($finR), array_keys($_SESSION)],
     ['Data file users.json damaged (Syntax error): restore it from a backup', []]);
 $_SESSION = [];
 
@@ -1910,7 +1912,7 @@ array_map(static fn(string $f): bool => @unlink($f), [...(glob("$tmp/data/run/*.
 is_file("$tmp/data/run/starts.json") && json_decode((string)file_get_contents("$tmp/data/run/starts.json")) === null && unlink("$tmp/data/run/starts.json");
 check('data files: the sessions\' starts and the cuts seen start again when damaged (before, every session refused with an error)', $dmgRun, ['[]', '[]', 2, true]);
 check('data files: a damaged or empty one, or one that is no object or list, names itself, failed sign-ins start again; deleted under its lock',
-    [$dmg, MuDesk\Store::read('storetest'), file_exists("$tmp/data/storetest.json"), file_exists("$tmp/data/storetest.json.lock")],
+    [array_map($jsonErr, $dmg), MuDesk\Store::read('storetest'), file_exists("$tmp/data/storetest.json"), file_exists("$tmp/data/storetest.json.lock")],
     [['Data file storetest.json damaged (Syntax error): restore it from a backup', 'Data file storetest.json damaged (empty file): restore it from a backup',
       'Data file storetest.json damaged (no object or list): restore it from a backup', 'Data file storetest.json damaged (no object or list): restore it from a backup', '[]', 1],
      [], false, true]);
@@ -5541,14 +5543,30 @@ check('Hyper-V: the gateway sends the Preconnection PDU with the machine id, the
     substr($vmSeen, 0, 92) === MuDesk\Rdp\Client::preconnection($vmId), bin2hex(substr($vmSeen, 92, 2))], [true, '1603']);
 MuDesk\Connections::delete($wu['id'], $vc['id']);
 
-// the optional WebSocket service (tools/ws-server.php; Linux: proc_open's pipes cannot be waited on in Windows, where the
-// page stays on HTTP): another site's page refused; a session refused before its frames said in a text message (a wrong
-// CSRF token); a whole session (Standard RDP Security, tests/fixtures/legacy_server.php) run by rdp.php as over HTTP: its
-// frames, the client's address the proxy's X-Forwarded-For gave, a key sent on the socket reaching the remote computer (and
-// none sent before the session's token), its memory limit (256M: the service has none), and the browser leaving ending it
-// as over HTTP (its end audited, its registration gone, its process reaped). Both ways a session is made: a copy of the
-// service (pcntl_fork, its code shared; no PHP started) and, where PHP cannot copy it, a PHP started for it.
-if (PHP_OS_FAMILY !== 'Windows') {
+// the optional WebSocket service (tools/ws-server.php): another site's page refused; a session refused before its frames
+// said in a text message (a wrong CSRF token); a whole session (Standard RDP Security, tests/fixtures/legacy_server.php) run
+// by rdp.php as over HTTP: its frames, the client's address the proxy's X-Forwarded-For gave, a key sent on the socket
+// reaching the remote computer (and none sent before the session's token), its memory limit (256M: the service has none),
+// and the browser leaving ending it as over HTTP (its end audited, its registration gone, its process reaped). Every way a
+// session is made: a copy of the service (pcntl_fork, its code shared; no PHP started), a PHP started for it where PHP cannot
+// copy it, and on Windows a PHP its spawner started, which connects back (before, the service ran no session on Windows:
+// it could not wait on proc_open's pipes there)
+{
+    $wsWin = PHP_OS_FAMILY === 'Windows';
+    // (Windows) the PHPs of the service's sessions (started by its spawner): the memory_limit each was given
+    $wsBacks = static function () use ($app): array {
+        $ps = "Get-CimInstance Win32_Process -Filter \"Name='php.exe'\" | ForEach-Object { [string]\$_.ProcessId + [char]9 + \$_.CommandLine }";
+        $p  = proc_open(['powershell', '-NoProfile', '-NonInteractive', '-Command', $ps], [1 => ['pipe', 'w'], 2 => ['file', 'NUL', 'w']], $pp);
+        $o  = (string)stream_get_contents($pp[1]);
+        proc_close($p);
+        $out = [];
+        foreach (explode("\n", $o) as $l) {
+            if (str_contains($l, basename(dirname($app))) && str_contains($l, 'ws-session.php') && str_contains($l, '--back')) {
+                $out[] = preg_match('/memory_limit=(\S+)/', $l, $m) ? 'memory_limit=' . trim($m[1], '"') : '?';
+            }
+        }
+        return $out;
+    };
     @mkdir("$app/tools");
     foreach (['ws-server.php', 'ws-session.php'] as $f) {
         copy(__DIR__ . "/../tools/$f", "$app/tools/$f");
@@ -5583,13 +5601,14 @@ if (PHP_OS_FAMILY !== 'Windows') {
         }
         return $k;
     };
-    $wsRun = static function (array $phpArgs, string $mode = 'browser') use ($app, $tmp, $nul, $cnf, $wu, $wsid, $wcsrf, $wsSend, $wsNext, $wsKids): array {
+    $wsRun = static function (array $phpArgs, string $mode = 'browser') use ($app, $tmp, $nul, $cnf, $wu, $wsid, $wcsrf, $wsSend, $wsNext, $wsKids, $wsWin, $wsBacks): array {
         $free = stream_socket_server('tcp://127.0.0.1:0');
         $port = (int)substr((string)strrchr((string)stream_socket_get_name($free, false), ':'), 1);
         fclose($free);
         $cfg0 = (string)file_get_contents("$app/config.php");
         file_put_contents("$app/config.php", '<?php return ["data_dir" => ' . var_export("$tmp/data", true) . ', "confirm_new_certificates" => false, "websocket_listen" => "127.0.0.1:' . $port . '"];');
-        $srv  = proc_open([PHP_BINARY, '-d', 'memory_limit=-1', ...$phpArgs, "$app/tools/ws-server.php"], [1 => ['file', $nul, 'w'], 2 => ['pipe', 'w']], $srvPipes);   // (no limit: its sessions get 256M)
+        $srv  = proc_open([PHP_BINARY, '-d', 'memory_limit=-1', ...$phpArgs, "$app/tools/ws-server.php"], [1 => ['file', $nul, 'w'], 2 => ['pipe', 'w']], $srvPipes,
+            null, null, $wsWin ? ['bypass_shell' => true, 'create_process_group' => true] : []);   // (no limit: its sessions get 256M; Windows: Ctrl+Break its own)
         $listening = trim((string)fgets($srvPipes[2]));
         file_put_contents("$app/config.php", $cfg0);
         $srvPid = (int)proc_get_status($srv)['pid'];
@@ -5631,8 +5650,22 @@ if (PHP_OS_FAMILY !== 'Windows') {
             $idle[] = $open('https://mudesk.test')[0];
         }
         // a whole session
-        $lp    = proc_open([PHP_BINARY, __DIR__ . '/fixtures/legacy_server.php', 'xp', '2', '2', 'proprietary', $cnf], [1 => ['pipe', 'w'], 2 => ['file', $nul, 'w']], $lpPipes);
-        $conn  = MuDesk\Connections::save($wu['id'], ['host' => '127.0.0.1', 'port' => (int)trim((string)fgets($lpPipes[1])), 'security' => 'auto', 'user' => 'ana',
+        // (Windows: what the RDP host says goes through a file, a pipe there cannot be read without waiting for it)
+        $lpOut = "$tmp/legacy-" . bin2hex(random_bytes(4)) . '.out';
+        $lp    = proc_open([PHP_BINARY, __DIR__ . '/fixtures/legacy_server.php', 'xp', '2', '2', 'proprietary', $cnf],
+            [1 => $wsWin ? ['file', $lpOut, 'w'] : ['pipe', 'w'], 2 => ['file', $nul, 'w']], $lpPipes);
+        $lpLines = static function () use (&$lpPipes, $lpOut, $wsWin): array {   // what it said so far, whole lines only
+            if ($wsWin) {
+                return array_map('trim', array_slice(explode("\n", (string)@file_get_contents($lpOut)), 0, -1));
+            }
+            $l = fgets($lpPipes[1]);
+            return $l === false ? [] : [trim($l)];
+        };
+        for ($i = 0, $lpPort = 0; $i < 400 && $lpPort === 0; $i++) {
+            $lpPort = (int)($lpLines()[0] ?? 0);
+            $lpPort === 0 && $wsWin && usleep(25000);
+        }
+        $conn  = MuDesk\Connections::save($wu['id'], ['host' => '127.0.0.1', 'port' => $lpPort, 'security' => 'auto', 'user' => 'ana',
             'clipboard' => false, 'drive' => false, 'printer' => false, 'audio' => false], null);
         $sid   = bin2hex(random_bytes(16));
         [$ws, $status, $key] = $open('https://mudesk.test');
@@ -5665,20 +5698,37 @@ if (PHP_OS_FAMILY !== 'Windows') {
         foreach (array_keys($wsKids($srvPid)) as $kid) {
             $held += count(array_intersect($sockets($kid), $theirs));
         }
+        if ($wsWin) {
+            // (Windows) the PHPs its sessions run in; the other browsers, there before the session started, let go by the
+            // service (a frame no browser sends, unmasked: closed) end at once: no session holds them
+            $started = $wsBacks();
+            $kids    = count($started);
+            foreach ($idle as $s) {
+                fwrite($s, "\x82\x01x");
+                stream_set_timeout($s, 3);
+                while (($c = fread($s, 4096)) !== false && $c !== '') {
+                }
+                $held += feof($s) ? 0 : 1;
+            }
+        }
         array_map('fclose', $idle);
         $wsSend($ws, 2, pack('V', 0) . "\x01\x02\x00\x30\x01\x30");          // 'b' before the session's token: never taken
         $wsSend($ws, 1, json_encode(['token' => (string)($state['token'] ?? '')]));
         $wsSend($ws, 2, pack('V', 0) . "\x01\x02\x00\x1e\x01\x1e");          // 'a' down and up, as the page sends it
         $heard = [];
-        stream_set_blocking($lpPipes[1], false);
+        $wsWin || stream_set_blocking($lpPipes[1], false);
         for ($end = microtime(true) + 20; microtime(true) < $end && !preg_grep('/^input /', $heard); usleep(50000)) {
+            if ($wsWin) {
+                $heard = array_slice($lpLines(), 1);
+                continue;
+            }
             while (($l = fgets($lpPipes[1])) !== false) {
                 $heard[] = trim($l);
             }
         }
         $stopped = null;
-        if ($mode === 'service') {                                            // the service stopped (systemd, a new install)
-            proc_terminate($srv);
+        if ($mode === 'service') {                                            // the service stopped (systemd, a new install; Windows: its service)
+            $wsWin ? sapi_windows_generate_ctrl_event(PHP_WINDOWS_EVENT_CTRL_BREAK, $srvPid) : proc_terminate($srv);
             for ($last = $wsNext($ws); $last !== null && $last[0] === 2; $last = $wsNext($ws)) {
             }
             $stopped = [$last[0] ?? null];                                    // (its browser let go: the socket ends)
@@ -5687,10 +5737,10 @@ if (PHP_OS_FAMILY !== 'Windows') {
         $gone = false;
         for ($end = microtime(true) + 20; microtime(true) < $end && !($gone = MuDesk\Sessions::info($sid) === null); usleep(100000)) {
         }
-        for ($end = microtime(true) + 5; microtime(true) < $end && $wsKids($srvPid) !== []; usleep(100000)) {
+        for ($end = microtime(true) + 5; microtime(true) < $end && ($wsWin ? $wsBacks() : $wsKids($srvPid)) !== []; usleep(100000)) {
         }
         $ended = array_values(array_filter(MuDesk\Audit::search(['event' => 'rdp_end', 'user' => 'webuser'])['rows'], static fn($r) => ($r['sid'] ?? '') === $sid));
-        $left  = $wsKids($srvPid);
+        $left  = $wsWin ? $wsBacks() : $wsKids($srvPid);
         proc_terminate($lp);
         proc_close($lp);
         $mode === 'service' || proc_terminate($srv);
@@ -5710,7 +5760,7 @@ if (PHP_OS_FAMILY !== 'Windows') {
     $wsSame = [true, 403, [101, true], [[1, '{"error":"csrf"}'], 8], [8, 1002], [], null, [101, true], true, true, '203.0.113.9', '256M'];
     check('WebSocket service, a session a copy of it: another site refused; a refusal before the frames said as text, a message too large before it let go; no PHP warning of it or its sessions; a whole session as over HTTP (its frames, the client\'s address, its memory limit, none of the service\'s sockets held by it, a key reaching the computer and none sent before its token, its end when the browser leaves, its process reaped)',
         $wsCopy ? $wsRun([]) : 'no pcntl here', $wsCopy ? [...$wsSame, [], 1, 0, 'input 001e011e events 2', true, true, [], [8, 1008]] : 'no pcntl here');
-    check('WebSocket service, a session in a PHP started for it (no pcntl_fork): the same, that PHP given 256M (it started with more than nine of the service\'s descriptors open, none of its sockets held)',
+    check('WebSocket service, a session in a PHP started for it (no pcntl_fork; on Windows by its spawner, connected back): the same, that PHP given 256M (it started with more than nine of the service\'s descriptors open, none of its sockets held)',
         $wsRun(['-d', 'disable_functions=pcntl_fork']), [...$wsSame, ['memory_limit=256M'], 1, 0, 'input 001e011e events 2', true, true, [], [8, 1008]]);
     // stopped (SIGTERM: systemd, a new install), the service closes its sessions' input: they end as when their browser goes
     // (audited, reaped), the browser's socket let go, the service out with 143; code changed since it started (an update
@@ -5722,6 +5772,9 @@ if (PHP_OS_FAMILY !== 'Windows') {
     check('WebSocket service stopped with sessions open: each ends as when its browser goes, the service out with 143; its code changed since it started: a PHP started for the next session',
         $wsCopy ? [$wsRun([], 'service'), $wsRun([], 'stale')] : 'no pcntl here',
         $wsCopy ? [[...$wsStop, [], 1, 0, 'input 001e011e events 2', true, true, [], [8, 1008]], [...$wsStale, ['memory_limit=256M'], 1, 0, 'input 001e011e events 2', true, true, [], [8, 1008]]] : 'no pcntl here');
+    // (Windows) stopped by its Windows service (Ctrl+Break, as tools/windows sends it): the same, out with 143
+    check('WebSocket service on Windows stopped with sessions open (Ctrl+Break): each ends as when its browser goes, the service out with 143',
+        $wsWin ? $wsRun([], 'service') : 'not Windows', $wsWin ? [...$wsStop, ['memory_limit=256M'], 1, 0, 'input 001e011e events 2', true, true, [], [8, 1008]] : 'not Windows');
 }
 // the page is told the WebSocket service's path ("ws"), or null with 'websocket' => false in config.php, which also ends
 // the service at once, as done (exit code 0: what starts it again when it fails does not)

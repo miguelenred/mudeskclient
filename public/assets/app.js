@@ -2601,7 +2601,9 @@ function adminTraces() {
 async function viewSession(id) {
   document.title = t('app');
   fill(app, h('div', { class: 'center muted' }, t('loading')));
-  const data = await attempt(() => api('conns.list'));
+  // the WebSocket service's answer too, at the same time (a session opened in a page of its own, as a new tab: before, it
+  // was made before the service had answered, and went over HTTP)
+  const [data] = await Promise.all([attempt(() => api('conns.list')), probeWs()]);
   if (route().view !== 's' || route().arg !== id) return;         // the user went elsewhere meanwhile
   const conn = data?.conns.find((c) => c.id === id) ?? data?.occasional?.find((c) => c.id === id);   // (a manual one: of this web session)
   if (!conn) { fill(app, h('div', { class: 'center' }, h('div', { class: 'auth' }, errText('not_found')))); return; }

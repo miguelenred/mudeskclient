@@ -25,7 +25,7 @@ function stream_start(): void
     if (function_exists('apache_setenv')) {
         @apache_setenv('no-gzip', '1');
     }
-    while (ob_get_level()) {
+    while (ob_get_level() > Http::$serviceBuffers) {   // (not the WebSocket service's own: on Windows the frames go through it)
         ob_end_clean();
     }
     set_time_limit(0);

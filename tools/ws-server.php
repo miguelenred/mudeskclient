@@ -45,8 +45,23 @@ if (Config::get('websocket') === false) {          // (turned off: ended as done
 // OPcache); else tools/ws-session.php, a PHP started for it. Code changed since (an update without a restart): a PHP
 // started for each session, which reads it anew, until the service is restarted.
 const FORK = PHP_OS_FAMILY === 'Linux';
+// Windows: each session a PHP started by the spawner (tools/ws-session.php --spawner, started before any socket of the
+// service exists: a process Windows starts holds every socket its parent can pass on, PHP's included, and a session would
+// hold the other browsers' connections), which connects back on a port of this computer only, with a token of one use
+const WINDOWS = PHP_OS_FAMILY === 'Windows';
+const BACK_TIME = 30;                // seconds a session's PHP has to connect back (Windows)
 $forking = FORK && function_exists('pcntl_fork') && function_exists('pcntl_waitpid') && function_exists('posix_kill') && is_dir('/proc/self/fd');
 $codeAt  = codePrint();                    // (before it says it listens: a change after that is seen)
+$spawner = null;
+if (WINDOWS) {
+    $spawner = @proc_open([PHP_BINARY, __DIR__ . '/ws-session.php', '--spawner'], [0 => ['pipe', 'r'], 1 => ['file', 'NUL', 'w'], 2 => STDERR],
+        $spawnerPipes, null, null, ['bypass_shell' => true, 'create_process_group' => true]);
+    if (!is_resource($spawner)) {
+        fwrite(STDERR, "MuDeskClient WebSocket: its sessions' spawner could not be started\n");
+        exit(1);
+    }
+    $spawnerIn = $spawnerPipes[0];
+}
 if ($forking) {
     foreach (array_merge(glob(dirname(__DIR__) . '/src/*.php') ?: [], glob(dirname(__DIR__) . '/src/Rdp/*.php') ?: []) as $f) {
         $class = 'MuDesk\\' . (basename(dirname($f)) === 'Rdp' ? 'Rdp\\' : '') . basename($f, '.php');
@@ -61,6 +76,20 @@ if ($srv === false) {
     exit(1);
 }
 stream_set_blocking($srv, false);
+// (Windows) where the sessions connect back: this computer only; whatever connects there must say a session's token first
+$back     = null;
+$backPort = 0;
+/** @var array<int, array{0: resource, 1: string, 2: int}> connections back not yet identified: [socket, bytes, since] */
+$backs = [];
+if (WINDOWS) {
+    $back = @stream_socket_server('tcp://127.0.0.1:0', $en, $es);
+    if ($back === false) {
+        fwrite(STDERR, "MuDeskClient WebSocket: cannot listen for its sessions ($es)\n");
+        exit(1);
+    }
+    stream_set_blocking($back, false);
+    $backPort = (int)substr((string)strrchr((string)stream_socket_get_name($back, false), ':'), 1);
+}
 fwrite(STDERR, "MuDeskClient WebSocket: listening on $listen\n");
 
 /** @var array<int, array> $conns by the id of their socket */
@@ -76,6 +105,23 @@ if (function_exists('pcntl_async_signals') && function_exists('pcntl_signal')) {
             $stopping = true;
         });
     }
+}
+// Windows: Ctrl+Break (the Windows service stopping it, see tools/windows) or Ctrl+C, the same
+if (WINDOWS && function_exists('sapi_windows_set_ctrl_handler')) {
+    @sapi_windows_set_ctrl_handler(static function (int $event) use (&$stopping): void {
+        $stopping = true;
+    });
+}
+
+/** (Windows) A message to the spawner: a session to start or to stop; false when it is gone. */
+function spawner(array $m): bool
+{
+    global $spawner, $spawnerIn;
+    if (!is_resource($spawner) || !(proc_get_status($spawner)['running'] ?? false)) {
+        return false;
+    }
+    $line = json_encode($m) . "\n";
+    return @fwrite($spawnerIn, $line) === strlen($line);
 }
 
 /** What the code is now (the names, sizes and dates of src/ and rdp.php): a copy of this process runs the code it compiled. */
@@ -160,6 +206,21 @@ function startSession(array &$c, string $csrf, string &$body, string &$frame, ar
             }
         }
     }
+    if (WINDOWS) {
+        // the spawner starts it; its request waits here (in memory only) until it connects back with its token
+        global $backPort;
+        $token = bin2hex(random_bytes(16));
+        if (!spawner(['start' => $token, 'port' => $backPort, 'mem' => $mem])) {
+            fwrite(STDERR, "MuDeskClient WebSocket: its sessions' spawner is gone\n");
+            closeWith($c, WebSocket::frame(WebSocket::TEXT, '{"error":"internal"}') . WebSocket::frame(WebSocket::CLOSE, pack('n', 1011)));
+            forgetRequest($frame, $msg, $body);
+            return;
+        }
+        $c['req'] = json_encode(['server' => $server, 'body' => $body], JSON_INVALID_UTF8_SUBSTITUTE) . "\n";
+        [$c['proc'], $c['pid'], $c['pipes'], $c['mode'], $c['back'], $c['stopToken'], $c['asked']] = ['spawned', null, null, null, $token, $token, time()];
+        forgetRequest($frame, $msg, $body);
+        return;
+    }
     // PHP marks none of its sockets and files to be closed when a program starts (only its own ends of proc_open's pipes):
     // so that a session does not hold the others' browsers and the listening port (a browser that left not let go, a
     // service started again unable to listen), each of them is /dev/null in the session (one handle for all, put at those
@@ -224,12 +285,12 @@ function runForked(array $server, string &$body, string $mem, mixed $in, mixed $
     exit(0);
 }
 
-/** A session's process ended: reaped (a copy) or closed (a PHP started for it). */
+/** A session's process ended: reaped (a copy) or closed (a PHP started for it; on Windows the spawner closes it). */
 function ended(array &$c): void
 {
     if ($c['pid'] !== null) {
         pcntl_waitpid($c['pid'], $status);            // (its output closed: it is ending)
-    } else {
+    } elseif (is_resource($c['proc'])) {
         proc_close($c['proc']);
     }
     [$c['proc'], $c['pid'], $c['pipes']] = [false, null, null];
@@ -238,7 +299,40 @@ function ended(array &$c): void
 /** A session whose browser left 15 s ago and that did not end: stopped. */
 function stop(array $c): void
 {
+    static $told = [];                                // (Windows: the spawner told once a session)
+    if ($c['proc'] === 'spawned') {
+        $key = $c['sid'] . '|' . (int)$c['asked'];
+        if (!isset($told[$key])) {
+            $told[$key] = true;
+            count($told) > 4096 && $told = [$key => true];
+            spawner(['stop' => $c['stopToken'] ?? '']);
+        }
+        return;
+    }
     $c['pid'] !== null ? posix_kill($c['pid'], 15) : proc_terminate($c['proc']);
+}
+
+/** (Windows) A session's PHP connected back, saying its token: its request given to it, its connection its input and output. */
+function backFor(array &$c, $sock): void
+{
+    stream_set_blocking($sock, true);
+    stream_set_timeout($sock, 10);
+    if ($c['sock'] === null || $c['req'] === '') {    // (its browser left before: nothing to run, it ends at once)
+        fclose($sock);
+        $c['proc'] = false;
+        return;
+    }
+    $ok = @fwrite($sock, $c['req']) === strlen($c['req']);
+    Secret::wipe($c['req']);
+    $c['req'] = '';
+    stream_set_blocking($sock, false);
+    if (!$ok) {
+        fclose($sock);
+        $c['proc'] = false;
+        $c['sock'] !== null && closeWith($c, WebSocket::frame(WebSocket::TEXT, '{"error":"internal"}') . WebSocket::frame(WebSocket::CLOSE, pack('n', 1011)));
+        return;
+    }
+    $c['pipes'] = [$sock, $sock];                     // (one connection both ways: its input ending is a shutdown, see leave())
 }
 
 /** Frames that end the connection: nothing more is sent after them, and it is left once they went (or CLOSE_TIME passed). */
@@ -264,7 +358,12 @@ function leave(array &$c): void
     }
     $c['inq'] = [];
     if ($c['pipes'] !== null && is_resource($c['pipes'][0])) {
-        fclose($c['pipes'][0]);
+        // (Windows: its connection back, which also brings its output: only its input ends)
+        $c['pipes'][0] === $c['pipes'][1] ? @stream_socket_shutdown($c['pipes'][0], STREAM_SHUT_WR) : fclose($c['pipes'][0]);
+    }
+    if ($c['proc'] === 'spawned' && $c['pipes'] === null && $c['req'] !== '') {
+        Secret::wipe($c['req']);                      // (not connected back yet: it is told the end when it does)
+        $c['req'] = '';
     }
     $c['left'] ??= time();
 }
@@ -340,6 +439,12 @@ for (;;) {
             $r[] = $c['pipes'][1];
         }
     }
+    if ($back !== null) {
+        count($backs) < 64 && $r[] = $back;
+        foreach ($backs as $b) {
+            $r[] = $b[0];
+        }
+    }
     $e = null;
     if (($r === [] && $w === []) || @stream_select($r, $w, $e, 1) === false) {
         usleep(100000);                               // (nothing to wait on, or a signal came: the next round)
@@ -351,7 +456,57 @@ for (;;) {
             stream_set_blocking($s, false);
             $conns[(int)$s] = ['sock' => $s, 'peer' => (string)$peer, 'buf' => '', 'up' => false, 'frag' => null, 'since' => $now, 'out' => '',
                 'closing' => false, 'closingAt' => null, 'server' => [], 'proc' => null, 'pid' => null, 'pipes' => null, 'mode' => null, 'text' => '',
-                'sid' => '', 'token' => '', 'verified' => false, 'inq' => [], 'left' => null];
+                'sid' => '', 'token' => '', 'verified' => false, 'inq' => [], 'left' => null, 'req' => '', 'back' => '', 'asked' => 0];
+        }
+    }
+    // (Windows) the sessions connecting back: each must say a session's token (32 hex and a new line) within 5 s, or is let go
+    if ($back !== null) {
+        if (in_array($back, $r, true)) {
+            while (count($backs) < 64 && ($s = @stream_socket_accept($back, 0)) !== false) {
+                stream_set_blocking($s, false);
+                $backs[(int)$s] = [$s, '', $now];
+            }
+        }
+        foreach ($backs as $bk => [$s, $got, $since]) {
+            $d = @fread($s, 33 - strlen($got));
+            $got .= (string)$d;
+            $backs[$bk][1] = $got;
+            if (strlen($got) < 33 && !($d === false || ($d === '' && feof($s))) && $now - $since <= 5) {
+                continue;
+            }
+            unset($backs[$bk]);
+            $owner = null;
+            if (strlen($got) === 33 && $got[32] === "\n" && preg_match('/^[0-9a-f]{32}$/', substr($got, 0, 32))) {
+                foreach ($conns as $ck => $o) {
+                    if ($o['proc'] === 'spawned' && $o['pipes'] === null && $o['back'] !== '' && hash_equals($o['back'], substr($got, 0, 32))) {
+                        $owner = $ck;
+                        break;
+                    }
+                }
+            }
+            if ($owner === null) {
+                fclose($s);                           // (no session's: a process of this computer guessing)
+                continue;
+            }
+            $conns[$owner]['back'] = '';              // (one use)
+            backFor($conns[$owner], $s);
+        }
+        // a session's PHP that never connected back: stopped, its browser told
+        foreach ($conns as &$c) {
+            if ($c['proc'] === 'spawned' && $c['pipes'] === null && $now - $c['asked'] > BACK_TIME) {
+                spawner(['stop' => $c['back']]);
+                Secret::wipe($c['req']);
+                [$c['req'], $c['back'], $c['proc']] = ['', '', false];
+                fwrite(STDERR, "MuDeskClient WebSocket: a session's PHP did not connect back\n");
+                $c['sock'] !== null && closeWith($c, WebSocket::frame(WebSocket::TEXT, '{"error":"internal"}') . WebSocket::frame(WebSocket::CLOSE, pack('n', 1011)));
+            }
+        }
+        unset($c);
+        // the spawner gone (it should never end before the service): no new session can start, so the service ends once
+        // those it has did, and is started again (a new spawner here would hold every socket of the service)
+        if ($conns === [] && !(proc_get_status($spawner)['running'] ?? false)) {
+            fwrite(STDERR, "MuDeskClient WebSocket: its sessions' spawner ended: the service ends, to be started again\n");
+            exit(1);
         }
     }
     foreach ($conns as $id => &$c) {

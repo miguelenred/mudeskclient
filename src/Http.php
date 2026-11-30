@@ -167,6 +167,11 @@ final class Http
     public static ?string $serviceBody = null;
     /** @var resource|null */
     public static mixed $serviceIn = null;
+    /**
+     * Output buffers a session of the WebSocket service keeps under its own (on Windows its frames go to the service through
+     * one of them, see tools/ws-session.php): rdp.php empties those above it only. 0: none, as over HTTP.
+     */
+    public static int $serviceBuffers = 0;
 
     /** Whether the browser left: the web server says so, or, for the WebSocket service, its standard input closed. */
     public static function aborted(): bool

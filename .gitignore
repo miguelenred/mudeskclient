@@ -4,3 +4,6 @@
 /data/*
 !/data/.gitignore
 !/data/.htaccess
+# made by tools/windows/install-websocket-service.ps1 on the server where it is installed
+/tools/windows/*.exe
+/tools/windows/*.dirs

@@ -9,6 +9,7 @@ data/*
 tests
 docs
 deploy
+tools/windows
 vendor
 *.zip
 compose.yaml

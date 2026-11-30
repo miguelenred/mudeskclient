@@ -8,7 +8,7 @@ MuDeskClient es de **copiar y pegar**: no hay que compilar nada, no usa base de 
 
 ## Resumen para quien ya sabe
 
-1. PHP 8.1–8.5 con `openssl` y `session`, en Apache (o LiteSpeed) con `AllowOverride All` y HTTPS.
+1. PHP 8.1–8.6 con `openssl` y `session`, en Apache (o LiteSpeed) con `AllowOverride All` y HTTPS.
 2. Copia la carpeta entera en el sitio (por ejemplo, `/mudesk/`) y dale a PHP permiso de escritura en `data/`, la única carpeta del proyecto en la que escribe; la carpeta temporal de PHP también debe tener escritura, y ya la tiene ([3.3](#33-permisos-de-la-carpeta-data)).
 3. Abre `https://tu-sitio/mudesk/`, escribe el código de `data/setup-code.php` y crea el administrador.
 4. Comprueba que `https://tu-sitio/mudesk/data/web-check.txt` responde 403 o 404.
@@ -34,7 +34,7 @@ Requisitos del servidor:
 
 | Elemento | Necesario |
 |---|---|
-| PHP | 8.1, 8.2, 8.3, 8.4 u 8.5 de 64 bits |
+| PHP | 8.1, 8.2, 8.3, 8.4, 8.5 u 8.6 de 64 bits |
 | Extensiones de PHP | `openssl` y `session` (vienen activadas en casi todos los PHP) |
 | Servidor web | Apache o LiteSpeed (con ellos todo funciona solo); Nginx e IIS necesitan unos ajustes: ver [HOSTING](HOSTING.md) |
 | HTTPS | Obligatorio. En un hosting suele ser gratis (Let's Encrypt); en la red local sirve un certificado propio |
@@ -59,7 +59,7 @@ Dentro verás las carpetas `public`, `src`, `data`, `docs`, `tests`, `tools` y v
 
 En el panel de control del hosting:
 
-1. **Versión de PHP**: busca *Seleccionar versión de PHP*, *PHP Selector* o *Configuración de PHP* y elige **8.1 a 8.5** (8.3 recomendado).
+1. **Versión de PHP**: busca *Seleccionar versión de PHP*, *PHP Selector* o *Configuración de PHP* y elige **8.1 a 8.6** (8.3 recomendado).
 2. **HTTPS**: busca *SSL/TLS*, *Let's Encrypt* o *AutoSSL* y activa el certificado gratuito para tu dominio. Al abrir `https://tu-dominio` debe verse el candado.
 
 ### 3.2 Subir los archivos
@@ -116,7 +116,7 @@ XAMPP es un paquete gratuito que instala Apache y PHP en Windows con un solo ins
 
 ### 4.1 Instalar XAMPP
 
-1. Descarga XAMPP para Windows desde [apachefriends.org](https://www.apachefriends.org/) (una versión con PHP 8.1 a 8.5).
+1. Descarga XAMPP para Windows desde [apachefriends.org](https://www.apachefriends.org/) (una versión con PHP 8.1 a 8.6).
 2. Instálalo con las opciones por defecto (carpeta `C:\xampp`). Solo hacen falta **Apache** y **PHP**.
 3. Abre el **XAMPP Control Panel** y pulsa **Start** junto a **Apache**.
 4. Si Windows pregunta por el cortafuegos, permite el acceso en **redes privadas**.
@@ -241,7 +241,7 @@ Todo lo tuyo está en la carpeta **`data`**: usuarios, conexiones, auditoría, a
 | «No se puede guardar en la carpeta de datos» | Da permiso de escritura a `data` ([3.3](#33-permisos-de-la-carpeta-data), o [HOSTING](HOSTING.md) en Windows) |
 | «PHP no puede escribir en su carpeta temporal» | Da a PHP permiso de escritura en su carpeta temporal ([3.3](#33-permisos-de-la-carpeta-data)); en un hosting, pídeselo al proveedor |
 | «Hace falta una conexión segura» | Abre la dirección con `https://`. En un hosting, activa el certificado gratuito; en la red local, XAMPP y Linux ya lo traen |
-| «Versión de PHP no admitida» | Elige PHP 8.1 a 8.5 en el panel del hosting |
+| «Versión de PHP no admitida» | Elige PHP 8.1 a 8.6 en el panel del hosting |
 | «La carpeta de datos se puede descargar», y nada funciona | Tu servidor no aplica `.htaccess`: [3.5](#35-comprobar-que-los-datos-están-protegidos) |
 | «Código de instalación incorrecto» | Copia la segunda línea de `data/setup-code.php` entera, con los guiones |
 | «No se puede conectar con el equipo remoto» | Equipo encendido, dirección, **puerto** y [cortafuegos](#7-cortafuegos-que-hay-que-dejar-pasar) |
@@ -257,7 +257,7 @@ Si nada de esto lo resuelve, el *Modo diagnóstico* de la ventana al conectar gu
 
 ## 12. Opción D: Docker (para probarlo, o en un servidor con Docker)
 
-La imagen `ghcr.io/miguelenred/mudeskclient` (la misma en Docker Hub como `miguelenred/mudeskclient`, desde la 1.3.0) trae Apache, PHP 8.4 y MuDeskClient listos, con HTTPS. Un solo comando:
+La imagen `ghcr.io/miguelenred/mudeskclient` (la misma en Docker Hub como `miguelenred/mudeskclient`, desde la 1.3.0) trae Apache, PHP 8.6 y MuDeskClient listos, con HTTPS. Un solo comando:
 
 ```bash
 docker run -d --name mudesk --restart unless-stopped -p 8443:443 -v mudesk-data:/var/www/mudesk/data ghcr.io/miguelenred/mudeskclient

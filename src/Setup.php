@@ -22,13 +22,19 @@ final class Setup
      * was found]. 'fail': something will not work; 'warn': it works, worse or less safely.
      * @return list<array{id: string, state: string, value: string}>
      */
+    /** Whether a PHP (its PHP_VERSION_ID) is one MuDeskClient is tested with: 8.1 to 8.6. */
+    public static function phpTested(int $id): bool
+    {
+        return $id >= 80100 && $id < 80700;
+    }
+
     public static function checks(): array
     {
         $out = [];
         $add = static function (string $id, string $state, string $value = '') use (&$out): void {
             $out[] = ['id' => $id, 'state' => $state, 'value' => $value];
         };
-        $add('php', PHP_VERSION_ID >= 80100 && PHP_VERSION_ID < 80600 ? 'ok' : 'warn', PHP_VERSION);
+        $add('php', self::phpTested(PHP_VERSION_ID) ? 'ok' : 'warn', PHP_VERSION);
         $missing = array_values(array_filter(self::FUNCTIONS, static fn(string $f): bool => !function_exists($f)));
         $add('functions', $missing === [] ? 'ok' : 'fail', implode(', ', $missing));
         $mem = self::bytes((string)ini_get('memory_limit'));

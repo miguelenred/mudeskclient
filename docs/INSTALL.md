@@ -8,7 +8,7 @@ MuDeskClient is **copy and paste**: nothing to build, no database, no programs t
 
 ## Summary for those who already know
 
-1. PHP 8.1–8.5 with `openssl` and `session`, on Apache (or LiteSpeed) with `AllowOverride All` and HTTPS.
+1. PHP 8.1–8.6 with `openssl` and `session`, on Apache (or LiteSpeed) with `AllowOverride All` and HTTPS.
 2. Copy the whole folder into the site (for example `/mudesk/`) and let PHP write to `data/`, the only folder of the project it writes to; PHP's own temporary folder must be writable too, as it already is ([3.3](#33-permissions-of-the-data-folder)).
 3. Open `https://your-site/mudesk/`, type the code of `data/setup-code.php` and create the administrator.
 4. Check that `https://your-site/mudesk/data/web-check.txt` answers 403 or 404.
@@ -34,7 +34,7 @@ Server requirements:
 
 | Item | Needed |
 |---|---|
-| PHP | 8.1, 8.2, 8.3, 8.4 or 8.5, 64-bit |
+| PHP | 8.1, 8.2, 8.3, 8.4, 8.5 or 8.6, 64-bit |
 | PHP extensions | `openssl` and `session` (enabled in almost every PHP) |
 | Web server | Apache or LiteSpeed (everything works by itself with them); Nginx and IIS need a few settings: see [HOSTING](HOSTING.md) |
 | HTTPS | Required. On a hosting it is usually free (Let's Encrypt); on the local network a self-signed certificate works |
@@ -59,7 +59,7 @@ Inside are the folders `public`, `src`, `data`, `docs`, `tests`, `tools` and som
 
 In the hosting's control panel:
 
-1. **PHP version**: look for *Select PHP version*, *PHP Selector* or *PHP settings* and choose **8.1 to 8.5** (8.3 recommended).
+1. **PHP version**: look for *Select PHP version*, *PHP Selector* or *PHP settings* and choose **8.1 to 8.6** (8.3 recommended).
 2. **HTTPS**: look for *SSL/TLS*, *Let's Encrypt* or *AutoSSL* and turn on the free certificate for your domain. Opening `https://your-domain` must show the padlock.
 
 ### 3.2 Upload the files
@@ -116,7 +116,7 @@ XAMPP is a free package that installs Apache and PHP on Windows with one install
 
 ### 4.1 Install XAMPP
 
-1. Download XAMPP for Windows from [apachefriends.org](https://www.apachefriends.org/) (a version with PHP 8.1 to 8.5).
+1. Download XAMPP for Windows from [apachefriends.org](https://www.apachefriends.org/) (a version with PHP 8.1 to 8.6).
 2. Install it with the default options (folder `C:\xampp`). Only **Apache** and **PHP** are needed.
 3. Open the **XAMPP Control Panel** and press **Start** next to **Apache**.
 4. If Windows asks about the firewall, allow access on **private networks**.
@@ -241,7 +241,7 @@ Everything of yours is in the **`data`** folder: users, connections, audit, shar
 | "Cannot save to the data folder" | Let PHP write to `data` ([3.3](#33-permissions-of-the-data-folder), or [HOSTING](HOSTING.md) on Windows) |
 | "PHP cannot write to its temporary folder" | Let PHP write to its temporary folder ([3.3](#33-permissions-of-the-data-folder)); on a hosting, ask the provider |
 | "A secure connection is required" | Open the address with `https://`. On a hosting, turn on the free certificate; on the local network, XAMPP and Linux already have one |
-| "PHP version not supported" | Choose PHP 8.1 to 8.5 in the hosting's panel |
+| "PHP version not supported" | Choose PHP 8.1 to 8.6 in the hosting's panel |
 | "The data folder can be downloaded", and nothing works | Your server does not apply `.htaccess`: [3.5](#35-check-that-the-data-is-protected) |
 | "Wrong setup code." | Copy the whole second line of `data/setup-code.php`, with its hyphens |
 | "Cannot reach the remote computer" | Computer on, address, **port** and [firewalls](#7-firewalls-that-must-let-it-through) |
@@ -257,7 +257,7 @@ If none of this solves it, the *Diagnostic mode* of the connect window saves a t
 
 ## 12. Option D: Docker (to try it, or on a server with Docker)
 
-The image `ghcr.io/miguelenred/mudeskclient` (the same on Docker Hub as `miguelenred/mudeskclient`, from 1.3.0) has Apache, PHP 8.4 and MuDeskClient ready, with HTTPS. One command:
+The image `ghcr.io/miguelenred/mudeskclient` (the same on Docker Hub as `miguelenred/mudeskclient`, from 1.3.0) has Apache, PHP 8.6 and MuDeskClient ready, with HTTPS. One command:
 
 ```bash
 docker run -d --name mudesk --restart unless-stopped -p 8443:443 -v mudesk-data:/var/www/mudesk/data ghcr.io/miguelenred/mudeskclient

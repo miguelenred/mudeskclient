@@ -46,7 +46,7 @@ Datos de demostración: nombres inventados y direcciones de documentación.
 
 ## Requisitos
 
-- PHP 8.1 a 8.5 de 64 bits (todas probadas) solo con las extensiones OpenSSL y session que trae PHP de serie (ninguna otra extensión ni paquetes de Composer).
+- PHP 8.1 a 8.6 de 64 bits (todas probadas) solo con las extensiones OpenSSL y session que trae PHP de serie (ninguna otra extensión ni paquetes de Composer).
 - HTTPS (lo exigen la API de portapapeles del navegador y las cookies de sesión).
 - El servidor web debe poder mantener abierta una petición durante toda la sesión y enviar la salida sin acumularla (ver *Hosting*).
 - Conexión TCP saliente desde el servidor web al puerto RDP de los equipos (3389 por defecto).
@@ -75,7 +75,7 @@ Datos de demostración: nombres inventados y direcciones de documentación.
 
 Paso a paso para todos los niveles (un hosting, un PC con Windows y XAMPP o un equipo con Linux y Apache, cortafuegos y problemas frecuentes): **[manual de instalación](docs/es/INSTALACION.md)**. En resumen:
 
-1. Copia el proyecto (o, con Composer, `composer create-project miguelenred/mudeskclient mudesk`: sin dependencias, solo PHP 8.1–8.5 con OpenSSL). Valen dos formas (detalle en [HOSTING](docs/es/HOSTING.md)):
+1. Copia el proyecto (o, con Composer, `composer create-project miguelenred/mudeskclient mudesk`: sin dependencias, solo PHP 8.1–8.6 con OpenSSL). Valen dos formas (detalle en [HOSTING](docs/es/HOSTING.md)):
    - **Todo el proyecto dentro de la raíz web** (`public_html/mudesk/`): los `.htaccess` (Apache, LiteSpeed) y `web.config` (IIS) incluidos dejan accesible solo `public/`; Nginx y OpenLiteSpeed necesitan las reglas de [HOSTING](docs/es/HOSTING.md) y niegan `data/`, `src/`, `tests/`, `tools/` y `docs/`. Comprueba que `mudesk/data/web-check.txt` responde 403 (o 404), nunca 200.
    - **Solo `public/` en la raíz web** y el resto fuera; si `public_html` no está dentro de la carpeta del proyecto, cambia la línea `require` del principio de `public_html/*.php` para que apunte a `src/bootstrap.php`.
 2. Permisos de escritura: **solo `data/`** (y todo lo que hay dentro) necesita escritura para el usuario con el que corre PHP; la aplicación crea sus subcarpetas (`audit/`, `connections/`, `files/`, `recordings/`, `run/`, `sessions/`, `tmp/`, `trace/`). El resto (`public/`, `src/`, `config.php`) basta con lectura. Si `data/` no tiene escritura, la aplicación lo explica en una página propia, sin mensajes de PHP; en Windows (XAMPP, IIS) hay que dar el permiso *Modificar* a la cuenta del servidor web (ver [HOSTING](docs/es/HOSTING.md#permisos-de-escritura)). Fuera del proyecto solo la carpeta temporal de PHP (`upload_tmp_dir` en php.ini, o la del sistema) necesita escritura, y ya la tiene en los hostings, en XAMPP y en Linux: PHP guarda allí lo que se envía al servidor de más de 16 KB (archivos que se suben, pegados largos) mientras llega.
@@ -155,7 +155,7 @@ data/              almacenamiento JSON (se crea al usarse)
 tools/check.php    diagnóstico del hosting
 tools/ws-server.php el servicio WebSocket opcional: cada sesión una copia de él (pcntl), o tools/ws-session.php
 tools/windows/     su servicio de Windows (código fuente en C#, compilado al instalarlo) y su instalador
-Dockerfile, docker/ la imagen de Docker (Apache, PHP 8.4, HTTPS); compose.yaml, para arrancarla con Docker Compose
+Dockerfile, docker/ la imagen de Docker (Apache, PHP 8.6, HTTPS; amd64 y arm64); compose.yaml, para arrancarla con Docker Compose
 deploy/            el chart de Helm para Kubernetes (helm/), el instalador para Debian y Ubuntu (lxc/), el contenedor LXC de Proxmox VE (proxmox/)
 docs/              manuales (docs/es/: en español) y las capturas de esta página (docs/images/es/)
 tests/             pruebas unitarias y de extremo a extremo
@@ -191,7 +191,7 @@ La revisión de velocidad de la 1.1 hizo la descompresión de la pasarela de 1,2
 - `tests/gfx_render.mjs`, `tests/audio_check.mjs`: decodifican los volcados de `rdp_probe.php` (`DUMP=fichero`, `AUDIO=1`).
 - `tests/e2e.mjs`, `tests/e2e_clip.mjs`, `tests/e2e_gfx.mjs` (H.264: compara el canvas con una captura del remoto), `tests/e2e_passkey.mjs`, `tests/e2e_lang.mjs`, `tests/e2e_glyphs.mjs`: pruebas en Chrome (Node.js + Playwright); `tests/e2e_firefox.py`: pruebas en Firefox (Selenium). Solo desarrollo.
 
-En GitHub, cada envío (salvo uno solo de documentación) pasa `tests/run.php` y `tests/fuzz.php` en Linux y Windows con PHP 8.1, 8.2, 8.3, 8.4 y 8.5 (cualquier aviso, notice o deprecación hace fallar), y todas las `tests/*_unit.mjs` y `tests/fuzz.mjs` con la LTS actual y la anterior de Node.js.
+En GitHub, cada envío (salvo uno solo de documentación) pasa `tests/run.php` y `tests/fuzz.php` en Linux y Windows con PHP 8.1, 8.2, 8.3, 8.4, 8.5 y 8.6 (cualquier aviso, notice o deprecación hace fallar), y todas las `tests/*_unit.mjs` y `tests/fuzz.mjs` con la LTS actual y la anterior de Node.js.
 
 ## Documentación
 

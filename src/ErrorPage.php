@@ -30,9 +30,9 @@ final class ErrorPage
                 'For the administrator: give the account that runs the web server and PHP permission to write to the temporary folder of PHP (upload_tmp_dir in php.ini or, when it is not set, the system one). The details are in the server error log.'],
         ],
         'php'       => [
-            'es' => ['Versión de PHP no admitida', 'MuDeskClient necesita PHP 8.1 a 8.5 con la extensión OpenSSL activada.',
+            'es' => ['Versión de PHP no admitida', 'MuDeskClient necesita PHP 8.1 a 8.6 con la extensión OpenSSL activada.',
                 'Para el administrador: instala una de esas versiones o activa la extensión en php.ini (extension=openssl) y reinicia el servidor web.'],
-            'en' => ['PHP version not supported', 'MuDeskClient needs PHP 8.1 to 8.5 with the OpenSSL extension enabled.',
+            'en' => ['PHP version not supported', 'MuDeskClient needs PHP 8.1 to 8.6 with the OpenSSL extension enabled.',
                 'For the administrator: install one of those versions or enable the extension in php.ini (extension=openssl), then restart the web server.'],
         ],
         'https'     => [

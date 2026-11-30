@@ -18,7 +18,11 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-      - name: Image built and pushed with its version and as latest
+      # one image for amd64 and arm64 (Apple Silicon Macs, ARM servers, Raspberry Pi): arm64 built through QEMU here, and
+      # tested natively on an arm64 machine by tests.yml
+      - uses: docker/setup-qemu-action@99012661954931238ded8c8b007157a8430204e1 # v4.4.0
+      - uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4.4.1
+      - name: Image built for amd64 and arm64 and pushed with its version and as latest
         env:
           TOKEN: ${{ secrets.GITHUB_TOKEN }}
           HUB_USER: ${{ secrets.DOCKERHUB_USERNAME }}
@@ -40,11 +44,7 @@ jobs:
             tags="$tags -t $i:$v"
             if [ -n "$latest" ]; then tags="$tags -t $i:latest"; fi
           done
-          docker build $tags \
+          docker buildx build --platform linux/amd64,linux/arm64 --push $tags \
             --label org.opencontainers.image.source=https://github.com/miguelenred/mudeskclient \
             --label org.opencontainers.image.version="$v" \
             --label org.opencontainers.image.licenses=Apache-2.0 .
-          for i in $images; do
-            docker push "$i:$v"
-            if [ -n "$latest" ]; then docker push "$i:latest"; fi
-          done

@@ -3,7 +3,7 @@
 Thank you for helping. Please keep these rules:
 
 1. **No dependencies.** Browser code is plain HTML/CSS/JavaScript (ES modules); server code is plain PHP using only the bundled `openssl` and `session` extensions. No Composer dependencies (`composer.json` only describes the package), no npm packages at runtime, no CDN.
-2. **PHP 8.1 to 8.5.** Code must run unchanged on every version; run `php tests/run.php` and `php tests/fuzz.php --strict` on each one you can, and with Node.js every `tests/*_unit.mjs` and `node tests/fuzz.mjs --strict` (see [TESTING](docs/TESTING.md)).
+2. **PHP 8.1 to 8.6.** Code must run unchanged on every version; run `php tests/run.php` and `php tests/fuzz.php --strict` on each one you can, and with Node.js every `tests/*_unit.mjs` and `node tests/fuzz.mjs --strict` (see [TESTING](docs/TESTING.md)).
 3. **Small, clean code.** No unused variables, functions or files; no temporary files left behind.
 4. **Never slower.** Measure before and after any change that touches the screen, input or transport paths, and include the numbers in the pull request.
 5. **Tests.** Every critical change comes with a test that fails without it (`tests/`).

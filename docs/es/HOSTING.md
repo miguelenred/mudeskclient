@@ -11,7 +11,7 @@ La primera ejecución hace por sí sola la mayoría de estas comprobaciones, ant
 1. Cambia `TOKEN` al principio de `tools/check.php`: 16 caracteres o más (con `CAMBIAR`, como viene, o con uno más corto, no hace nada: no tiene límite de intentos).
 2. Cópialo dentro de `public/` en el hosting (la carpeta `tools/` está cerrada a la web) y ábrelo en el navegador. Funciona durante un día desde que se copió (o se cambió): después se niega, por si se olvidó allí; cópialo de nuevo para volver a usarlo.
 3. Ejecuta las seis pruebas:
-   - **Entorno PHP**: versión, OpenSSL, funciones desactivadas, límites, sockets Unix. Avisa si PHP no es 8.1–8.5, si `display_errors` está activo y si `memory_limit` es menor de 128M.
+   - **Entorno PHP**: versión, OpenSSL, funciones desactivadas, límites, sockets Unix. Avisa si PHP no es 8.1–8.6, si `display_errors` está activo y si `memory_limit` es menor de 128M.
    - **RDP saliente**: conecta con un equipo remoto real e informa de TLS/NLA, versión de TLS y certificado. No con este mismo servidor, direcciones de enlace local ni metadatos de la nube, a los que tampoco se conecta la aplicación; cada prueba queda en el registro de errores de PHP con la dirección que la pidió.
    - **Petición larga**: déjala 600 s; debe llegar al final y el retraso por búfer debe ser bajo.
    - **Latencia**: ida y vuelta al hosting.
@@ -23,7 +23,7 @@ La primera ejecución hace por sí sola la mayoría de estas comprobaciones, ant
 
 | Elemento | Necesario |
 |---|---|
-| PHP | 8.1, 8.2, 8.3, 8.4 u 8.5 |
+| PHP | 8.1, 8.2, 8.3, 8.4, 8.5 u 8.6 |
 | Extensiones | `openssl`, `session` (ambas de serie y activas en prácticamente cualquier PHP) |
 | Funciones | `stream_socket_client`, `stream_socket_enable_crypto`, `stream_select`, `set_time_limit`, `ignore_user_abort`; recomendable `stream_socket_server` |
 | OPcache | recomendable (la caché de código de PHP, `opcache.enable=1`): cada petición corta de entrada y de confirmación de fotogramas le cuesta entonces a PHP unos 5 ms en vez de 15 (medido en Windows con el servidor integrado de PHP), y cada tecla y cada movimiento del ratón la esperan; y el proceso de cada sesión ocupa 0,5 MB propios en vez de 4 MB (su código compilado, compartido por todos) |

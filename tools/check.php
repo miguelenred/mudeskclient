@@ -67,8 +67,8 @@ function carpeta(string $p): string
 function avisos(): array
 {
     $a = [];
-    if (PHP_VERSION_ID < 80100 || PHP_VERSION_ID >= 80600) {
-        $a[] = 'PHP ' . PHP_VERSION . ': MuDeskClient necesita PHP 8.1, 8.2, 8.3, 8.4 u 8.5 (probado con todas ellas). Cambia la versión en el panel del hosting.';
+    if (PHP_VERSION_ID < 80100 || PHP_VERSION_ID >= 80700) {
+        $a[] = 'PHP ' . PHP_VERSION . ': MuDeskClient necesita PHP 8.1, 8.2, 8.3, 8.4, 8.5 u 8.6 (probado con todas ellas). Cambia la versión en el panel del hosting.';
     }
     if (!in_array(strtolower(trim((string)ini_get('display_errors'))), ['', '0', 'off', 'false', 'no', 'none'], true)) {
         $a[] = 'display_errors está activo: un error de PHP mostraría a cualquiera rutas y datos internos del servidor. Desactívalo (display_errors = Off) en el panel del hosting, php.ini o .user.ini.';

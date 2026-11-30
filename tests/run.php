@@ -4989,6 +4989,9 @@ proc_close($v3p);
 check('NLA: CredSSP version 3 (Windows 7, Server 2008 R2 without the 2018 updates) refused before the NTLM answer; allowed by config.php: the key bound without a nonce, the credentials delegated',
     $v3res, [['credssp_unpatched', 'drop'], ['closed', 'ok creds']]);
 
+// the PHP versions MuDeskClient is tested with, as the first run's checks say them: 8.1 to 8.6 (8.6 was said to be untested)
+check('the first run\'s checks: PHP 8.1 to 8.6 tested, before 8.1 and after 8.6 not',
+    array_map([MuDesk\Setup::class, 'phpTested'], [80099, 80100, 80530, 80600, 80612, 80700]), [false, true, true, true, true, false]);
 // the guided first run's remote computer (MuDesk\Setup::rdp), reached as a session would (TCP, X.224, TLS): its protocol,
 // its TLS version and its certificate's name; nothing listening, something that is not Remote Desktop, a name that is none
 $srP    = proc_open([PHP_BINARY, __DIR__ . '/fixtures/nla_server.php', 'ana', 'TEST', 'Clave-Win7-1', $cnf], [1 => ['pipe', 'w'], 2 => ['file', PHP_OS_FAMILY === 'Windows' ? 'NUL' : '/dev/null', 'w']], $srPipes);

@@ -46,7 +46,7 @@ Demo data: invented names and documentation addresses.
 
 ## Requirements
 
-- PHP 8.1 to 8.5, 64-bit (all tested) with the bundled OpenSSL and session extensions only (no other extensions, no Composer packages).
+- PHP 8.1 to 8.6, 64-bit (all tested) with the bundled OpenSSL and session extensions only (no other extensions, no Composer packages).
 - HTTPS (required by the browser clipboard API and by the login cookies).
 - The web server must be able to keep one request open for the whole session and send its output without buffering (see *Hosting*).
 - Outgoing TCP from the web server to the RDP port of the remote computers (3389 by default).
@@ -75,7 +75,7 @@ Demo data: invented names and documentation addresses.
 
 Step by step for every level (a hosting, a Windows PC with XAMPP or a Linux computer with Apache, firewalls and common problems): **[installation manual](docs/INSTALL.md)**. In short:
 
-1. Copy the project (or, with Composer, `composer create-project miguelenred/mudeskclient mudesk`: no dependencies, only PHP 8.1–8.5 with OpenSSL). Two layouts work (details in [HOSTING](docs/HOSTING.md)):
+1. Copy the project (or, with Composer, `composer create-project miguelenred/mudeskclient mudesk`: no dependencies, only PHP 8.1–8.6 with OpenSSL). Two layouts work (details in [HOSTING](docs/HOSTING.md)):
    - **Whole project inside the web root** (`public_html/mudesk/`): the bundled `.htaccess` files (Apache, LiteSpeed) and `web.config` files (IIS) leave only `public/` reachable; Nginx and OpenLiteSpeed need the rules in [HOSTING](docs/HOSTING.md) and deny `data/`, `src/`, `tests/`, `tools/` and `docs/`. Check that `mudesk/data/web-check.txt` answers 403 (or 404), never 200.
    - **Only `public/` in the web root** and the rest outside; if `public_html` is not inside the project folder, edit the `require` line at the top of `public_html/*.php` so it points to `src/bootstrap.php`.
 2. Write permissions: **only `data/`** (and everything inside it) must be writable by the user PHP runs as; the application creates its subfolders (`audit/`, `connections/`, `files/`, `recordings/`, `run/`, `sessions/`, `tmp/`, `trace/`). Everything else (`public/`, `src/`, `config.php`) only needs to be readable. When `data/` is not writable, the application says so on a page of its own, with no PHP messages; on Windows (XAMPP, IIS) give the web server's account the *Modify* permission (see [HOSTING](docs/HOSTING.md#write-permissions)). Outside the project only PHP's own temporary folder (`upload_tmp_dir` in php.ini, or the system's one) must be writable, as it already is on hostings, XAMPP and Linux: PHP keeps there anything over 16 KB sent to the server (uploaded files, long pastes) while it arrives.
@@ -155,7 +155,7 @@ data/              JSON storage (created at runtime)
 tools/check.php    hosting diagnostics
 tools/ws-server.php the optional WebSocket service: each session a copy of it (pcntl), or tools/ws-session.php
 tools/windows/     its Windows service (C# source, compiled when installed) and its installer
-Dockerfile, docker/ the Docker image (Apache, PHP 8.4, HTTPS); compose.yaml, to start it with Docker Compose
+Dockerfile, docker/ the Docker image (Apache, PHP 8.6, HTTPS; amd64 and arm64); compose.yaml, to start it with Docker Compose
 deploy/            the Helm chart for Kubernetes (helm/), the installer for Debian and Ubuntu (lxc/), the LXC container for Proxmox VE (proxmox/)
 docs/              manuals (docs/es/: in Spanish) and the screenshots of this page (docs/images/)
 tests/             unit tests and end-to-end tests
@@ -191,7 +191,7 @@ The speed review of 1.1 made the gateway's decompression 1.2 to 2.5 times faster
 - `tests/gfx_render.mjs`, `tests/audio_check.mjs` — decode dumps written by `rdp_probe.php` (`DUMP=file`, `AUDIO=1`).
 - `tests/e2e.mjs`, `tests/e2e_clip.mjs`, `tests/e2e_gfx.mjs` (H.264: compares the canvas with a capture of the remote), `tests/e2e_passkey.mjs`, `tests/e2e_lang.mjs`, `tests/e2e_glyphs.mjs` — Chrome tests (Node.js + Playwright); `tests/e2e_firefox.py` — Firefox tests (Selenium). Development only.
 
-On GitHub every push (but one of documentation alone) runs `tests/run.php` and `tests/fuzz.php` on Linux and Windows with PHP 8.1, 8.2, 8.3, 8.4 and 8.5 (any warning, notice or deprecation fails the run), and every `tests/*_unit.mjs` and `tests/fuzz.mjs` with the current and the previous Node.js LTS.
+On GitHub every push (but one of documentation alone) runs `tests/run.php` and `tests/fuzz.php` on Linux and Windows with PHP 8.1, 8.2, 8.3, 8.4, 8.5 and 8.6 (any warning, notice or deprecation fails the run), and every `tests/*_unit.mjs` and `tests/fuzz.mjs` with the current and the previous Node.js LTS.
 
 ## Documentation
 

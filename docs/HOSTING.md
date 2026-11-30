@@ -11,7 +11,7 @@ The first run makes most of these checks by itself, before the administrator is 
 1. Edit `TOKEN` at the top of `tools/check.php`: 16 characters or more (with `CAMBIAR`, as it comes, or a shorter one, it does nothing: it has no limit of tries).
 2. Copy it into `public/` on the hosting (the `tools/` folder is denied to the web) and open it in the browser. It works for a day after it was copied (or changed): then it refuses, in case it was forgotten there; copy it again to use it again.
 3. Run the six tests:
-   - **PHP environment**: version, OpenSSL, disabled functions, limits, Unix sockets. It warns about PHP outside 8.1–8.5, `display_errors` on and `memory_limit` below 128M.
+   - **PHP environment**: version, OpenSSL, disabled functions, limits, Unix sockets. It warns about PHP outside 8.1–8.6, `display_errors` on and `memory_limit` below 128M.
    - **Outgoing RDP**: connects to a real remote computer and reports TLS/NLA, TLS version and certificate. Not to this server itself, link-local addresses or cloud metadata, which the application does not reach either; each test is written in PHP's error log with the address that asked for it.
    - **Long request**: keep it running 600 s; it must reach the end and the buffering delay must stay low.
    - **Latency**: round trip to the hosting.
@@ -23,7 +23,7 @@ The first run makes most of these checks by itself, before the administrator is 
 
 | Item | Needed |
 |---|---|
-| PHP | 8.1, 8.2, 8.3, 8.4 or 8.5 |
+| PHP | 8.1, 8.2, 8.3, 8.4, 8.5 or 8.6 |
 | Extensions | `openssl`, `session` (both bundled and enabled in practically every build) |
 | Functions | `stream_socket_client`, `stream_socket_enable_crypto`, `stream_select`, `set_time_limit`, `ignore_user_abort`; `stream_socket_server` recommended |
 | OPcache | recommended (PHP's code cache, `opcache.enable=1`): each short request of input and frame acknowledgement then takes PHP about 5 ms instead of 15 (measured on Windows with PHP's built-in server), which every keystroke and mouse move waits for; and each session's process keeps 0.5 MB of its own instead of 4 MB (its compiled code shared by all) |

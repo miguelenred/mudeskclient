@@ -5638,6 +5638,17 @@ MuDesk\Connections::delete($wu['id'], $vc['id']);
         $bigSaid = $wsNext($big);
         $bigSaid = [$bigSaid[0] ?? null, isset($bigSaid[1]) && strlen($bigSaid[1]) >= 2 ? unpack('n', $bigSaid[1])[1] : null];
         fclose($big);
+        // a message far past the limit, the browser still sending it: the close frame reaches it whole (the service closes
+        // its sending side and drops what still comes; before, it closed with that unread, the system reset the connection,
+        // and the browser could lose the close frame: at times on Linux, always on Windows)
+        [$huge] = $open('https://mudesk.test');
+        $hp   = str_repeat('x', 3 << 20);
+        $mask = random_bytes(4);
+        @fwrite($huge, "\x81\xFF" . pack('J', strlen($hp)) . $mask . ($hp ^ str_repeat($mask, strlen($hp) >> 2)));
+        unset($hp);
+        $hugeSaid = $wsNext($huge);
+        $hugeSaid = [$hugeSaid[0] ?? null, isset($hugeSaid[1]) && strlen($hugeSaid[1]) >= 2 ? unpack('n', $hugeSaid[1])[1] : null];
+        fclose($huge);
         // a cookie of no web session: closed as a policy violation (1008), no PHP started for it (before, the first message of
         // any connection started one, which rdp.php then refused)
         [$nos] = $open('https://mudesk.test', bin2hex(random_bytes(16)));
@@ -5754,14 +5765,14 @@ MuDesk\Connections::delete($wu['id'], $vc['id']);
         return [str_starts_with($listening, 'MuDeskClient WebSocket: listening'), $evilStatus, [$badStatus, $badKey], $badSaid, $bigSaid, $warned, $stopped, [$status, $key],
             isset($state['token']), $state['connected'] ?? null, $info['ip'] ?? null, $info['mem_limit'] ?? null, $started, $kids, $held,
             preg_grep('/^input /', $heard) ? array_values(preg_grep('/^input /', $heard))[0] : $heard, $gone,
-            count($ended) === 1 && ($ended[0]['reason'] ?? '') === 'browser_closed', $left, $nosSaid];
+            count($ended) === 1 && ($ended[0]['reason'] ?? '') === 'browser_closed', $left, $nosSaid, $hugeSaid];
     };
     $wsCopy = function_exists('pcntl_fork') && function_exists('posix_kill');   // (PHP's command line on Linux has them)
     $wsSame = [true, 403, [101, true], [[1, '{"error":"csrf"}'], 8], [8, 1002], [], null, [101, true], true, true, '203.0.113.9', '256M'];
     check('WebSocket service, a session a copy of it: another site refused; a refusal before the frames said as text, a message too large before it let go; no PHP warning of it or its sessions; a whole session as over HTTP (its frames, the client\'s address, its memory limit, none of the service\'s sockets held by it, a key reaching the computer and none sent before its token, its end when the browser leaves, its process reaped)',
-        $wsCopy ? $wsRun([]) : 'no pcntl here', $wsCopy ? [...$wsSame, [], 1, 0, 'input 001e011e events 2', true, true, [], [8, 1008]] : 'no pcntl here');
+        $wsCopy ? $wsRun([]) : 'no pcntl here', $wsCopy ? [...$wsSame, [], 1, 0, 'input 001e011e events 2', true, true, [], [8, 1008], [8, 1002]] : 'no pcntl here');
     check('WebSocket service, a session in a PHP started for it (no pcntl_fork; on Windows by its spawner, connected back): the same, that PHP given 256M (it started with more than nine of the service\'s descriptors open, none of its sockets held)',
-        $wsRun(['-d', 'disable_functions=pcntl_fork']), [...$wsSame, ['memory_limit=256M'], 1, 0, 'input 001e011e events 2', true, true, [], [8, 1008]]);
+        $wsRun(['-d', 'disable_functions=pcntl_fork']), [...$wsSame, ['memory_limit=256M'], 1, 0, 'input 001e011e events 2', true, true, [], [8, 1008], [8, 1002]]);
     // stopped (SIGTERM: systemd, a new install), the service closes its sessions' input: they end as when their browser goes
     // (audited, reaped), the browser's socket let go, the service out with 143; code changed since it started (an update
     // without a restart): the next session in a PHP started for it, which reads the code anew, and said so in its log
@@ -5771,10 +5782,10 @@ MuDesk\Connections::delete($wu['id'], $vc['id']);
     $wsStale[6] = [true];
     check('WebSocket service stopped with sessions open: each ends as when its browser goes, the service out with 143; its code changed since it started: a PHP started for the next session',
         $wsCopy ? [$wsRun([], 'service'), $wsRun([], 'stale')] : 'no pcntl here',
-        $wsCopy ? [[...$wsStop, [], 1, 0, 'input 001e011e events 2', true, true, [], [8, 1008]], [...$wsStale, ['memory_limit=256M'], 1, 0, 'input 001e011e events 2', true, true, [], [8, 1008]]] : 'no pcntl here');
+        $wsCopy ? [[...$wsStop, [], 1, 0, 'input 001e011e events 2', true, true, [], [8, 1008], [8, 1002]], [...$wsStale, ['memory_limit=256M'], 1, 0, 'input 001e011e events 2', true, true, [], [8, 1008], [8, 1002]]] : 'no pcntl here');
     // (Windows) stopped by its Windows service (Ctrl+Break, as tools/windows sends it): the same, out with 143
     check('WebSocket service on Windows stopped with sessions open (Ctrl+Break): each ends as when its browser goes, the service out with 143',
-        $wsWin ? $wsRun([], 'service') : 'not Windows', $wsWin ? [...$wsStop, ['memory_limit=256M'], 1, 0, 'input 001e011e events 2', true, true, [], [8, 1008]] : 'not Windows');
+        $wsWin ? $wsRun([], 'service') : 'not Windows', $wsWin ? [...$wsStop, ['memory_limit=256M'], 1, 0, 'input 001e011e events 2', true, true, [], [8, 1008], [8, 1002]] : 'not Windows');
 }
 // the page is told the WebSocket service's path ("ws"), or null with 'websocket' => false in config.php, which also ends
 // the service at once, as done (exit code 0: what starts it again when it fails does not)

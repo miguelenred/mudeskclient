@@ -3634,5 +3634,31 @@ await settle();
   delete globalThis.WebSocket;
 }
 
+// administrators: at the top of every page, whether this browser's sessions go through the WebSocket service: in use once
+// it answered; clicked (or tapped: no hover on touch screens), checked again and said in a notice, a service that does not
+// answer with its path, as the text on hover and for screen readers (before, an administrator could not tell)
+{
+  const wsOpens = (ok) => class {
+    constructor(url) { this.url = url; (async () => { for (let i = 0; i < 30; i++) await new Promise((r) => setImmediate(r)); ok ? this.onopen?.() : this.onerror?.(); })(); }
+    close() {}
+  };
+  const turns = async () => { for (let i = 0; i < 300; i++) await new Promise((r) => setImmediate(r)); };
+  globalThis.WebSocket = wsOpens(true);
+  await go('#/profile');
+  await turns();
+  let badge = appEl.querySelector('.ws-badge');
+  const on = badge && [badge.className, badge.getAttribute('aria-label') || ''];
+  globalThis.WebSocket = wsOpens(false);
+  badge?.dispatchEvent(new Ev('click'));
+  await turns();
+  badge = appEl.querySelector('.ws-badge');
+  const off = badge && [badge.className, badge.getAttribute('aria-label') || '', badge.getAttribute('title') || ''];
+  const said = (document.body.querySelector('.toasts')?.textContent || '').includes(off?.[1] || '-');
+  check('the WebSocket indicator for administrators: in use when the service answered; clicked, checked again, one that does not answer said with its path',
+    on?.[0] === 'ws-badge on' && on[1].startsWith('WebSocket en uso') && off?.[0] === 'ws-badge off' && off[1].startsWith('Sin WebSocket: el servicio no responde en /ws ')
+      && off[1] === off[2] && said, JSON.stringify({ on, off, said }));
+  delete globalThis.WebSocket;
+}
+
 console.log(failed ? `\n${failed} failed` : '\nAll tests passed');
 process.exit(failed ? 1 : 0);

@@ -32,6 +32,7 @@ const FIRST_MAX = 65536;             // bytes of a message before the session is
 const OUT_HIGH = 8 << 20;            // bytes waiting for the browser past which neither the session nor the browser is read
 const IN_HIGH = 8 << 20;             // bytes of the browser's waiting for the session past which the browser is not read
 const CLOSE_TIME = 5;                // seconds a closing connection has to take its last bytes
+const DRAIN_MAX = 16 << 20;          // bytes read and dropped from a closing connection, at most
 const STOP_AFTER = 15;               // seconds a session has to end once its browser left
 const MAX_CONNS = 240;               // connections at once: each holds up to 4 descriptors, and select() sees only 1024
 const PER_IP = 60;                   // of them from one client address (an office behind one address: the rest go over HTTP)
@@ -425,8 +426,8 @@ for (;;) {
     $w = [];
     foreach ($conns as $c) {
         if ($c['sock'] !== null) {
-            if (!$c['closing'] && strlen($c['out']) < OUT_HIGH && strlen($c['buf']) < IN_HIGH && waiting($c) < IN_HIGH) {
-                $r[] = $c['sock'];
+            if ((!$c['closing'] && strlen($c['out']) < OUT_HIGH && strlen($c['buf']) < IN_HIGH && waiting($c) < IN_HIGH) || $c['shut']) {
+                $r[] = $c['sock'];                    // (closing, its sending side closed: read until it ends, see below)
             }
             if ($c['out'] !== '') {
                 $w[] = $c['sock'];
@@ -456,7 +457,8 @@ for (;;) {
             stream_set_blocking($s, false);
             $conns[(int)$s] = ['sock' => $s, 'peer' => (string)$peer, 'buf' => '', 'up' => false, 'frag' => null, 'since' => $now, 'out' => '',
                 'closing' => false, 'closingAt' => null, 'server' => [], 'proc' => null, 'pid' => null, 'pipes' => null, 'mode' => null, 'text' => '',
-                'sid' => '', 'token' => '', 'verified' => false, 'inq' => [], 'left' => null, 'req' => '', 'back' => '', 'asked' => 0];
+                'sid' => '', 'token' => '', 'verified' => false, 'inq' => [], 'left' => null, 'req' => '', 'back' => '', 'asked' => 0,
+                'shut' => false, 'drained' => 0];
         }
     }
     // (Windows) the sessions connecting back: each must say a session's token (32 hex and a new line) within 5 s, or is let go
@@ -515,6 +517,8 @@ for (;;) {
             $d = @fread($c['sock'], 1 << 20);
             if ($d === false || ($d === '' && feof($c['sock']))) {
                 leave($c);
+            } elseif ($c['shut']) {
+                $c['drained'] += strlen($d);          // (closing: what still comes is read and dropped, see below)
             } else {
                 $c['buf'] .= $d;
             }
@@ -612,7 +616,14 @@ for (;;) {
                 $c['out'] = (string)substr($c['out'], $n);
             }
         }
-        if ($c['sock'] !== null && $c['closing'] && ($c['out'] === '' || $now - (int)$c['closingAt'] > CLOSE_TIME)) {
+        // a closing connection: once its last frames went, only its sending side is closed, and what the browser still sends
+        // is read and dropped until it closes too (or CLOSE_TIME, or DRAIN_MAX bytes). Before, it was closed at once with
+        // that unread: the system then resets the connection, and the browser could lose the close frame it had been sent
+        if ($c['sock'] !== null && $c['closing'] && $c['out'] === '' && !$c['shut']) {
+            @stream_socket_shutdown($c['sock'], STREAM_SHUT_WR);
+            $c['shut'] = true;
+        }
+        if ($c['sock'] !== null && $c['closing'] && ($now - (int)$c['closingAt'] > CLOSE_TIME || $c['drained'] > DRAIN_MAX)) {
             leave($c);
         }
         if ($c['sock'] === null && $c['proc'] !== null && $c['proc'] !== false && $now - (int)$c['left'] > STOP_AFTER) {

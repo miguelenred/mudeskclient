@@ -94,7 +94,7 @@ Cada sesión abierta mantiene una petición PHP en marcha por la que se envía l
 - Si el hosting no permite sockets Unix locales, pon `'ipc' => 'file'` en `config.php`.
 - Activa OPcache (la caché de código de PHP): cada petición corta del teclado, del ratón y de las confirmaciones de fotogramas le cuesta entonces a PHP unos 5 ms en vez de 15 (medido en Windows con el servidor integrado de PHP).
 - Cada sesión abierta cuenta como un proceso PHP, más uno por invitado que vea una sesión compartida, más hasta cuatro peticiones cortas a la vez mientras se escribe o se mueve el ratón (o mientras un programa remoto graba del micrófono), y hasta dos más mientras uno usa la cámara o la carpeta de este equipo, o la sesión se graba en el navegador; revisa el límite de procesos del hosting y deja *Sesiones RDP a la vez (todos los usuarios)* (`max_sessions_total`, 20 por defecto; los invitados que miran también cuentan) por debajo. Al llegar a ese límite, la pasarela dice que se ha alcanzado el límite que fija el administrador, sin conectar.
-- En un servidor propio (Linux: un VPS, la imagen de Docker, el instalador para Debian y Ubuntu) un servicio WebSocket opcional propio de MuDeskClient lleva el flujo y el teclado y el ratón: menos retraso con ellos, ninguna petición corta mientras se escribe (menos procesos) y menos CPU. La página lo prueba y solo lo usa si responde, así que sin él todo funciona como siempre (cómo activarlo y por qué: [manual de WebSocket](docs/es/WEBSOCKET.md)).
+- En un servidor propio (Linux: un VPS, la imagen de Docker, el instalador para Debian y Ubuntu; Windows: IIS o XAMPP, como servicio de Windows) un servicio WebSocket opcional propio de MuDeskClient lleva el flujo y el teclado y el ratón: menos retraso con ellos, ninguna petición corta mientras se escribe (menos procesos) y menos CPU. La página lo prueba y solo lo usa si responde, así que sin él todo funciona como siempre (cómo activarlo y por qué: [manual de WebSocket](docs/es/WEBSOCKET.md)).
 
 ### Seguridad
 
@@ -121,7 +121,7 @@ Cada sesión abierta mantiene una petición PHP en marcha por la que se envía l
 | `kerberos_dns` | `true` | Buscarlos en el DNS (registros SRV `_kerberos._tcp`); `false`: solo los de `kerberos_kdc` |
 | `session_starts_per_minute` | `60` | Sesiones remotas que un usuario puede iniciar en un minuto, reconexiones incluidas (`0`: sin límite): una cuenta robada no puede abrir y cerrar sesiones en bucle; al pasarlo, «Has abierto demasiadas sesiones en poco tiempo» |
 | `record_max_mb` | `2048` | Tamaño máximo de una grabación de sesión, en MB; pasado ese tamaño el resto de la sesión no se guarda (la grabación lo dice) |
-| `websocket` | `true` | La página prueba el servicio WebSocket opcional (Linux, [HOSTING](docs/es/HOSTING.md#websocket-opcional)); `false`: no se prueba nunca, y el servicio termina en el acto |
+| `websocket` | `true` | La página prueba el servicio WebSocket opcional (Linux y Windows, [HOSTING](docs/es/HOSTING.md#websocket-opcional)); `false`: no se prueba nunca, y el servicio termina en el acto |
 | `websocket_listen` | `'127.0.0.1:8091'` | Dónde escucha ese servicio: el destino de la regla de proxy del servidor web para `<public>/ws` |
 
 El resto de ajustes (listas blancas, bloqueo, tiempos, límites de sesiones, reintentos de conexión, cuotas, política de 2FA, conservación de la auditoría, días que se guardan las grabaciones, usuarios que graban sus sesiones, modo diagnóstico en todas las sesiones, guardar contraseñas RDP) los cambia el administrador desde la web.
@@ -153,7 +153,8 @@ public/assets/     navegador: rdpgfx.js (canal gráfico), rfx.js (RemoteFX), gfx
                    screen-watch.js (las ventanas de las otras pantallas)…
 data/              almacenamiento JSON (se crea al usarse)
 tools/check.php    diagnóstico del hosting
-tools/ws-server.php el servicio WebSocket opcional (Linux): cada sesión una copia de él (pcntl), o tools/ws-session.php
+tools/ws-server.php el servicio WebSocket opcional: cada sesión una copia de él (pcntl), o tools/ws-session.php
+tools/windows/     su servicio de Windows (código fuente en C#, compilado al instalarlo) y su instalador
 Dockerfile, docker/ la imagen de Docker (Apache, PHP 8.4, HTTPS); compose.yaml, para arrancarla con Docker Compose
 deploy/            el chart de Helm para Kubernetes (helm/), el instalador para Debian y Ubuntu (lxc/), el contenedor LXC de Proxmox VE (proxmox/)
 docs/              manuales (docs/es/: en español) y las capturas de esta página (docs/images/es/)

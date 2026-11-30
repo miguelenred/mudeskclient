@@ -84,6 +84,11 @@ header.top nav a { color: var(--fg); padding: .4rem .75rem; border-radius: 8px; 
 header.top nav a:hover { background: var(--hover); }
 header.top nav a.active { background: color-mix(in srgb, var(--accent) 14%, transparent); color: var(--accent); font-weight: 600; }
 header.top select { width: auto; padding: .3rem .5rem; }
+/* administrators: whether sessions go through the WebSocket service (app.js wsBadge) */
+.ws-badge { display: inline-flex; align-items: center; padding: .3rem; border: 0; border-radius: 8px; background: none; color: var(--muted); cursor: pointer; }
+.ws-badge:hover, .ws-badge:focus-visible { background: var(--hover); }
+.ws-badge.on { color: var(--ok); }
+.ws-badge.checking { opacity: .45; }
 main.page { max-width: 1150px; margin: 0 auto; padding: 1.4rem 1.2rem 3rem; }
 .card { background: var(--card); border: 1px solid var(--border); border-radius: var(--radius); padding: 1.2rem; box-shadow: var(--shadow); margin-bottom: 1rem; }
 .toolbar { display: flex; gap: .6rem; align-items: center; flex-wrap: wrap; margin-bottom: 1rem; }

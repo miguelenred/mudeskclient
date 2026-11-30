@@ -94,7 +94,7 @@ Each open session keeps one PHP request running and streams the screen through i
 - If the hosting forbids local Unix sockets set `'ipc' => 'file'` in `config.php`.
 - Turn on OPcache (PHP's code cache): each short request of the keyboard, the mouse and the frame acknowledgements then takes PHP about 5 ms instead of 15 (measured on Windows with PHP's built-in server).
 - Each open session counts as one PHP process, plus up to four short requests at a time while typing or moving the mouse (or while a remote program records from the microphone), and up to two more while one uses the camera or this computer's folder, or the session is recorded in the browser, plus one for each guest watching a shared session; check the hosting's process limit and keep *RDP sessions at once (all users)* (`max_sessions_total`, 20 by default; the guests watching count in it too) below it. When it is reached, the gateway says that the limit set by the administrator is reached, without connecting.
-- On a server of your own (Linux: a VPS, the Docker image, the installer for Debian and Ubuntu) an optional WebSocket service of MuDeskClient's own carries the stream and the keyboard and mouse: less delay with them, no short requests while typing (fewer processes) and less CPU. The page tries it and uses it only when it answers, so without it everything works as always (how to turn it on and why: [WebSocket manual](docs/WEBSOCKET.md)).
+- On a server of your own (Linux: a VPS, the Docker image, the installer for Debian and Ubuntu; Windows: IIS or XAMPP, as a Windows service) an optional WebSocket service of MuDeskClient's own carries the stream and the keyboard and mouse: less delay with them, no short requests while typing (fewer processes) and less CPU. The page tries it and uses it only when it answers, so without it everything works as always (how to turn it on and why: [WebSocket manual](docs/WEBSOCKET.md)).
 
 ### Security notes
 
@@ -121,7 +121,7 @@ Each open session keeps one PHP request running and streams the screen through i
 | `kerberos_dns` | `true` | Find them in the DNS (`_kerberos._tcp` SRV records); `false`: only those of `kerberos_kdc` |
 | `session_starts_per_minute` | `60` | Remote sessions one user may start in a minute, reconnections included (`0`: no limit): an account taken over cannot open and close sessions in a loop; past it, "You opened too many sessions in a short time" |
 | `record_max_mb` | `2048` | Largest size of one session recording, in MB; past it the rest of that session is not kept (the recording says so) |
-| `websocket` | `true` | The optional WebSocket service (Linux, [HOSTING](docs/HOSTING.md#websocket-optional)) tried by the page; `false`: never tried, and the service ends at once |
+| `websocket` | `true` | The optional WebSocket service (Linux and Windows, [HOSTING](docs/HOSTING.md#websocket-optional)) tried by the page; `false`: never tried, and the service ends at once |
 | `websocket_listen` | `'127.0.0.1:8091'` | Where that service listens: the destination of the web server's proxy rule for `<public>/ws` |
 
 The rest of the settings (allow-lists, lock-out, time-outs, session limits, reconnection attempts, quotas, 2FA policy, audit retention, diagnostic mode in every session, saving RDP passwords, days recordings are kept, users recording their own sessions) are edited by the administrator in the web interface.
@@ -153,7 +153,8 @@ public/assets/     browser: rdpgfx.js (graphics pipeline), rfx.js (RemoteFX), gf
                    screen-watch.js (the other screens' windows)…
 data/              JSON storage (created at runtime)
 tools/check.php    hosting diagnostics
-tools/ws-server.php the optional WebSocket service (Linux): each session a copy of it (pcntl), or tools/ws-session.php
+tools/ws-server.php the optional WebSocket service: each session a copy of it (pcntl), or tools/ws-session.php
+tools/windows/     its Windows service (C# source, compiled when installed) and its installer
 Dockerfile, docker/ the Docker image (Apache, PHP 8.4, HTTPS); compose.yaml, to start it with Docker Compose
 deploy/            the Helm chart for Kubernetes (helm/), the installer for Debian and Ubuntu (lxc/), the LXC container for Proxmox VE (proxmox/)
 docs/              manuals (docs/es/: in Spanish) and the screenshots of this page (docs/images/)

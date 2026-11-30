@@ -69,18 +69,18 @@ $data = (Resolve-Path $data).Path
 if ($on -eq 'false') { throw "config.php has 'websocket' => false: turn it on first" }
 
 # the service's program, compiled here from its source (tools\windows\MuDeskClientWebSocket.cs) by Windows' own C# compiler
+#  (a Windows without it: the compiled program of the release, put next to this script, is used as it is)
 $csc = Join-Path $env:WINDIR 'Microsoft.NET\Framework64\v4.0.30319\csc.exe'
 if (-not (Test-Path $csc)) { $csc = Join-Path $env:WINDIR 'Microsoft.NET\Framework\v4.0.30319\csc.exe' }
-if (-not (Test-Path $csc)) { throw 'The .NET Framework 4 C# compiler (csc.exe) was not found' }
 Remove-TheService
-$out = & $csc /nologo /target:exe /optimize+ "/out:$exe" /reference:System.ServiceProcess.dll (Join-Path $PSScriptRoot "$name.cs") 2>&1
-if ($LASTEXITCODE -ne 0) { throw "The service could not be compiled: $out" }
-
-# its account: read the application and PHP, change only the data folder
-& icacls.exe $root /grant "${account}:(OI)(CI)RX" /C /Q | Out-Null
-& icacls.exe (Split-Path $Php) /grant "${account}:(OI)(CI)RX" /C /Q | Out-Null
-& icacls.exe $data /grant "${account}:(OI)(CI)M" /T /C /Q | Out-Null
-Set-Content -Path (Join-Path $PSScriptRoot "$name.dirs") -Value @((Split-Path $Php), $data) -Encoding UTF8
+if (Test-Path $csc) {
+    $out = & $csc /nologo /target:exe /optimize+ "/out:$exe" /reference:System.ServiceProcess.dll (Join-Path $PSScriptRoot "$name.cs") 2>&1
+    if ($LASTEXITCODE -ne 0) { throw "The service could not be compiled: $out" }
+} elseif (Test-Path $exe) {
+    Write-Host "No C# compiler here: the compiled program next to this script is used (SHA-256 $((Get-FileHash $exe -Algorithm SHA256).Hash))."
+} else {
+    throw "Neither the .NET Framework 4 C# compiler (csc.exe) nor the compiled program ($exe, from the release) was found"
+}
 
 if (-not [System.Diagnostics.EventLog]::SourceExists($source)) { New-EventLog -LogName Application -Source $source }
 $bin = '"' + $exe + '" "' + $Php + '" "' + $server + '"'
@@ -93,6 +93,15 @@ if ($LASTEXITCODE -ne 0) { throw "The service's account could not be set (sc.exe
 # started again by Windows when it fails (also when PHP ends by itself: the service stops with an error then)
 & sc.exe failure $name reset= 86400 actions= restart/5000/restart/10000/restart/60000 | Out-Null
 & sc.exe failureflag $name 1 | Out-Null
+
+# its account (it exists once the service does): read the application and PHP, change only the data folder
+foreach ($g in @(@($root, 'RX', $false), @((Split-Path $Php), 'RX', $false), @($data, 'M', $true))) {
+    $a = @($g[0], '/grant', "${account}:(OI)(CI)$($g[1])", '/C', '/Q')
+    if ($g[2]) { $a += '/T' }
+    $out = & icacls.exe @a 2>&1
+    if ($LASTEXITCODE -ne 0) { throw "Permissions for $account on $($g[0]) could not be set: $out" }
+}
+Set-Content -Path (Join-Path $PSScriptRoot "$name.dirs") -Value @((Split-Path $Php), $data) -Encoding UTF8
 Start-Service -Name $name
 (Get-Service -Name $name).WaitForStatus('Running', [TimeSpan]::FromSeconds(30))
 Start-Sleep -Seconds 2
@@ -103,5 +112,5 @@ if ($ok) {
     Write-Host "$display installed and running: listening on $listen."
     Write-Host "Now have the web server pass <the application>/ws to it (docs/WEBSOCKET.md)."
 } else {
-    Write-Warning "$display is installed but nothing answers on $listen: see Event Viewer, Application, source '$source'."
+    Write-Warning "$display is installed but nothing answers on ${listen}: see Event Viewer, Application, source '$source'."
 }

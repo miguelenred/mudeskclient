@@ -146,7 +146,7 @@ The session stream must not be buffered or compressed.
 
 ## WebSocket (optional)
 
-On a server of your own (Linux) a session's stream and its keyboard and mouse can go through one WebSocket, to a small service of MuDeskClient's own, instead of HTTP requests. It is optional: without it everything works the same (shared hostings, Windows, IIS: nothing to set up). The page tries it once when it opens and uses it only when it answers, else HTTP as always; `'websocket' => false` in `config.php` turns it off (the page does not try it and the service ends at once). The first run's checks say whether it answered. Step by step for each case (your own server, a VPS, a managed server) and why it is worth it: [WEBSOCKET](WEBSOCKET.md).
+On a server of your own (Linux, or Windows with IIS or XAMPP) a session's stream and its keyboard and mouse can go through one WebSocket, to a small service of MuDeskClient's own, instead of HTTP requests. It is optional: without it everything works the same (shared hostings: nothing to set up). The page tries it once when it opens and uses it only when it answers, else HTTP as always; `'websocket' => false` in `config.php` turns it off (the page does not try it and the service ends at once). The first run's checks say whether it answered. Step by step for each case (your own server, a VPS, a managed server, Windows) and why it is worth it: [WEBSOCKET](WEBSOCKET.md).
 
 What it brings when it is there:
 
@@ -157,7 +157,7 @@ What it brings when it is there:
 
 What it needs:
 
-- Linux and PHP's command line (the same version and `php.ini` settings as the web's; its sessions get the service's `memory_limit`, or 256M when it has none, the command line's default: `php -d memory_limit=512M tools/ws-server.php` gives them more). With PHP's `pcntl` and `posix` (Debian's and Ubuntu's command line has them, and so does the Docker image) each session is a copy of the service, which compiled the code once: about 5 to 8 MB less for each session than a PHP started for it, which is what it does without them. The service runs as the web server's user (it reads and writes the same data folder) and listens on 127.0.0.1 only (`websocket_listen` in `config.php`, `127.0.0.1:8091` by default).
+- Linux or Windows, and PHP's command line (the same version and `php.ini` settings as the web's; its sessions get the service's `memory_limit`, or 256M when it has none, the command line's default: `php -d memory_limit=512M tools/ws-server.php` gives them more). With PHP's `pcntl` and `posix` (Debian's and Ubuntu's command line has them, and so does the Docker image) each session is a copy of the service, which compiled the code once: about 5 to 8 MB less for each session than a PHP started for it, which is what it does without them. The service runs as the web server's user (it reads and writes the same data folder) and listens on 127.0.0.1 only (`websocket_listen` in `config.php`, `127.0.0.1:8091` by default). On Windows it is a Windows service of its own, with an account of its own that may change only the data folder ([WEBSOCKET](WEBSOCKET.md#4-windows-iis-or-xampp)).
 - **Docker** and **`deploy/lxc/install.sh`** set it up: the image starts it next to Apache (also in the Kubernetes chart, whose ingress-nginx passes WebSockets on as they come); the script makes it the systemd service `mudesk-ws`.
 - On another server, start `php tools/ws-server.php` as a service, as the web server's user; with systemd, for example:
 

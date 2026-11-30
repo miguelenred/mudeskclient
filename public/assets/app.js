@@ -66,6 +66,8 @@ const ICONS = {
   eye: 'M2 12s3.5-7 10-7 10 7 10 7-3.5 7-10 7S2 12 2 12zM12 15a3 3 0 1 0 0-6a3 3 0 0 0 0 6z',
   rec: 'M12 3a9 9 0 1 0 0 18a9 9 0 0 0 0-18zM12 9a3 3 0 1 0 0 6a3 3 0 0 0 0-6z',
   stop: 'M7 7h10v10H7z',
+  zap: 'M13 2L4 14h7l-1 8 9-12h-7z',
+  zapoff: 'M13 2L4 14h7l-1 8 9-12h-7zM3 3l18 18',
 };
 const icon = (name) => {
   const s = document.createElementNS('http://www.w3.org/2000/svg', 'svg');
@@ -212,7 +214,8 @@ const formData = (form) => Object.fromEntries(new FormData(form).entries());
  * when it answered (WS.ok), else HTTP, as always. A promise of whether it answered.
  */
 const WS = { ok: false, tried: null };
-function probeWs() {
+function probeWs(again = false) {
+  if (again) WS.tried = null;                            // (the administrator's indicator, clicked: tried anew)
   if (WS.tried) return WS.tried;
   if (!S?.ws || typeof WebSocket !== 'function') return Promise.resolve(false);
   WS.tried = new Promise((resolve) => {
@@ -224,6 +227,29 @@ function probeWs() {
     setTimeout(() => end(false), 2000);
   });
   return WS.tried;
+}
+
+/**
+ * Administrators: whether this browser's sessions go through the WebSocket service, at the top of every page, with why not
+ * when they do not (turned off in config.php, a browser without WebSocket, or the service not answering at its path: not
+ * running, or the web server not passing that path to it), from the same check the sessions use. Its text on hover and
+ * focus, read out by screen readers, and on a click or a tap (no hover on touch screens), which checks again.
+ */
+function wsBadge() {
+  const b = h('button', { type: 'button', class: 'ws-badge checking' });
+  const show = (state) => {
+    const why = state === 'on' ? t('ws_badge_on') : state === 'checking' ? t('ws_badge_checking')
+      : !S.ws ? t('ws_badge_config') : typeof WebSocket !== 'function' ? t('ws_badge_browser') : t('ws_badge_down', new URL(S.ws, location.href).pathname);
+    b.className = 'ws-badge ' + (state === 'on' ? 'on' : state === 'checking' ? 'checking' : 'off');
+    b.setAttribute('title', why);
+    b.setAttribute('aria-label', why);
+    fill(b, icon(state === 'off' ? 'zapoff' : 'zap'));
+    return why;
+  };
+  const check = (again) => { show('checking'); return probeWs(again).then((ok) => show(ok ? 'on' : 'off')); };
+  b.addEventListener('click', () => check(true).then((why) => toast(why, false, 8000)));
+  check(false);                                          // (the page's own check, already under way or done)
+  return b;
 }
 
 async function loadState() {
@@ -384,6 +410,7 @@ function layout(active, content) {
       h('a', { class: 'brand', href: '#/conns' }, h('img', { src: 'assets/icon.svg', alt: '' }), t('app')),
       h('nav', {}, nav.map(([k, l]) => h('a', { href: '#/' + k, class: k === active ? 'active' : '' }, l))),
       h('span', { class: 'spacer' }),
+      S.user.role === 'admin' && wsBadge(),
       langSel,
       h('span', { class: 'muted small' }, S.user.username),
       btn(t('logout'), () => attempt(async () => {

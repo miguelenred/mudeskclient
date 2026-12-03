@@ -5,7 +5,7 @@
 #   docker run -d --name mudesk -p 8443:443 -v mudesk-data:/var/www/mudesk/data ghcr.io/miguelenred/mudeskclient
 # then open https://localhost:8443 and type the setup code: docker exec mudesk cat /var/www/mudesk/data/setup-code.php
 # (the base by its digest, not only its tag: the image built is the one checked; .github/dependabot.yml proposes each new one)
-FROM php:8.4-apache@sha256:95c1a1dfaaffef4bcfee563838c50620457a3c00196c4bf5ddb66934d707fea2
+FROM php:8.6-apache@sha256:17e914da4f48db2a395f3a9e69206cd311b2d8dfdebc802477a31a69a246ecff
 
 RUN docker-php-ext-install pcntl \
  && docker-php-ext-enable opcache \

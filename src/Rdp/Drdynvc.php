@@ -32,15 +32,17 @@ final class Drdynvc implements Channel
      * $mic: the browser's microphone is offered (the connection option "Microphone and camera", off by default).
      * $touch: multitouch is taken (the connection option, off by default; see Rdpei).
      * $camera: the browser's camera, by this name, offered (with the microphone, when the browser has one); null: none.
+     * $camH264: the browser encodes its camera's pictures in H.264 (offered first, see Rdpecam).
      */
-    public function __construct(private Client $c, private bool $avc = false, bool $mic = false, bool $touch = false, ?string $camera = null)
+    public function __construct(private Client $c, private bool $avc = false, bool $mic = false, bool $touch = false, ?string $camera = null,
+        bool $camH264 = false)
     {
         if ($mic) {
             $this->mic = new Audin($c, fn(string $m) => $this->micId === null ? null : $this->sendData($this->micId, $m));
         }
         if ($camera !== null) {
             $this->cam = new Rdpecam($c, fn(string $m) => $this->camEnumId === null ? null : $this->sendData($this->camEnumId, $m),
-                fn(int $ch, string $m) => isset($this->camIds[$ch]) ? $this->sendData($ch, $m) : null, $camera);
+                fn(int $ch, string $m) => isset($this->camIds[$ch]) ? $this->sendData($ch, $m) : null, $camera, $camH264);
         }
         if ($touch) {
             $this->touch = new Rdpei($c, fn(string $m) => $this->touchId === null ? null : $this->sendData($this->touchId, $m));
@@ -136,7 +138,7 @@ final class Drdynvc implements Channel
                 if ($ok && $name === self::GFX) {
                     $this->gfxId = $id;
                     // CAPS_ADVERTISE: 8.1 (with AVC420 when the browser decodes H.264) and 8.0; with H.264 also 10.7 first:
-                    // Windows only uses H.264 with 10.x (offered 8.1 it chose 8.0); AVC444 is shown from its 4:2:0 view.
+                    // Windows only uses H.264 with 10.x (offered 8.1 it chose 8.0); AVC444 in full colour where the browser gives its planes.
                     // 10.7 flag 0x80 (SCALEDMAP_DISABLE): surfaces mapped 1:1, as with 8.x
                     $caps = ($this->avc ? pack('VVV', 0x000A0701, 4, 0x80) : '') . pack('VVV', 0x00080105, 4, $this->avc ? 0x10 : 0) . pack('VVV', 0x00080004, 4, 0);
                     $this->send(3, $id, pack('vvV', 0x0012, 0, 10 + strlen($caps)) . pack('v', strlen($caps) / 12) . $caps);
@@ -254,13 +256,19 @@ final class Drdynvc implements Channel
         }
     }
 
-    /** Microphone audio from the browser (16-bit PCM in the format it was told); what the remote computer was sent of it (see Audin::fromBrowser). */
+    /** Microphone audio from the browser (16-bit PCM or IMA ADPCM, in the format it was told); what the remote computer was sent of it (see Audin::fromBrowser). */
     public function micData(string $pcm): string
     {
         return $this->micId !== null ? $this->mic->fromBrowser($pcm) : '';
     }
 
-    /** From the browser's camera: u8 the start it belongs to (F_CAM), then a picture (JPEG), or nothing when it could not open its camera. */
+    /** What micData() gave, as 16-bit PCM (for a recording: Audin::pcm). */
+    public function micPcm(string $sent): string
+    {
+        return $this->mic?->pcm($sent) ?? $sent;
+    }
+
+    /** From the browser's camera: u8 the start it belongs to (F_CAM), then a picture (JPEG; H.264 after a u8 of flags), or nothing when it could not open its camera. */
     public function camData(string $m): void
     {
         if ($this->camIds && $m !== '') {

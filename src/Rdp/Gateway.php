@@ -21,9 +21,10 @@ use MuDesk\{Secret, Text};
  * TLS works; a pair made by stream_socket_pair() takes no TLS at all), and pump() moves what it writes there into the tunnel
  * and what comes out of the tunnel back to it. Transport calls pump() while it waits, and the session's loop on each turn.
  *
- * Tested through an open-source gateway in front of Windows 11 (a whole session; both transports; NTLM and Kerberos), and in
- * the tests against tests/fixtures/rdg_server.php, written from the specification; the RPC transport against
- * tests/fixtures/rpc_gateway.php (an independent client goes through it too); not yet against Windows Server's own.
+ * Tested through an open-source gateway in front of Windows 11 (a whole session; both transports; NTLM and Kerberos), and
+ * against the gateways of Windows Server 2022 (its three transports, the older two forced) and 2012 R2; in the tests against
+ * tests/fixtures/rdg_server.php, written from the specification; the RPC transport also against
+ * tests/fixtures/rpc_gateway.php (an independent client goes through it too). Not yet against Server 2008's or 2008 R2's.
  */
 final class Gateway
 {
@@ -41,6 +42,7 @@ final class Gateway
     private const NAP_DENIED = 0x800759DB;      // E_PROXY_NAP_ACCESSDENIED: the user not allowed by its policies (CAP)
     private const CAPS_MISMATCH = 0x800759E9;   // E_PROXY_CAPABILITYMISMATCH: it wants a capability this client lacks
     private const CAPS = 0x0C;                  // consent messages and service messages (HTTP_CAPABILITY_MESSAGING_*)
+    private const PACKETS_MAX = 150000;         // packets of the gateway at once (4 MB at most are read in a turn)
     private const MESSAGES_MAX = 8;             // service messages kept until the session shows them
     // the older transport: the handshake response, the first packet after the stream's few random bytes (10 in practice)
     private const HANDSHAKE_HEAD = "\x02\x00\x00\x00\x12\x00\x00\x00";
@@ -116,58 +118,63 @@ final class Gateway
                                 string $target, int $targetPort, string $clientName, ?callable $verifyCert = null, ?callable $consent = null)
     {
         $password = Secret::from($password);                 // (sealed while this connection is held: see Secret)
-        [$this->sock, $cert] = self::connect($gwHost, $ip, $port);
-        $this->certFingerprint = (string)openssl_x509_fingerprint($cert, 'sha256');
-        if ($verifyCert !== null) {
-            $verifyCert($this->certFingerprint, (string)openssl_x509_fingerprint($cert, 'sha1'));
-        }
-        Transport::tlsWorked(self::tlsKey($gwHost, $port), Transport::tlsProtocol($this->sock));   // (once its certificate is the one pinned)
-        // the Host header: an IPv6 address in brackets, and the port when it is not HTTPS's own
-        $hostHeader   = (str_contains($gwHost, ':') ? "[$gwHost]" : $gwHost) . ($port !== 443 ? ":$port" : '');
-        $this->connId = vsprintf('{%s-%s-%s-%s-%s}', self::guidParts());
-        $creds        = [$gwHost, $user, $domain, $password, self::bindings($cert)];
-        if (self::$only === 'rpc') {
-            $this->rpcOpen($hostHeader, $gwHost, $ip, $port, $user, $domain, $password, $creds[4], $target, $targetPort, $clientName, $consent);
-            $this->pair();
-            return;
-        }
+        // its Kerberos keys not kept for the session, however it ended: signed in, the RPC transport, or failed (before,
+        // only once the HTTP transport's tunnel was open: the others left the user's ticket and the keys in memory)
         try {
-            $status = $this->signIn('RDG_OUT_DATA', $hostHeader, self::$only !== 'http', ...$creds);
-        } catch (ProtocolException $e) {
-            if (!$this->noHttpTransport) {
-                throw $e;
+            [$this->sock, $cert] = self::connect($gwHost, $ip, $port);
+            $this->certFingerprint = (string)openssl_x509_fingerprint($cert, 'sha256');
+            if ($verifyCert !== null) {
+                $verifyCert($this->certFingerprint, (string)openssl_x509_fingerprint($cert, 'sha1'));
             }
-            // no HTTP transport (Windows Server 2008, 2008 R2): RPC over HTTP
-            $this->rpcOpen($hostHeader, $gwHost, $ip, $port, $user, $domain, $password, $creds[4], $target, $targetPort, $clientName, $consent);
+            Transport::tlsWorked(self::tlsKey($gwHost, $port), Transport::tlsProtocol($this->sock));   // (once its certificate is the one pinned)
+            // the Host header: an IPv6 address in brackets, and the port when it is not HTTPS's own
+            $hostHeader   = (str_contains($gwHost, ':') ? "[$gwHost]" : $gwHost) . ($port !== 443 ? ":$port" : '');
+            $this->connId = vsprintf('{%s-%s-%s-%s-%s}', self::guidParts());
+            $creds        = [$gwHost, $user, $domain, $password, self::bindings($cert)];
+            if (self::$only === 'rpc') {
+                $this->rpcOpen($hostHeader, $gwHost, $ip, $port, $user, $domain, $password, $creds[4], $target, $targetPort, $clientName, $consent);
+                $this->pair();
+                return;
+            }
+            try {
+                $status = $this->signIn('RDG_OUT_DATA', $hostHeader, self::$only !== 'http', ...$creds);
+            } catch (ProtocolException $e) {
+                if (!$this->noHttpTransport) {
+                    throw $e;
+                }
+                // no HTTP transport (Windows Server 2008, 2008 R2): RPC over HTTP
+                $this->rpcOpen($hostHeader, $gwHost, $ip, $port, $user, $domain, $password, $creds[4], $target, $targetPort, $clientName, $consent);
+                $this->pair();
+                return;
+            }
+            if ($status === 200) {
+                // the older transport: this connection brings the gateway's packets (after a few random bytes), a second
+                // one, signed in too, takes the client's in chunks
+                $this->legacy    = true;
+                $this->transport = 'http';
+                $this->seed      = true;
+                [$s, $cert2] = self::connect($gwHost, $ip, $port);
+                if (!hash_equals($this->certFingerprint, (string)openssl_x509_fingerprint($cert2, 'sha256'))) {
+                    fclose($s);
+                    throw new ProtocolException('Gateway: its second connection has another certificate', 'gateway');
+                }
+                [$outSock, $outIn, $this->sock, $this->in] = [$this->sock, $this->in, $s, ''];
+                if ($this->signIn('RDG_IN_DATA', $hostHeader, false, ...$creds) !== 200) {
+                    throw new ProtocolException('Gateway: the IN channel was not opened', 'gateway');
+                }
+                // the request that carries the client's packets: on its own (a gateway may read it as one piece), and
+                // unanswered
+                $this->write('RDG_IN_DATA ' . self::PATH . " HTTP/1.1\r\nHost: $hostHeader\r\nAccept: */*\r\nCache-Control: no-cache\r\nPragma: no-cache\r\n"
+                    . "Connection: Keep-Alive\r\nRDG-Connection-Id: {$this->connId}\r\nUser-Agent: MS-RDGateway/1.0\r\n" . $this->cookieHeader()
+                    . "Transfer-Encoding: chunked\r\n\r\n");
+                [$this->inSock, $this->sock, $this->in] = [$s, $outSock, $outIn];
+            }
+            $this->open($target, $targetPort, $clientName, $consent);
             $this->pair();
-            return;
+        } finally {
+            $this->krb instanceof Kerberos && $this->krb->forget();
+            $this->krb = null;
         }
-        if ($status === 200) {
-            // the older transport: this connection brings the gateway's packets (after a few random bytes), a second one,
-            // signed in too, takes the client's in chunks
-            $this->legacy    = true;
-            $this->transport = 'http';
-            $this->seed      = true;
-            [$s, $cert2] = self::connect($gwHost, $ip, $port);
-            if (!hash_equals($this->certFingerprint, (string)openssl_x509_fingerprint($cert2, 'sha256'))) {
-                fclose($s);
-                throw new ProtocolException('Gateway: its second connection has another certificate', 'gateway');
-            }
-            [$outSock, $outIn, $this->sock, $this->in] = [$this->sock, $this->in, $s, ''];
-            if ($this->signIn('RDG_IN_DATA', $hostHeader, false, ...$creds) !== 200) {
-                throw new ProtocolException('Gateway: the IN channel was not opened', 'gateway');
-            }
-            // the request that carries the client's packets: on its own (a gateway may read it as one piece), and unanswered
-            $this->write('RDG_IN_DATA ' . self::PATH . " HTTP/1.1\r\nHost: $hostHeader\r\nAccept: */*\r\nCache-Control: no-cache\r\nPragma: no-cache\r\n"
-                . "Connection: Keep-Alive\r\nRDG-Connection-Id: {$this->connId}\r\nUser-Agent: MS-RDGateway/1.0\r\n" . $this->cookieHeader()
-                . "Transfer-Encoding: chunked\r\n\r\n");
-            [$this->inSock, $this->sock, $this->in] = [$s, $outSock, $outIn];
-        }
-        $this->open($target, $targetPort, $clientName, $consent);
-        $this->pair();
-        // its Kerberos keys not kept for the session (signed in: nothing asks for them again)
-        $this->krb instanceof Kerberos && $this->krb->forget();
-        $this->krb = null;
     }
 
     /**
@@ -229,8 +236,11 @@ final class Gateway
     private function pair(): void
     {
         if (!is_resource(self::$listener)) {
-            self::$listener = @stream_socket_server('tcp://127.0.0.1:0', $en, $es, STREAM_SERVER_BIND | STREAM_SERVER_LISTEN,
-                stream_context_create(['socket' => ['tcp_nodelay' => true]])) ?: null;
+            // (on Windows its port its own where PHP's sockets extension allows it: bound as PHP binds, another account could
+            // bind it too, take the client's end, and the pair failed)
+            self::$listener = (PHP_OS_FAMILY === 'Windows' ? \MuDesk\Sessions::listenLocal(true) : null)
+                ?? (@stream_socket_server('tcp://127.0.0.1:0', $en, $es, STREAM_SERVER_BIND | STREAM_SERVER_LISTEN,
+                stream_context_create(['socket' => ['tcp_nodelay' => true]])) ?: null);
         }
         $ctx = stream_context_create(['socket' => ['tcp_nodelay' => true], 'ssl' => ['verify_peer' => false, 'verify_peer_name' => false,
             'allow_self_signed' => true, 'capture_peer_cert' => true, 'security_level' => Transport::SECURITY_LEVEL, 'SNI_enabled' => false]]);   // (as Transport's)
@@ -345,6 +355,7 @@ final class Gateway
                 }
                 throw new ProtocolException("Gateway: HTTP $status to the sign-in", 'gateway');
             }
+            $krb->forget();                           // (its keys overwritten: before, a refused ticket kept them all session)
             $this->krb = false;                       // (401: its ticket not taken there; NTLM on the same connection, as
         }                                             // Windows' own client falls back)
         foreach (['NTLM', 'Negotiate'] as $scheme) {
@@ -604,8 +615,12 @@ final class Gateway
         $end = microtime(true) + $wait;
         for (;;) {
             $this->incoming();
-            while ($this->queue !== []) {
-                [$t, $body] = array_shift($this->queue);
+            // (in order, not array_shift: each one moved all the rest, and a gateway sending 100,000 small packets before its
+            // answer kept a core busy 12 s, past its 8 s wait; now 0.1 s, its wait checked meanwhile)
+            foreach ($this->queue as $i => [$t, $body]) {
+                if (($i & 1023) === 1023 && microtime(true) > $end) {
+                    throw new ProtocolException('Gateway: no answer', 'gateway');
+                }
                 if ($t === self::KEEPALIVE) {
                     $this->send(self::KEEPALIVE, '');
                     continue;
@@ -616,9 +631,11 @@ final class Gateway
                 if ($t !== $type || strlen($body) < $min) {
                     throw new ProtocolException("Gateway: packet $t where $type was expected", 'gateway');
                 }
+                $this->queue = array_slice($this->queue, $i + 1);   // (those after it: for the next step)
                 return $body;
             }
-            if ($this->closed) {                       // (a close frame, the stream's end: no answer will come)
+            $this->queue = [];
+            if ($this->closed) {                    // (a close frame, the stream's end: no answer will come)
                 throw new ProtocolException('Gateway: it closed the connection', 'gateway');
             }
             if (microtime(true) > $end) {
@@ -657,6 +674,10 @@ final class Gateway
             }
             if ($len - $o < $n) {
                 break;
+            }
+            // (4 MB of empty packets took 120 MB of memory, some servers' limit for the whole process: no computer sends that)
+            if (count($this->queue) >= self::PACKETS_MAX) {
+                throw new ProtocolException('Gateway: too many packets at once', 'gateway');
             }
             $this->queue[] = [$t, substr($this->pkt, $o + 8, $n - 8)];
             $o += $n;

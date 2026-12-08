@@ -1,6 +1,10 @@
 <?php
 // MuDeskClient - https://miguelenred.es/mudeskclient - Apache License 2.0
 declare(strict_types=1);
+// (a command-line tool: nothing when a web server runs it, as OpenLiteSpeed without its rewriting did)
+if (PHP_SAPI !== 'cli' && PHP_SAPI !== 'phpdbg') {
+    exit;
+}
 // A server with Standard RDP Security for the tests (MS-RDPBCGR 5.3), as Windows XP and Server 2003 answer: the X.224
 // answer without negotiation (xp), a refusal of TLS (refuse: RDP_NEG_FAILURE SSL_NOT_ALLOWED_BY_SERVER, then as xp), TLS
 // chosen but no TLS the client shares (tlsfail: Server 2003's RC4 and triple DES, which OpenSSL 3 leaves out; then as xp)

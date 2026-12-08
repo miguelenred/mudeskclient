@@ -8,6 +8,10 @@
 // principals of a Windows Server 2003 domain (RC4_PRINCIPALS: their keys, tickets and session keys rc4-hmac) and RFC 4757's
 // GSS tokens are written here on their own, from RFC 4757.
 declare(strict_types=1);
+// (a command-line tool: nothing when a web server runs it, as OpenLiteSpeed without its rewriting did)
+if (PHP_SAPI !== 'cli' && PHP_SAPI !== 'phpdbg') {
+    exit;
+}
 
 use MuDesk\Rdp\{Der, KerberosCrypto as KC, Rc4, Reader};
 use MuDesk\Text;

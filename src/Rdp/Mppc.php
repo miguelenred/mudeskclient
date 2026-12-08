@@ -139,8 +139,14 @@ final class Mppc
         $end  = min($len, self::SIZE - $from);
         $out  = (string)substr($this->old, $from, $end);
         $out .= str_repeat("\0", $end - strlen($out));
-        for ($i = $end, $n = strlen($h); $i < $len; $i++) {
-            $out .= $i - $end < $n ? $h[$i - $end] : $out[$i - $end - $n];
+        // past the ring's end: its front (what was written since the restart), then this copy's own bytes again, a period of
+        // the old part and all of $h. Whole strings: a byte at a time, a hostile computer's 6-byte copies of 64 KB each took
+        // 29 ms (350 bytes a second kept a core busy)
+        if ($len > $end) {
+            $out .= substr($h, 0, $len - $end);
+            if (strlen($out) < $len) {
+                $out = substr(str_repeat($out, intdiv($len, strlen($out)) + 1), 0, $len);
+            }
         }
         return $out;
     }

@@ -314,6 +314,15 @@ check('the drive: its label the folder\'s name, NTFS, a disk; device controls no
   label === 'Fotos' && vol.v.getUint32(0, true) === 17 + 10 && attr.v.getUint32(4, true) === 7 && devi.v.getUint32(4, true) === 7 && devi.v.getUint32(8, true) === 0
   && hex(ioctl.status) === '0xc00000bb' && lock.status === 0, JSON.stringify({ label }));
 
+// in use while the server reads or writes a file of it (the planned reconnection waits: session.js), not for a listing
+{
+  const before = (folder.usedAt = 0, folder.busy);
+  await ask(id(vh), 0x0A, info(1));
+  const listed = folder.busy;
+  await ask(id(vh), 0x03, rw(1, 0));
+  check('in use for 3 s after a read or a write, not for the rest', !before && !listed && folder.busy, JSON.stringify([before, listed, folder.busy]));
+}
+
 // another folder chosen while requests wait here: those left out (the gateway answered them: no longer waited for), never
 // run on the new folder (an overwrite queued for the old one emptied the new one's file of that name)
 {

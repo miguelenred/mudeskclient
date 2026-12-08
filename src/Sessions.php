@@ -59,7 +59,31 @@ final class Sessions
 
     public static function validSid(string $sid): bool
     {
-        return (bool)preg_match('/^[a-f0-9]{32}$/', $sid);
+        return (bool)preg_match('/^[a-f0-9]{32}$/D', $sid);
+    }
+
+    /**
+     * (Windows) a listening socket on 127.0.0.1 whose port is its own, not blocking; null without PHP's sockets extension.
+     * Bound with SO_EXCLUSIVEADDRUSE: PHP's own binds (stream_socket_server) set SO_REUSEADDR, which on Windows lets another
+     * socket bind the same port, another account's too, and that one then got some of the connections and what they carried
+     * (a session's secret, its input). Accepted connections take Nagle's delay off when $noDelay. The stream lives on its own
+     * (the extension's socket only refers to it): closed when closed or no longer referred to. Before, its socket kept here as
+     * well, for good: a session dropped without close() went on listening, and its port was taken for a running session.
+     */
+    public static function listenLocal(bool $noDelay = false): mixed
+    {
+        if (!function_exists('socket_export_stream') || ($s = @socket_create(AF_INET, SOCK_STREAM, SOL_TCP)) === false) {
+            return null;
+        }
+        // (SO_EXCLUSIVEADDRUSE is ~SO_REUSEADDR: -5; the extension has no name for it)
+        if (!@socket_set_option($s, SOL_SOCKET, -5, 1) || !@socket_bind($s, '127.0.0.1', 0) || !@socket_listen($s, 128)) {
+            socket_close($s);
+            return null;
+        }
+        $noDelay && @socket_set_option($s, SOL_TCP, TCP_NODELAY, 1);   // (Windows: the connections it accepts take it)
+        $l = socket_export_stream($s);
+        stream_set_blocking($l, false);
+        return $l;
     }
 
     private static function file(string $sid, string $ext): string
@@ -116,20 +140,26 @@ final class Sessions
     }
 
     /**
-     * Whether this server has room for sessions that ask more of it (the sharpest picture: more pixels sent): under three
-     * quarters of max_sessions_total in use (when one is set) and, where PHP can tell (Linux), its processors under three
-     * quarters busy (the load of the last minute against how many there are). Its bandwidth is not known here.
+     * Whether this server has room for sessions that ask more of it (the sharpest picture: more pixels sent): under the
+     * administrator's sharp_limit (85 % by default) of max_sessions_total in use (when one is set) and, where PHP can tell
+     * (Linux), of its processors busy (the load of the last minute against how many there are). Its bandwidth is not known
+     * here. Before, three quarters, fixed.
      */
     public static function roomForMore(): bool
     {
         $load = function_exists('sys_getloadavg') ? @sys_getloadavg() : false;
-        return self::roomFor(self::inUse(), Settings::get('max_sessions_total'), is_array($load) ? (float)$load[0] : null, self::cpus());
+        return self::roomFor(self::inUse(), Settings::get('max_sessions_total'), is_array($load) ? (float)$load[0] : null, self::cpus(),
+            (int)Settings::get('sharp_limit'));
     }
 
-    /** roomForMore() of these figures: the PHP processes in use, their limit (0: none), the load and the processors (null, 0: unknown). */
-    public static function roomFor(int $inUse, int $total, ?float $load, int $cpus): bool
+    /**
+     * roomForMore() of these figures: the PHP processes in use, their limit (0: none), the load and the processors (null, 0:
+     * unknown), and the share of them that may be in use, in % (50 to 100).
+     */
+    public static function roomFor(int $inUse, int $total, ?float $load, int $cpus, int $pct = 85): bool
     {
-        return !($total > 0 && $inUse >= 0.75 * $total) && !($load !== null && $cpus > 0 && $load >= 0.75 * $cpus);
+        $k = max(50, min(100, $pct)) / 100;
+        return !($total > 0 && $inUse >= $k * $total) && !($load !== null && $cpus > 0 && $load >= $k * $cpus);
     }
 
     /** The processors of this server (Linux's /proc/cpuinfo), 0 when PHP cannot tell (another system, or a hosting that hides it). */
@@ -193,6 +223,23 @@ final class Sessions
         return count($all) + array_sum(array_map(static fn(array $s): int => max(0, (int)($s['viewers'] ?? 0)), $all));
     }
 
+    /**
+     * The administrator allowed less sharing ($mode: share_mode): the links it no longer allows revoked in every running
+     * session (all when off; those with control when only watching), their guests let go at once. Returns how many.
+     */
+    public static function limitShares(string $mode): int
+    {
+        $n = 0;
+        foreach ($mode === 'control' ? [] : self::running() as $s) {
+            foreach ((array)($s['shares'] ?? []) as $id => $x) {
+                if (($mode === 'off' || ($x['mode'] ?? '') === 'control') && self::unshare((string)$s['sid'], (string)$id)) {
+                    $n++;
+                }
+            }
+        }
+        return $n;
+    }
+
     /** Running sessions (stale entries are cleaned up), without their input token: only the session's browser has it. */
     public static function active(?string $uid = null): array
     {
@@ -237,7 +284,7 @@ final class Sessions
      */
     private static function bury(string $sid): void
     {
-        $lock = self::$registering ? null : fopen(Config::dir('run/register.lock'), 'c');   // (register() holds it already)
+        $lock = self::$registering ? null : Store::lockFile(Config::dir('run/register.lock'));   // (register() holds it already)
         $lock && flock($lock, LOCK_EX);
         try {
             $f = self::file($sid, 'json');
@@ -292,7 +339,46 @@ final class Sessions
     }
 
     /**
-     * Registers a running session unless a limit is reached (0 = none): its user's ('too_many_sessions'), the sessions its user
+     * Moves running session $sid to another computer of its balancing group (rdp.php, once admitted: the first one did not
+     * answer): its 'host' and 'target' (Connections::targetKey) rewritten under register()'s lock, unless that computer has
+     * $perTarget sessions of all users already (Connections::targetLimit, 0 = none). 'ok', 'conn_in_use' (its registration
+     * unchanged), or 'register_failed' (it cannot be written, or the session ended meanwhile).
+     */
+    public static function retarget(string $sid, string $host, string $target, int $perTarget = 0): string
+    {
+        $lock = Store::lockFile(Config::dir('run/register.lock'));
+        flock($lock, LOCK_EX);
+        self::$registering = true;            // (running() takes no lock of its own meanwhile: this one is held)
+        try {
+            if ($perTarget > 0 && count(array_filter(self::running(), static fn(array $s): bool => ($s['sid'] ?? '') !== $sid
+                && ($s['target'] ?? null) === $target)) >= $perTarget) {
+                return 'conn_in_use';
+            }
+            $info = self::info($sid);
+            if ($info === null || !is_file(self::file($sid, 'mode'))) {
+                return 'register_failed';
+            }
+            [$info['host'], $info['target']] = [$host, $target];
+            if (!self::put($sid, $info)) {
+                return 'register_failed';
+            }
+            // ended while it was written (as in rewrite(): its end takes no lock): its file not left behind
+            clearstatcache(true, self::file($sid, 'mode'));
+            if (!is_file(self::file($sid, 'mode'))) {
+                @unlink(self::file($sid, 'json'));
+                return 'register_failed';
+            }
+            return 'ok';
+        } finally {
+            self::$registering = false;
+            flock($lock, LOCK_UN);
+            fclose($lock);
+        }
+    }
+
+    /**
+     * Registers a running session unless a limit is reached (0 = none): its user's ('too_many_sessions'), its computer's
+     * ($perTarget sessions of all users with its target, 'conn_in_use': see Connections::targetLimit), the sessions its user
      * may start in a minute ('too_many_starts', config.php's session_starts_per_minute) or that of all the users together
      * ('busy': each session holds a PHP worker, and so does each guest watching one, counted too: see inUse());
      * 'register_failed' when its registration cannot be written (the
@@ -307,7 +393,7 @@ final class Sessions
      * other session's start meanwhile; a running one answers within a millisecond, and one not told ends anyway once the
      * remote computer gives its session to the new connection).
      */
-    public static function register(string $sid, array $info, int $perUser = 0, int $total = 0, ?array $replaces = null): self|string
+    public static function register(string $sid, array $info, int $perUser = 0, int $total = 0, ?array $replaces = null, int $perTarget = 0): self|string
     {
         $old = (string)($replaces['sid'] ?? '');
         $o   = $replaces !== null && $old !== $sid && self::validSid($old) ? self::info($old) : null;
@@ -319,7 +405,7 @@ final class Sessions
         // not: there, running while its registration was touched by the loop's heartbeat (every 15 s) lately
         $running = $o !== null && self::send($old, pack('V', 0xFFFFFFFF) . "\x09replaced", 0.03)
             && (@file_get_contents(self::file($old, 'mode')) !== 'file' || self::touchedWithin($old, 20));
-        $lock = fopen(Config::dir('run/register.lock'), 'c');
+        $lock = Store::lockFile(Config::dir('run/register.lock'));
         flock($lock, LOCK_EX);
         self::$registering = true;
         $replaced = null;
@@ -334,6 +420,11 @@ final class Sessions
             if ($total > 0 && self::inUse($all) >= $total) {
                 return 'busy';
             }
+            // the sessions with its computer at once ($perTarget, the administrator's: Connections::targetLimit), by its
+            // target (Connections::targetKey)
+            if ($perTarget > 0 && count(array_filter($all, static fn(array $s): bool => ($s['target'] ?? null) === ($info['target'] ?? ''))) >= $perTarget) {
+                return 'conn_in_use';
+            }
             // (before, how many at once only: an account taken over could open and close its sessions in a loop)
             $perMin = max(0, (int)Config::get('session_starts_per_minute'));
             $uid    = (string)($info['uid'] ?? '');
@@ -342,7 +433,10 @@ final class Sessions
             if ($perMin > 0 && count($recent) >= $perMin) {
                 return 'too_many_starts';
             }
-            if (!self::put($sid, $info + ['sid' => $sid, 'started' => date('c')])) {
+            // a sid used before is never taken again (the page makes it: its audit lines, recordings and trace are that
+            // session's). Before, one that had ended could be started again by another user who had learnt it (a guest's
+            // link, the administrators' list), its lines and usage mixed with the first one's
+            if (!self::claim($sid) || !self::put($sid, $info + ['sid' => $sid, 'started' => date('c')])) {
                 return 'register_failed';
             }
             if ($there) {
@@ -382,9 +476,11 @@ final class Sessions
         $ok  = Config::get('ipc') !== 'file' && function_exists('stream_socket_server');
         // Windows has no Unix sockets for PHP: a TCP port of this computer only (127.0.0.1), whose messages must start with
         // a secret of the session kept in its mode file. The queue file it used instead was read every 20 ms: each key,
-        // mouse move and frame acknowledgement waited up to 20 ms for it
+        // mouse move and frame acknowledgement waited up to 20 ms for it. That port its own (listenLocal, PHP's sockets
+        // extension): bound as PHP binds, another account of the computer could bind it too and take the session's secret
+        // from the connections it got. Without the extension, the queue file
         $tcp = $ok && PHP_OS_FAMILY === 'Windows';
-        $srv = !$ok ? false : @stream_socket_server($tcp ? 'tcp://127.0.0.1:0' : 'unix://' . $path, $en, $es);
+        $srv = !$ok ? false : ($tcp ? self::listenLocal() ?? false : @stream_socket_server('unix://' . $path, $en, $es));
         if ($srv !== false) {
             stream_set_blocking($srv, false);
             $s->server = $srv;
@@ -415,10 +511,11 @@ final class Sessions
         return is_file($f) && @touch($f);
     }
 
-    /** Streams to watch with stream_select (empty in queue-file mode). */
+    /** Streams to watch with stream_select (in queue-file mode only the WebSocket service's input, if any). */
     public function streams(): array
     {
-        return $this->server === null ? [] : [$this->server, ...$this->conns];
+        $in = Http::$serviceIn !== null && !Http::$serviceEnded && is_resource(Http::$serviceIn) ? [Http::$serviceIn] : [];
+        return $this->server === null ? $in : [$this->server, ...$this->conns, ...$in];
     }
 
     public function polling(): bool
@@ -440,7 +537,7 @@ final class Sessions
                 $this->lookedAt = microtime(true);
             }
             while ($look && ($c = @stream_socket_accept($this->server, 0)) !== false) {
-                if (count($this->conns) >= 128) {           // (a local process opening connections it never ends)
+                if (count($this->conns) >= 128 && !$this->makeRoom()) {   // (a local process opening connections it never ends)
                     fclose($c);
                     continue;
                 }
@@ -462,7 +559,9 @@ final class Sessions
                 // session's input and memory (a guest's whole is taken out of these at once, below)
                 // (the 10 s only for one not yet at its end: one whole by now, its last part come while the loop was held, a
                 // reconnection, a redirect, was dropped with it)
-                if (strlen($b) > 4 * 1048576 + 64 || isset($this->since[$i]) && microtime(true) - $this->since[$i] > 10 && !feof($c)
+                // (TCP: one that has not shown the secret within 2 s, as a sender does at once, no longer kept for 10 s)
+                if (strlen($b) > 4 * 1048576 + 64 || isset($this->since[$i]) && !feof($c)
+                        && microtime(true) - $this->since[$i] > ($this->secret !== null && strlen($b) < 32 ? 2 : 10)
                     || $this->secret !== null && strlen($b) >= 32 && !hash_equals($this->secret, substr($b, 0, 32))) {
                     fclose($c);
                     unset($this->conns[$i], $this->parts[$i], $this->since[$i]);
@@ -472,7 +571,7 @@ final class Sessions
                 if (strlen($b) >= $p + 22 && substr($b, $p, 6) === self::WATCH) {   // a guest (its secret checked above): kept open, shown the session
                     $id = substr($b, $p + 6, 16);
                     unset($this->conns[$i], $this->parts[$i], $this->since[$i]);
-                    if (count($this->viewers) + count($this->joining) >= self::MAX_VIEWERS || !preg_match('/^[0-9a-f]{16}$/', $id)) {
+                    if (count($this->viewers) + count($this->joining) >= self::MAX_VIEWERS || !preg_match('/^[0-9a-f]{16}$/D', $id)) {
                         fclose($c);
                         continue;
                     }
@@ -509,22 +608,39 @@ final class Sessions
                 fclose($h);
             }
         }
-        while (strlen($this->pending) >= 4) {
-            $n = unpack('V', $this->pending)[1];
-            if (strlen($this->pending) < 4 + $n) {
-                break;
+        if (Http::$serviceIn !== null) {
+            // the browser's messages through the WebSocket service, on the session's own input (Http::serviceRead): each as
+            // a connection brings one, checked there (browserOk) and again here. Read when the select says it has some (or
+            // without a select): what Http::aborted() read meanwhile is taken below anyway
+            if ($ready === null || in_array(Http::$serviceIn, $ready, true)) {
+                Http::serviceRead();
             }
-            $msg           = substr($this->pending, 4, $n);
-            $this->pending = substr($this->pending, 4 + $n);
-            $seq = strlen($msg) >= 4 ? unpack('V', $msg)[1] : -1;
+            $b = Http::$serviceInput;
+            for ($at = 0; strlen($b) - $at >= 4 && strlen($b) - $at - 4 >= ($n = unpack('V', $b, $at)[1]); $at += 4 + $n) {
+                if (self::browserOk($m = substr($b, $at + 4, $n))) {
+                    $this->pending .= pack('V', $n);
+                    $this->pending .= $m;                   // (two appends: no third copy of the message)
+                }
+            }
+            // (one longer than a message can be: what follows cannot be told apart, so it is all left out)
+            Http::$serviceInput = strlen($b) - $at >= 4 && unpack('V', $b, $at)[1] > 4 * 1048576 + 64 ? '' : (string)substr($b, $at);
+        }
+        // (walked with an offset, what is left cut once: before, the rest was copied after every message, and a burst of
+        // small ones took the square of their number)
+        $p   = $this->pending;
+        $len = strlen($p);
+        for ($at = 0; $len - $at >= 4 && $len - $at - 4 >= ($n = unpack('V', $p, $at)[1]); $at += 4 + $n) {
+            $seq = $n >= 4 ? unpack('V', $p, $at + 4)[1] : -1;
             if ($seq === self::OUT_OF_BAND || $seq === self::GUEST_INPUT) {   // an administrator's kill, a share revoked; a guest's input
-                $this->events[] = ($seq === self::GUEST_INPUT ? "\x22" : '') . substr($msg, 4);
+                $this->events[] = ($seq === self::GUEST_INPUT ? "\x22" : '') . substr($p, $at + 8, $n - 4);
                 continue;
             }
             if ($seq >= $this->seq) {
-                $this->held[$seq] = substr($msg, 4);
+                $this->held[$seq] = (string)substr($p, $at + 8, $n - 4);
             }
         }
+        $this->pending = $at > 0 ? (string)substr($p, $at) : $p;
+        unset($p);
         // the browser sends several requests in parallel: deliver them in sequence order
         if ($this->held && !isset($this->held[$this->seq])) {
             $this->gapSince ??= microtime(true);
@@ -555,7 +671,7 @@ final class Sessions
 
     /**
      * A message of the session's own browser, its input token checked before: 204 delivered, 410 the session is gone, 404
-     * not one it may send (types 9 and up are not the browser's; out of order, Sessions::OUT_OF_BAND, only its camera's
+     * not one it may send (type 9 and those from 32 up are not the browser's; out of order, Sessions::OUT_OF_BAND, only its camera's
      * pictures, its folder's answers and its recording's video, which no key waits behind). rdp.php?a=send.
      */
     public static function fromBrowser(string $sid, string $body): int
@@ -574,38 +690,6 @@ final class Sessions
     }
 
     /**
-     * For the WebSocket service, which must never wait on one session (a session busy writing its picture does not read
-     * its input; waiting there froze every other session): a message of the browser (see fromBrowser) for session $sid as
-     * [a non-blocking connection to it, the bytes to write there, as they go]; [] when delivered at once (the queue file);
-     * null when it cannot be (the session gone, or not a message the browser may send).
-     *
-     * @return array{0:resource,1:string}|array{}|null
-     */
-    public static function sendLater(string $sid, string $body): ?array
-    {
-        if (!self::validSid($sid) || !self::browserOk($body)) {
-            return null;
-        }
-        $frame = pack('V', strlen($body)) . $body;
-        $mode  = (string)@file_get_contents(self::file($sid, 'mode'));
-        if ($mode === 'file') {
-            return self::send($sid, $body) ? [] : null;
-        }
-        if (preg_match('/^tcp:(\d{1,5}):([0-9a-f]{32})$/', $mode, $t)) {
-            [$c, $frame] = [@stream_socket_client('tcp://127.0.0.1:' . $t[1], $en, $es, 2), $t[2] . $frame];
-        } elseif ($mode === 'sock') {
-            $c = @stream_socket_client('unix://' . self::sockPath($sid), $en, $es, 2);
-        } else {
-            return null;
-        }
-        if ($c === false) {
-            return null;
-        }
-        stream_set_blocking($c, false);
-        return [$c, $frame];
-    }
-
-    /**
      * Delivers a message to a running session; $wait: seconds to reach its process at most (on Windows a process gone took
      * them all: a connection to a closed local port is tried again there for 2 s, see register()).
      */
@@ -616,7 +700,7 @@ final class Sessions
         }
         $frame = pack('V', strlen($msg)) . $msg;
         $mode  = (string)@file_get_contents(self::file($sid, 'mode'));
-        if (preg_match('/^tcp:(\d{1,5}):([0-9a-f]{32})$/', $mode, $t)) {
+        if (preg_match('/^tcp:(\d{1,5}):([0-9a-f]{32})$/D', $mode, $t)) {
             $c = @stream_socket_client('tcp://127.0.0.1:' . $t[1], $en, $es, $wait);
             if ($c === false) {
                 return false;
@@ -656,6 +740,7 @@ final class Sessions
         if (!self::validSid($sid)) {
             return 0;
         }
+        clearstatcache();          // (PHP 8.1/8.2: the size this process saw of a file copied again since, by an upload)
         return (int)array_sum(array_map(static fn($f) => (int)@filesize($f),
             preg_grep('~/(\d{1,4}|image\.dib|print-\d+)$~', glob(Config::dir('tmp/' . $sid) . '/*') ?: [])));
     }
@@ -777,11 +862,12 @@ final class Sessions
 
     /**
      * What session $sid's process says of itself for the administration's status: the memory it takes now and at most ('mem',
-     * 'mem_peak', once a minute) and how many guests watch it ('viewers', when it changes). Other keys are left out.
+     * 'mem_peak', once a minute) and how many guests watch it ('viewers', when it changes); and what its shared folder counted
+     * against its limits ('drive_made', 'drive_lines': see Rdpdr::carry). Other keys are left out.
      */
     public static function report(string $sid, array $what): bool
     {
-        $what = array_map('intval', array_intersect_key($what, ['mem' => 0, 'mem_peak' => 0, 'viewers' => 0]));
+        $what = array_map('intval', array_intersect_key($what, ['mem' => 0, 'mem_peak' => 0, 'viewers' => 0, 'drive_made' => 0, 'drive_lines' => 0]));
         return $what !== [] && self::rewrite($sid, static function (array &$i) use ($what): void {
             $i = array_replace($i, $what);
         });
@@ -847,9 +933,17 @@ final class Sessions
         return $had;
     }
 
-    /** The share of a guest's link (sid.secret): [sid, share id, mode, the session's info], or null. */
+    /**
+     * The share of a guest's link (sid.secret): [sid, share id, mode, the session's info], or null. Within what the
+     * administrator allows (share_mode): none when sharing is off; a link with control taken as one to watch when only
+     * watching is allowed (its guests' keys and mouse refused from then on).
+     */
     public static function findShare(string $link): ?array
     {
+        $limit = Settings::get('share_mode');
+        if ($limit === 'off') {
+            return null;
+        }
         [$sid, $secret] = explode('.', $link, 2) + [1 => ''];
         $info = self::validSid($sid) && $secret !== '' ? self::info($sid) : null;
         foreach ((array)($info['shares'] ?? []) as $id => $s) {
@@ -857,7 +951,7 @@ final class Sessions
                 continue;                                // (past its time: the session lets its guests go)
             }
             if (hash_equals((string)$s['hash'], hash('sha256', $secret))) {
-                return [$sid, (string)$id, $s['mode'], $info];
+                return [$sid, (string)$id, $limit === 'view' ? 'view' : $s['mode'], $info];
             }
         }
         return null;
@@ -868,7 +962,7 @@ final class Sessions
     {
         $mode = (string)@file_get_contents(self::file($sid, 'mode'));
         $c    = false;
-        if (preg_match('/^tcp:(\d{1,5}):([0-9a-f]{32})$/', $mode, $t)) {
+        if (preg_match('/^tcp:(\d{1,5}):([0-9a-f]{32})$/D', $mode, $t)) {
             $c = @stream_socket_client('tcp://127.0.0.1:' . $t[1], $en, $es, 2);
             $c !== false && fwrite($c, $t[2] . self::WATCH . $id);
         } elseif ($mode === 'sock') {
@@ -881,7 +975,7 @@ final class Sessions
     /** Changes the file of a running session under the registry's lock: false when it has ended or could not be written. */
     private static function rewrite(string $sid, callable $fn): bool
     {
-        $lock = fopen(Config::dir('run/register.lock'), 'c');
+        $lock = Store::lockFile(Config::dir('run/register.lock'));
         flock($lock, LOCK_EX);
         try {
             $info = self::info($sid);
@@ -903,6 +997,42 @@ final class Sessions
         } finally {
             flock($lock, LOCK_UN);
             fclose($lock);
+        }
+    }
+
+    /**
+     * Marks $sid used (an empty file run/used/<its first 2 characters>/<sid>, kept as long as the audit keeps its lines:
+     * forgetUsed()); false if it already was. Under register.lock.
+     */
+    private static function claim(string $sid): bool
+    {
+        $dir = Config::dir('run/used/' . substr($sid, 0, 2));
+        if (!is_dir($dir)) {
+            @mkdir($dir, 0700, true);
+        }
+        $h = @fopen("$dir/$sid", 'x');
+        if ($h === false) {
+            return !file_exists("$dir/$sid");        // (one that cannot be made: the registration says if the folder can be written)
+        }
+        fclose($h);
+        return true;
+    }
+
+    /**
+     * The marks of sessions older than the audit's retention days go (none when it keeps everything): one of the 256
+     * folders a call, the housekeeping's (each looked at every 256 hours), so that no call walks them all.
+     */
+    public static function forgetUsed(int $now): void
+    {
+        $days = (int)Settings::get('audit_retention_days');
+        if ($days <= 0) {
+            return;
+        }
+        clearstatcache();                        // (a time PHP kept of a mark looked at before, changed since: not taken)
+        foreach (glob(Config::dir('run/used/' . sprintf('%02x', intdiv($now, 3600) % 256)) . '/*') ?: [] as $f) {
+            if ((int)@filemtime($f) < $now - $days * 86400 - 86400) {
+                @unlink($f);
+            }
         }
     }
 
@@ -930,6 +1060,27 @@ final class Sessions
             usleep(10000);
         }
         return true;
+    }
+
+    /**
+     * (TCP) With 128 connections being read, the oldest that has not shown the session's secret (what it brought read first)
+     * makes room for a new one; false when all have. Before, the new one was refused: a local process (any account can
+     * connect to 127.0.0.1) that kept 128 open, opening them again as they were dropped, held the session's input and its end.
+     */
+    private function makeRoom(): bool
+    {
+        foreach ($this->conns as $i => $c) {
+            while (($d = fread($c, 65536)) !== false && $d !== '') {
+                $this->parts[$i] = ($this->parts[$i] ?? '') . $d;
+            }
+            $b = $this->parts[$i] ?? '';
+            if ($this->secret !== null && (strlen($b) < 32 || !hash_equals($this->secret, substr($b, 0, 32)))) {
+                fclose($c);
+                unset($this->conns[$i], $this->parts[$i], $this->since[$i]);
+                return true;
+            }
+        }
+        return false;
     }
 
     public function close(): void

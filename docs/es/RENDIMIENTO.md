@@ -97,7 +97,7 @@ Las cargas no son exactamente repetibles (la consola lista a distinta velocidad 
 
 ## Conclusiones
 
-- **PHP (el hosting).** Con mapas de bits comprimidos, PHP descomprime todo para mantener el historial común con el servidor: 6–15 % de un núcleo con texto o ventanas y 35–52 % con animación a pantalla completa. Sin compresión gasta solo un 2–3 %, pero manda entre 6 y 26 veces más datos que con XCRUSH. **Con el canal gráfico gasta un 0,4–2 % en todos los casos**: es el modo que más sesiones permite por servidor. La memoria de PHP por conexión es de 2–16 MB.
+- **PHP (el hosting).** Con mapas de bits comprimidos, PHP descomprime todo para mantener el historial común con el servidor: 3–30 % de un núcleo con texto o ventanas (6,5 % a 16 bits con XCRUSH) y 35–52 % con animación a pantalla completa. Sin compresión gasta solo un 2–3 %, pero manda entre 6 y 26 veces más datos que con XCRUSH. **Con el canal gráfico gasta un 0,4–2 % en todos los casos**: es el modo que más sesiones permite por servidor. La memoria de PHP por conexión es de 2–16 MB.
 - **Ancho de banda.** El canal gráfico es el que menos gasta con texto (38–60 KB/s frente a 119 de XCRUSH) y al mover ventanas (35 KB/s frente a 150; 60 con las órdenes de dibujo). Con la animación, 170–200 KB/s frente a 750–1200 de los mapas de bits comprimidos y 5,4 MB/s sin comprimir. En reposo nada consume: el servidor solo envía lo que cambia.
 - **Navegador.** La CPU de decodificación es moderada (4–25 %) salvo con la animación en RemoteFX progresivo (≈100 % de un núcleo en este equipo, ya tras hacer ese decodificador 5,6 veces más rápido; en el navegador va en un Web Worker y el canvas compone más rápido que esta prueba). Con H.264 baja al 42 % porque el vídeo lo decodifica WebCodecs (normalmente la GPU). La memoria de los decodificadores va de 30 a 110 MB.
 - **Calidad de color.** 16 bits es el mejor compromiso: 24 y 32 bits casi duplican el tráfico y la CPU de PHP con mapas de bits; 15 bits no ahorra de forma apreciable frente a 16. El canal gráfico siempre trabaja a 32 bits y aun así gasta menos.
@@ -114,7 +114,7 @@ Las cargas no son exactamente repetibles (la consola lista a distinta velocidad 
 | Windows XP, Server 2003 | Mapas de bits de 16 bits con MPPC (la única compresión que tienen) y órdenes de dibujo | Sin canal gráfico; con la *seguridad RDP estándar*, PHP además descifra todo con RC4 |
 | xrdp | Mapas de bits de 16 bits con MPPC (lo único que admite) y órdenes de dibujo | xrdp 0.9 no tiene canal gráfico |
 
-La opción **Gráficos: Automático** (la predeterminada) elige así: canal gráfico (con H.264 si el navegador lo decodifica) cuando el inicio de sesión NLA indica Windows 8.1 / Server 2012 R2 o posterior, y mapas de bits con la calidad de color de la conexión en los demás casos. Una conexión RemoteApp usa siempre mapas de bits y órdenes de dibujo (sin canal gráfico).
+La opción **Gráficos: Automático** (la predeterminada) elige así: canal gráfico (con H.264 si el navegador lo decodifica) cuando el inicio de sesión NLA indica Windows 8.1 / Server 2012 R2 o posterior (o es de Kerberos, que no indica versión: un Windows de un dominio), y mapas de bits con la calidad de color de la conexión en los demás casos. Una conexión RemoteApp elige igual, cada ventana en una superficie propia; `'remoteapp_graphics' => false` en `config.php` deja mapas de bits y órdenes de dibujo para todos los RemoteApp.
 
 ## Otras medidas (segunda revisión)
 
@@ -141,7 +141,7 @@ Medido en este equipo (el envío del navegador, sobre dobles del navegador con u
 | Un lote de actualizaciones comprimidas (los vectores de FreeRDP) llegando al navegador: MPPC 40,5 KB / NCRUSH 107 KB / XCRUSH 21 KB | a los 20 / 128 / 97 ms | a los 0,11 / 0,07 / 0,39 ms (la misma descompresión, hecha después) |
 | Confirmaciones de fotogramas del canal gráfico mientras se mueve el ratón: el mayor tiempo sin ninguna | 771 ms | 259–299 ms |
 | Una tecla pulsada mientras se mueve el ratón: espera, mediana / máxima | 31 / 120 ms | 0 / 21 ms |
-| La entrada llegando a la sesión en un servidor Windows | hasta 20 ms (fichero de cola) | al momento (puerto TCP de este equipo) |
+| La entrada llegando a la sesión en un servidor Windows | hasta 20 ms (fichero de cola) | al momento (puerto TCP de este equipo, con la extensión `sockets` de PHP; sin ella, el fichero de cola como antes) |
 | Listar una carpeta en el gestor de archivos, con 20 000 archivos en la carpeta del usuario | 7,5–17 s (recorrida entera) | milisegundos (el contador de la cuota; se recorre al abrirlo o actualizarlo) |
 | Guardar una conexión del administrador para 100 usuarios | 1,1 s | unos 2 ms |
 | Una copia de 64 × 16 píxeles dentro de una pantalla de 1920 × 1080 (una línea de consola desplazándose) | 6,7 ms (el lienzo copiado entero) | 12 µs (a través de un lienzo intermedio) |
@@ -215,7 +215,7 @@ Límite conocido: una ráfaga de cientos de desplazamientos a pantalla completa 
 
 ## Micrófono
 
-Medido en el equipo de pruebas (Windows 11 Pro, Edge con su micrófono simulado, 30 s de *Configuración → Sonido → Probar el micrófono*):
+Medido en el equipo de pruebas (Windows 11 Pro, Edge con su micrófono simulado, 30 s de *Configuración → Sonido → Probar el micrófono*) cuando la página solo enviaba PCM de 16 bits. Ahora envía IMA ADPCM, mono, si el servidor lo ofrece, como hace Windows 11 (unos 11 KB/s de subida a los 22 kHz que eligió, medido en directo); el PCM de abajo solo va a un servidor que no lo ofrezca:
 
 | Qué | Medido |
 |---|---|
@@ -226,11 +226,11 @@ Medido en el equipo de pruebas (Windows 11 Pro, Edge con su micrófono simulado,
 | Desde que el programa remoto lo pide hasta el primer audio | alrededor de medio segundo (el navegador abriendo el micrófono; la primera vez el navegador pregunta) |
 | Nivel que mide Windows | 99 % con el tono del micrófono simulado (3 % antes, sin micrófono) |
 
-La página remuestrea en un audio worklet (con un filtro paso bajo de 4.º orden antes cuando baja la frecuencia) y une los trozos que esperan a enviarse, como mucho un segundo: con una red lenta el equipo remoto oye un poco más tarde, nunca cada vez más tarde.
+La página remuestrea en un audio worklet (con un filtro paso bajo de 4.º orden antes cuando baja la frecuencia), codifica ella misma IMA ADPCM cuando ese es el formato, y une los trozos que esperan a enviarse, como mucho un segundo: con una red lenta el equipo remoto oye un poco más tarde, nunca cada vez más tarde.
 
 ## Cámara y una carpeta de este equipo (1.1)
 
-Medido en el equipo de pruebas (Windows 11 Pro), a través del servidor de desarrollo en el mismo equipo:
+Medido en el equipo de pruebas (Windows 11 Pro), a través del servidor de desarrollo en el mismo equipo, cuando las imágenes de la cámara solo eran JPEG. Ahora son H.264 donde el navegador lo codifica (WebCodecs: alrededor de 1 KB por imagen a 640 × 480, medido en directo con una cámara simulada), y el JPEG de abajo en los demás:
 
 | Qué | Medido |
 |---|---|
@@ -261,3 +261,51 @@ Medido de nuevo tras la revisión de velocidad y memoria (el mismo equipo; *Esta
 | Una sesión del servicio WebSocket (Linux, PHP 8.3) | un PHP arrancado para ella: 15,9 MB residentes, 8,2 MB propios; una copia del servicio, que compiló el código una vez (lo que hace con `pcntl`): nada propio al crearse, su código compartido con el servicio y con las demás sesiones (unos 5 a 8 MB menos cada una, antes de lo que use la propia sesión) |
 | Los acuses de recibo de imagen del navegador con 60 y 120 ms de retraso (como por HTTP) | 24 y 22 imágenes por segundo frente a 14–28 en el acto (una animación a pantalla completa, H.264 codificado por el software de Windows): Windows mantiene varias imágenes en vuelo, así que la ida y vuelta HTTP de cada acuse no fija los fps |
 | Windows Server 2022 en una máquina virtual (canalización gráfica 8.1: ClearCodec y RemoteFX progresivo, sin H.264) | una animación a pantalla completa a 38–44 imágenes por segundo, 0,7–0,9 MB/s, la pasarela al 5–6 % de un núcleo y 4 MB |
+
+## Quinta revisión: el servicio WebSocket, la puerta de enlace de Escritorio remoto y el navegador (1.5.0)
+
+Medido en este equipo con las mismas cargas antes y después:
+
+| Qué | Medido |
+|---|---|
+| El túnel de la puerta de enlace de Escritorio remoto | 77 MB/s retransmitidos en vez de 38, con un 66 % menos de CPU (nada en búfer, varias lecturas por vuelta) |
+| El relevo del servicio de Windows entre el servidor web y el PHP de una sesión | 2,8 veces el rendimiento, un 41 % menos de CPU en ráfagas |
+| El navegador | ClearCodec de 3 a 8 veces más rápido, la descompresión ZGFX un 40 % menos de tiempo, la transformada inversa de RemoteFX progresivo un 15 % menos; los mensajes del worker a la página, agrupados |
+
+Después, una sesión real, tres rondas antes y tres después (medianas, entre paréntesis las tres): el servidor web en WSL 1 de este equipo (Apache 2.4, PHP 8.3 y el servicio WebSocket), el escritorio este Windows 11, la página en Edge manejado por su protocolo de DevTools (teclas y clics de verdad), opciones por defecto:
+
+| Qué | Antes | Después |
+|---|---:|---:|
+| Del clic en *Conectar* al escritorio dibujado | 15,9 s (17,5 / 3,5 / 15,9) | 8,7 s (8,7 / 6,8 / 11,2) |
+| Texto desplazándose sin parar (15 s): imágenes dibujadas por la página | 22,9 por segundo | 24,7 por segundo |
+| Lo mismo: ancho de banda / memoria del servidor | 309 KB/s / 116 MB | 333 KB/s / 107 MB |
+| Escritorio quieto (10 s): ancho de banda | 0,5 KB/s | 0,1 KB/s |
+| De una tecla a su dibujo (25 teclas en el cuadro Ejecutar) | 91 ms (91 / 203 / 58) | 257 ms (257 / 283 / 170) |
+
+El tiempo de conexión lo marca sobre todo el inicio de sesión de Windows, y varía mucho. Las teclas se desglosaron después: el navegador 20–25 ms (la tecla enviada, la imagen dibujada), el PHP de la sesión 0,4 ms de la tecla a Windows, la respuesta de Windows 181 ms de mediana (40–957 ms en este equipo, que también ejecuta el servidor web, el navegador y máquinas virtuales). El resto es WSL 1 (abajo).
+
+La puerta de enlace de Escritorio remoto con un cliente nativo (FreeRDP 3 a Windows Server 2022 en una máquina virtual, el servicio en WSL 1): 0,7 % de un núcleo con texto desplazándose; 0,48 s de CPU para una sesión de 99 segundos de 1 MB más o menos.
+
+Un mensaje entre dos procesos PHP que esperan en `stream_select` (el servicio WebSocket y el proceso de una sesión o de un túnel): 0,19 ms en Windows (PHP 8.3). En WSL 1 depende de lo ocupado que esté el equipo: 0,17 ms con él libre (0,5–0,7 ms el p90), decenas de milisegundos con él cargado (45 ms de mediana y 90 ms el p90 el día de las medidas de arriba, con máquinas virtuales en marcha). Una sesión cuyas imágenes pasan por el servicio lo cruza una vez en cada sentido (una que tiene ella misma la conexión de su navegador, ver [WEBSOCKET](WEBSOCKET.md), nunca), y un túnel de la puerta de enlace, igual: en WSL 1, ese día, una ida y vuelta por la puerta de enlace tardó 260–550 ms más que directa al equipo. WSL 1 sirve para pruebas, no para dar sesiones.
+
+Frente a la 1.4.0, solo el lado de la sesión (`tests/bench.mjs`: el PHP de la sesión con el PHP 8.3 de este Windows, los decodificadores de la página en Node, sin navegador, el canal gráfico), contra este Windows 11, turnándose las dos versiones para ir primero en cada ronda (medianas):
+
+| Qué | 1.4.0 | 1.5.0 |
+|---|---:|---:|
+| Texto desplazándose (4 rondas de 15 s): imágenes | 18,7 por segundo | 22,9 por segundo |
+| Lo mismo: el PHP de la sesión, CPU por cada 100 KB del servidor | 1,49 % de un núcleo | 1,11 % |
+| Una ventana movida en círculos (8 rondas de 20 s): imágenes | 19,6 por segundo | 19,2 por segundo |
+| Lo mismo: el PHP de la sesión, CPU | 1,6 % de un núcleo | 1,2 % |
+| Lo mismo: la memoria de los decodificadores | 58 MB | 42 MB |
+
+Las imágenes siguen lo que dibuja Windows, que varía un ±20 % entre rondas; la misma carga en 4 rondas de 15 s dio la CPU de la ventana al revés (0,95 % y 1,55 %), dentro de ese ruido.
+
+Frente a la 1.4.0, solo el camino del WebSocket en Linux (WSL 1 con el equipo libre, Apache 2.4, PHP 8.3): un cliente de pruebas, el servidor web, el servicio o la sesión, un servidor RDP de pruebas que contesta en el acto, y vuelta. 8 rondas, turnándose las dos versiones para ir primero (medianas):
+
+| Qué | 1.4.0 | 1.5.0 |
+|---|---:|---:|
+| Una tecla, ida y vuelta (150 por ronda) | 1,93 ms | 1,26 ms (−35 %) |
+| Una imagen de 200 KB, de la tecla a su último byte (150 por ronda) | 6,0 ms | 5,0 ms (−18 %) |
+| 40 MB sin pausa | 29,7 MB/s | 27,5 MB/s (−7 %) |
+
+La sesión tiene ahora ella misma la conexión de su navegador: un proceso menos en el camino de cada tecla y cada imagen. Sin pausa es al revés: la sesión lee y descifra (1 s por cada 52 MB), separa los mensajes (0,2 s) y los escribe al servidor web (0,5 s), uno detrás de otro, mientras que en la 1.4.0 el servicio escribía a la vez que la sesión seguía leyendo. Leer en trozos mayores y un búfer de envío mayor no lo cambiaron. 27 MB/s son unos 220 Mbit/s para una sola sesión; el texto desplazándose de arriba ocupa 0,3 MB/s.

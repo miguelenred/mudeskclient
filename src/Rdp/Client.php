@@ -24,10 +24,10 @@ final class Client
     public const F_ZUPDATE = 10; // bulk compression on: u8 code, u8 fragmentation, u8 compression flags + update as received
     public const F_ZSLOW   = 11; // bulk compression on: u8 flags, u8 pduType2 + compressed slow-path data PDU (updates and pointers are drawn from it)
     public const F_RAIL    = 12; // RemoteApp: JSON about the program's windows that does not come with the drawing orders (cloaked)
-    public const F_MIC     = 13; // microphone: u8 1 + u32 rate + u8 channels (record 16-bit PCM like this), or u8 0 (stop)
+    public const F_MIC     = 13; // microphone: u8 1 + u32 rate + u8 channels (record like this; it goes as IMA ADPCM or 16-bit PCM), or u8 0 (stop)
     public const F_RESET   = 14; // the connection made again (a guest joined a shared session): every decoder starts anew
     public const F_POINTER = 15; // to the guests only: u16 x, u16 y, where the owner's mouse is
-    public const F_CAM     = 16; // camera: u8 1 + u16 width + u16 height + u8 pictures a second (send JPEG pictures so), or u8 0 (stop)
+    public const F_CAM     = 16; // camera: u8 1 + u16 width + u16 height + u8 pictures a second (send H.264 or JPEG pictures so), or u8 0 (stop)
     public const F_DRIVE   = 17; // this computer's folder: a Device I/O Request for it (from its DeviceId on), answered by the browser
 
     private const IO_SERVER = 0x03EA;
@@ -95,11 +95,21 @@ final class Client
     private array $chanLen = [];
     /** @var array<int,true> channels whose message is being left out (larger than the memory can hold) */
     private array $chanSkip = [];
+    private bool $saidLeftOut = false;       // one left out for its size was written in the log
     /** @var list<Channel> the channels added, before the server gives them their ids */
     private array $added = [];
     /** @var list<array{0:string,1:int,2:int,3?:string}> input waiting behind typed text or a paste (see input(), pasteText()) */
     private array $inputQueue = [];
     private float $inputAt = 0.0;        // input waits until then: a typed character's pause, or INF while a paste is under way
+    /**
+     * Connected again after a cut: the input waits, this many seconds at most, until Windows says the user is in (Save Session
+     * Info) and a moment more. It takes input before that, on its sign-in screen, while it goes back to the user's desktop
+     * (measured on Windows Server 2022: 2 to 4 s, and the desktop takes keys up to 0.55 s after it is said): before, what was
+     * typed during the cut, or right after it, was lost there.
+     */
+    public float $holdInput = 0.0;
+    private float $holdSince = 0.0;
+    private float $holdUntil = 0.0;
     /** pastes text through the remote clipboard (Cliprdr::typeText), which then calls inputDone() */
     public ?\Closure $paster = null;
     /** @var list<string> device redirections the gateway's policy forbids (Gateway::DEVICES): their channels not offered */
@@ -198,6 +208,9 @@ final class Client
 
     private static function perLen(int $n): string
     {
+        if ($n > 0x7FFF) {                        // (15 bits: longer wrapped, and the rest reached the server as PDUs of its own)
+            throw new ProtocolException("PDU of $n bytes", 'protocol');
+        }
         return $n < 0x80 ? chr($n) : pack('n', 0x8000 | $n);
     }
 
@@ -256,7 +269,11 @@ final class Client
         }
 
         $asked  = null;                                // the protocols the negotiation request asked for (none sent: null)
-        $tlsKey = strtolower((string)($o['host'] ?? '')) . ':' . (int)($o['port'] ?? 0);   // (how TLS went there: Transport::tlsSeen)
+        // (how TLS went there: Transport::tlsSeen), for the name where it was reached: $o['tlsScope'] is '' for a name this
+        // server resolved itself, "@gw:host:port" behind a gateway, "@address" for a broker's name at the address it gave.
+        // Before, the name alone: anyone's server (or gateway) named as another computer wrote how TLS "went" with that
+        // one, for every user: TLS 1.0 forced on it for a day, or a computer with TLS 1.0 only refused for a year
+        $tlsKey = strtolower((string)($o['host'] ?? '')) . ':' . (int)($o['port'] ?? 0) . (string)($o['tlsScope'] ?? '');
         if (($o['vm'] ?? '') !== '') {
             // the console of a Hyper-V virtual machine (what VMConnect does): the Preconnection PDU names the machine, then
             // TLS and NLA with the Hyper-V host's account at once, without the X.224 negotiation (the host does not answer it)
@@ -475,13 +492,24 @@ final class Client
     /** Waits for the Demand Active (licensing comes first), with a limit for the whole wait: other PDUs do not extend it. */
     private function activate(float $timeout): void
     {
-        $end = microtime(true) + $timeout;
+        $end  = microtime(true) + $timeout;
+        $sent = microtime(true);
         while (!$this->active) {
             $left = $end - microtime(true);
             if ($left <= 0) {
                 throw new ProtocolException('No activation from the server', 'timeout');
             }
-            $this->handle($this->t->recvPdu($left));
+            // the whole PDUs that came, together (one at a time, each copied the rest of a buffer of up to 4 MB)
+            foreach ($this->t->recvPdus($left) as $pdu) {
+                $this->handle($pdu);
+                Transport::tick();
+            }
+            // what the channels gave the browser meanwhile goes out (Transport::$waiting flushes): before, it waited for a
+            // second without data, and a server sending without pause piled it up to the memory limit
+            if (Transport::$waiting !== null && microtime(true) - $sent >= 0.25) {
+                (Transport::$waiting)();
+                $sent = microtime(true);
+            }
         }
     }
 
@@ -529,11 +557,14 @@ final class Client
         foreach ($o['channels'] as $i => [$chName, $opt]) {
             $net .= str_pad($chName, 8, "\0") . pack('V', $opt);
         }
-        // TS_UD_CS_SEC: with Standard RDP Security, the encryption methods taken (40, 128, 56-bit, FIPS)
+        // TS_UD_CS_SEC: with Standard RDP Security, the encryption methods taken: 128-bit and FIPS only (40 and 56-bit keys
+        // are found offline, and the server's choice comes in data nothing authenticates: see the check of its answer)
         $blocks = pack('vv', 0xC001, strlen($core) + 4) . $core
-                . pack('vvVV', 0xC002, 12, $protocol === 0 ? 0x1B : 0, 0)
-                // TS_UD_CS_CLUSTER: redirection supported (version 5); after a broker's redirection, the session to join
-                . pack('vvVV', 0xC004, 12, 0x01 | (0x04 << 2) | (!empty($o['redirectSession']) ? 0x02 : 0), (int)($o['redirectSession'] ?? 0))
+                . pack('vvVV', 0xC002, 12, $protocol === 0 ? 0x12 : 0, 0)
+                // TS_UD_CS_CLUSTER: redirection supported (version 5); after a broker's redirection, the session to join; else,
+                // asked for (the connection's "administration session", as mstsc /admin), session 0: the console, or the
+                // server's administration session (it takes no Remote Desktop licence)
+                . pack('vvVV', 0xC004, 12, 0x01 | (0x04 << 2) | (!empty($o['redirectSession']) || !empty($o['console']) ? 0x02 : 0), (int)($o['redirectSession'] ?? 0))
                 . pack('vv', 0xC003, strlen($net) + 4) . $net;
         if (count($o['monitors']) > 1) { // TS_UD_CS_MONITOR: each monitor is a separate screen in the session
             $mon = pack('VV', 0, count($o['monitors']));
@@ -576,6 +607,9 @@ final class Client
                 if ($protocol !== 0) {              // (TLS and NLA carry no encryption of their own)
                     throw new ProtocolException('Server requires legacy RDP encryption', 'rdp_security');
                 }
+                if ($method !== 0x02 && $method !== RdpSecurity::FIPS) {   // (not offered: someone in between lowering it to 40 or 56 bits)
+                    throw new ProtocolException("Standard RDP Security: encryption method $method not offered", 'rdp_weak_encryption');
+                }
                 $level = $b->u32();
                 [$randomLen, $certLen] = [$b->u32(), $b->u32()];
                 if ($randomLen !== 32 || $certLen < 16 || $certLen > 16384) {
@@ -607,6 +641,7 @@ final class Client
         $o     = $this->o;
         $u16z  = static fn(string $s) => Text::toUtf16($s) . "\0\0";
         $flags = 0x1 | 0x2 | 0x8 | 0x10 | 0x20 | 0x40 | 0x100 | 0x20000 | ($o['audio'] ? 0 : 0x80000) | (empty($o['app']) ? 0 : 0x8000)   // INFO_RAIL: RemoteApp
+               | (empty($o['app']) || ($o['gfx'] ?? 'off') === 'off' ? 0 : 0x02000000)   // INFO_HIDEF_RAIL_SUPPORTED: its windows on surfaces
                | (empty($o['mic']) ? 0 : 0x00200000)                                   // INFO_AUDIOCAPTURE: the microphone is offered
                | (empty($o['compression']) ? 0 : 0x80 | ($o['compression'] << 9));   // INFO_COMPRESSION + highest type accepted
         $this->bulk = empty($o['compression']) ? null : new Bulk();
@@ -699,8 +734,10 @@ final class Client
     public function poll(): bool
     {
         $alive = $this->t->drain();
+        Transport::tick(true);                   // (the session's loop has just looked at the browser and its messages)
         foreach ($this->t->pdus() as $pdu) {
             $this->handle($pdu);
+            Transport::tick();
         }
         return $alive;
     }
@@ -1009,6 +1046,11 @@ final class Client
             'orders' => (bool)$this->o['orders'], 'gfx' => $this->gfx]);
         $this->confirmActive();
         $this->active = true;
+        if ($this->holdInput > 0) {
+            $this->holdSince = microtime(true);
+            $this->holdUntil = $this->holdSince + $this->holdInput;
+            $this->holdInput = 0.0;
+        }
         $this->emit(self::F_RESIZE, pack('vvC', $this->width, $this->height, $bpp));
     }
 
@@ -1079,6 +1121,10 @@ final class Client
                 break;
             case 0x26: // save session info (logon)
                 $this->trace?->log('save session info', ['infoType' => [0 => 'logon', 1 => 'logonLong', 2 => 'plainNotify', 3 => 'logonExtended'][$r->u32()] ?? '?']);
+                if ($this->holdSince > 0 && $this->holdUntil > 0) {   // (the moment more: longer on a computer that took longer)
+                    $now = microtime(true);
+                    [$this->holdUntil, $this->holdSince] = [$now + max(0.75, min(3, ($now - $this->holdSince) * 0.5)), 0.0];
+                }
                 $this->emit(self::F_STATUS, '{"logon":true}');
                 break;
         }
@@ -1162,7 +1208,10 @@ final class Client
                 if ($total > $this->messageRoom()) {  // left out, the session goes on (a clipboard copy that does not fit is not pasted)
                     $this->chanSkip[$id] = true;
                     $this->trace?->log('channel message left out', ['channel' => $this->handlers[$id]->name(), 'bytes' => $total, 'memory_limit' => ini_get('memory_limit')]);
-                    error_log("MuDeskClient: a message of $total bytes of channel " . $this->handlers[$id]->name() . ' was left out: more than the memory limit leaves (memory_limit ' . ini_get('memory_limit') . ')');
+                    if (!$this->saidLeftOut) {        // (once a session: a server sending such first chunks filled the disk with log)
+                        $this->saidLeftOut = true;
+                        error_log("MuDeskClient: a message of $total bytes of channel " . $this->handlers[$id]->name() . ' was left out: more than the memory limit leaves (memory_limit ' . ini_get('memory_limit') . ')');
+                    }
                 }
             }
             if (isset($this->chanSkip[$id])) {
@@ -1179,7 +1228,8 @@ final class Client
             $total = $this->chanTotal[$id] ?? 0;      // the size the first chunk announced (not each chunk's own)
             $this->chanBuf[$id][] = $chunk;
             $this->chanLen[$id]   = ($this->chanLen[$id] ?? 0) + strlen($chunk);
-            if ($this->chanLen[$id] > $total) {
+            // (its chunks counted too: empty or 1-byte ones held 16 bytes each, without end or 16 times the size announced)
+            if ($this->chanLen[$id] > $total || count($this->chanBuf[$id]) > ($total >> 6) + 2) {
                 throw new ProtocolException('Channel data longer than announced', 'protocol');
             }
             if (!($flags & 2)) {
@@ -1194,18 +1244,30 @@ final class Client
         $this->handlers[$id]->onData($chunk);
     }
 
-    public function sendChannel(string $name, string $data): void
+    /**
+     * Sends a message on a channel, 1,600 bytes at a time; $more bytes of $file follow $data, read as they go (an image pasted:
+     * before, held three times in memory, and one of 25 MB ended the session).
+     *
+     * @param resource|null $file
+     */
+    public function sendChannel(string $name, string $data, $file = null, int $more = 0): void
     {
         $id = $this->channelIds[$name] ?? null;
         if ($id === null) {
             return;
         }
-        $total  = strlen($data);
-        $chunks = str_split($data, 1600) ?: [''];
-        $last   = count($chunks) - 1;
-        foreach ($chunks as $i => $c) {
-            $flags = ($i === 0 ? 1 : 0) | ($i === $last ? 2 : 0) | ($this->channelOpts[$name] & 0x00200000 ? 0x10 : 0);
-            $this->mcsSend($id, pack('VV', $total, $flags) . $c);
+        $total = strlen($data) + $more;
+        $show  = $this->channelOpts[$name] & 0x00200000 ? 0x10 : 0;
+        for ($o = $at = 0; $o === 0 || $o < $total; $o += 1600) {     // ($at: where $data's next piece starts)
+            while ($more > 0 && strlen($data) - $at < 1600) {
+                $d     = (string)@fread($file, min($more, 65536));
+                $d     = $d !== '' ? $d : str_repeat("\0", min($more, 65536));   // (cut short meanwhile: the length was said)
+                $data  = substr($data, $at) . $d;
+                $at    = 0;
+                $more -= strlen($d);
+            }
+            $this->mcsSend($id, pack('VV', $total, ($o === 0 ? 1 : 0) | ($o + 1600 >= $total ? 2 : 0) | $show) . substr($data, $at, 1600));
+            $at += 1600;
         }
     }
 
@@ -1218,15 +1280,27 @@ final class Client
      */
     public function input(string $events, int $count, int $gapMs = 0): void
     {
-        // a typed character's pause, or a reactivation (Deactivate All; a key release dropped there left the key down): wait in order
-        if ($this->inputAt > 0 || !$this->active) {
+        // whole events of the kinds the page sends, as many as it says (a guest given control sends them too): others dropped
+        // (before, an unknown code ended the session with Standard RDP Security, and went to the server as it was with TLS)
+        for ($o = 0, $n = 0, $len = strlen($events); $o < $len; $n++) {
+            $o += [2, 7, 7, 1, 3][ord($events[$o]) >> 5] ?? $len + 1;
+        }
+        if ($o !== $len || $n !== $count) {
+            $this->trace?->once('input_bad', 'input dropped: not whole events', ['events' => $count, 'bytes' => $len]);
+            return;
+        }
+        // a typed character's pause, a reactivation (Deactivate All; a key release dropped there left the key down), or the user's
+        // desktop not back yet (holdInput): wait in order, as what is still waiting then
+        if ($this->inputAt > 0 || !$this->active || $this->holdUntil > 0) {
             $this->inputQueue[] = [$events, $count, $gapMs];
             $this->sendInput();
             return;
         }
-        if ($this->sec !== null && $count >= 1) {
+        if ($count > 255 && $this->sec === null) {    // (never the page's: 255 events at most) said, not lost unseen
+            $this->trace?->once('input_long', 'input dropped: longer than a fast-path PDU', ['events' => $count, 'bytes' => strlen($events)]);
+        } elseif ($this->sec !== null && $count >= 1) {
             $this->sealedInput($events, $count);
-        } elseif ($count >= 1 && $count <= 255) {
+        } elseif ($count >= 1) {
             $hdr = $count < 16 ? chr($count << 2) : "\x00";
             $ext = $count < 16 ? '' : chr($count);
             $len = 2 + strlen($ext) + strlen($events);
@@ -1268,9 +1342,10 @@ final class Client
     public function sendInput(): ?float
     {
         while ($this->inputQueue) {
-            if (!$this->active) {
+            if (!$this->active || $this->holdUntil > microtime(true)) {
                 return 0.05;                          // Deactivate All: it goes out after the next Demand Active
             }
+            $this->holdUntil = 0.0;
             if ($this->drawnBefore !== null && $this->drawn > $this->drawnBefore) {
                 $this->inputAt = 0.0;                 // the application has drawn the paste
             }
@@ -1448,7 +1523,7 @@ final class Client
     public function disconnect(): void
     {
         try {
-            $this->t->send(self::tpkt("\x02\xf0\x80\x21\x80"));
+            $this->t->send(self::tpkt("\x02\xf0\x80\x21\x80"), 2.0);
         } catch (ProtocolException) {
         }
         $this->t->close();

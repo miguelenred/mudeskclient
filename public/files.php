@@ -2,12 +2,12 @@
 // MuDeskClient - https://miguelenred.es/mudeskclient - Apache License 2.0
 declare(strict_types=1);
 
-use MuDesk\{Audit, Auth, Config, Files, Http, ZipStream};
+use MuDesk\{Audit, Auth, Config, Files, Http, Store, ZipStream};
 
 require __DIR__ . '/../src/bootstrap.php';
 
 Http::guard();
-if (!isset($_COOKIE['MUDESKSID'])) {             // signed out: no session file is made for the request
+if (!Auth::hasCookie()) {             // signed out: no session file is made for the request
     Http::fail('auth', 401);
 }
 Auth::start();
@@ -17,14 +17,15 @@ $a = $q('a');
 $p = $q('p');
 
 // a file replaced by an upload is written beside it first, under a name of its own (in its folder: put in its place by a
-// rename at the last chunk). While that part is there, the user's quota counts the bytes of it written so far and not the
-// old file's (given back with its first chunk: a new version that fits was refused near the quota); removed, the old file
-// counts again. One left half way is removed by the housekeeping after a day (Files::notePart)
+// rename at the last chunk). While that part is there, the user's quota counts both, and may be passed by the old file's
+// size (a new version that fits once the old one is gone is taken near the quota); the old file's room comes back when the
+// new one takes its place, the part's when it is removed. Before, the old file's room was given back with the first chunk
+// and charged again when the part was dropped, which failed silently past the quota: a replacement started and dropped,
+// again and again, gave endless room. One left half way is removed by the housekeeping after a day (Files::notePart)
 $partOf   = static fn(string $path): string => Files::partOf($path);
 $dropPart = static function (string $path) use ($u, $partOf): void {
     if (is_file($partOf($path))) {
         Files::delete($u['id'], $partOf($path));
-        is_file($path) && Files::charge($u['id'], (int)filesize($path));
     }
 };
 
@@ -43,7 +44,7 @@ if ($a === 'download') {
         Http::fail('not_found', 404);
     }
     @set_time_limit(0);                                   // wall time on Windows: a big file takes longer
-    if ($type !== null) {                                 // a thumbnail: not a download nor an audit line each time the folder is shown
+    if ($type !== null) {                                 // a thumbnail: not a download each time the folder is shown
         // revalidated each time (Last-Modified, 304): kept for minutes, the next user of the browser could see it after sign-out
         $mtime = gmdate('D, d M Y H:i:s', (int)filemtime($file)) . ' GMT';
         header('Cache-Control: private, no-cache');
@@ -56,6 +57,9 @@ if ($a === 'download') {
         header('Content-Length: ' . filesize($file));
         header("Content-Disposition: inline; filename*=UTF-8''" . rawurlencode(basename($file)));
         header("Content-Security-Policy: default-src 'none'; sandbox");
+        // audited when sent whole, not when revalidated (304: a folder shown again writes nothing). Before, never: any file
+        // renamed to .png, or written so by the remote computer through the drive, left without an audit line
+        Audit::log('file_download', ['path' => $p, 'size' => filesize($file), 'view' => true], null, true);
         readfile($file);
         exit;
     }
@@ -136,7 +140,7 @@ switch ($a) {
     case 'move':      // ?p=from&to=destination: moved or renamed (the destination must not exist)
         // under the lock of the user's uploads: a file uploaded meanwhile to the destination was replaced by the move (a
         // rename replaces what is there; it was checked for just before)
-        $lock = fopen(Config::dir('tmp/upload-' . $u['id'] . '.lock'), 'c');
+        $lock = Store::lockFile(Config::dir('tmp/upload-' . $u['id'] . '.lock'));
         flock($lock, LOCK_EX);
         $to  = $q('to');
         $err = Files::move($u['id'], $p, $to);
@@ -163,14 +167,18 @@ switch ($a) {
         if (!is_dir($path)) {
             Http::fail('not_found', 404);
         }
-        if ($name === null || $name === '' || str_contains($name, '/') || !@mkdir($path . '/' . $name)) {
+        if ($name === null || $name === '' || str_contains($name, '/') || file_exists($path . '/' . $name)) {
             Http::fail('invalid_name');
+        }
+        $err = Files::mkdir($u['id'], $path . '/' . $name, $path);   // (counted in the quota: Files::ENTRY)
+        if ($err !== null) {
+            Http::fail($err === 'quota' ? 'quota' : 'invalid_name');
         }
         Audit::log('file_mkdir', ['path' => rtrim($p, '/') . '/' . $name], null, true);
         Http::json(['ok' => true]);
 
     case 'delete':    // a folder goes with everything in it (the page asks first)
-        $lock = fopen(Config::dir('tmp/upload-' . $u['id'] . '.lock'), 'c');   // after a chunk still being written (a cancelled upload)
+        $lock = Store::lockFile(Config::dir('tmp/upload-' . $u['id'] . '.lock'));   // after a chunk still being written (a cancelled upload)
         flock($lock, LOCK_EX);
         if ($path === Files::root($u['id'])) {
             Http::fail('invalid_path');
@@ -180,6 +188,8 @@ switch ($a) {
             Http::fail('not_found', 404);
         }
         $dir = is_dir($path);
+        ignore_user_abort(true);          // (a folder with many files takes a while)
+        @set_time_limit(0);
         Files::delete($u['id'], $path);
         Audit::log('file_delete', ['path' => $p, 'dir' => $dir], null, true);
         Http::json(['ok' => true]);
@@ -193,7 +203,7 @@ switch ($a) {
         if (!is_dir(dirname($path))) {
             Http::fail('not_found', 404);
         }
-        $lock = fopen(Config::dir('tmp/upload-' . $u['id'] . '.lock'), 'c');   // one upload of the user at a time
+        $lock = Store::lockFile(Config::dir('tmp/upload-' . $u['id'] . '.lock'));   // one upload of the user at a time
         flock($lock, LOCK_EX);
         $in   = fopen('php://input', 'rb');
         $size = (int)($_SERVER['CONTENT_LENGTH'] ?? 0);          // none with a chunked body: the copy below stops anyway
@@ -208,11 +218,8 @@ switch ($a) {
         if ($over && $offset === 0 && !$last) {
             Files::notePart($u['id'], substr($path, strlen(Files::root($u['id'])) + 1));
         }
-        $old  = $offset === 0 && $over ? (int)filesize($path) : 0;   // its room, given back with the first chunk
-        $left = Files::quotaLeft($u['id']);
-        if ($left !== PHP_INT_MAX) {
-            $left += $old;
-        }
+        $old  = $over && is_file($path) ? (int)filesize($path) : 0;   // the file replaced: the quota may be passed by it (see $partOf)
+        $left = Files::quotaLeft($u['id'], $old);
         if ($size > $left) {
             Http::fail('quota');
         }
@@ -230,9 +237,20 @@ switch ($a) {
         $n = stream_copy_to_stream($in, $out, $left === PHP_INT_MAX ? null : $left + 1);
         fclose($out);
         clearstatcache(true, $dest);
+        // the connection cut before its whole body came: none of it is kept, so the same piece can be sent again. Before, it was
+        // taken as whole: a cut last piece put a file cut short in the place of the old one
+        if ($n !== false && $n < $size) {
+            if ($offset === 0) {
+                @unlink($dest);
+            } elseif (($h = @fopen($dest, 'r+')) !== false) {
+                ftruncate($h, $offset);
+                fclose($h);
+            }
+            Http::fail('offset');
+        }
         // charged once written (a session may have taken the room meanwhile); over the quota what this request wrote is dropped
         // (of a replacement, all of it: the old file stays, counted again)
-        if ($n === false || $n > $left || !Files::charge($u['id'], $n - $old)) {
+        if ($n === false || $n > $left || !Files::charge($u['id'], $n, $old)) {
             if ($offset === 0) {
                 @unlink($dest);
             } else {
@@ -246,12 +264,36 @@ switch ($a) {
         if ($last && $over) {
             // in its place; a file another process has open (Windows) cannot be replaced: tried again for half a second (a
             // thumbnail read), then the old one stays as it was (said as a file that could not be moved: open remotely)
-            for ($i = 0; !@rename($dest, $path); $i++) {
-                if ($i >= 50) {
+            clearstatcache(true, $path);
+            $was  = is_file($path) ? (int)filesize($path) : 0;
+            // the quota was let be passed by the old file's size because that room comes back now: what is really replaced
+            // must give it back. Before, an old file moved away (or emptied) before the last chunk gave less, or nothing, and
+            // the new one took its place all the same: the quota passed for good, by up to its size (twice the quota kept)
+            if (!Files::fits($u['id'], $was)) {
+                $dropPart($path);
+                Http::fail('quota');
+            }
+            for ($i = 0, $ok = false; !$ok; $i++) {
+                // the old file's room given back as it goes (Files::freed: a session may be emptying it at this moment)
+                Files::freed($u['id'], static function () use ($path, $dest, &$ok): int {
+                    clearstatcache(true, $path);
+                    $was  = is_file($path) ? (int)filesize($path) : 0;
+                    // (elsewhere a stream still open on the old file kept its bytes on the disk once replaced, its room given
+                    // back: emptied through a handle of its own, as Files::remove does. Not on Windows: there a file open
+                    // cannot be replaced)
+                    $keep = $was > 0 && PHP_OS_FAMILY !== 'Windows' ? (@fopen($path, 'r+b') ?: null) : null;
+                    $ok   = @rename($dest, $path);
+                    if ($keep) {
+                        $ok && ftruncate($keep, 0);
+                        fclose($keep);
+                    }
+                    return $ok ? $was : 0;
+                });
+                if (!$ok && $i >= 50) {
                     $dropPart($path);
                     Http::fail('move_failed');
                 }
-                usleep(10000);
+                $ok || usleep(10000);
             }
             $dest = $path;
             clearstatcache(true, $path);

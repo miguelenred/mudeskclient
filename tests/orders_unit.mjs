@@ -256,7 +256,7 @@ const patBlt = [0x01, 0x0f, ...i16(1), ...i16(2), ...i16(3), ...i16(4)];   // no
   await globalThis.onmessage({ data: { url: 'https://gateway.test/rdp.php?a=stream', headers: {}, body: '' } });
   globalThis.onmessage({ data: { cmd: 'stop' } });
   globalThis.fetch = fetch0;
-  eq('stream worker: the orders\' history anew at a Demand Active (frame 2)', posted.filter((m) => m.t === 'op').map((m) => m.cmd.clip),
+  eq('stream worker: the orders\' history anew at a Demand Active (frame 2)', posted.filter((m) => m.t === 'ops').flatMap((m) => m.cmds).map((c) => c.clip),
     [{ l: 390, t: 0, r: 1023, b: 22 }, { l: 0, t: 23, r: 22, b: 348 }]);
 }
 // ... and a live stream that stops coming once the page watches it (the network gone without a word: the browser kept
@@ -308,5 +308,46 @@ const patBlt = [0x01, 0x0f, ...i16(1), ...i16(2), ...i16(3), ...i16(4)];   // no
   } catch (e) { thrown = String(e); }
   for (const [k, v] of saved) globalThis[k] = v;
   eq('a pattern brush without OffscreenCanvas: its tile on a canvas of the page', [thrown, tile, filled], [null, ['canvas'], [1, 2, 3, 4]]);
+}
+// the stream worker and the graphics pipeline: a fresh worker (module) each, its stream from the frames given
+{
+  const fetch0 = globalThis.fetch, frame = (type, d) => { const b = Buffer.alloc(5); b[0] = type; b.writeUInt32LE(d.length, 1); return new Uint8Array(Buffer.concat([b, Buffer.from(d)])); };
+  const le = (v, n) => Array.from({ length: n }, (_, i) => Math.floor(v / 2 ** (8 * i)) & 255);
+  const pdu = (cmd, body) => [...le(cmd, 2), 0, 0, ...le(8 + body.length, 4), ...body];
+  const gfxMsg = (...pdus) => [0xe0, 0x04, ...pdus.flat()];
+  const reset = (w, h) => pdu(14, [...le(w, 4), ...le(h, 4), ...le(0, 4)]), surface = (w, h) => pdu(9, [1, 0, ...le(w, 2), ...le(h, 2), 0x20]);
+  const worker = async (tag, first, reads) => {           // what the worker posted, with the bytes it moved
+    const posted = [];
+    globalThis.postMessage = (m, move = []) => posted.push([m, move.reduce((n, x) => n + (x.byteLength || 0), 0)]);
+    await import(`../public/assets/stream-worker.js?${tag}`);
+    for (const m of first) globalThis.onmessage({ data: m });
+    globalThis.fetch = async () => ({ ok: true, body: { getReader: () => ({ read: async () => (reads.length ? { value: reads.shift(), done: false } : { done: true }) }) } });
+    await globalThis.onmessage({ data: { url: 'https://gateway.test/rdp.php?a=stream', headers: {}, body: '' } });
+    globalThis.onmessage({ data: { cmd: 'stop' } });
+    globalThis.fetch = fetch0;
+    return posted;
+  };
+  const gfxOps = (posted) => posted.filter(([m]) => m.t === 'gfx').flatMap(([m]) => m.ops);
+  // the desktop the page asked for, kept when the connection is made again inside the session (frame 14: a late
+  // redirection, a guest joining): a surface of 8192 x 8192 still refused after it (before, lost there: the output the
+  // server declares alone, four of them passed); a guest's or a recording's, the area a status of the gateway says
+  const big = frame(9, gfxMsg(reset(8192, 8192), surface(8192, 8192)));
+  const owner = gfxOps(await worker('asked', [{ cmd: 'size', area: 1920 * 1080 }], [big, frame(14, []), frame(9, gfxMsg(reset(8192, 8192), surface(8192, 8192)))]));
+  const status = (j) => frame(3, [...Buffer.from(JSON.stringify(j))]);
+  const guest = gfxOps(await worker('guest', [], [status({ watch: 'view', area: 1920 * 1080 }), frame(9, gfxMsg(reset(8192, 8192), surface(8192, 8192)))]));
+  const unsaid = gfxOps(await worker('unsaid', [], [status({ watch: 'view' }), frame(9, gfxMsg(reset(8192, 8192), surface(8192, 8192)))]));
+  // (the owner's desktop made larger later: the largest area said, a smaller one after it not taken)
+  const grown = gfxOps(await worker('grown', [], [status({ watch: 'view', area: 1920 * 1080 }), status({ area: 8192 * 8192 }), status({ area: 1920 * 1080 }),
+    frame(9, gfxMsg(reset(8192, 8192), surface(8192, 8192)))]));
+  const refused = (ops) => [ops.filter((o) => o.op === 'create').length, ops.filter((o) => /larger than the output/.test(o.msg)).length];
+  eq('stream worker: the desktop asked for kept across frame 14; a guest\'s from the status that says it, the largest', [refused(owner), refused(guest), refused(unsaid), refused(grown)],
+    [[0, 2], [0, 1], [1, 0], [1, 0]]);
+  // a message's operations held past 64 MB of pixels go then, in their order, the rest after them (before, all together:
+  // 68 bytes from a server made 3 GiB of pixels held here at once); 16 times the whole 1920 x 1080 output at most: the new surface, and 15 pictures
+  const planar = pdu(1, [1, 0, 0x0a, 0, 0x20, 0, 0, 0, 0, ...le(1920, 2), ...le(1080, 2), ...le(1, 4), 0x20]);
+  const held = (await worker('held', [], [frame(9, gfxMsg(reset(1920, 1080), surface(1920, 1080), ...Array(40).fill(planar), pdu(12, le(3, 4))))]))
+    .filter(([m]) => m.t === 'gfx');
+  eq('stream worker: a message\'s pictures past 64 MB sent then, in their order', held.map(([m, bytes]) => [m.ops.filter((o) => o.op === 'px').length, bytes > 64 << 20, m.ops.at(-1).op]),
+    [[9, true, 'px'], [6, false, 'end']]);
 }
 process.exit(fail ? 1 : 0);

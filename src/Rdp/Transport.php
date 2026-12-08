@@ -15,10 +15,31 @@ final class Transport
     public const WAIT = 8;
 
     /**
-     * Called about once a second while the connection phase waits for the host: rdp.php checks there that the browser is
-     * still there (PHP only sees it gone when writing to it) and throws to give the worker back at once.
+     * Called about once a second while the host keeps this process busy or waiting (see tick()): rdp.php checks there that the
+     * browser is still there (PHP only sees it gone when writing to it) and that nobody ended the session, and throws to give
+     * the worker back at once.
      */
     public static ?\Closure $waiting = null;
+
+    /** When $waiting was last called, or the session's loop last looked for itself */
+    private static float $ticked = 0.0;
+
+    /**
+     * $waiting, once a second at most: between the PDUs of one batch, while bytes drip in, and while the host does not take
+     * what is written. Before, only while the connection phase waited without a byte: a server that had asked for thousands of
+     * answers and read them slowly held the worker, and its user's files, long after the page was closed and an administrator
+     * had ended the session.
+     */
+    public static function tick(bool $looked = false): void
+    {
+        $now = microtime(true);
+        if ($looked || $now < self::$ticked) {
+            self::$ticked = $now;
+        } elseif (self::$waiting !== null && $now - self::$ticked >= 1.0) {
+            self::$ticked = $now;
+            (self::$waiting)();
+        }
+    }
 
     /** @var resource */
     public $sock;
@@ -58,7 +79,8 @@ final class Transport
     }
 
     /**
-     * How TLS went with $key (a computer's "host:port", a gateway's "gw:host:port"): 'modern' (TLS 1.2 or later seen there:
+     * How TLS went with $key (a computer's "host:port", "host:port@gw:gateway:port" behind a gateway, "host:port@address"
+     * for a broker's name at the address it gave; a gateway's "gw:host:port"): 'modern' (TLS 1.2 or later seen there:
      * never offered less), 'legacy' (only TLS 1.0 there, within a day: offered at once, not after a failed handshake each
      * time), or null (not known: TLS 1.2 first, and TLS 1.0 if that fails).
      */
@@ -95,12 +117,19 @@ final class Transport
         return is_array($e) && in_array($e[0] ?? null, ['modern', 'tls10'], true) && is_int($e[1] ?? null) && time() - $e[1] < self::TLS_DAYS * 86400;
     }
 
-    /** Forgets how TLS went with $key (its certificate forgotten on purpose: a computer changed to Standard RDP Security). */
+    /**
+     * Forgets how TLS went with $key (its certificate forgotten on purpose: a computer changed to Standard RDP Security):
+     * "host:port", and that name reached behind a gateway or at a broker's address ("host:port@...", see tlsSeen()).
+     */
     public static function tlsForget(string $key): void
     {
         try {
             \MuDesk\Store::update(self::TLS_STORE, static function (array &$d) use ($key): void {
-                unset($d[$key]);
+                foreach (array_keys($d) as $k) {
+                    if ((string)$k === $key || str_starts_with((string)$k, $key . '@')) {
+                        unset($d[$k]);
+                    }
+                }
             });
         } catch (\RuntimeException $x) {
             error_log('MuDeskClient: ' . $x->getMessage());
@@ -274,21 +303,24 @@ final class Transport
         return ['protocol' => $c['protocol'] ?? '?', 'cipher' => $c['cipher_name'] ?? '?'];   // (see tlsProtocol())
     }
 
-    public function send(string $data): void
+    /** $most: seconds it may take (a byte now and then included) before the connection is given up. */
+    public function send(string $data, float $most = 30.0): void
     {
         $this->bytesOut += strlen($data);
-        $this->write($this->tls !== null ? $this->tls->seal($data) : $data);
+        $this->write($this->tls !== null ? $this->tls->seal($data) : $data, $most);
     }
 
     /** Writes bytes as they are (the TLS records of LegacyTls, or the stream's own). */
-    private function write(string $data): void
+    private function write(string $data, float $most = 30.0): void
     {
         if (!is_resource($this->sock)) {                       // (closed: a second disconnect, say)
             throw new ProtocolException('Connection closed', 'closed');
         }
-        $until = microtime(true) + 30;                         // a server reading a byte now and then held the worker for ever
+        $moved = microtime(true);
+        $until = $moved + $most;                               // a server reading a byte now and then held the worker for ever
         while ($data !== '') {
-            if (microtime(true) > $until) {
+            $now = microtime(true);
+            if ($now > $until || ($this->gw === null && $now - $moved > 15)) {
                 throw new ProtocolException('Write timeout', 'closed');
             }
             $n = @fwrite($this->sock, $data);
@@ -304,16 +336,18 @@ final class Transport
                         throw new ProtocolException('Gateway closed the tunnel', 'closed');
                     }
                     $this->gw->wait(0.05);
+                    self::tick();
                     continue;
                 }
                 $r = $e = null;
                 $w = [$this->sock];
-                if (@stream_select($r, $w, $e, 15) < 1) {
-                    throw new ProtocolException('Write timeout', 'closed');
-                }
+                @stream_select($r, $w, $e, 1);                 // (a second at a time: the session's end is looked at meanwhile)
+                self::tick();
                 continue;
             }
-            $data = substr($data, $n);
+            $moved = $now;
+            $data  = substr($data, $n);
+            $data === '' || self::tick();
         }
     }
 
@@ -375,9 +409,8 @@ final class Transport
             if ($left <= 0) {
                 throw new ProtocolException('Timeout waiting for server', 'timeout');
             }
-            if (!$this->wait(min($left, 1.0)) && self::$waiting !== null) {
-                (self::$waiting)();
-            }
+            $this->wait(min($left, 1.0));
+            self::tick();
         }
     }
 
@@ -439,6 +472,21 @@ final class Transport
         }
         $this->fill($n, $timeout);
         return $this->take($n);
+    }
+
+    /**
+     * Every whole PDU buffered, waiting up to $timeout for the first (connection phase): taken together, as pdus() does
+     * (one at a time, take() copied the rest of a buffer of up to 4 MB for each one).
+     */
+    public function recvPdus(float $timeout = self::WAIT): array
+    {
+        $this->fill(4, $timeout);
+        $n = $this->pduSize();
+        if ($n < 4) {
+            throw new ProtocolException('Invalid PDU length', 'protocol');
+        }
+        $this->fill($n, $timeout);
+        return $this->pdus();
     }
 
     /** Complete PDUs already buffered (after drain()). */

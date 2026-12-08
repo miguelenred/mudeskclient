@@ -9,7 +9,7 @@ require __DIR__ . '/../src/bootstrap.php';
 Http::guard();
 header('Cache-Control: no-store');
 $build = Http::build(__DIR__ . '/assets');               // changes with any script or style: an update is loaded at once
-$v     = MuDesk\VERSION . '-' . $build;
+$v     = $build;                                         // (not the version: which one runs is told only to who signed in)
 ?><!doctype html>
 <html lang="<?= I18n::accept((string)($_SERVER['HTTP_ACCEPT_LANGUAGE'] ?? '')) ?>" data-build="<?= $build ?>">
 <head>

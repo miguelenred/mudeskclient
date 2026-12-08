@@ -52,7 +52,7 @@ final class Totp
     /** Returns the matched time step (to block replays) or null. */
     public static function verify(string $secret, string $code, int $lastStep = 0): ?int
     {
-        if (!preg_match('/^\d{6}$/', $code)) {
+        if (!preg_match('/^\d{6}$/D', $code)) {
             return null;
         }
         $now = intdiv(time(), 30);

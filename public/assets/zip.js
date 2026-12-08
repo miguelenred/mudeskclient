@@ -19,20 +19,21 @@ export function crc32(u8, crc = 0) {
 export const ZIP_MAX_ENTRIES = 0xffff;
 
 /**
- * files: [{name, parts: Uint8Array[], crc, dir}] -> Blob. Throws past 65,535 entries or 4 GB: the counts and offsets of a
- * ZIP are 16 and 32 bits, and they wrapped around into a broken file.
- */
-/**
  * A path made safe as a name inside a ZIP (as Files::zipName on the gateway, which already did it for a remote computer's
  * names: here once more): no control characters, nothing Windows refuses (< > : " | ? *, a trailing dot or space, a device
  * name), none of the look-alikes of / \ : . that unzippers using Windows' older text functions turn into the real ones;
- * each made "_", "." and ".." left out.
+ * each made "_", "." and ".." left out. A device name with spaces before its extension ("nul .txt") is one too: Windows drops
+ * those spaces (before, it was left as it was).
  */
 export function zipName(path) {
   return String(path).split(/[\\/]+/).map((p) => p.replace(/[\x00-\x1f\x7f<>:"|?*．／＼：∕⁄﹨¥₩]/g, '_').replace(/[. ]+$/, ''))
-    .filter((p) => p !== '').map((p) => (/^(con|prn|aux|nul|com[0-9¹²³]|lpt[0-9¹²³]|conin\$|conout\$|clock\$)(\..*)?$/i.test(p) ? '_' + p : p)).join('/');
+    .filter((p) => p !== '').map((p) => (/^(con|prn|aux|nul|com[0-9¹²³]|lpt[0-9¹²³]|conin\$|conout\$|clock\$) *(\..*)?$/i.test(p) ? '_' + p : p)).join('/');
 }
 
+/**
+ * files: [{name, parts: Uint8Array[], crc, dir}] -> Blob. Throws past 65,535 entries or 4 GB: the counts and offsets of a
+ * ZIP are 16 and 32 bits, and they wrapped around into a broken file.
+ */
 export function zipBlob(files) {
   if (files.length > ZIP_MAX_ENTRIES) throw new Error('ZIP: more than 65,535 entries');
   const enc = new TextEncoder();

@@ -2,16 +2,26 @@
 // MuDeskClient - https://miguelenred.es/mudeskclient - Apache License 2.0
 declare(strict_types=1);
 
-use MuDesk\{Access, Audit, Auth, Connections, Crypto, Http, Maintenance, Oidc, RdGateway, Recording, Sessions, Settings, Setup, Text, Totp, Users, WebAuthn, WindowsLogin};
+use MuDesk\{Access, Audit, Auth, Connections, Crypto, Groups, Http, Maintenance, Oidc, RdGateway, Recording, Sessions, Settings, Setup, Text, Totp, Users, WebAuthn, WindowsLogin};
 use MuDesk\Rdp\{Trace, Transport};
 
 require __DIR__ . '/../src/bootstrap.php';
 
 Http::guard();
 Maintenance::maybe();                    // (at most once an hour: leftovers of killed processes, expired files)
+// only the page's own requests: never one another site's page can send without the browser asking this server first (a
+// form, or a request with a body of text: no Content-Type, text/plain, a form's), nor one the browser says came from another
+// site. Before, another site's form sent {"action":"state"} without the session's cookie (SameSite=Strict): a new session
+// was opened, and its cookie took the place of the user's own, signed out
+$type = strtolower(trim(explode(';', (string)($_SERVER['CONTENT_TYPE'] ?? ''))[0]));
+$site = $_SERVER['HTTP_SEC_FETCH_SITE'] ?? null;
+if (in_array($type, ['', 'text/plain', 'application/x-www-form-urlencoded', 'multipart/form-data'], true)
+    || ($site !== null && !in_array($site, ['same-origin', 'none'], true))) {
+    Http::fail('csrf', 403);
+}
 // the page asking how long its session has left is not activity: counted as such, it would keep an idle session open
 $peek = Http::input();                           // (decoded once, at most Http::BODY_MAX)
-if (!isset($_COOKIE['MUDESKSID']) && (!is_array($peek) || ($peek['action'] ?? null) !== 'state')) {
+if (!Auth::hasCookie() && (!is_array($peek) || ($peek['action'] ?? null) !== 'state')) {
     Http::fail('csrf', 403);                     // (only 'state' opens a session: the token comes with it)
 }
 Auth::start(!is_array($peek) || ($peek['action'] ?? null) !== 'session.left');
@@ -51,16 +61,21 @@ function state(): never
     Http::json([
         'setup'   => Users::all() === [],
         'csrf'    => Auth::csrf(),
+        'https'   => Http::isHttps() && MuDesk\Config::get('force_https'),   // (a page that came over plain HTTP does not sign in: see loadState)
         'version' => $u === null ? null : MuDesk\VERSION,   // (only to a signed-in user: not which version runs to anyone)
         'build'   => Http::build(__DIR__ . '/assets'),   // the page compares it with its own: an older page says so
         'ws'      => MuDesk\Config::get('websocket') === false ? null : 'ws',   // the WebSocket service's path, tried by the page (see tools/ws-server.php)
         // the gateway for native clients turned on (RdGateway): the connections marked for it offer their .rdp file
-        'rdg'     => $u !== null && Settings::get('rdg_enabled') && MuDesk\Config::get('websocket') !== false,
-        'second'  => ($p = $_SESSION['pending'] ?? null) === null || !($pu = Users::get($p['uid'])) ? null
+        'rdg'     => $u !== null && Settings::get('rdg_enabled') && MuDesk\Config::get('websocket') !== false ? Settings::get('rdg_hours') : 0,   // (its hours)
+        // (where its .rdp files send the client, which the page checks: RdGateway::address; '' when there is none, and why)
+        'rdg_at'  => $u !== null && Settings::get('rdg_enabled') ? (string)(RdGateway::address()[0] ?? '') : '',
+        'rdg_why' => $u !== null && Settings::get('rdg_enabled') ? RdGateway::address()[1] : '',
+        'second'  => ($p = Auth::pending()) === null || !($pu = Users::get($p['uid'])) ? null
                      : ['totp' => !empty($pu['totp']['enabled']), 'passkey' => !empty($pu['passkeys'])],
         // (signed in with OpenID Connect, the provider's own second step counts: nothing to add here)
         'user'    => $u === null ? null : Users::view($u) + ['totp_required' => Settings::get('totp_required') && ($_SESSION['via'] ?? '') !== 'oidc',
                      'reconnect' => Settings::get('reconnect_attempts'), 'save_passwords' => Settings::get('save_passwords') && Auth::dek() !== null,
+                     'share_mode' => Settings::get('share_mode'),   // (links for guests: with control, to watch only, or none)
                      'no_key' => Settings::get('save_passwords') && Auth::dek() === null,   // (a session opened with OpenID Connect)
                      'create_conns' => Auth::createsConns($u), 'record_own' => Auth::recordsOwn($u),
                      // (a local user who may link their account to the single sign-on provider's: the profile offers it)
@@ -120,10 +135,10 @@ switch ($action) {
         if (!Users::validName($str('username')) || !Users::validPassword($raw('password'), $str('username'))) {
             Http::fail('weak_password');
         }
-        Users::create($str('username'), $raw('password'), 'admin', false);
+        $first = Users::create($str('username'), $raw('password'), 'admin', false) ?? Http::fail('forbidden', 403);   // (made meanwhile)
         Auth::setupDone();
         Audit::log('setup', ['admin' => $str('username')], $str('username'), true);
-        Auth::login($str('username'), $raw('password'));
+        Auth::firstSession($first, $raw('password'));
         state();
 
     // the guided first run (MuDesk\Setup): the server's checks, a request of a second, a long request, a remote computer
@@ -154,7 +169,7 @@ switch ($action) {
 
     // ---------- passkeys ----------
     case 'passkey.begin':          // sign-in: second step (pending password) or passwordless
-        $p = ($_SESSION['pending']['exp'] ?? 0) > time() ? Users::get($_SESSION['pending']['uid']) : null;
+        $p = ($q = Auth::pending()) !== null ? Users::get($q['uid']) : null;
         Http::json(['options' => WebAuthn::getOptions($p['passkeys'] ?? [], $p ? 'login2:' . $p['id'] : 'login')]);
 
     case 'passkey.login':
@@ -244,12 +259,18 @@ switch ($action) {
             Http::fail('weak_password');
         }
         $dek = Crypto::unwrapKey($old, $u['dek'], $u['id']);
-        Users::setPassword($u['id'], $new, $dek, false);
-        Auth::keepSession();
+        // (always another password, see above: its link to the single sign-on provider's account undone, see Users::setPassword)
+        $unlinked = Users::setPassword($u['id'], $new, $dek, false, true, $u);
+        if ($unlinked === null) {              // (reset by an administrator meanwhile: that one holds)
+            Audit::log('password_change', ['reason' => 'changed_meanwhile'], null, false);
+            Http::fail('invalid_password');
+        }
+        Auth::keepSession(($u['sv'] ?? 1) + 1);
         if ($dek !== null) {
             Auth::storeKey($dek);
         }
-        Audit::log('password_change', ['other_sessions_closed' => true, 'saved_rdp_passwords_kept' => $dek !== null], null, true);
+        Audit::log('password_change', ['other_sessions_closed' => true, 'saved_rdp_passwords_kept' => $dek !== null]
+            + ($unlinked ? ['oidc_unlinked' => true] : []), null, true);
         state();
 
     case 'profile.lang':
@@ -272,6 +293,9 @@ switch ($action) {
         if (($info['uid'] ?? null) !== $u['id']) {
             Http::fail('not_found', 404);
         }
+        // a native client's tunnel: its .rdp identifier voided too (before, with its process already gone, the client's
+        // reconnection undid the end)
+        ($info['via'] ?? '') === 'rdg' && RdGateway::revokeSession($str('sid'));
         Sessions::kill($str('sid'));
         Audit::log('session_kill', ['sid' => $str('sid'), 'conn' => $info['conn'] ?? '', 'by' => 'owner'], null, true);
         Http::json(['ok' => true]);
@@ -314,10 +338,18 @@ switch ($action) {
             }
             Audit::log('share_revoke', ['sid' => $sid, 'conn' => $info['conn'] ?? '', 'share' => $str('id')], null, true);
         } elseif ($action === 'session.share') {
-            if (!empty($info['app']) || count((array)($info['shares'] ?? [])) >= Sessions::MAX_SHARES) {
-                Http::fail(empty($info['app']) ? 'too_many_shares' : 'share_unavailable');
+            // (none for RemoteApp, nor for a native client's session through the gateway: its picture never passes here as
+            // such, and a guest's request waited for it as long as the session lasted, holding a web server's process)
+            $none = !empty($info['app']) || ($info['via'] ?? '') === 'rdg';
+            if ($none || count((array)($info['shares'] ?? [])) >= Sessions::MAX_SHARES) {
+                Http::fail($none ? 'share_unavailable' : 'too_many_shares');
             }
             $mode    = $str('mode') === 'control' ? 'control' : 'view';
+            // (within what the administrator allows: none, or to watch only)
+            $limit = Settings::get('share_mode');
+            if ($limit === 'off' || ($limit === 'view' && $mode === 'control')) {
+                Http::fail($limit === 'off' ? 'share_off' : 'share_control_off', 403);
+            }
             $minutes = in_array($int('minutes'), [15, 60, 240], true) ? $int('minutes') : 0;   // (0: as long as the session)
             $new     = Sessions::share($sid, $mode, $minutes) ?? Http::fail((string)@file_get_contents(MuDesk\Config::dir('run/' . $sid . '.mode')) === 'file' ? 'share_unavailable' : 'share_failed');
             Audit::log('share_create', ['sid' => $sid, 'conn' => $info['conn'] ?? '', 'share' => $new['id'], 'mode' => $mode] + ($minutes ? ['minutes' => $minutes] : []), null, true);
@@ -372,7 +404,9 @@ switch ($action) {
         $c = array_map([Connections::class, 'view'], array_values(Connections::all($u['id'])));
         usort($c, static fn($a, $b) => strnatcasecmp($a['group'] . "\0" . $a['name'], $b['group'] . "\0" . $b['name']));
         Http::json(['conns' => $c, 'keyboards' => Connections::KEYBOARDS,       // (and this web session's occasional ones,
-            'occasional' => array_map([Connections::class, 'view'], array_values(Connections::occasionals($u['id'])))]);   // for their tabs)
+            'occasional' => array_map([Connections::class, 'view'], array_values(Connections::occasionals($u['id']))),   // for their tabs)
+            // who is using the computers with a limit of sessions at once, since when (the administrator's: max_conn)
+            'in_use' => (object)Connections::inUse($c)]);
 
     case 'conns.occasional':        // a connection to connect once, not saved (kept in this web session): for whoever may make them
         $u = Auth::require();
@@ -393,10 +427,12 @@ switch ($action) {
         if (is_string($r)) {
             Http::fail($r, $r === 'conns_locked' ? 403 : ($r === 'not_found' ? 404 : 400));
         }
+        // (the saved passwords, the gateway's too, only said: before, the gateway's went into the audit as it was kept)
         $skip = ['id' => 0, 'created' => 0, 'updated' => 0];
         Audit::log($old === [] ? 'conn_create' : 'conn_update', ['conn' => $r['name'], 'host' => $r['host']] + ($old === []
-            ? ['values' => array_diff_key($r, $skip + ['pass' => 0, 'cert' => 0]) + ['password' => empty($r['pass']) ? 'not_saved' : 'saved']]
-            : ['changes' => Audit::changes(array_diff_key($old, $skip), array_diff_key($r, $skip), ['pass'])]), null, true);
+            ? ['values' => array_diff_key($r, $skip + ['pass' => 0, 'gwpass' => 0, 'cert' => 0]) + ['password' => empty($r['pass']) ? 'not_saved' : 'saved']
+                + (empty($r['gwpass']) ? [] : ['gw_password' => 'saved'])]
+            : ['changes' => Audit::changes(array_diff_key($old, $skip), array_diff_key($r, $skip), ['pass', 'gwpass'])]), null, true);
         Http::json(['conn' => Connections::view($r)]);
 
     case 'conns.delete':
@@ -445,18 +481,23 @@ switch ($action) {
         if (!Users::withinHours($u)) {
             Http::fail('outside_hours', 403);
         }
-        // the gateway's host as clients reach it: config.php's public_url, else the one this page was asked at (its port
-        // only when not HTTPS's own)
-        $pub = MuDesk\Config::publicUrl();
-        $gw  = strtolower($pub !== null ? (string)preg_replace('~^https?://~', '', $pub['origin']) : (string)($_SERVER['HTTP_HOST'] ?? ''));
-        $gw  = (string)preg_replace('~:443$~', '', $gw);
-        if (!preg_match('/^[a-z0-9.:\[\]-]{1,260}$/', $gw)) {
-            Http::fail('rdg_host', 400);
+        // the gateway's address as clients reach it (RdGateway::address): HTTPS only
+        [$gw, $why] = RdGateway::address();
+        if ($gw === null) {
+            Http::fail($why === 'https' ? 'rdg_https' : 'rdg_host', 400);
         }
-        $t = RdGateway::issue($u, $conn, Auth::wid(), Http::clientIp());
-        Audit::log('rdg_file', ['conn' => $conn['name'], 'host' => $conn['host'], 'until' => date('c', $t['until']), 'gateway' => $gw], null, true);
+        $conn  = RdGateway::strictest($u['id'], $conn);
+        $t     = RdGateway::issue($u, $conn, Auth::wid(), Http::clientIp());
+        $lines = RdGateway::rdpLines($conn, $gw, $t['token']);
+        try {
+            $lines = MuDesk\RdpSign::withSettings($lines);   // signed with the administrator's certificate, when there is one
+        } catch (RuntimeException) {
+            Audit::log('rdg_sign_failed', ['conn' => $conn['name']], null, false);   // (the file goes unsigned: Windows warns as for any)
+        }
+        Audit::log('rdg_file', ['conn' => $conn['name'], 'host' => $conn['host'], 'until' => date('c', $t['until']), 'gateway' => $gw,
+            'signed' => str_starts_with((string)end($lines), 'signature:s:')], null, true);
         header('Cache-Control: no-store');
-        Http::json(['lines' => RdGateway::rdpLines($conn, $gw, $t['token']), 'until' => $t['until']]);
+        Http::json(['lines' => $lines, 'until' => $t['until']]);
 
     case 'conns.forget_cert':
         $u = Auth::require();
@@ -523,12 +564,17 @@ switch ($action) {
     case 'admin.user.delete':
         $me     = Auth::require(true);
         $target = Users::get($str('id')) ?? Http::fail('not_found', 404);
-        if ($target['id'] === $me['id'] || !Users::delete($target['id'])) {
+        ignore_user_abort(true);               // (a folder with many files takes a while)
+        @set_time_limit(0);
+        if ($target['id'] === $me['id'] || !Users::delete($target['id'], static function () use ($target): void {
+            Connections::forgetUser($target['id']);
+            Groups::forgetUser($target['id']);
+            Sessions::killUser($target['id']);
+            Audit::log('user_delete', ['target' => $target['username'], 'role' => $target['role']], null, true);
+            Auth::release();                   // (the administrator's other requests do not wait for the files to go)
+        })) {
             Http::fail('last_admin');
         }
-        Connections::forgetUser($target['id']);
-        Sessions::killUser($target['id']);
-        Audit::log('user_delete', ['target' => $target['username'], 'role' => $target['role']], null, true);
         Http::json(['ok' => true]);
 
     case 'admin.user.password':
@@ -540,15 +586,13 @@ switch ($action) {
         if (!Users::validPassword($raw('password'), $target['username'])) {
             Http::fail('weak_password');
         }
-        Users::setPassword($target['id'], $raw('password'), null, true);
-        // its link to the single sign-on provider's account undone too (a password reset is how an account taken over is
-        // given back: the link someone else made would have kept them in); the user links it again from their profile
-        Users::update($target['id'], static function (array &$x): void {
-            unset($x['oidc']);
-        });
+        // its link to the single sign-on provider's account undone too, with the provider's groups it brought (Users::setPassword:
+        // a password reset is how an account taken over is given back, and the link someone else made would have kept them
+        // in); the user links it again from their profile
+        $unlinked = Users::setPassword($target['id'], $raw('password'), null, true);
         Sessions::killUser($target['id']);
         Audit::log('password_reset', ['target' => $target['username'], 'saved_rdp_passwords_removed' => true]
-            + (isset($target['oidc']) ? ['oidc_unlinked' => true] : []), null, true);
+            + ($unlinked ? ['oidc_unlinked' => true] : []), null, true);
         Http::json(['ok' => true]);
 
     case 'admin.user.totp_reset':
@@ -570,7 +614,7 @@ switch ($action) {
         }
         if (isset($target['oidc'])) {
             $u = Users::update($target['id'], static function (array &$x): void {
-                unset($x['oidc']);
+                unset($x['oidc'], $x['oidc_groups'], $x['oidc_groups_at']);   // (its provider's groups too: before, they stayed with the user)
                 $x['sv'] = ($x['sv'] ?? 1) + 1;  // its web sessions end, those opened through that account too
             }) ?? Http::fail('not_found', 404);
             if ($target['id'] === $me['id']) {   // (an administrator's own: this session stays, the others end)
@@ -583,10 +627,46 @@ switch ($action) {
         }
         Http::json(['user' => Users::view(Users::get($target['id']) ?? $target)]);
 
+    // ---------- administration: groups of users (connections given to a group: see Groups) ----------
+    case 'admin.groups':
+        Auth::require(true);
+        $users = array_values(Users::all());
+        $list  = array_map(static fn(array $g): array => array_intersect_key($g, array_flip(['id', 'name', 'members', 'oidc', 'created', 'updated']))
+            + ['users' => Groups::users($g, $users)], array_values(Groups::all()));   // (its users: by hand and through the provider)
+        usort($list, static fn($a, $b) => strnatcasecmp($a['name'], $b['name']));
+        Http::json(['groups' => $list, 'users' => array_map(static fn(array $u): array => ['id' => $u['id'], 'username' => $u['username'],
+            'oidc_groups' => array_values((array)($u['oidc_groups'] ?? []))], $users), 'claim' => Settings::get('oidc_groups_claim'), 'oidc' => Oidc::enabled()]);
+
+    case 'admin.group.save':               // body: group {id (a change), name, members (user ids), oidc (provider groups)}
+        Auth::require(true);
+        $r = Groups::save($obj('group'));
+        if (is_string($r)) {
+            Http::fail($r, $r === 'not_found' ? 404 : 400);
+        }
+        $before = $r['before'];
+        unset($r['before']);
+        $names = array_column(Users::all(), 'username', 'id');
+        $who   = static fn(array $g): array => ['members' => array_map(static fn($id) => $names[$id] ?? $id, (array)($g['members'] ?? [])),
+            'oidc' => (array)($g['oidc'] ?? []), 'name' => (string)($g['name'] ?? '')];
+        Audit::log($before === null ? 'group_create' : 'group_update', ['group' => $r['name']]
+            + ($before === null ? ['values' => $who($r)] : ['changes' => Audit::changes($who($before), $who($r))]), null, true);
+        if ($before !== null) {
+            Connections::groupChanged($before, $r);   // (those no longer in it lose what they kept of its connections)
+        }
+        Http::json(['group' => $r]);
+
+    case 'admin.group.delete':
+        Auth::require(true);
+        $g = Groups::delete($str('id')) ?? Http::fail('not_found', 404);
+        Connections::groupChanged($g, null);          // (out of the connections' lists; what its users kept of them goes)
+        Audit::log('group_delete', ['group' => $g['name'], 'members' => count((array)($g['members'] ?? []))], null, true);
+        Http::json(['ok' => true]);
+
     // ---------- administration: connections of the administrator (given to users) and those of each user ----------
     case 'admin.conns':
         Auth::require(true);
         Http::json([
+            'groups'    => array_map(static fn(array $g): array => ['id' => $g['id'], 'name' => $g['name']], array_values(Groups::all())),
             'managed'   => array_values(array_map([Connections::class, 'view'], Connections::managed())),
             'users'     => array_map(static fn(array $u): array => ['id' => $u['id'], 'username' => $u['username'],
                 'conns' => array_values(array_map([Connections::class, 'view'], Connections::own($u['id'])))], array_values(Users::all())),
@@ -602,7 +682,9 @@ switch ($action) {
             Http::fail($r);
         }
         $names = array_column(Users::all(), 'username', 'id');   // read once: a read of every user per id took 38 s with 300 users
-        $who   = static fn(array $ids): array => in_array('*', $ids, true) ? ['*'] : array_map(static fn($id) => $names[$id] ?? $id, $ids);
+        $gname = array_column(Groups::all(), 'name', 'id');      // (a group's: "group:<name>")
+        $who   = static fn(array $ids): array => in_array('*', $ids, true) ? ['*'] : array_map(static fn($id) => str_starts_with((string)$id, 'g:')
+            ? 'group:' . ($gname[substr((string)$id, 2)] ?? substr((string)$id, 2)) : ($names[$id] ?? $id), $ids);
         $skip = ['id' => 0, 'created' => 0, 'updated' => 0];
         Audit::log($old === null ? 'admin_conn_create' : 'admin_conn_update', ['conn' => $r['name'], 'host' => $r['host'], 'users' => $who($r['users'])]
             + ($old === null ? ['values' => array_diff_key($r, $skip + ['users' => 0])]
@@ -629,18 +711,18 @@ switch ($action) {
         Audit::log('admin_conn_delete', ['conn' => $old['name'], 'host' => $old['host']], null, true);
         Http::json(['ok' => true]);
 
-    case 'admin.user.conn.save':           // a user's own connection changed by the administrator; forget: its saved password
-        Auth::require(true);
+    case 'admin.user.conn.save':           // a user's own connection changed by the administrator; forget: its saved password,
+        Auth::require(true);               // forget_gw: its gateway's (each on its own)
         $target = Users::get($str('uid')) ?? Http::fail('not_found', 404);
         $conn   = $obj('conn');
         $old    = is_string($conn['id'] ?? null) ? Connections::own($target['id'])[$conn['id']] ?? null : null;
-        $r      = Connections::adminUpdate($target['id'], $conn, $bool('forget'));
+        $r      = Connections::adminUpdate($target['id'], $conn, $bool('forget'), $bool('forget_gw'));
         if (is_string($r)) {
             Http::fail($r, $r === 'not_found' ? 404 : 400);
         }
         $skip = ['id' => 0, 'created' => 0, 'updated' => 0];
         Audit::log('admin_user_conn_update', ['target' => $target['username'], 'conn' => $r['name'], 'host' => $r['host'],
-            'changes' => Audit::changes(array_diff_key($old ?? [], $skip), array_diff_key($r, $skip), ['pass'])], null, true);
+            'changes' => Audit::changes(array_diff_key($old ?? [], $skip), array_diff_key($r, $skip), ['pass', 'gwpass'])], null, true);
         Http::json(['conn' => Connections::view($r)]);
 
     case 'admin.user.conn.delete':
@@ -672,6 +754,14 @@ switch ($action) {
                 Http::fail('client_lockout');
             }
             Audit::log('settings_update', ['changes' => Audit::changes($old, $new, ['oidc_secret'])], null, true);
+            // less sharing allowed: the links it no longer allows end now, in every running session
+            if (($old['share_mode'] ?? 'control') !== $new['share_mode'] && $new['share_mode'] !== 'control'
+                && ($revoked = Sessions::limitShares($new['share_mode'])) > 0) {
+                Audit::log('share_revoke', ['reason' => 'share_mode', 'mode' => $new['share_mode'], 'links' => $revoked], null, true);
+            }
+            if ($old['rdg_enabled'] && !$new['rdg_enabled']) {
+                RdGateway::revokeAll();                // (turned off: every file downloaded opens nothing more, every tunnel ends)
+            }
             // the computer that checks Windows accounts: its certificate pinned when it is set or changed, or when asked again
             if ($new['ad_host'] === '' && $new['ad_cert'] !== '') {
                 Settings::pin('ad_cert', '');
@@ -686,6 +776,24 @@ switch ($action) {
         }
         Http::json(['settings' => Settings::view(), 'server_timezone' => date_default_timezone_get(), 'oidc_redirect' => Oidc::redirectUri(),
                     'renew_limit' => Sessions::cutLimit()]);   // (the limit seen of the hosting's cuts, said beside rdp_renew)
+
+    case 'admin.rdg_sign':         // the certificate that signs the gateway's .rdp files (RdpSign): given (a PKCS#12 file with
+        Auth::require(true);       // its password, or PEM with the certificate and its key), or removed
+        if (Http::yes($in['remove'] ?? false) === true) {
+            $was = Settings::get('rdg_sign');
+            Settings::signingCertificate(null);
+            Audit::log('rdg_sign_removed', ['subject' => is_array($was) ? ($was['subject'] ?? null) : null], null, true);
+        } else {
+            $data = base64_decode($str('file'), true);
+            $c    = $data === false || $data === '' || strlen($data) > 65536 ? 'sign_cert_unreadable' : MuDesk\RdpSign::load($data, $raw('password'));
+            if (is_string($c)) {
+                Audit::log('rdg_sign_set', ['error' => $c], null, false);
+                Http::fail($c);
+            }
+            Settings::signingCertificate($c);
+            Audit::log('rdg_sign_set', ['subject' => $c['subject'], 'issuer' => $c['issuer'], 'until' => date('c', $c['until']), 'sha1' => $c['sha1']], null, true);
+        }
+        Http::json(['settings' => Settings::view()]);
 
     case 'admin.audit':            // search; export = the same search with up to 20,000 rows, sent as they are found
         Auth::requireAuditor();
@@ -770,13 +878,19 @@ switch ($action) {
         if ($info === null || (!in_array($u['role'], ['admin', 'auditor'], true) && !Recording::ownedBy($info, $u))) {
             Http::fail('not_found', 404);
         }
+        // (one whose session goes on: played only by the user who started it in their own session, see rdp.php's replay)
+        if (Recording::live($info) && !Recording::ownedBy($info, $u)) {
+            Http::fail('recording_live', 409);
+        }
         Http::json(['recording' => $info]);
 
     case 'admin.recordings':               // every recording, the newest first, for administrators and auditors: watched, made into a video
-        Auth::requireAuditor();
+        $u = Auth::requireAuditor();
         Recording::cleanup();
+        // ('live': its session goes on, and it is not this user's: no play button, see recording.info)
         Http::json(['recordings' => array_map(static fn(array $r): array => array_intersect_key($r, array_flip(['id', 'user', 'conn', 'host', 'started',
-            'ended', 'seconds', 'bytes', 'sound', 'truncated', 'width', 'height', 'started_as', 'by', 'kind', 'mime', 'running'])), Recording::all()), 'keep_days' => Settings::get('record_days')]);
+            'ended', 'seconds', 'bytes', 'sound', 'truncated', 'width', 'height', 'started_as', 'by', 'kind', 'mime', 'running']))
+            + ['live' => Recording::live($r) && !Recording::ownedBy($r, $u)], Recording::all()), 'keep_days' => Settings::get('record_days')]);
 
     case 'recordings.mine':                // the recordings the user started in their own sessions: watched, made into a video, deleted
         $u = Auth::require();
@@ -854,7 +968,7 @@ switch ($action) {
         MuDesk\Files::remove($dir);
         @unlink($file);
         Audit::log('backup_restore', ['created' => $m['created'] ?? null, 'by' => $m['by'] ?? null, 'version' => $m['version'] ?? null,
-            'with' => $m['with'] ?? [], 'restored_by' => $a['username']] + ($done === true ? [] : ['error' => $done]), null, $done === true);
+            'with' => $m['with'] ?? [], 'restored_by' => $a['username']] + MuDesk\Backup::$auditKept + ($done === true ? [] : ['error' => $done]), null, $done === true);
         $done === true || Http::fail($done);
         Http::json(['ok' => true]);
 
@@ -909,6 +1023,7 @@ switch ($action) {
     case 'admin.sessions.kill':
         Auth::require(true);
         $info = Sessions::info($str('sid')) ?? Http::fail('not_found', 404);
+        ($info['via'] ?? '') === 'rdg' && RdGateway::revokeSession($str('sid'));   // (as profile.session.kill)
         Sessions::kill($str('sid'));
         Audit::log('session_kill', ['sid' => $str('sid'), 'target' => $info['user'] ?? '', 'conn' => $info['conn'] ?? ''], null, true);
         Http::json(['ok' => true]);

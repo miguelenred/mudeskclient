@@ -66,7 +66,19 @@ button.info .ico { width: 18px; height: 18px; }
 .setup-checks li.ok > .ico { color: var(--ok); } .setup-checks li.warn > .ico { color: var(--warn); } .setup-checks li.fail > .ico { color: var(--danger); }
 .setup-checks li.info > .ico, .setup-checks li.run > .ico { color: var(--muted); }
 .setup-checks small { display: block; color: var(--muted); margin-top: .15rem; }
-details { margin: .5rem 0 1rem; } summary { cursor: pointer; font-weight: 600; margin-bottom: .8rem; }
+/* every fold of the application (<details>) as a block: its title a bar with an arrow that turns when it opens, its content
+   inside the block's border (unfolded and folded again by its title) */
+details { margin: .6rem 0; border: 1px solid var(--border); border-radius: var(--radius); background: var(--card); }
+details[open] { padding-bottom: .75rem; }
+details > summary { cursor: pointer; font-weight: 600; list-style: none; display: flex; flex-wrap: wrap; align-items: center; column-gap: .55rem;
+  padding: .65rem .9rem; border-radius: var(--radius); user-select: none; }
+details > summary::-webkit-details-marker { display: none; }
+details > summary::before { content: ''; flex: none; width: .42rem; height: .42rem; margin: 0 .15rem 0 .05rem; border-right: 2px solid currentColor;
+  border-bottom: 2px solid currentColor; transform: rotate(-45deg); transition: transform .15s; }
+details[open] > summary::before { transform: rotate(45deg); }
+details > summary:hover { background: var(--hover); }
+details[open] > summary { border-bottom: 1px solid var(--border); border-radius: var(--radius) var(--radius) 0 0; margin-bottom: .75rem; }
+details > :not(summary) { margin-left: .9rem; margin-right: .9rem; }
 
 /* auth screens */
 .auth { width: min(400px, 100%); background: var(--card); border: 1px solid var(--border); border-radius: 14px; padding: 2rem; box-shadow: var(--shadow); }
@@ -260,6 +272,8 @@ table.audit tr.tampered td { background: color-mix(in srgb, var(--danger) 14%, t
 .conn-edit .conn-selects { grid-template-columns: repeat(auto-fit, minmax(min(280px, 100%), 1fr)); }   /* (their longest choice not cut) */
 .conn-edit .conn-perf { grid-template-columns: repeat(auto-fit, minmax(min(160px, 100%), 1fr)); }
 .conn-checks { columns: 3 250px; column-gap: 1.5rem; }
+.conn-sections details { margin: .3rem 0; }
+.conn-sections h4 { margin: .9rem 0 .4rem; font-size: .92rem; }            /* (a part of a section: RemoteApp, gateway...) */
 .conn-checks > * { break-inside: avoid; }
 .conn-checks small { display: block; margin: -.3rem 0 .6rem 1.6rem; }
 .toasts { position: fixed; right: 1rem; bottom: 1rem; z-index: 100; display: grid; gap: .5rem; }
@@ -312,7 +326,8 @@ table.audit tr.tampered td { background: color-mix(in srgb, var(--danger) 14%, t
 .bar .grip svg { width: 16px; stroke-width: 3; }
 .bar.moving, .bar.moving .grip, .bar.moving .title { cursor: grabbing; transition: none; }
 .bar .stats { font: 12px/1 ui-monospace, Consolas, monospace; opacity: .85; padding: 0 .4rem; white-space: pre; }
-.bar .stats::before { content: ''; display: inline-block; width: 8px; height: 8px; border-radius: 50%; margin-right: .35rem; background: #3fb950; }
+.bar .stats::before { content: ''; display: inline-block; width: 8px; height: 8px; border-radius: 50%; margin-right: .35rem; background: #8b949e; }
+.bar[data-q=good] .stats::before { background: #3fb950; }
 .bar[data-q=fair] .stats::before, .bar[data-q=fair].tucked .handle { background: #d29922; }
 .bar[data-q=poor] .stats::before, .bar[data-q=poor].tucked .handle { background: #e5534b; }
 .bar button { background: transparent; border: 0; color: #fff; padding: .4rem; border-radius: 8px; cursor: pointer; display: grid; place-items: center; }
@@ -412,6 +427,8 @@ table.audit tr.tampered td { background: color-mix(in srgb, var(--danger) 14%, t
 .overlay .box:has(.conn-more[open]) { width: min(720px, 100%); }
 .conn-opts { columns: 2 280px; column-gap: 1.5rem; margin-bottom: .6rem; }
 .conn-opts > * { break-inside: avoid; }
+.conn-opts .opts-h { margin: .2rem 0 .4rem; font-size: .85rem; color: var(--muted); font-weight: 600; break-after: avoid; }
+.conn-opts .opts-h:not(:first-child) { break-before: column; }          /* (the screen's in the second column) */
 .spinner { width: 34px; height: 34px; border: 3px solid var(--border); border-top-color: var(--accent); border-radius: 50%; animation: spin 1s linear infinite; margin: 0 auto 1rem; }
 @keyframes spin { to { transform: rotate(360deg); } }
 .session.drop::after {

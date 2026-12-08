@@ -59,6 +59,7 @@ class El {
   focus() { this.focused = true; }
   blur() { if (this.focused) { this.focused = false; this.fire('blur'); } }
   setPointerCapture() {}
+  setAttribute(k, v) { (this.attrs ||= {})[k] = v; }
 }
 /** A 2D canvas (and its context) keeping its pixels, 0xAABBGGRR words: image data in and out, drawImage copies 1:1. */
 class Pixels {
@@ -312,6 +313,64 @@ const leftHeld = (ev) => ev.filter((e) => e === 'mouse:9000').length > ev.filter
   await tick();
   check('touch: a second finger ends the drag', !leftHeld(events(from)), events(from).join(' '));
 }
+{ // touchpad: the fingers move a pointer drawn over the picture (from the desktop's middle), a tap clicks where it is, a
+  // tap and then a finger that moves drags, two fingers tapping are the right button; off again, a touch clicks where it is
+  const { s, canvas: c, from } = await session();
+  const at = (f) => {                                    // the pointer's events since f: [flags, x, y]
+    const out = [];
+    for (const { payload: p } of sent.slice(f)) {
+      if (p[0] !== 1) continue;
+      for (let o = 2, i = 0; i < p[1]; i++) {
+        const h = p[o], type = h >> 5;
+        if (type === 1) out.push([(p[o + 1] | (p[o + 2] << 8)).toString(16), p[o + 3] | (p[o + 4] << 8), p[o + 5] | (p[o + 6] << 8)]);
+        o += type === 0 ? 2 : type === 3 ? 1 : type === 4 ? 3 : 7;
+      }
+    }
+    return out;
+  };
+  s.setTouchpad(true);
+  const shown = !s.pad.el.classes.has('hidden') && /translate\(512px, 384px\)/.test(s.pad.el.style.transform);
+  c.fire('pointerdown', touch(1, 100, 100));
+  c.fire('pointermove', touch(1, 104, 100));             // (a tap's finger moves a little: nothing)
+  c.fire('pointermove', touch(1, 130, 100));
+  c.fire('pointermove', touch(1, 160, 100));
+  c.fire('pointerup', touch(1, 160, 100));
+  await tick();
+  const moved = at(from), last = moved[moved.length - 1];
+  const f1 = sent.length;
+  c.fire('pointerdown', touch(1, 300, 300));             // a tap: a click where the pointer is
+  c.fire('pointerup', touch(1, 300, 300));
+  await tick();
+  const clicked = at(f1).filter((e) => e[0] !== '800');
+  await new Promise((r) => setTimeout(r, 350));          // (no longer right after a tap)
+  const f2 = sent.length;
+  c.fire('pointerdown', touch(1, 300, 300));             // two fingers tapping: the right button
+  c.fire('pointerdown', touch(2, 340, 300));
+  c.fire('pointerup', touch(2, 340, 300));
+  c.fire('pointerup', touch(1, 300, 300));
+  await tick();
+  const right = events(f2);
+  await new Promise((r) => setTimeout(r, 350));
+  const f3 = sent.length;
+  c.fire('pointerdown', touch(1, 300, 300));             // a tap, and a finger that moves at once: a drag
+  c.fire('pointerup', touch(1, 300, 300));
+  c.fire('pointerdown', touch(1, 300, 300));
+  c.fire('pointermove', touch(1, 340, 330));
+  c.fire('pointerup', touch(1, 340, 330));
+  await tick();
+  const dragged = events(f3);
+  s.setTouchpad(false);
+  const f4 = sent.length;
+  c.fire('pointerdown', touch(1, 200, 220));             // off: a touch clicks where it is, as before
+  c.fire('pointerup', touch(1, 200, 220));
+  await tick();
+  const direct = at(f4).filter((e) => e[0] !== '800');
+  check('touchpad: a pointer moved by the finger, a tap clicks where it is, a two-finger tap is the right button, tap and drag drags; off, as before', [
+    shown, moved.every((e) => e[0] === '800') && last[1] > 560 && last[2] === 384, clicked.every((e) => e[1] === last[1] && e[2] === last[2]) && clicked.map((e) => e[0]).join(' '),
+    right.join(' '), dragged.join(' '), direct.map((e) => e.join(',')).join(' '), s.pad.el.classes.has('hidden')].join(' | ')
+    === 'true | true | 9000 1000 | mouse:a000 mouse:2000 | mouse:9000 mouse:1000 mouse:9000 mouse:1000 | 9000,200,220 1000,200,220 | true',
+    JSON.stringify({ shown, last, clicked, right, dragged, direct }));
+}
 { // mouse buttons chorded: Pointer Events send the second button as pointermove
   const { canvas: c, from } = await session();
   c.fire('pointerdown', mouse(0, 1));                    // left
@@ -483,17 +542,17 @@ const leftHeld = (ev) => ev.filter((e) => e === 'mouse:9000').length > ev.filter
     shape === `64:${xs(64)} | ${'64:' + Array.from({ length: 64 }, (_, i) => (i + 64) * 16 % 96).join('.')} | 22:${Array.from({ length: 22 }, (_, i) => (i + 128) * 16 % 96).join('.')} | 3:${xs(3)} | log`, shape);
 
   // ... and about 4 million pixels at most in a message (64 bitmaps of a whole 1920 x 1080 desktop, from a few hundred bytes
-  // of update, held 506 MB in the worker before it posted them)
+  // of update, held 506 MB in the worker before it posted them). Here 10 of half a 2048 x 1024 desktop: past four desktops, none
   const whole = (n) => {
     const u = new Uint8Array(5 + 1 + 4 + n * 18), dv = new DataView(u.buffer);
     u[0] = 1; dv.setUint32(1, u.length - 5, true); u[5] = 1; dv.setUint16(8, n, true);
     for (let i = 0, o = 10; i < n; i++, o += 18) [0, 0, 1023, 1023, 1024, 1024, 32, 0, 0].forEach((v, k) => dv.setUint16(o + k * 2, v, true));
     return u;
   };
-  const updWhole = [Uint8Array.of(2, 5, 0, 0, 0, 0, 4, 0, 4, 32), whole(10)];
+  const updWhole = [Uint8Array.of(2, 5, 0, 0, 0, 0, 8, 0, 4, 32), whole(10)];
   const wholes = await run({ ok: true, body: { getReader: () => ({ read: async () => (updWhole.length ? { value: updWhole.shift(), done: false } : { done: true }) }) } });
-  const perMsg = wholes.filter((m) => m.t === 'rects').map((m) => m.rects.length).join(' ');
-  check('worker: about 4 million pixels at most in a message of bitmaps', perMsg === '4 4 2', perMsg);
+  const perMsg = wholes.filter((m) => m.t === 'rects' || m.t === 'log').map((m) => m.msg ?? m.rects.length).join(' ');
+  check('worker: about 4 million pixels at most in a message of bitmaps, four desktops in an update', perMsg === '4 4 bitmap: too many bitmaps in an update', perMsg);
 
   // connected again for a guest of a shared session (frame 14): the worker's decoders start anew (a fragment of the old
   // connection is not joined to the new one's), and the page is told
@@ -672,7 +731,7 @@ const leftHeld = (ev) => ev.filter((e) => e === 'mouse:9000').length > ev.filter
   const s = new RdpSession({ container, canvas, keyboard, conn: { id: 'c', resize: 'fit' }, csrf: 'x', retries: 3, onState: () => {}, ws: 'ws' });
   s.start();
   await tick();
-  const wk = workers.at(-1), first = wk.msgs[0];
+  const wk = workers.at(-1), first = wk.msgs.find((m) => m.url);
   const status = (j) => wk.onmessage({ data: { t: 'frame', type: 3, d: new TextEncoder().encode(JSON.stringify(j)) } });
   wk.onmessage({ data: { t: 'transport', ws: true } });
   status({ token: 't' });
@@ -801,6 +860,8 @@ const leftHeld = (ev) => ev.filter((e) => e === 'mouse:9000').length > ev.filter
   resized();
   await clock.advance(450);
   wk.onmessage({ data: { t: 'frame', type: 3, d: new TextEncoder().encode(JSON.stringify({ token: 't' })) } });   // its session id
+  await clock.advance(700);
+  wk.onmessage({ data: { t: 'frame', type: 2, d: new Uint8Array([1280 & 255, 1280 >> 8, 843 & 255, 843 >> 8, 32]) } });   // the server's: as asked
   await clock.advance(1800);                             // (checked; no Display Control yet: connected again with that size)
   const quit = wk.msgs.some((m) => m.cmd === 'stop');
   wk.onmessage({ data: { t: 'end' } });
@@ -810,6 +871,37 @@ const leftHeld = (ev) => ev.filter((e) => e === 'mouse:9000').length > ev.filter
   clock.restore();
   check('one screen: a window resized while connecting (full screen with the click on Connect) gets a desktop of its new size once connected',
     JSON.stringify(first) === '[1280,843]' && quit && JSON.stringify(again) === '[1920,1080]', JSON.stringify({ first, quit, again }));
+}
+
+// one screen, the window's size unchanged: no new connection while the server has not said the desktop's size yet (Windows
+// draws a session it takes back seconds after connecting), nor once it has, the same. Before, the canvas's size of before
+// connecting (1024 x 768) was compared 0.4 s after the session id came, found different, and with no Display Control yet
+// the session was connected again 1.2 s later: two sessions opened for every one
+{
+  const container = new El(), canvas = new El(), keyboard = new El();
+  Object.assign(container, { width: 1376, height: 808 });
+  const RO = globalThis.ResizeObserver;
+  let resized = null;
+  globalThis.ResizeObserver = class { constructor(f) { resized = f; } observe() {} disconnect() {} };
+  const s = new RdpSession({ container, canvas, keyboard, conn: { id: 'c', resize: 'dynamic' }, csrf: 'x', retries: 3, onState: () => {} });
+  globalThis.ResizeObserver = RO;
+  const clock = testClock();
+  s.start();
+  await tick();
+  const wk = workers.at(-1);
+  resized();                                             // (a ResizeObserver calls once when it starts observing)
+  await clock.advance(450);
+  wk.onmessage({ data: { t: 'frame', type: 3, d: new TextEncoder().encode(JSON.stringify({ token: 't' })) } });   // its session id
+  await clock.advance(3000);                             // the server's size not said yet
+  const early = wk.msgs.some((m) => m.cmd === 'stop');
+  wk.onmessage({ data: { t: 'frame', type: 2, d: new Uint8Array([1376 & 255, 1376 >> 8, 808 & 255, 808 >> 8, 32]) } });   // said: as asked
+  await clock.advance(3000);
+  const later = wk.msgs.some((m) => m.cmd === 'stop');
+  const one = workers.at(-1) === wk;
+  s.stop();
+  clock.restore();
+  check('one screen, the window unchanged: no second connection before the server says the desktop size, nor after it (the same)',
+    !early && !later && one && canvas.width === 1376, JSON.stringify({ early, later, one, w: canvas.width }));
 }
 
 // a desktop over 32766 a side or 2^26 pixels is not taken (a hostile server made the page allocate gigabytes; the gateway
@@ -939,7 +1031,7 @@ const leftHeld = (ev) => ev.filter((e) => e === 'mouse:9000').length > ev.filter
   const w0 = workers.length;
   wk.onmessage({ data: { t: 'end' } });                // the connection dropped: reconnected
   await new Promise((r) => setTimeout(r, 1200));
-  const body = JSON.parse(workers.at(-1)?.msgs[0]?.body || '{}');
+  const body = JSON.parse(workers.at(-1)?.msgs.find((m) => m.url)?.body || '{}');
   check('RemoteApp: reconnected after the connection dropped, said so (again), its windows sent anew by the server',
     workers.length === w0 + 1 && body.again === true && s.railWindows().length === 0, JSON.stringify({ again: body.again, wins: s.railWindows() }));
   s.stop();
@@ -981,7 +1073,7 @@ const leftHeld = (ev) => ev.filter((e) => e === 'mouse:9000').length > ev.filter
   const w0 = workers.length;
   s.start();                                            // Reconnect
   await new Promise((r) => setTimeout(r, 30));
-  const body = JSON.parse(workers.at(-1)?.msgs[0]?.body || '{}');
+  const body = JSON.parse(workers.at(-1)?.msgs.find((m) => m.url)?.body || '{}');
   check('RemoteApp: its last window closed, the session ends as "program closed"; Reconnect a new connection (the program started again unless its windows come back)',
     wait0 === 3000 && notYet === 0 && kept === 0 && closed === 1 && states.at(-2) === 'ended:app_closed' && workers.length === w0 + 1
     && body.again === undefined && body.resume === true,
@@ -1047,7 +1139,7 @@ const leftHeld = (ev) => ev.filter((e) => e === 'mouse:9000').length > ev.filter
   wk.onmessage({ data: { t: 'end' } });
   const between = s.railPending();                      // while connecting again
   await new Promise((r) => setTimeout(r, 400));
-  const w2 = workers.at(-1), body = JSON.parse(w2?.msgs[0]?.body || '{}');
+  const w2 = workers.at(-1), body = JSON.parse(w2?.msgs.find((m) => m.url)?.body || '{}');
   st(w2, { token: 't9' });
   st(w2, { connected: true });
   op(w2, { op: 'desktop', completed: true });
@@ -1364,10 +1456,11 @@ const cutWatch = (s) => {
   const { seen, next } = cutWatch(s);
   const oldSid = s.sid;
   s.connectedAt = Date.now() - 4000;                   // (it ran 4 s)
+  wk.onmessage({ data: { t: 'frame', type: 3, d: new TextEncoder().encode('{"logon":true}') } });   // (said so to the next one: its keys wait for it)
   wk.onmessage({ data: { t: 'end' } });
   await clock.advance(0);
   const w2 = await next(wk);                           // (its own: another test's session may connect again meanwhile)
-  const body = JSON.parse(w2?.msgs[0]?.body || '{}');
+  const body = JSON.parse(w2?.msgs.find((m) => m.url)?.body || '{}');
   w2?.onmessage({ data: { t: 'end', err: 'http 502' } });   // refused by the hosting
   await clock.advance(150);
   const w3 = await next(w2);
@@ -1384,9 +1477,9 @@ const cutWatch = (s) => {
   clock.restore();
   s.stop();
   check('reconnection: cut off by the hosting, connected again at once and quietly (a refused try again at once), its place asked back, the keys typed meanwhile sent',
-    JSON.stringify([!!w2 && !!w3, body.replaces === oldSid, body.rtoken === 't', seen, typed, watched])
+    JSON.stringify([!!w2 && !!w3, body.replaces === oldSid, body.rtoken === 't' && body.logon === true, seen, typed, watched])
       === JSON.stringify([true, true, true, ['connecting (quiet)', 'connecting (quiet)', 'connected'], ['KeyA↓', 'KeyA↑', 'KeyB↓', 'KeyB↑'], true]),
-    JSON.stringify({ made: [!!w2, !!w3], replaces: body.replaces === oldSid, rtoken: body.rtoken, seen, typed, watched }));
+    JSON.stringify({ made: [!!w2, !!w3], replaces: body.replaces === oldSid, rtoken: body.rtoken, logon: body.logon, seen, typed, watched }));
 }
 {
   // cut off by the network, the browser offline: no try until it is back ('online'), then one at once, quietly; not back 5 s
@@ -1448,13 +1541,15 @@ const cutWatch = (s) => {
   // the gateway says the hosting's cut comes in 100 s (rdp_renew on, a limit seen): from 75 s on, at the first 3 s the user
   // leaves keyboard and mouse alone, connected again quietly (the cut session's place asked back, its picture kept); not
   // while the user types; and 10 s before the cut whatever the user does
-  const run = async (typing, watched = 0) => {         // (watched: guests watching until that ms)
+  const run = async (typing, watched = 0, files = 0) => {   // (watched: guests watching until that ms; files: a transfer until that ms)
     const clock = testClock({ date: true });
     const { s, keyboard: k, wk } = await session();
     const { seen, next } = cutWatch(s);
     const oldSid = s.sid;
     const say = (j) => wk.onmessage({ data: { t: 'frame', type: 3, d: new TextEncoder().encode(JSON.stringify(j)) } });
     if (watched) say({ viewers: 1 });
+    const again = [];                                  // (the clipboard told of the new connection, before the keys kept go)
+    s.clipboard = { busy: files > 0, connected: () => again.push(1), fromPasteEvent: async () => {}, syncFromLocal() {}, onMessage() {} };
     wk.onmessage({ data: { t: 'frame', type: 3, d: new TextEncoder().encode(JSON.stringify({ connected: true, renew_in: 100 })) } });
     await tick();
     seen.length = 0;
@@ -1466,16 +1561,21 @@ const cutWatch = (s) => {
         at += step;
         if (typing(at)) tap(k, 'KeyA');
         if (watched && at === watched) say({ viewers: 0 });
+        if (files && at === files) s.clipboard.busy = false;
         if (s.worker !== wk) w2 = await next(wk);
       }
       return w2 ? at : null;
     };
     const before = await until(74500);
     const renewed = before ?? await until(95000);
-    const body = JSON.parse(w2?.msgs[0]?.body || '{}');
+    const body = JSON.parse(w2?.msgs.find((m) => m.url)?.body || '{}');
+    if (files) {
+      w2?.onmessage({ data: { t: 'frame', type: 3, d: new TextEncoder().encode('{"token":"t2"}') } });
+      seen.push(again.length);
+    }
     clock.restore();
     s.stop();
-    return [before, renewed, body.replaces === oldSid, seen.slice(0, 1)];
+    return [before, renewed, body.replaces === oldSid, files ? seen.slice(-1) : seen.slice(0, 1)];
   };
   const idleLate = await run((ms) => ms <= 76000);       // typing until 76 s: connected again 3 s after the last key
   const busy = await run(() => true);                    // typing all the time: 10 s before the cut
@@ -1484,6 +1584,9 @@ const cutWatch = (s) => {
     JSON.stringify({ idleLate, busy }));
   // ... never while guests watch (a new connection ends them, and the limit may be none): once they left, as before
   const guests = await run(() => false, 85000);
+  const files = await run(() => false, 0, 82000);
+  check('reconnection: not before the hosting\'s cut while files go through the clipboard; the clipboard told of the new connection',
+    JSON.stringify(files) === JSON.stringify([null, 83000, true, [1]]), JSON.stringify(files));
   check('reconnection: not before the hosting\'s cut while guests watch; once they left, as before', JSON.stringify(guests) === JSON.stringify([null, 86000, true, ['connecting (quiet)']]),
     JSON.stringify(guests));
 }
@@ -1505,7 +1608,7 @@ const cutWatch = (s) => {
     return s;
   };
   const s = await make(1.25), wk = s.worker;
-  const body = JSON.parse(wk.msgs[0].body);
+  const body = JSON.parse(wk.msgs.find((m) => m.url).body);
   const frame = (type, d) => wk.onmessage({ data: { t: 'frame', type, d } });
   frame(2, Uint8Array.of(body.w & 0xff, body.w >> 8, body.h & 0xff, body.h >> 8, 32));   // the desktop, as asked
   s.fit();
@@ -1515,10 +1618,10 @@ const cutWatch = (s) => {
   const after = s.viewSize();
   s.stop();
   const plain = await make(1);
-  const plainBody = JSON.parse(plain.worker.msgs[0].body);
+  const plainBody = JSON.parse(plain.worker.msgs.find((m) => m.url).body);
   plain.stop();
   const rail = await make(1.25, 'notepad');               // (RemoteApp: its windows placed over the page in its own pixels)
-  const railScale = JSON.parse(rail.worker.msgs[0].body).scale ?? null;
+  const railScale = JSON.parse(rail.worker.msgs.find((m) => m.url).body).scale ?? null;
   rail.stop();
   globalThis.devicePixelRatio = dpr0;
   check('sharpest picture: by itself, the desktop in the screen\'s own pixels at its scale, the canvas exactly on them; 100 % when the gateway gives it; at 100 %, as before',
@@ -1623,14 +1726,14 @@ const cutWatch = (s) => {
   const dpr0 = globalThis.devicePixelRatio;
   globalThis.devicePixelRatio = 1.25;
   const { s, wk } = await session();
-  const first = JSON.parse(wk.msgs[0].body).scale ?? null;
+  const first = JSON.parse(wk.msgs.find((m) => m.url).body).scale ?? null;
   wk.onmessage({ data: { t: 'frame', type: 3, d: new TextEncoder().encode(JSON.stringify({ connected: true, scale: 100 })) } });
   const { next } = cutWatch(s);
   s.connectedAt = Date.now() - 4000;
   wk.onmessage({ data: { t: 'end' } });
   await clock.advance(0);
   const w2 = await next(wk);
-  const again = JSON.parse(w2?.msgs[0]?.body || '{}').scale ?? null;
+  const again = JSON.parse(w2?.msgs.find((m) => m.url)?.body || '{}').scale ?? null;
   clock.restore();
   globalThis.devicePixelRatio = dpr0;
   s.stop();
@@ -1709,7 +1812,7 @@ const cutWatch = (s) => {
   const s = new RdpSession({ container: new El(), canvas: new El(), keyboard: new El(), conn: { id: 'c', resize: 'fit' }, csrf: 'csrf-de-prueba', retries: 3, onState: () => {} });
   s.start({ password: 'Contraseña-1', user: 'ana' });
   for (let i = 0; i < 200 && !s.worker; i++) await new Promise((r) => setTimeout(r, 0));
-  const body = s.worker?.msgs[0]?.body || '';
+  const body = s.worker?.msgs.find((m) => m.url)?.body || '';
   const sealed = JSON.parse(body || '{}').password_sealed;
   let opened = null;
   try {
@@ -1812,6 +1915,79 @@ const cutWatch = (s) => {
   performance.now = now;
   check('ROP drawing: drawn in a page less than a second old', reads === 1, `${reads} reads`);
   s.stop();
+}
+{
+  // every other drawing order (copies, fills, patterns, cached bitmaps), 150 desktops of pixels a second at most: 200
+  // OpaqueRects of the whole desktop (a byte each from a server, 65,535 an update) drew 150, the rest left out, said once,
+  // and the whole picture asked for a second later (before, all of them: 65 KB of orders froze the page)
+  const { s, wk, from } = await session();
+  const clock = testClock();
+  s.sctx = new El().getContext();
+  const warn0 = console.warn, warned = [];
+  console.warn = (m) => warned.push(String(m));
+  const fill = { op: 'fill', x: 0, y: 0, w: s.surface.width, h: s.surface.height, color: 0 };
+  wk.onmessage({ data: { t: 'ops', cmds: Array.from({ length: 200 }, () => fill) } });
+  const fills = s.sctx.calls.filter(([k]) => k === 'fillRect').length, asked = () => events(from).filter((e) => e === 'msg6').length;
+  const before = asked();
+  await clock.advance(1000);
+  const after = asked();
+  console.warn = warn0;
+  clock.restore();
+  s.stop();
+  check('drawing orders: 150 desktops a second at most, the rest left out, said once, the picture asked for again',
+    fills === 150 && warned.filter((m) => /past 150 desktops/.test(m)).length === 1 && before === 0 && after === 1, JSON.stringify({ fills, warned, before, after }));
+}
+{
+  // cached bitmaps kept as they came, made into a canvas when first drawn: 1,000 cached, none drawn, made none (before,
+  // each at once: 65,535 canvases an update); drawn, each made once. Glyphs made into paths at once, 8 million bits a
+  // second at most: one 2 KB glyph's cell defined again 1,000 times made 488 (before, all: 65 million rectangles of paths
+  // an update), the rest left out, said once, its cell emptied (its text draws without it)
+  const { s, wk } = await session();
+  s.sctx = new El().getContext();
+  const P0 = globalThis.Path2D, ce = document.createElement, warn0 = console.warn, warned = [];
+  let paths = 0, canvases = 0;
+  globalThis.Path2D = class { constructor() { paths++; } rect() {} };
+  document.createElement = (t) => { canvases++; return ce(t); };
+  console.warn = (m) => warned.push(String(m));
+  const cmds = [];
+  for (let i = 0; i < 1000; i++) cmds.push({ op: 'cache', id: 1, idx: i % 600, w: 2, h: 2, px: new Uint32Array(4) });
+  cmds.push({ op: 'glyph', key: 5, w: 8, h: 8, bits: new Uint8Array(8).fill(0xaa) });
+  wk.onmessage({ data: { t: 'ops', cmds } });
+  const idle = [paths, canvases];
+  const text = (key) => ({ op: 'text', color: 0, glyphs: [key, 0, 0, key, 8, 0], x: 0, y: 0, w: 16, h: 8 }), mem = { op: 'mem', id: 1, idx: 3, x: 0, y: 0, w: 2, h: 2, sx: 0, sy: 0, rop: 0xcc };
+  wk.onmessage({ data: { t: 'ops', cmds: [text(5), mem, text(5), mem] } });
+  const fills = () => s.sctx.calls.filter(([k]) => k === 'fill').length;
+  const drawn = [paths, canvases, fills(), s.sctx.calls.filter(([k]) => k === 'drawImage').length];
+  paths = 0;
+  wk.onmessage({ data: { t: 'ops', cmds: Array.from({ length: 1000 }, () => ({ op: 'glyph', key: 9, w: 128, h: 128, bits: new Uint8Array(2048) })) } });
+  const f0 = fills();
+  wk.onmessage({ data: { t: 'ops', cmds: [text(9)] } });
+  const big = [paths, warned.filter((m) => /glyphs past 8 million bits/.test(m)).length, fills() - f0];
+  globalThis.Path2D = P0;
+  document.createElement = ce;
+  console.warn = warn0;
+  s.stop();
+  check('drawing orders: cached bitmaps made when first drawn, once; glyphs 8 million bits a second at most',
+    JSON.stringify([idle, drawn, big]) === '[[1,0],[1,1,4,2],[488,1,0]]', JSON.stringify({ idle, drawn, big }));
+}
+{
+  // cached bitmaps made into canvases, 4,096 a second at most: 5,000 different ones drawn in one update made 4,096, the
+  // rest left out and said once (before, each its canvas at once, as many as a server sent)
+  const { s, wk } = await session();
+  s.sctx = new El().getContext();
+  const ce = document.createElement, warn0 = console.warn, warned = [];
+  let canvases = 0;
+  document.createElement = (t) => { canvases++; return ce(t); };
+  console.warn = (m) => warned.push(String(m));
+  const cmds = [];
+  for (let i = 0; i < 5000; i++) cmds.push({ op: 'cache', id: i >> 12, idx: i & 4095, w: 1, h: 1, px: new Uint32Array(1) }, { op: 'mem', id: i >> 12, idx: i & 4095, x: 0, y: 0, w: 1, h: 1, sx: 0, sy: 0, rop: 0xcc });
+  wk.onmessage({ data: { t: 'ops', cmds } });
+  const drawn = s.sctx.calls.filter(([k]) => k === 'drawImage').length;
+  document.createElement = ce;
+  console.warn = warn0;
+  s.stop();
+  check('drawing orders: 4,096 cached bitmaps made a second at most, the rest left out, said once',
+    canvases === 4096 && drawn === 4096 && warned.filter((m) => /past 150 desktops/.test(m)).length === 1, JSON.stringify({ canvases, drawn, warned }));
 }
 
 {
@@ -2284,6 +2460,36 @@ const cutWatch = (s) => {
     && seqs.size === 1 && again.length === 1 && again[0][0] !== 0xFFFFFFFF && again[0][2] === 2 + 5,
     JSON.stringify({ cam: got.cam, drive: got.drive, out1, out2, again }));
 
+  // the camera in H.264: its pictures (u8 flags: 1 a key one) go in order, none in place of another (each one is made from
+  // the one before); more than 30 waiting: dropped, the camera asked for a key picture, the delta ones until it left out
+  {
+    const h = await session();
+    let keyAsked = 0;
+    h.s.cam = { keyFrame: () => keyAsked++, stop() {}, onMessage() {} };
+    const hl = [], hf0 = globalThis.fetch;
+    globalThis.fetch = (url, o) => { hl.push([o.body[4], o.body[5], o.body[6], o.body.length - 7]); return hf0(url, o); };
+    hold = [];
+    h.s.sendCam(new Uint8Array(10), 7, true);            // out at once
+    h.s.sendCam(new Uint8Array(11), 7, false);           // out at once (two out)
+    h.s.sendCam(new Uint8Array(12), 7, false);           // waits...
+    h.s.sendCam(new Uint8Array(13), 7, false);           // ... and so does this one, after it
+    const out1 = hl.map((x) => x.join(':'));
+    const rel = () => { const r = hold; hold = []; r.forEach((f) => f({ ok: true })); };
+    rel(); await tick(); await tick();
+    const out2 = hl.slice(out1.length).map((x) => x.join(':'));
+    for (let i = 0; i < 31; i++) h.s.sendCam(new Uint8Array(20 + i), 7, false);   // (two out: more than 30 waiting)
+    const behind = [keyAsked, h.s.lane.camQ.length];
+    h.s.sendCam(new Uint8Array(99), 7, false);           // dropped: no key picture yet
+    h.s.sendCam(new Uint8Array(60), 7, true);
+    const after = [h.s.lane.camQ.length, h.s.lane.camQ[0]?.length];
+    hold = null;
+    globalThis.fetch = hf0;
+    check('camera in H.264: its pictures in order, none replaced; more than 30 waiting dropped, a key picture asked for, the delta ones until it left out',
+      JSON.stringify(out1) === JSON.stringify(['18:7:1:10', '18:7:0:11']) && JSON.stringify(out2) === JSON.stringify(['18:7:0:12', '18:7:0:13'])
+      && JSON.stringify(behind) === '[1,0]' && JSON.stringify(after) === '[1,63]', JSON.stringify({ out1, out2, behind, after }));
+    h.s.stop();
+  }
+
   // a folder's answer lost on the way (the network, the gateway busy) sent again, 3 times at most (the program there waited
   // for ever); a picture or an answer to a session gone (404) not; connected again for a guest (frame 14): the camera let
   // go, the answers waiting to go left out (no longer waited for)
@@ -2646,10 +2852,27 @@ const cutWatch = (s) => {
     await clock.advance(10);
     noUpload.push(events(f, s.sid).join(' '));
   }
+  // cut off and connecting again quietly: the 2.5 s count once connected (before, a Ctrl+V pressed then was dropped)
+  const cutFrom = sent.length;
+  s.clipboard = { fromPasteEvent: () => new Promise((r) => { uploaded = r; }) };
+  s.hushSince = 1;
+  key(k, 'keydown', 'ControlLeft', { ctrl: true });
+  key(k, 'keydown', 'KeyV', { ctrl: true });
+  k.fire('paste', { clipboardData: {} });
+  key(k, 'keyup', 'ControlLeft');
+  await clock.advance(6000);
+  [s.hushSince, s.up] = [0, false];                       // its input taken, the desktop not back yet
+  await clock.advance(6000);
+  s.up = true;
+  await clock.advance(4000);
+  uploaded();
+  await clock.advance(0);
+  const cut = events(cutFrom, s.sid).join(' ');
   clock.restore();
-  check('paste: keys wait for a long upload 2.5 s at most, then go without the Ctrl+V; a failed upload presses no V',
-    waiting === 'ControlLeft↓' && capped === 'ControlLeft↓ ControlLeft↑ KeyA↓ KeyA↑' && late === capped && noUpload.every((x) => x === 'ControlLeft↓ ControlLeft↑'),
-    JSON.stringify({ waiting, capped, late, noUpload }));
+  check('paste: keys wait for a long upload 2.5 s at most, then go without the Ctrl+V; a failed upload presses no V; a cut does not count',
+    waiting === 'ControlLeft↓' && capped === 'ControlLeft↓ ControlLeft↑ KeyA↓ KeyA↑' && late === capped && noUpload.every((x) => x === 'ControlLeft↓ ControlLeft↑')
+      && cut === 'ControlLeft↓ KeyV↓ KeyV↑ ControlLeft↑',
+    JSON.stringify({ waiting, capped, late, noUpload, cut }));
   s.stop();
 }
 {

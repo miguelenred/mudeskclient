@@ -74,4 +74,4 @@ if [ -z "$VERSION" ] && [ -f "$ROOT/public/index.php" ] && [ -f "$ROOT/src/boots
     FROM=/root/mudesk-src
 fi
 pct exec "$ID" -- bash /root/mudesk-install.sh --hostname "$NAME" ${FROM:+--from "$FROM"} ${VERSION:+--version "$VERSION"} ${WORKERS:+--workers "$WORKERS"}
-echo "MuDeskClient: container $ID is ready; it starts with the host (onboot). To update later: pct exec $ID -- bash /root/mudesk-install.sh"
+echo "MuDeskClient: container $ID is ready; it starts with the host (onboot). To update later: pct exec $ID -- bash /root/mudesk-install.sh${WORKERS:+ --workers $WORKERS}"

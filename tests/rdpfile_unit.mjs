@@ -102,5 +102,14 @@ const injected = toRdp({ host: 'pc', port: 3389, user: 'ana\r\nfull address:s:ot
 check('.rdp written: a line break in a value never makes a line of its own', !injected.includes('\r\nfull address:s:otro') && !injected.includes('\r\nalternate shell:s:cmd')
   && injected.includes('username:s:anafull address:s:otro'), injected);
 
+// a file of 64 KB of spaces, or of line breaks and spaces, is read at once (before, minutes: the time grew with their cube)
+{
+  const t0 = performance.now();
+  const r = [' '.repeat(65536), 'a' + ' '.repeat(65000) + 'x', '\n \t'.repeat(22000), 'full address:s:pc\r\n' + ' '.repeat(60000)].map((x) => { try { return parseRdp(x, 'x').conn?.host ?? null; } catch { return 'error'; } });
+  const ms = performance.now() - t0, loose = parseRdp('  Full Address : s : pc.local \r\n\tserver port:i:3390\r\n', 'x').conn;
+  check('.rdp: thousands of spaces or empty lines read at once; spaces around a name, its type and its value as before',
+    ms < 500 && r[3] === 'pc' && loose.host === 'pc.local' && loose.port === 3390, JSON.stringify({ ms: Math.round(ms), r, host: loose.host, port: loose.port }));
+}
+
 console.log(failed ? `\n${failed} failed` : '\nAll tests passed');
 process.exit(failed ? 1 : 0);

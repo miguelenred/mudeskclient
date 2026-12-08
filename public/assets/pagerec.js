@@ -250,28 +250,48 @@ export async function loadPageVideo({ sid, csrf, mime = 'video/webm', signal, on
   const remux = webm ? new WebmRemux() : null;
   const parts = [];                                      // MP4; a WebM's bytes until its tracks were read (one it cannot read: as it is)
   const reader = r.body.getReader();
-  let buf = new Uint8Array(0), whole = false, got = 0;
+  // what came and is not read yet, as it came: a frame is joined once, when it is all there. Before, what was left was
+  // copied again with every piece of the network (a frame of 1 MB in pieces of 16 KB: 32 MB copied)
+  const chunks = [];
+  let have = 0, head = null, whole = false, got = 0;
+  const take = (n) => {                                  // the next n bytes (n <= have): no copy when within one piece
+    if (n === 0) return new Uint8Array(0);
+    if (chunks[0].length >= n) {
+      const p = chunks[0].subarray(0, n);
+      if (chunks[0].length === n) chunks.shift(); else chunks[0] = chunks[0].subarray(n);
+      have -= n;
+      return p;
+    }
+    const p = new Uint8Array(n);
+    for (let o = 0; o < n;) {
+      const c = chunks[0], k = Math.min(c.length, n - o);
+      p.set(c.subarray(0, k), o);
+      o += k;
+      if (k === c.length) chunks.shift(); else chunks[0] = c.subarray(k);
+    }
+    have -= n;
+    return p;
+  };
   for (;;) {
     const { value, done } = await reader.read();
     if (done) break;
     got += value.length;
     onProgress?.(got);
-    const all = new Uint8Array(buf.length + value.length);
-    all.set(buf);
-    all.set(value, buf.length);
-    let o = 0;
-    while (all.length - o >= 9) {                        // [u32 ms][u8 type][u32 length][payload]
-      const dv = new DataView(all.buffer, all.byteOffset + o);
-      const type = dv.getUint8(4), n = dv.getUint32(5, true);
-      if (all.length - o - 9 < n) break;
-      const p = all.subarray(o + 9, o + 9 + n);
-      if (type === VIDEO) {
+    if (value.length) { chunks.push(value); have += value.length; }
+    for (;;) {                                           // [u32 ms][u8 type][u32 length][payload]
+      if (!head) {
+        if (have < 9) break;
+        const h = take(9);
+        head = { type: h[4], n: new DataView(h.buffer, h.byteOffset, 9).getUint32(5, true) };
+      }
+      if (have < head.n) break;
+      const p = take(head.n);
+      if (head.type === VIDEO) {
         if (!webm || !remux.tracks) parts.push(p.slice());
         if (webm) remux.push(p);
-      } else if (type === 0 && n === 3) whole = true;    // the padding frame "end": read to its end
-      o += 9 + n;
+      } else if (head.type === 0 && head.n === 3) whole = true;   // the padding frame "end": read to its end
+      head = null;
     }
-    buf = all.slice(o);
   }
   const blob = (webm && remux.finish()) || new Blob(parts, { type: webm ? 'video/webm' : 'video/mp4' });
   if (!whole) throw Object.assign(new Error('recording_damaged'), { blob });

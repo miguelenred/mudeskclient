@@ -181,6 +181,29 @@ const text = (u8, e) => new TextDecoder().decode(u8.subarray(e[1], e[1] + e[2]))
   for (let ms = 0; ms < 5000; ms += 100) still.onMessage(wave(4800, 1000), ms);
   check('sound line: given at its own time on a still screen (no picture taken), not held', parts.reduce((n, p) => n + p[1], 0) >= 48000 * 4.8,
     JSON.stringify(parts.slice(-3)));
+  // an hour still and silent, then sound: given as the encoder takes it (it holds 16 s at most), the silence waiting as its
+  // length only, everything in order and nothing lost. Before, the 3,600 seconds went to the encoder in one loop (1.3 GB)
+  let held = 0, most = 0;
+  const slices = [];
+  const slow = new SoundLine((planar, n, first) => {
+    let peak = 0;
+    for (let i = 0; i < n; i++) peak = Math.max(peak, Math.abs(planar[i]));
+    slices.push([first, n, +peak.toFixed(2)]);
+    most = Math.max(most, ++held);
+    setTimeout(() => held--, 0);                         // (the encoder takes it later, as its own task)
+  }, { queued: () => held, wait: () => new Promise((r) => setTimeout(r, 0)) });
+  slow.onMessage(fmtMsg, 0);
+  const t0 = performance.now();
+  slow.upTo(3600 * 1000);
+  const syncMs = performance.now() - t0, syncGiven = slices.length, waiting = slow.backlog.length;
+  slow.onMessage(wave(4800, 16384), 3600 * 1000);       // sound after it: after the silence, in order
+  slow.finish(3600 * 1000 + 100);
+  await slow.drain();
+  const sum = slices.reduce((n, s) => n + s[1], 0);
+  const inOrder = slices.every((s, i) => i === 0 || s[0] === slices[i - 1][0] + slices[i - 1][1]);
+  check('sound line: an hour of silence given as the encoder takes it (16 s held at most, the rest waiting as its length), then the sound after it, in order',
+    syncGiven <= 16 && waiting === 1 && syncMs < 200 && most <= 17 && inOrder && sum === 48000 * 3600 + 4800 && slices.at(-1)[2] === 0.5,
+    JSON.stringify({ syncGiven, waiting, syncMs: Math.round(syncMs), most, inOrder, sum, last: slices.at(-1) }));
 }
 
 // ------------------------------------------------------------ the user's microphone in it

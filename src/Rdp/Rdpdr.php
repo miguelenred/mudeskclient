@@ -4,7 +4,7 @@ declare(strict_types=1);
 
 namespace MuDesk\Rdp;
 
-use MuDesk\{Audit, Files, Settings, Text};
+use MuDesk\{Audit, Files, Sessions, Settings, Text};
 
 /**
  * Device redirection (MS-RDPEFS / MS-RDPEPC):
@@ -63,6 +63,7 @@ final class Rdpdr implements Channel
     private int $jobNo = 0;
     private int $listed = 0;                 // names of the folder listings kept (all handles)
     private const LIST_MAX = 200000;
+    private const MATCH_STEPS = 2000000;     // steps of one listing's pattern of several * (or 100 a name): about 1 s
     private const JOBS_MAX = 500;            // print jobs of a session (each one a file)
     private int $printed = 0;            // bytes of all the print jobs of the session
     /** @var array{name:string, readonly:bool}|null this computer's folder, shared from the browser */
@@ -98,9 +99,18 @@ final class Rdpdr implements Channel
      */
     public const CLIENT_NAME = 'MuDesk';
 
-    /** $driveName: the shared folder's name in the session, in the user's language (8-bit text: accents are left out). */
+    /** Access that changes a file or folder (MS-SMB2 2.2.13.1): write, append, extended attributes, attributes, delete,
+     *  security, owner, all, generic write; refused to a folder read only for the remote computer (see way()) */
+    private const CHANGE_ACCESS = 0x2 | 0x4 | 0x10 | 0x100 | 0x10000 | 0x40000 | 0x80000 | 0x10000000 | 0x40000000;
+
+    /**
+     * $driveName: the shared folder's name in the session, in the user's language (8-bit text: accents are left out).
+     * $filesDir: which way the connection's files may go (Connections::DIRECTIONS): only to the remote computer, its folders
+     * (this server's and the browser's) are read only for it; only from it, write only (no file read). See way().
+     */
     public function __construct(private Client $c, private string $uid, private bool $drive, private bool $printer, private string $printDir,
-                                private string $sid = '', private string $conn = '', private string $driveName = 'Carpeta compartida')
+                                private string $sid = '', private string $conn = '', private string $driveName = 'Carpeta compartida',
+                                private string $filesDir = 'both')
     {
         $this->driveName = trim((string)preg_replace('/[^\x20-\x7E]+/', '', $driveName)) ?: 'MuDesk';
         $this->root  = Files::root($uid);
@@ -108,12 +118,27 @@ final class Rdpdr implements Channel
     }
 
     /**
-     * What this session's connection before counted (a guest joining, a broker's late redirection make it again): the entries
-     * it made and the audit lines it wrote go on being counted against their limits (before, counted again from 0 at each).
+     * What this session's connection before counted (a guest joining, a broker's late redirection make it again), or the
+     * registration of the session this one replaces (the page connected again by itself after a cut, see Sessions::register):
+     * the entries it made and the audit lines it wrote go on being counted against their limits. Before, counted again from 0
+     * at each, and only within one process: a server that cut the connection again and again had entries and lines without end.
      */
-    public function carry(self $before): void
+    public function carry(self|array $before): void
     {
-        [$this->created, $this->audited] = [$before->created, $before->audited];
+        [$this->created, $this->audited] = $before instanceof self ? [$before->created, $before->audited]
+            : [max(0, (int)($before['drive_made'] ?? 0)), max(0, (int)($before['drive_lines'] ?? 0))];
+        $this->counted(true);
+    }
+
+    /**
+     * Keeps what this session counted in its registration (Sessions::report), every 32 entries or lines and when $now: a
+     * session that replaces it after a cut goes on from there (see carry).
+     */
+    private function counted(bool $now = false): void
+    {
+        if ($this->sid !== '' && ($now || (($this->created + $this->audited) & 31) === 0)) {
+            Sessions::report($this->sid, ['drive_made' => $this->created, 'drive_lines' => $this->audited]);
+        }
     }
 
     /** Gives back the quota taken in advance beyond $keep bytes (all of it when the session ends). */
@@ -217,12 +242,12 @@ final class Rdpdr implements Channel
     }
 
     /**
-     * A Server Announce again on the same connection (Windows does so when it moves from its sign-in screen to the user's
-     * session that was left open): the channel starts again, its devices to be announced again, the files the server had
-     * open gone (audited as when closed). Before, nothing was announced again (no shared folder in the session), and the
-     * old files still counted in the limits.
+     * The shared folder's files the server still has open, closed and audited as when it closes them: when the channel starts
+     * again, and by rdp.php when the session ends or its connection is made again (a guest joining, a broker's late
+     * redirection). Before, only the channel starting again did: a file read or written and never closed by the server left
+     * no line in the audit.
      */
-    private function restart(): void
+    public function closeAll(): void
     {
         foreach ($this->handles as $h) {
             if ($h['fh']) {
@@ -233,10 +258,22 @@ final class Rdpdr implements Channel
                                             'read' => $h['read'], 'written' => $h['written'], 'size' => (int)@filesize($h['path'])]);
             }
         }
+        [$this->handles, $this->listed] = [[], 0];
+    }
+
+    /**
+     * A Server Announce again on the same connection (Windows does so when it moves from its sign-in screen to the user's
+     * session that was left open): the channel starts again, its devices to be announced again, the files the server had
+     * open gone (audited as when closed). Before, nothing was announced again (no shared folder in the session), and the
+     * old files still counted in the limits.
+     */
+    private function restart(): void
+    {
+        $this->closeAll();
         foreach ($this->localFiles as $f) {
             $this->localAudit($f);
         }
-        [$this->handles, $this->listed, $this->accepted, $this->listSent] = [[], 0, [], false];
+        [$this->accepted, $this->listSent] = [[], false];
         [$this->localWaiting, $this->localNotify, $this->localFiles, $this->localLists, $this->localListed, $this->localListBytes] = [[], [], [], [], 0, 0];
     }
 
@@ -261,6 +298,7 @@ final class Rdpdr implements Channel
             return false;
         }
         $this->removeLocal();
+        $readonly    = $readonly || $this->filesDir === 'to_remote';   // (files only to the remote computer: nothing written here)
         $name        = trim((string)preg_replace('/[^\x20-\x7E]+/', '', $name)) ?: 'Folder';
         $this->local = ['name' => substr($name, 0, 64), 'readonly' => $readonly];
         $this->audit('local_folder_shared', ['folder' => $this->local['name'], 'read_only' => $readonly]);
@@ -320,6 +358,11 @@ final class Rdpdr implements Channel
         }
         if (count($this->localWaiting) >= self::LOCAL_WAIT_MAX) {
             $this->reply($cid, self::TOO_MANY_FILES, str_repeat("\0", 5));
+            return;
+        }
+        // the way the connection's files may go, here (not left to the browser): its existence is the browser's, not known
+        if ($this->way($major, strlen($data) >= 56 ? unpack('Va/x16/Vd/Vo', $data, 24) : null, null,
+                $major === 0x06 && strlen($data) >= 28 ? unpack('V', $data, 24)[1] : 0, $this->local['name'], $cid)) {
             return;
         }
         $path = $extra = null;
@@ -559,6 +602,10 @@ final class Rdpdr implements Channel
             return;
         }
         $h      = $this->handles[$fileId] ?? null;
+        if ($major !== 0x00 && $this->way($major, null, null, $major === 0x06 && $r->left() >= 4 ? unpack('V', $r->data, $r->pos)[1] : 0,
+                $h === null ? '' : $this->rel($h['path']), $cid)) {
+            return;                                     // (a create is looked at once its file is known: see create())
+        }
         try {
             match ($major) {
                 0x00    => $this->create($r, $cid),
@@ -588,12 +635,39 @@ final class Rdpdr implements Channel
     {
         if (++$this->audited > self::MAX_AUDIT) {
             if ($this->audited === self::MAX_AUDIT + 1) {
+                $this->counted(true);
                 Audit::log('drive_audit_cut', ['sid' => $this->sid, 'conn' => $this->conn, 'lines' => self::MAX_AUDIT], null, false);
             }
             return;
         }
+        $this->counted();
         $d = array_map(static fn($v) => is_string($v) && strlen($v) > 512 ? substr($v, 0, 512) . '…' : $v, $d);
         Audit::log($event, ['sid' => $this->sid, 'conn' => $this->conn] + $d, null, $ok);
+    }
+
+    /**
+     * Whether the way the connection's files may go ($filesDir) refuses this request, answered then (access denied): only to
+     * the remote computer, nothing made, written, emptied, renamed or deleted in the folder (a create asking to change what it
+     * opens, or to make or overwrite a file; $exists null: not known, then only opening what is there); only from it, nothing
+     * read from a file. Folders are listed and opened either way. $create: its access, disposition and options; $class: a set
+     * information's. Each refusal audited (drive_refused, within the session's lines).
+     */
+    private function way(int $major, ?array $create, ?bool $exists, int $class, string $path, int $cid): bool
+    {
+        $no = match ($this->filesDir) {
+            'to_remote'   => $major === 0x04 || ($major === 0x06 && in_array($class, [10, 13, 19, 20], true))
+                || ($major === 0x00 && ($create === null || ($create['a'] & self::CHANGE_ACCESS) !== 0 || ($create['o'] & 0x1000) !== 0
+                    || ($exists ? in_array($create['d'], [0, 4, 5], true) : $create['d'] !== 1))),   // (an overwrite; else made)
+            'from_remote' => $major === 0x03,
+            'both'        => false,
+            default       => true,                     // (any other value: nothing at all)
+        };
+        if ($no) {
+            $this->audit('drive_refused', ['path' => $path, 'request' => [0x00 => 'create', 0x03 => 'read', 0x04 => 'write', 0x06 => 'change'][$major] ?? $major,
+                'way' => $this->filesDir], false);
+            $this->reply($cid, self::ACCESS_DENIED, match ($major) { 0x03, 0x06 => pack('V', 0), default => pack('VC', 0, 0) });
+        }
+        return $no;
     }
 
     private function rel(string $p): string
@@ -648,13 +722,26 @@ final class Rdpdr implements Channel
             $this->reply($cid, self::IS_DIRECTORY, $fail);
             return;
         }
+        if ($this->way(0x00, ['a' => $access, 'd' => $disposition, 'o' => $options], $exists, 0, $this->rel($p), $cid)) {
+            return;
+        }
         $info = 1;
-        if (!$exists && ++$this->created > self::MAX_CREATED) {   // empty files and folders cost no quota: not millions of them
+        if (!$exists) {
+            ++$this->created;
+            $this->counted();
+        }
+        if (!$exists && $this->created > self::MAX_CREATED) {   // empty files cost no quota: not millions of them
             $this->reply($cid, self::ACCESS_DENIED, $fail);
             return;
         }
         if (!$exists) {
+            // a folder counts Files::ENTRY against the quota, as in the file manager (before, none: folders without end)
+            if ($wantDir && !$this->charge(Files::ENTRY)) {
+                $this->reply($cid, self::DISK_FULL, $fail);
+                return;
+            }
             $ok   = $wantDir ? @mkdir($p) : @touch($p);
+            $wantDir && !$ok && $this->charge(-Files::ENTRY);
             $info = 2;
             if ($wantDir) {
                 $this->audit('drive_mkdir', ['path' => $this->rel($p)], $ok);
@@ -664,12 +751,17 @@ final class Rdpdr implements Channel
                 return;
             }
         } elseif (!$isDir && in_array($disposition, [0, 4, 5], true)) {
-            $was = (int)@filesize($p);                     // emptied first, then its size given back (a file that could not be
-            if (@file_put_contents($p, '') === false) {    // emptied gave it back on every open: the quota went to 0)
+            $ok = false;                                   // emptied first, then its size given back (a file that could not be
+            Files::freed($this->uid, static function () use ($p, &$ok): int {   // emptied gave it back on every open: the quota went to 0)
+                clearstatcache(true, $p);
+                $was = (int)@filesize($p);
+                $ok  = @file_put_contents($p, '') !== false;
+                return $ok ? $was : 0;
+            });
+            if (!$ok) {
                 $this->reply($cid, self::ACCESS_DENIED, $fail);
                 return;
             }
-            $this->charge(-$was);
             $info = 3;
         }
         $id                 = $this->nextId++;
@@ -694,9 +786,27 @@ final class Rdpdr implements Channel
                 unset($o);
             }
             $h['write'] = $h['write'] || $write;
-            $h['fh']    = @fopen($h['path'], $h['write'] ? 'c+b' : 'rb') ?: null;
+            // (never made again here: a file gone meanwhile was, uncounted, past MAX_CREATED)
+            $h['fh']    = @fopen($h['path'], $h['write'] ? 'r+b' : 'rb') ?: null;
         }
         return $h['fh'];
+    }
+
+    /**
+     * A file deleted or replaced ($gone), emptied through a handle opened on it before: its bytes freed for every stream still
+     * open on it (another handle of the server's, of this session or another), as its quota is given back. Before, a file
+     * deleted while another handle kept it open held its bytes on the disk with its quota given back: open, write to the
+     * quota, delete through a second handle, again with another name: 64 times the quota a session, until the disk was full.
+     * Later writes through such a stream count again from nothing (see write()).
+     *
+     * @param resource|null $keep
+     */
+    private static function emptied($keep, bool $gone): void
+    {
+        if ($keep) {
+            $gone && ftruncate($keep, 0);
+            fclose($keep);
+        }
     }
 
     private function close(int $id, int $cid): void
@@ -707,10 +817,16 @@ final class Rdpdr implements Channel
                 fclose($h['fh']);
             }
             if ($h['delete']) {
-                $dir  = is_dir($h['path']);
-                $size = $dir ? 0 : (int)@filesize($h['path']);
-                $ok   = $dir ? @rmdir($h['path']) : @unlink($h['path']);
-                $this->charge($ok ? -$size : 0);
+                $dir = is_dir($h['path']);
+                $ok  = false;
+                Files::freed($this->uid, static function () use ($h, $dir, &$ok): int {
+                    clearstatcache(true, $h['path']);
+                    $size = $dir ? Files::ENTRY : (int)@filesize($h['path']);   // (a folder: its Files::ENTRY)
+                    $keep = $dir ? null : (@fopen($h['path'], 'r+b') ?: null);
+                    $ok   = $dir ? @rmdir($h['path']) : @unlink($h['path']);
+                    self::emptied($keep, $ok);
+                    return $ok ? $size : 0;
+                });
                 // (one this session made: no longer counted in MAX_CREATED; before, a session's temporary files used it up)
                 $ok && $h['made'] && $this->created = max(0, $this->created - 1);
                 $this->audit($dir ? 'drive_rmdir' : 'drive_delete', ['path' => $this->rel($h['path'])], $ok);
@@ -833,12 +949,25 @@ final class Rdpdr implements Channel
             case 19: // allocation
             case 20: // end of file
                 $size = $r->u64();
-                $cur  = is_file($h['path']) ? (int)filesize($h['path']) : 0;
-                $set  = $class === 20 || $size < $cur;     // the allocation only shrinks the file
-                if ($size < 0 || ($set && !$this->charge($size - $cur))) {
+                // the size of what ftruncate() below changes: an open write stream follows its file, which another handle
+                // may have renamed (or, on Linux, deleted) meanwhile; without one, fh() opens the path itself. Before, the
+                // size at the path was given back while another file was cut: the quota passed without end
+                $fh = $size >= 0 ? $this->fh($this->handles[$id], true) : null;
+                if (!$fh) {
+                    $status = $size < 0 ? self::DISK_FULL : ($class === 20 ? self::UNSUCCESSFUL : self::OK);
+                    break;
+                }
+                $cut = null;                               // made smaller (an allocation does no more): whether it was
+                $cur = 0;
+                Files::freed($this->uid, static function () use ($fh, $size, &$cut, &$cur): int {
+                    $cur = (int)(fstat($fh)['size'] ?? 0);
+                    $cut = $size < $cur ? ftruncate($fh, $size) : null;
+                    return $cut ? $cur - $size : 0;
+                });
+                if ($cut === null && $class === 20 && !$this->charge($size - $cur)) {
                     $status = self::DISK_FULL;
-                } elseif ($set && !(($fh = $this->fh($this->handles[$id], true)) && ftruncate($fh, $size))) {
-                    $this->charge($cur - $size);           // not changed: the quota goes back, and said (before, as done)
+                } elseif ($cut === false || ($cut === null && $class === 20 && !ftruncate($fh, $size))) {
+                    $cut === null && $this->charge($cur - $size);   // not changed: the quota goes back, and said (before, as done)
                     $status = self::UNSUCCESSFUL;
                 }
                 break;
@@ -873,9 +1002,21 @@ final class Rdpdr implements Channel
                         fclose($h['fh']);
                         $this->handles[$id]['fh'] = null;
                     }
-                    $old = is_file($target) && !$same ? (int)filesize($target) : 0;   // a replaced file gives its quota back
-                    $ok  = @rename($h['path'], $target);
-                    $this->charge($ok ? -$old : 0);
+                    $ok = false;
+                    if (is_file($h['path']) && is_file($target) && !$same) {
+                        Files::freed($this->uid, function () use ($h, $target, &$ok): int {   // a replaced file gives its quota back
+                            clearstatcache(true, $target);
+                            $old  = (int)@filesize($target);
+                            // (not on Windows: there a rename over a file held open fails, and over one another stream holds
+                            // open too, so no bytes are left behind)
+                            $keep = $old > 0 && PHP_OS_FAMILY !== 'Windows' ? (@fopen($target, 'r+b') ?: null) : null;
+                            $ok   = Files::rename($this->uid, $h['path'], $target);
+                            self::emptied($keep, $ok);
+                            return $ok ? $old : 0;
+                        });
+                    } else {
+                        $ok = Files::rename($this->uid, $h['path'], $target, static fn() => Transport::tick());
+                    }
                     $this->audit('drive_rename', ['from' => $this->rel($h['path']), 'to' => $this->rel($target)], $ok);
                     if ($ok) {
                         $this->handles[$id]['path'] = $target;
@@ -916,7 +1057,7 @@ final class Rdpdr implements Channel
             // it, the label came one byte off)
             1       => pack('PVVC', self::filetime(time()), 0x4D554445, strlen($label), 0) . $label,
             3       => pack('PPVV', intdiv($total, 4096), intdiv($free, 4096), 8, 512),
-            5       => pack('VVV', 0x00000007, 255, strlen($fs)) . $fs,
+            5       => pack('VVV', 0x00000007 | ($this->filesDir === 'to_remote' ? 0x00080000 : 0), 255, strlen($fs)) . $fs,   // (FILE_READ_ONLY_VOLUME)
             7       => pack('PPPVV', intdiv($total, 4096), intdiv($free, 4096), intdiv($free, 4096), 8, 512),
             4       => pack('VV', 7, 0),
             default => null,
@@ -942,16 +1083,26 @@ final class Rdpdr implements Channel
         if ($initial || $this->handles[$id]['list'] === null) {
             $norm   = str_replace('\\', '/', $pattern);
             $mask   = basename($norm) ?: '*';
-            if (strlen($mask) > 255 || substr_count($mask, '*') + substr_count($mask, '<') > 4) {   // (backtracking for every name)
+            if (strlen($mask) > 255) {
                 $mask = "\0";
             }
             $dir    = $this->local(dirname($norm) === '.' ? '' : dirname($norm));
             $names  = $dir !== null && is_dir($dir) ? (@scandir($dir) ?: []) : [];
-            $regex  = self::maskRegex($mask);
             $this->listed -= count($this->handles[$id]['list']['names'] ?? []);
-            // (a name that is not UTF-8: compared byte by byte, ASCII letters in any case)
-            $list   = array_values(array_filter($names, static fn($n) => (bool)(@preg_match($regex . 'u', $n) ?: preg_match($regex, $n))));
-            if ($this->listed + count($list) > self::LIST_MAX) {   // listings kept across handles: a server listing one big folder
+            $steps  = max(self::MATCH_STEPS, 100 * count($names));
+            if ($mask === '*' || $mask === '*.*') {
+                $list = $names;
+            } elseif (substr_count($mask, '*') + substr_count($mask, '<') <= 1) {   // (one: no backtracking past name × pattern)
+                $regex = self::maskRegex($mask);
+                // (a name that is not UTF-8: compared byte by byte, ASCII letters in any case)
+                $list  = array_values(array_filter($names, static fn($n) => (bool)(@preg_match($regex . 'u', $n) ?: preg_match($regex, $n))));
+            } else {
+                $m    = self::chars($mask);
+                $list = array_values(array_filter($names, static function ($n) use ($m, &$steps): bool {
+                    return self::matches(self::chars((string)$n), $m, $steps);
+                }));
+            }
+            if ($steps < 0 || $this->listed + count($list) > self::LIST_MAX) {   // listings kept across handles: a server listing one big folder
                 $this->handles[$id]['list'] = null;              // on 1,000 handles held gigabytes
                 $this->reply($cid, self::TOO_MANY_FILES, pack('VC', 0, 0));
                 return;
@@ -987,14 +1138,72 @@ final class Rdpdr implements Channel
     }
 
     /**
-     * A listing's pattern as a regular expression (case aside; 'u' added for names in UTF-8): * and ?, and the DOS wildcards
-     * that Windows' own programs send (MS-FSCC 2.1.4.4: "*.txt" from cmd comes as "<.txt", "file?.doc" as "file>.doc", "*."
-     * as '<"'): < any characters, > one that is not a dot (or none before a dot or the end), " a dot (or none at the end).
-     * Before, those three were taken as themselves: "dir *.txt" or "del *.tmp" in the shared folder found nothing.
+     * A listing's pattern with one * at most as a regular expression (case aside; 'u' added for names in UTF-8): * and ?,
+     * and the DOS wildcards that Windows' own programs send (MS-FSCC 2.1.4.4: "*.txt" from cmd comes as "<.txt", "file?.doc"
+     * as "file>.doc", "*." as '<"'): < any characters, > one that is not a dot (or none before a dot or the end), " a dot
+     * (or none at the end). Before, those three were taken as themselves: "dir *.txt" or "del *.tmp" in the shared folder
+     * found nothing. Several * go to matches() instead: a regular expression of four took 150 ms for each long name.
      */
     private static function maskRegex(string $mask): string
     {
         return '/^' . strtr(preg_quote($mask, '/'), ['\*' => '.*', '\?' => '.', '\<' => '.*', '\>' => '(?:[^.]|(?=\.|$))', '"' => '(?:\.|$)']) . '$/iD';
+    }
+
+    /**
+     * A name or a pattern in lower case, as a string when it is ASCII or not UTF-8 (byte by byte, ASCII letters in any case),
+     * else as its characters: matches() takes either.
+     */
+    private static function chars(string $s): string|array
+    {
+        if (!preg_match('/[\x80-\xff]/', $s) || !preg_match('//u', $s)) {
+            return strtolower($s);
+        }
+        return preg_split('//u', strtolower($s), -1, PREG_SPLIT_NO_EMPTY) ?: [];   // (other letters: same() compares their case)
+    }
+
+    /**
+     * Whether a name matches a listing's pattern of several * (both from chars()), with the wildcards of maskRegex(), going
+     * back only to the last * (as localdrive.js): at most name × pattern steps, taken from the listing's $steps (below zero:
+     * given up, the listing refused). Before, a regular expression: a hostile server's pattern of four * took 150 ms for each
+     * long name, and its 20,000 files nearly an hour of one listing.
+     */
+    private static function matches(string|array $n, string|array $m, int &$steps): bool
+    {
+        [$i, $j, $star, $back] = [0, 0, -1, 0];
+        $nl = is_string($n) ? strlen($n) : count($n);
+        $ml = is_string($m) ? strlen($m) : count($m);
+        while ($i < $nl) {
+            if (--$steps < 0) {
+                return false;
+            }
+            $c = $m[$j] ?? '';
+            $d = $n[$i];
+            if ($c === '?' || ($c === '>' && $d !== '.') || ($c === '"' && $d === '.')
+                || ($c !== '' && !str_contains('*<>"', $c) && ($c === $d || (isset($c[1], $d[1]) && self::same($c, $d))))) {
+                $i++;
+                $j++;
+            } elseif ($c === '>') {
+                $j++;                                      // (none before a dot)
+            } elseif ($c === '*' || $c === '<') {
+                $star = $j++;
+                $back = $i;
+            } elseif ($star >= 0) {
+                $j = $star + 1;
+                $i = ++$back;
+            } else {
+                return false;
+            }
+        }
+        while ($j < $ml && str_contains('*<>"', $m[$j])) {   // (none at the end)
+            $j++;
+        }
+        return $j === $ml;
+    }
+
+    /** Two characters out of ASCII the same but for their case (chars() leaves them as they are: no mbstring needed). */
+    private static function same(string $a, string $b): bool
+    {
+        return preg_match('/^' . preg_quote($a, '/') . '$/iu', $b) === 1;
     }
 
     // ------------------------------------------------------------ printer

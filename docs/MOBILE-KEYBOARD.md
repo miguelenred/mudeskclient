@@ -58,10 +58,10 @@ Tried and dropped:
 
 **The "phone keyboard through the clipboard" option**
 
-- It is in each connection's settings: "Automatic", "Always" or "Never".
+- It is in each connection's settings, under *What is shared with the remote computer*: "Automatic", "Always" or "Never".
 - On "Automatic" it is ticked by itself on phones and tablets (touch screen without a mouse) and left unticked on computers.
-- In the connect dialog it can be ticked or unticked for that session.
-- It needs the shared clipboard.
+- In the connect dialog, under *Options for this session*, it can be ticked or unticked for that session.
+- It needs the shared clipboard, and that the administrator lets it go to the remote computer (*Clipboard direction*); otherwise the text is typed.
 - The ⓘ icon next to the option explains the problem, the tests and the sources inside the application.
 
 **With the option on**
@@ -76,7 +76,7 @@ Tried and dropped:
 - **Two pastes in a row:** Windows answers the announcement before applying it, gives no sign when it does (with the computer busy it took over 1 s) and did not apply a list equal to the one it had. With two pastes in a row, the second Ctrl+V pasted the previous text again (in the Run box, "control control" instead of "control printers"). Now the clipboard is put back right after each paste and each list carries a format of its own that alternates, so two lists in a row never match; whichever list the application reads, it asks the gateway for the text and gets the new one. Measured on Windows 11 Pro: 21 of 21 pastes in a row right in the Run box and 30 of 30 words in Notepad (before, the bug showed on the first or second try).
 - **Texts in a row:** they are joined into one paste.
 - **Whatever arrives meanwhile:** waits its turn and goes out once the application has drawn what was pasted.
-- **What cannot be put back** (files copied in Windows, or more than 16 MB): the text is typed instead of pasted, so the copied content is not lost.
+- **What cannot be put back** (files copied in Windows, or more than 16 MB): the text is typed instead of pasted, so the copied content is not lost. Typed, it goes one letter every 100 ms and 2,000 letters at most: the rest is dropped.
 
 Each step waits for a sign from Windows, not for a fixed time. There are only limits in case Windows does not answer: 10 s to read what was copied, 2 s for the answer to the announcement and 10 s for the application to ask for the text (past any of them, the text is typed); and if the screen has not changed within 2 s of that answer, Ctrl+V is pressed anyway.
 

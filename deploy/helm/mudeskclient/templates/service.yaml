@@ -48,4 +48,36 @@ spec:
                 name: {{ include "mudesk.fullname" . }}
                 port:
                   name: https
+---
+# the gateway for Remote Desktop Connection: its own Ingress, its annotations over the others (values.yaml, gatewayAnnotations)
+apiVersion: networking.k8s.io/v1
+kind: Ingress
+metadata:
+  name: {{ include "mudesk.fullname" . }}-gateway
+  labels:
+    {{- include "mudesk.labels" . | nindent 4 }}
+  {{- with merge (dict) (.Values.ingress.gatewayAnnotations | default (dict)) (.Values.ingress.annotations | default (dict)) }}
+  annotations:
+    {{- toYaml . | nindent 4 }}
+  {{- end }}
+spec:
+  {{- with .Values.ingress.className }}
+  ingressClassName: {{ . }}
+  {{- end }}
+  {{- if .Values.ingress.tlsSecret }}
+  tls:
+    - hosts: [{{ .Values.ingress.host | quote }}]
+      secretName: {{ .Values.ingress.tlsSecret }}
+  {{- end }}
+  rules:
+    - host: {{ .Values.ingress.host | quote }}
+      http:
+        paths:
+          - path: /remoteDesktopGateway/
+            pathType: Prefix
+            backend:
+              service:
+                name: {{ include "mudesk.fullname" . }}
+                port:
+                  name: https
 {{- end }}

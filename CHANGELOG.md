@@ -2,6 +2,58 @@
 
 [Español](CHANGELOG.es.md)
 
+## 1.5.0 — 2026-12-08
+
+- **When updating from 1.4.0, take into account:**
+  - over HTTPS everybody signs in again once (the session's cookie has another name);
+  - on Windows, turn on PHP's `sockets` extension (`extension=sockets` in `php.ini`, then restart the web server). Without it each key and mouse move may wait up to 20 ms and sessions cannot be shared: the local port used before could be shared by a program of another account;
+  - with the allowed remote computers on *Allow all*, or through a name in the list, this server's own network addresses are refused too (before, only 127.0.0.1 and ::1): to connect to the computer MuDeskClient runs on, use *Only the list* and list its IP address;
+  - a data folder that `config.php` puts elsewhere inside the web root, if it can be downloaded, now stops MuDeskClient until it is protected (before, it was only looked for beside the page);
+  - an open remote session now ends when its connection, one of the administrator's, is deleted or taken away from its user, and always 12 hours after its user signed in to the page;
+  - recordings leave 1 GB of their disk free: with less, a connection always recorded does not connect, and its open sessions end. Administrators and auditors watch a recording once its session has ended, not before;
+  - sessions of a connection always recorded, or with guests watching, go without RDP's own compression: more bandwidth with the computers that send bitmaps (old Windows, xrdp). With it, the recording or the guests could get the Windows account's name and its automatic reconnection cookie;
+  - a connection broker no longer takes a session that is not recorded to a computer recorded through another of the user's connections: record the broker's connection too;
+  - a user who changes their password undoes the link to their company account, as an administrator's reset already did: it is linked again from *Profile*;
+  - a link on another site straight to `oidc.php?start` opens the sign-in page, whose button signs in;
+  - each user can have 500 connections of their own at most (those already there stay);
+  - a Windows XP or Server 2003 set to encrypt with 40 or 56 bits only is refused (128 bits or FIPS are taken);
+  - with Windows accounts and *Create the user* on, look in *Administration → Users* for the same person twice, the name written another way (with an accent or an `@`, say), and delete the extra one: earlier versions could make it;
+  - with a WebSocket service of your own, restart it (until then sessions go over HTTP), with `TimeoutStopSec=40` in its systemd unit and `retry=0` in its Apache rule ([WEBSOCKET](docs/WEBSOCKET.md));
+  - with the installer for Debian and Ubuntu (or the Proxmox VE container), once updated, copy `/var/www/mudesk/deploy/lxc/install.sh` over the script you update with (`/root/mudesk-install.sh` in the container) and run it again: the earlier one does not bring the service's new settings;
+  - with Docker, give the container 45 s to stop (`--stop-timeout 45`; `compose.yaml` and the Helm chart already do);
+  - with Nginx and a git clone inside the web root, add `\.git` to the rule that denies the private folders ([HOSTING](docs/HOSTING.md)).
+- **Remote Desktop Connection through MuDeskClient** (off by default): MuDeskClient can be the Remote Desktop Gateway of the client installed on each computer. The user signs in to the page as always, second factor included, and the connection's button downloads an .rdp file of one use that goes through MuDeskClient to that computer, with no port 3389 open to the Internet. For Remote Desktop Connection 8.0 and later (tested with those of Server 2012 R2, the same as Windows 8.1's, and Server 2022, and FreeRDP 2 and 3); it needs the WebSocket service, `public_url` in `config.php` with HTTPS, and a certificate the computers trust. The files can be signed with your certificate. See [RD-GATEWAY](docs/RD-GATEWAY.md).
+- **The WebSocket service on Windows**, with IIS or XAMPP, as a Windows service with an account of its own and no privileges, installed with a double click on `tools\windows\INSTALL.cmd`: it finds the web server, installs the service, adds its rule and checks it; again, it updates or removes it. Its program is compiled there from its source (the release also brings it compiled). On every system it no longer has a fixed number of connections (it takes them while the server has memory), and administrators see whether it is in use. See [WEBSOCKET](docs/WEBSOCKET.md).
+- **MuDeskClient on a Mac:** `deploy/macos/install.sh` installs it with PHP and Apache from Homebrew, HTTPS and the WebSocket service, started with the Mac; tested on Macs with Apple's and Intel's processors. The WebSocket service behind OpenLiteSpeed, tested and in the manual.
+- **Faster:** with the WebSocket service on Linux, a key's round trip takes 35 % less and a picture of 200 KB 18 % less (40 MB without pause, 7 % slower: 27 MB/s); text scrolling, 22 % more frames a second, and the session's PHP takes 25 % less CPU for each KB it receives; ClearCodec decoded 3 to 8 times faster in the browser. How it was measured is in [PERFORMANCE](docs/PERFORMANCE.md).
+- **PHP 8.6**, tested as 8.1 to 8.5; the Docker image comes with it, for amd64 and **arm64** (Apple Silicon Macs, ARM servers, Raspberry Pi).
+- **Groups of users** (*Administration → Groups*): an administrator's connection can be given to groups; their members, by hand or from the groups the OpenID Connect provider gives at each sign-in.
+- **Clipboard and files one way only**, per connection (*Administrator rules*): both ways, only to the remote computer or only from it. The server holds to it, whatever the page sends.
+- **Sessions at once with a computer**, set by the administrator: past the limit it does not connect and says who is using it and since when, as its card does.
+- **Balancing group:** a connection to several computers that serve the same. Each session goes to the one its user had (8 hours), else to the one with the fewest sessions, and to the next when one does not answer.
+- **Sharing a session, up to the administrator:** to watch or with control (as before), to watch only, or not at all; links no longer allowed stop working at once.
+- **Touchpad on phones and tablets:** a button makes the finger move a pointer, as a laptop's touchpad, instead of clicking where it touches.
+- **An account of its own for the Remote Desktop Gateway** when it takes another than the computer, and the **administration session** (as `mstsc /admin`).
+- **Kerberos between domains:** MuDeskClient follows the referral to the computer's domain, as Windows does (tested between two forests with a trust); before, NTLM was used.
+- **RemoteApp with the graphics pipeline** (Windows 8.1 / Server 2012 R2 or later), each window on a surface of its own; the **microphone** as IMA ADPCM when Windows offers it (a sixteenth of the bandwidth) and the **camera** as H.264 where the browser encodes it.
+- **Simpler forms:** a connection's basics always in sight and the rest in folded sections by what they are for; the connect dialog says what is shared without opening its options.
+- **After a cut, nothing typed is lost to the sign-in screen:** what is typed or pasted while the session comes back waits until Windows is ready, and the last text copied, here or there, can still be pasted (files copied on the remote computer have to be copied again).
+- **New settings:** *Sharpest picture up to this % of server use* (85 by default); in `config.php`, `proxy_secret` (only your proxy is believed about the client's address), `record_user_max_mb` and `remoteapp_graphics`.
+- **Two MuDeskClient on one domain** no longer sign each other out: each has its own cookies. Over HTTPS, only its own host name can set them (before, a page of another name under the same domain could).
+- **Data:** users, settings, connections and keys are on the disk before they replace the old file (a power cut could leave them empty); backups read each file under its lock, and a restore keeps the audit it replaces (`audit-replaced-…`, in the data folder); the audit's chain survives a power cut or a full disk.
+- **Fixed:** nearly every connection whose desktop follows the window opened two RDP sessions, one after the other; pasting a large image ended the session; behind IIS's proxy (ARR), every client had the proxy's address; `health.php` answered an error 500, not its 503, when the settings could not be read.
+- **From several security audits, hostile remote computers and gateways:** one could keep a PHP process of the server after its session was closed (a few such sessions left the website with none), take the browser to about 1 GB of memory (now some 40 MB with a 1920×1080 desktop) or stop the picture for minutes with a few hundred bytes; a gateway's packets are limited in number too.
+- **From several security audits, sign-in and accounts:**
+  - a user disabled in MuDeskClient could come back as a new one by writing their Windows name another way (an accent, full-width letters, invisible characters), with *Create the user* on;
+  - the lock of a user after wrong passwords could be passed by writing a Windows name with a second `@`, and with IPv6 the lock of an address, by changing it (now they count by their /64);
+  - another site's page could sign a user out, or sign them in with their company account without their knowing;
+  - an administrator's password reset could be undone by a change the user had begun before;
+  - users' data keys are wrapped with 600,000 rounds of PBKDF2 (400,000 before; each at its next sign-in).
+- **From several security audits, files and data:**
+  - an upload cut by the network could put a half file in the place of the old one; the shared folder's quota could be passed in several ways (each folder now counts 4 KB in it);
+  - on Windows servers, names that end in a dot or a space are taken without them, as Windows does: with PHP 8.1 an upload to such a name could be written at the end of another of the user's own files, and since 8.4 it could not be uploaded, nor a backup from Linux with such a file restored;
+  - with Apache and IIS, a git clone's `.git` folder is never served; the Docker image and the installer for Debian and Ubuntu keep the TLS key readable by root alone (with Docker, one of yours mounted writable too) and take privileges away from what does not need them.
+
 ## 1.4.0 — 2026-11-28
 
 - **A session cut off by the hosting comes back without a word:** when the hosting ends the session's PHP process (its time limit, a restart) or a proxy cuts its stream, the page connects again at once instead of saying "Reconnecting" and waiting a second; the desktop's picture stays, the keys typed meanwhile (up to 400) are sent first, in order, once the new connection takes them, and a try the hosting refuses while it starts PHP again (its proxy's 502) is made again at once. The new connection gives the cut one's place back at once (its id and input token, for the same user and web session): before, it counted toward the user's limit for a minute. Measured on Windows 11 with its PHP process killed: connected again 0.6–1.1 s after the cut, the first new picture at 1.5–2.2 s, most of it Windows giving the session to the new connection (with or without H.264 alike) (before, "Reconnecting" over the desktop, the keys typed lost, 1.8 s to connect again).

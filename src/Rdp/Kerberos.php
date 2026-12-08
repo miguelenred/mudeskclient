@@ -14,7 +14,9 @@ use MuDesk\{Access, Config, Secret, Settings};
  * account since Windows Server 2008) and RC4 (23, RFC 4757: a Windows Server 2003 domain's only keys, an account whose
  * password is older than its domain's AES, a service that has no AES key; its GSS tokens are RFC 4757's) only if the
  * administrator allows it (types()); the KDC over TCP port 88. A user@domain whose suffix is not its domain's (an alternate UPN suffix) is found as Windows does: asked
- * of the KDC of the domain or of the computer, which says which domain of the forest has it (KDC_ERR_WRONG_REALM).
+ * of the KDC of the domain or of the computer, which says which domain of the forest has it (KDC_ERR_WRONG_REALM). A
+ * service in another domain (of the forest, or of another forest that trusts it) is reached as Windows does too: the
+ * user's KDC answers with a ticket for that domain's KDC (a referral), which is asked with it (REFERRALS at most).
  *
  * Throws ProtocolException: 'kerberos' (it could not be used: no KDC, an unknown user or service, a type not supported...;
  * the caller signs in with NTLM instead) or 'auth_failed' / 'account_locked' / 'account_disabled' / 'password_expired' /
@@ -28,6 +30,9 @@ final class Kerberos
     private const OID_MS_KRB5 = "\x2A\x86\x48\x82\xF7\x12\x01\x02\x02";            // 1.2.840.48018.1.2.2
     private const OID_NTLM    = "\x2B\x06\x01\x04\x01\x82\x37\x02\x02\x0A";        // 1.3.6.1.4.1.311.2.2.10
     private const OID_SPNEGO  = "\x2B\x06\x01\x05\x05\x02";                        // 1.3.6.1.5.5.2
+
+    /** TGS requests at most for a service: its own realm's, then a referral's each (a forest's root, a trusting forest...). */
+    private const REFERRALS = 4;
 
     /** KRB-ERROR codes the KDC gives about the user (RFC 4120 7.5.9): said as such, never retried with NTLM. */
     private const USER_ERRORS = [24 => 'auth_failed', 18 => 'account_disabled', 23 => 'password_expired', 12 => 'account_restricted'];
@@ -108,8 +113,10 @@ final class Kerberos
      * The KDCs of a realm: the configuration's (config.php 'kerberos_kdc' => ['REALM' => 'host[:port]' or a list]), else the
      * DNS's SRV records (_kerberos._tcp.<realm>, then Active Directory's _kerberos._tcp.dc._msdcs.<realm>), unless config.php
      * says 'kerberos_dns' => false. None: NTLM (the realm's own name is not tried: a public domain's points to its website).
-     * The DNS's are taken only on Kerberos' port 88 and at addresses that are not this computer, link-local or a cloud's
-     * metadata (the realm can come from what a user typed: user@domain), and are reached at the address checked.
+     * The DNS's are taken only on Kerberos' port 88 and at addresses that are not this computer through loopback, link-local
+     * or a cloud's metadata (the realm can come from what a user typed: user@domain), and are reached at the address checked.
+     * This computer's other addresses (Access::own) are taken: a gateway on a domain controller finds its own KDC there, and
+     * only Kerberos is spoken to them, on its port.
      */
     public static function kdcs(string $realm): array
     {
@@ -240,10 +247,10 @@ final class Kerberos
      * that one (a password checked once, not again by the next KDC after a slow answer). The whole sign-in to the KDC has
      * $wait seconds (a slow or silent KDC: NTLM instead).
      */
-    private function kdcCall(string $req): string
+    private function kdcCall(string $req, ?array $kdcs = null): string
     {
         $last = null;
-        foreach ($this->kdcFixed ? array_slice($this->kdc, 0, 1) : $this->kdc as $i => [$host, $port]) {
+        foreach ($kdcs ?? ($this->kdcFixed ? array_slice($this->kdc, 0, 1) : $this->kdc) as $i => [$host, $port]) {
             $left = $this->deadline - microtime(true);
             if ($left <= 0) {
                 break;
@@ -259,7 +266,7 @@ final class Kerberos
             $body = $n > 0 && $n < 1 << 20 ? $this->readFor($s, $n) : '';
             fclose($s);
             if (strlen($body) === $n && $n > 0) {
-                if (!$this->kdcFixed) {
+                if ($kdcs === null && !$this->kdcFixed) {
                     $this->kdc = [$this->kdc[$i], ...array_values(array_diff_key($this->kdc, [$i => 0]))];
                     $this->kdcFixed = true;
                 }
@@ -366,12 +373,12 @@ final class Kerberos
      * The KDC-REQ-BODY of a request: options, client or service, realm, till (a day), nonce, the encryption types (AES first,
      * RC4 last when it is used: a KDC that has AES gives it).
      */
-    private function body(int $options, ?string $cname, string $sname, int $nonce): string
+    private function body(int $options, ?string $cname, string $sname, int $nonce, ?string $realm = null): string
     {
         return Der::seq(
             Der::ctx(0, self::bits($options)),
             $cname !== null ? Der::ctx(1, $cname) : '',
-            Der::ctx(2, self::str($this->realm)),
+            Der::ctx(2, self::str($realm ?? $this->realm)),
             Der::ctx(3, $sname),
             Der::ctx(5, self::time($this->now() + 86400)),
             Der::ctx(7, Der::int($nonce)),
@@ -551,6 +558,19 @@ final class Kerberos
         return [$key, $keytype];
     }
 
+    /** The service an EncTGSRepPart's ticket is for (its sname, field 10: in the encrypted part, so the KDC's word). */
+    private static function repService(string $plain): array
+    {
+        $f = self::fieldsOf($plain, ord($plain[0] ?? "\0") & 0x1F);
+        $s = Der::fields(Der::value($f[10] ?? throw new ProtocolException('Kerberos: reply part without its service', 'kerberos')));
+        $r = new Reader(Der::value($s[1] ?? throw new ProtocolException('Kerberos: reply part without its service', 'kerberos')));
+        $names = [];
+        while ($r->left() > 0) {
+            $names[] = Der::read($r)[1];
+        }
+        return $names;
+    }
+
     /** An authenticator, encrypted for key usage $usage with $key. */
     private function authenticator(string $key, int $etype, int $usage, ?string $cksum, ?string $subkey, ?int $seq, string $authData = ''): string
     {
@@ -585,36 +605,58 @@ final class Kerberos
         }
     }
 
+    /**
+     * The service's ticket from the user's realm's KDC; a referral (a ticket for another realm's KDC: the service is in
+     * another domain of the forest, or of a forest that trusts this one) followed as Windows does: that realm's KDCs (the
+     * configuration's or the DNS's, see kdcs()) asked with the referral's ticket, REFERRALS requests at most and no realm
+     * twice. The realm each referral names is read from the reply's encrypted part (the KDC's word, not what is around it).
+     * One not reached (no KDC known for it, too far, a loop): NTLM instead.
+     */
     private function tgsAsk(string $ticket, string $key, int $etype): void
     {
         $parts = explode('/', $this->spn, 2);
-        $nonce = random_int(1, 0x7FFFFFFF);
-        $body  = $this->body(0x40810000, null, self::principal(2, ...$parts), $nonce);
-        $cksum = Der::seq(Der::ctx(0, Der::int(KerberosCrypto::checksumType($etype))), Der::ctx(1, Der::octet(KerberosCrypto::checksumFor($etype, $key, 6, $body))));
-        $apReq = self::app(14, Der::seq(Der::ctx(0, Der::int(5)), Der::ctx(1, Der::int(14)), Der::ctx(2, self::bits(0)), Der::ctx(3, $ticket),
-            Der::ctx(4, $this->authenticator($key, $etype, 7, $cksum, null, null))));
-        $req   = self::app(12, Der::seq(Der::ctx(1, Der::int(5)), Der::ctx(2, Der::int(12)),
-            Der::ctx(3, Der::seq(Der::seq(Der::ctx(1, Der::int(1)), Der::ctx(2, Der::octet($apReq))))), Der::ctx(4, $body)));
-        $rep   = $this->kdcCall($req);
-        if (($err = self::krbError($rep)) !== null) {     // (the password is right: an unknown service... NTLM says the rest)
-            throw new ProtocolException("Kerberos: KDC error {$err[0]} (TGS)", 'kerberos');
-        }
-        $f = self::fieldsOf($rep, 13);
-        [, $cipher] = self::encData($f[6] ?? throw new ProtocolException('Kerberos: TGS-REP without its part', 'kerberos'));
-        $this->service = [$f[5] ?? '', ...self::repPart(KerberosCrypto::decryptFor($etype, $key, 8, $cipher), $nonce)];
-        // a referral (a ticket for another realm's KDC: the service is in another domain of the forest) is no service's
-        // ticket: the service would refuse it, NTLM instead
-        $t = self::fieldsOf($this->service[0], 1);
-        $s = Der::fields(Der::value($t[2] ?? throw new ProtocolException('Kerberos: ticket without its service', 'kerberos')));
-        [, $first] = Der::read(new Reader(Der::value($s[1] ?? throw new ProtocolException('Kerberos: ticket without its service', 'kerberos'))));
-        if (strcasecmp($first, 'krbtgt') === 0) {
-            throw new ProtocolException('Kerberos: the service is in another realm', 'kerberos');
+        [$realm, $kdcs, $seen, $own] = [$this->realm, null, [$this->realm => true], true];   // (own: the user's ticket's key)
+        try {
+            for ($asked = 1; ; $asked++) {
+                $nonce = random_int(1, 0x7FFFFFFF);
+                $body  = $this->body(0x40810000, null, self::principal(2, ...$parts), $nonce, $realm);
+                $cksum = Der::seq(Der::ctx(0, Der::int(KerberosCrypto::checksumType($etype))), Der::ctx(1, Der::octet(KerberosCrypto::checksumFor($etype, $key, 6, $body))));
+                $apReq = self::app(14, Der::seq(Der::ctx(0, Der::int(5)), Der::ctx(1, Der::int(14)), Der::ctx(2, self::bits(0)), Der::ctx(3, $ticket),
+                    Der::ctx(4, $this->authenticator($key, $etype, 7, $cksum, null, null))));
+                $req   = self::app(12, Der::seq(Der::ctx(1, Der::int(5)), Der::ctx(2, Der::int(12)),
+                    Der::ctx(3, Der::seq(Der::seq(Der::ctx(1, Der::int(1)), Der::ctx(2, Der::octet($apReq))))), Der::ctx(4, $body)));
+                $rep   = $this->kdcCall($req, $kdcs);
+                if (($err = self::krbError($rep)) !== null) {     // (the password is right: an unknown service... NTLM says the rest)
+                    throw new ProtocolException("Kerberos: KDC error {$err[0]} (TGS, $realm)", 'kerberos');
+                }
+                $f     = self::fieldsOf($rep, 13);
+                [, $cipher] = self::encData($f[6] ?? throw new ProtocolException('Kerberos: TGS-REP without its part', 'kerberos'));
+                $plain = KerberosCrypto::decryptFor($etype, $key, 8, $cipher);
+                [$sKey, $sType] = self::repPart($plain, $nonce);
+                $sName = self::repService($plain);
+                Secret::wipe($plain);
+                if (strcasecmp($sName[0] ?? '', 'krbtgt') !== 0) {
+                    $this->service = [$f[5] ?? '', $sKey, $sType];
+                    return;
+                }
+                // a referral: the next realm's KDC asked with its ticket and key (they replace the last ones)
+                $next = strtoupper((string)($sName[1] ?? ''));
+                if ($asked >= self::REFERRALS || !preg_match('~^[A-Z0-9-]+(\.[A-Z0-9-]+)+$~', $next) || isset($seen[$next]) || ($nextKdcs = self::kdcs($next)) === []) {
+                    Secret::wipe($sKey);
+                    throw new ProtocolException("Kerberos: the service is in another realm ($next), not reached", 'kerberos');
+                }
+                $own || Secret::wipe($key);
+                [$ticket, $key, $etype, $realm, $kdcs, $own] = [$f[5] ?? '', $sKey, $sType, $next, $nextKdcs, false];
+                $seen[$next] = true;
+            }
+        } finally {
+            $own || Secret::wipe($key);                   // (a referral's key: the user's is wiped by tgsExchange)
         }
     }
 
     /**
-     * Its keys overwritten and dropped once it is no longer needed (the gateway signed in with it): a dump of the process's
-     * memory must not give them.
+     * Its keys overwritten and dropped once it is no longer needed (NLA or the gateway signed in with it, or it failed): a
+     * dump of the process's memory must not give them.
      */
     public function forget(): void
     {

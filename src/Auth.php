@@ -7,9 +7,13 @@ namespace MuDesk;
 /** Web session, login with optional TOTP, brute-force protection and the user's data key. */
 final class Auth
 {
+    // the cookies' names before this installation's mark (see cookie()): MUDESKSID the PHP session, MUDESKK the data key's
+    // half, MUDESKD a known browser of a user (exempt from the per-user and global locks until locked itself)
+    public const SESSION_COOKIE = 'MUDESKSID';
     private const KEY_COOKIE    = 'MUDESKK';
-    private const DEVICE_COOKIE = 'MUDESKD';   // known browser of a user: exempt from the per-user and global locks until locked itself
+    private const DEVICE_COOKIE = 'MUDESKD';
     private const LOGIN_TIME    = 1.0;         // seconds every login answer takes, whatever happened
+    private const WINDOWS_FAIL  = 3.0;         // ... a failed password step with Windows accounts on (see timed)
     private const DUMMY_HASH    = '$2y$12$xneHAF2M2DBmmlSeEKfUjOVlmFcTNgE1HU9xSaDCGQ9wOGw/ZRCG6';   // same cost: unknown users take as long
     private static ?array $user = null;
     private static int $deadline = PHP_INT_MAX;    // hrtime: within the fixed time of a sign-in answer (timed())
@@ -17,6 +21,91 @@ final class Auth
     private static ?string $closed = null;
     /** Longest a session lasts, in seconds, whatever its activity. */
     private const MAX_SESSION = 43200;
+    /** New web sessions an hour from one address (see newSessionAllowed), and addresses counted apart in one hour. */
+    private const NEW_SESSIONS           = 1000;
+    private const NEW_SESSIONS_ADDRESSES = 20000;
+    private const NEW_SESSIONS_DEVICE    = 100;
+
+    /**
+     * A cookie's name in this installation: $base and a mark of the installation (from its key). Every cookie's path is '/'
+     * (the page's address is the browser's to say, and a proxy may serve it under another path), so two MuDeskClient on the
+     * same site got each other's: signing in to one signed out of the other, and forgot its known browsers. Over HTTPS
+     * ($https; this request's when null) with the prefix "__Host-": the browser takes such a cookie only from this host
+     * itself (Secure, path '/', no Domain). Before, a page of another name under the same domain (a sibling subdomain) could
+     * set this installation's cookies, its own session in the user's browser say: the user then worked in that account, and
+     * the RDP passwords they saved there were its owner's to use.
+     */
+    public static function cookie(string $base, ?bool $https = null): string
+    {
+        static $mark = null, $of = null;
+        if ($of !== ($key = Crypto::appKey())) {      // (the WebSocket service takes a restored key: see its freshFiles)
+            [$of, $mark] = [$key, substr(hash_hmac('sha256', 'cookie names', $key), 0, 8)];
+        }
+        return (($https ?? Http::isHttps()) ? '__Host-' : '') . $base . '_' . $mark;
+    }
+
+    /** The names a cookie of $base had before: over HTTPS, its name without the prefix; and the name before the mark. */
+    private static function before(string $base): array
+    {
+        return Http::isHttps() ? [self::cookie($base, false), $base] : [$base];
+    }
+
+    /**
+     * A cookie of this application set ($expires: 0 for the browser's session, 1 to take it away): path '/', no Domain,
+     * HttpOnly, Secure over HTTPS. Nothing when the headers have gone (a command-line run): before, a warning.
+     */
+    private static function setCookie(string $name, string $value, int $expires, string $sameSite = 'Strict'): void
+    {
+        if (!headers_sent()) {
+            setcookie($name, $value, ['expires' => $expires, 'path' => '/', 'secure' => Http::isHttps(), 'httponly' => true, 'samesite' => $sameSite]);
+        }
+    }
+
+    /**
+     * A cookie's value: by its name in this installation, else (once, after the update that gave it its name) by its name
+     * before (before()), then given the new name ($expires; 0: for the browser's session) and the old ones taken away:
+     * nobody loses a known browser for it. '' when there is none. (Not the session's: see sessionId.)
+     */
+    private static function cookieValue(string $base, int $expires = 0): string
+    {
+        $name = self::cookie($base);
+        if (isset($_COOKIE[$name])) {
+            return (string)$_COOKIE[$name];
+        }
+        $v = null;
+        foreach (self::before($base) as $old) {
+            if (isset($_COOKIE[$old])) {
+                $v ??= (string)$_COOKIE[$old];
+                self::setCookie($old, '', 1);
+                unset($_COOKIE[$old]);
+            }
+        }
+        if ($v === null) {
+            return '';
+        }
+        self::setCookie($name, $v, $expires);
+        $_COOKIE[$name] = $v;
+        return $v;
+    }
+
+    /**
+     * The id of the PHP session that cookies $cookies (name => value) name: this installation's session cookie, and over
+     * plain HTTP ($https; this request's when null) also its name before the mark; '' for none or one that is no session id.
+     * Over HTTPS no other name is taken: a sibling subdomain can set those (see cookie()), so a session of before the prefix
+     * is signed in again once.
+     */
+    public static function sessionId(array $cookies, ?bool $https = null): string
+    {
+        $https ??= Http::isHttps();
+        $v = $cookies[self::cookie(self::SESSION_COOKIE, $https)] ?? ($https ? null : ($cookies[self::SESSION_COOKIE] ?? null));
+        return is_string($v) && preg_match('/^[A-Za-z0-9,-]{22,256}$/D', $v) ? $v : '';
+    }
+
+    /** Whether the request brings a PHP session's cookie (one sessionId() takes, valid or not): signed out, none. */
+    public static function hasCookie(): bool
+    {
+        return isset($_COOKIE[self::cookie(self::SESSION_COOKIE)]) || (!Http::isHttps() && isset($_COOKIE[self::SESSION_COOKIE]));
+    }
 
     /**
      * Starts the PHP session and closes it when it has expired. $touch false: the request is not activity (the page asking
@@ -28,14 +117,37 @@ final class Auth
             return;
         }
         $idle = Settings::get('session_idle_minutes') * 60;
+        // PHP's own files, in data/sessions, as the rest of this class expects them, whatever php.ini has (Redis, Memcached,
+        // another serializer: before, no sign-in lasted)
+        ini_set('session.save_handler', 'files');
+        ini_set('session.serialize_handler', 'php');
         ini_set('session.use_strict_mode', '1');
         ini_set('session.use_only_cookies', '1');
         ini_set('session.gc_maxlifetime', (string)max($idle, 1440));
         ini_set('session.gc_probability', '1');
         ini_set('session.gc_divisor', '100');
         session_save_path(Config::dir('sessions'));
-        session_name('MUDESKSID');
-        session_set_cookie_params(['lifetime' => 0, 'path' => '/', 'secure' => Http::isHttps(), 'httponly' => true, 'samesite' => 'Strict']);
+        $name = self::cookie(self::SESSION_COOKIE);
+        session_name($name);
+        // (no Domain, whatever php.ini says: a "__Host-" cookie with one is refused by the browser)
+        session_set_cookie_params(['lifetime' => 0, 'path' => '/', 'domain' => '', 'secure' => Http::isHttps(), 'httponly' => true, 'samesite' => 'Strict']);
+        // (the session's cookie of a name before: over plain HTTP its session taken (sessionId), its cookie sent with the new
+        // name; over HTTPS not taken. The old one taken away either way. A session that is not this installation's is not
+        // taken, as any unknown one: strict mode)
+        $sid = session_id() !== '' ? session_id() : self::sessionId($_COOKIE);
+        if (session_id() === '' && $sid !== '' && !isset($_COOKIE[$name])) {
+            session_id($sid);
+        }
+        foreach (self::before(self::SESSION_COOKIE) as $old) {
+            if (isset($_COOKIE[$old])) {
+                self::setCookie($old, '', 1);
+            }
+        }
+        // a new session (none, or one that is not there): at most NEW_SESSIONS an hour from one address. Before, each
+        // request without a session made a file, without limit: enough of them filled the disk or the hosting's file quota
+        if (!self::sessionExists($sid) && !self::newSessionAllowed()) {
+            Http::fail('too_many_new_sessions', 429);   // (not "too_many_sessions": that is a user's running sessions)
+        }
         session_start();
         $now = time();
         if (isset($_SESSION['uid'])) {
@@ -48,8 +160,10 @@ final class Auth
             if ($why !== null) {
                 Audit::log('session_closed', ['reason' => $why], $_SESSION['username'] ?? null, $why !== 'other_browser');
                 // its remote sessions end too; a native client's through the gateway only when the cookie was not this browser's
-                Sessions::killWeb((string)($_SESSION['wid'] ?? ''), $why === 'other_browser');
+                // (the sign-in gone first: one starting meanwhile sees it, see stillSignedIn)
+                $wid = (string)($_SESSION['wid'] ?? '');
                 self::clear();
+                Sessions::killWeb($wid, $why === 'other_browser');
                 self::$closed = $why;
             }
         }
@@ -57,6 +171,118 @@ final class Auth
             $_SESSION['seen'] = $now;
         }
         $_SESSION['csrf'] ??= bin2hex(random_bytes(16));
+    }
+
+    /**
+     * Whether this request's sign-in ($wid, read before release()) is still there and the same, its user still allowed:
+     * asked once a remote session is registered, before it starts. A sign-out, a password changed or reset, an account
+     * disabled or deleted while the request was between release() and its registration listed the running sessions before
+     * this one was among them, and it went on, input and all (8 of 25 started 0-40 ms before a sign-out, in a test). Each of
+     * those changes the store, or removes the sign-in's file, before it lists them: what it missed, this sees.
+     */
+    public static function stillSignedIn(string $wid): bool
+    {
+        if ($wid === '' || !self::sessionExists(session_id())) {   // signed out: its file removed (session_regenerate_id(true))
+            return false;
+        }
+        self::$user = null;
+        self::start(false);
+        $ok = self::user() !== null && self::wid() === $wid;   // (user(): disabled, deleted, password changed: closed)
+        self::release();
+        return $ok;
+    }
+
+    /** Whether $sid names a session that is there (its file in the sessions folder). */
+    private static function sessionExists(string $sid): bool
+    {
+        clearstatcache();      // (PHP 8.1/8.2: a sign-in's file removed by its sign-out was still there to a process that had asked)
+        return $sid !== '' && preg_match('/^[A-Za-z0-9,-]{22,256}$/D', $sid) && is_file(Config::dir('sessions') . '/sess_' . $sid);
+    }
+
+    /**
+     * Whether a new session may be made for this request's address (addressKey()), counted when it may: NEW_SESSIONS an hour
+     * from one address, those of more than NEW_SESSIONS_ADDRESSES addresses in one hour counted together; an IPv6 one's /48
+     * too, 4 * NEW_SESSIONS (before, a /48, as one home or office is given, had 65536 /64s of NEW_SESSIONS each: some 20
+     * million sessions an hour, as many files). Not this machine's (a proxy on it not in trusted_proxies gives every client
+     * its address: all of them would share one count). A browser that signed in here before (its cookie) has a count of its
+     * own, NEW_SESSIONS_DEVICE: before, someone who used up an address's count, or that of all of them together, kept
+     * everybody there out. Refused, the store is not written again; a store that cannot be read or written does not stop
+     * the page (said in the log).
+     */
+    private static function newSessionAllowed(): bool
+    {
+        $ip  = Http::clientIp();
+        $key = self::addressKey($ip);
+        if ($ip === '::1' || str_starts_with($key, '127.')) {
+            return true;
+        }
+        $keys = [$key => self::NEW_SESSIONS];
+        if (str_ends_with($key, '/64') && ($b = @inet_pton(substr($key, 0, -3))) !== false) {
+            $keys[inet_ntop(substr($b, 0, 6) . str_repeat("\0", 10)) . '/48'] = 4 * self::NEW_SESSIONS;
+        }
+        // the counts this one goes in (each address's, or all of them together past NEW_SESSIONS_ADDRESSES), or null if one is full
+        $counts = static function (array $ips) use ($keys): ?array {
+            $at = [];
+            foreach ($keys as $k => $max) {
+                $c = isset($ips[$k]) || count($ips) + count($at) < self::NEW_SESSIONS_ADDRESSES ? $k : '*';
+                if (($ips[$c] ?? 0) >= ($c === '*' ? self::NEW_SESSIONS : $max)) {
+                    return null;
+                }
+                $at[$c] = true;
+            }
+            return array_keys($at);
+        };
+        $hour = intdiv(time(), 3600);
+        $dev  = explode('.', self::cookieValue(self::DEVICE_COOKIE, time() + 31536000));
+        $dev  = count($dev) === 3 && hash_equals(hash_hmac('sha256', $dev[0] . '.' . $dev[1], Crypto::appKey()), $dev[2]) ? $dev[1] : null;
+        try {
+            if ($dev !== null && Store::update('sessionlimit', static function (array &$s) use ($dev, $hour): bool {
+                if (($s['hour'] ?? 0) !== $hour) {
+                    $s = ['hour' => $hour, 'ip' => []];
+                }
+                return ($s['dev'][$dev] = ($s['dev'][$dev] ?? 0) + 1) <= self::NEW_SESSIONS_DEVICE;
+            })) {
+                return true;
+            }
+            $seen = Store::read('sessionlimit');
+            if ($counts(($seen['hour'] ?? 0) === $hour && is_array($seen['ip'] ?? null) ? $seen['ip'] : []) === null) {
+                return false;
+            }
+            return Store::update('sessionlimit', static function (array &$s) use ($counts, $hour): bool {
+                if (($s['hour'] ?? 0) !== $hour || !is_array($s['ip'] ?? null)) {
+                    $s = ['hour' => $hour, 'ip' => []];
+                }
+                $at = $counts($s['ip']);
+                if ($at === null) {
+                    return false;
+                }
+                foreach ($at as $c) {
+                    $s['ip'][$c] = ($s['ip'][$c] ?? 0) + 1;
+                }
+                return true;
+            });
+        } catch (\RuntimeException $e) {
+            error_log('MuDeskClient: new web sessions not counted: ' . $e->getMessage());
+            return true;
+        }
+    }
+
+    /**
+     * The address an attempt or a new session is counted by: the client's (Http::clientIp), an IPv6 one by its /64 (the
+     * block of one line or machine) and an IPv4 written as IPv6 (::ffff:a.b.c.d) as that IPv4. Before, each IPv6 address was
+     * counted apart: one computer had as many tries as addresses in its /64, and reached the lock of everybody alone.
+     */
+    public static function addressKey(?string $ip = null): string
+    {
+        $ip ??= Http::clientIp();
+        $b  = @inet_pton($ip);
+        if ($b === false || strlen($b) !== 16) {
+            return $ip;
+        }
+        if (str_starts_with($b, str_repeat("\0", 10) . "\xFF\xFF")) {
+            return (string)inet_ntop(substr($b, 12));
+        }
+        return inet_ntop(substr($b, 0, 8) . str_repeat("\0", 8)) . '/64';
     }
 
     /** Releases the session lock (long requests must call this early). */
@@ -71,11 +297,16 @@ final class Auth
     {
         if (self::$user === null && isset($_SESSION['uid'])) {
             $u = Users::get($_SESSION['uid']);
-            if ($u === null || !$u['enabled'] || ($u['sv'] ?? 1) !== ($_SESSION['sv'] ?? 1)) {   // password changed elsewhere
-                self::$closed = $u === null ? 'user_deleted' : (!$u['enabled'] ? 'user_disabled' : 'password_changed');
+            // (an administrator signs in with his own password and second step: a session the provider opened for a user made
+            // an administrator meanwhile is closed, as the provider's sign-in refuses him; before, it went on as an
+            // administrator's. Not one the provider made, which has no other sign-in: see oidc.php)
+            $promoted = $u !== null && ($_SESSION['via'] ?? '') === 'oidc' && $u['role'] === 'admin' && ($u['source'] ?? '') !== 'oidc';
+            if ($u === null || !$u['enabled'] || ($u['sv'] ?? 1) !== ($_SESSION['sv'] ?? 1) || $promoted) {   // password changed elsewhere
+                self::$closed = $u === null ? 'user_deleted' : (!$u['enabled'] ? 'user_disabled' : ($promoted ? 'role_changed' : 'password_changed'));
                 Audit::log('session_closed', ['reason' => self::$closed], $_SESSION['username'] ?? null);
-                Sessions::killWeb((string)($_SESSION['wid'] ?? ''));
-                self::clear();
+                $wid = (string)($_SESSION['wid'] ?? '');
+                self::clear();                       // (first: see stillSignedIn)
+                Sessions::killWeb($wid);
                 return null;
             }
             self::$user = $u;
@@ -182,11 +413,13 @@ final class Auth
         return hash('sha256', (string)($_SERVER['HTTP_USER_AGENT'] ?? ''));
     }
 
-    /** Lock keys of an attempt: the IP, the user name and, from a known browser of $u, that browser. */
+    /** Lock keys of an attempt: the address (an IPv6 one by its /64: addressKey), the user name and, from a known browser of $u, that browser. */
     private static function keys(string $name, ?array $u): array
     {
         $dev = self::device($u);
-        return ['ip:' . Http::clientIp(), 'u:' . strtolower($name)] + ($dev === null ? [] : [2 => 'd:' . $dev]);
+        // (a Windows account, or nobody's: one lock for all the ways of writing a name that Windows takes as one)
+        $n   = $u === null || ($u['source'] ?? '') === 'ad' ? WindowsNames::alike($name) : null;
+        return ['ip:' . self::addressKey(), 'u:' . ($n ?? strtolower($name))] + ($dev === null ? [] : [2 => 'd:' . $dev]);
     }
 
     /** Which lock refuses this attempt: 'ip', 'user', 'global' or null. */
@@ -237,6 +470,8 @@ final class Auth
     private static function lockIn(array $rl, array $keys): ?string
     {
         $now = time();
+        // (what was counted while the clock was ahead, then put right, counts no more: before, its locks stayed until then)
+        $rl  = array_filter($rl, static fn($r): bool => $r['first'] <= $now + 60);
         if (($rl[$keys[0]]['until'] ?? 0) > $now) {
             return 'ip';
         }
@@ -264,7 +499,7 @@ final class Auth
     private static function tally(array &$rl, array $keys, int $max, int $lock): void
     {
         $now = time();
-        $rl  = array_filter($rl, static fn($r) => $r['until'] > $now || $r['first'] > $now - $lock);
+        $rl  = array_filter($rl, static fn($r) => ($r['until'] > $now || $r['first'] > $now - $lock) && $r['first'] <= $now + 60);
         foreach ($keys as $k) {
             $r = $rl[$k] ?? ['n' => 0, 'first' => $now, 'until' => 0];
             if ($r['first'] < $now - $lock) {
@@ -305,8 +540,9 @@ final class Auth
         }
         Audit::log('reauth_fail', ['tries' => ($_SESSION['reauth_fails'] ?? 0) + 1], null, false);
         if (($_SESSION['reauth_fails'] = ($_SESSION['reauth_fails'] ?? 0) + 1) >= 5) {
-            Sessions::killWeb(self::wid());
-            self::clear();
+            $wid = self::wid();
+            self::clear();                           // (first: see stillSignedIn)
+            Sessions::killWeb($wid);
             self::$closed = 'reauth';
             Http::fail('auth', 401, ['reason' => 'reauth']);
         }
@@ -316,7 +552,7 @@ final class Auth
     /** Id of this browser among the known browsers of $u (device cookie: user id, random id, MAC with the server key) or null. */
     private static function device(?array $u): ?string
     {
-        $parts = explode('.', (string)($_COOKIE[self::DEVICE_COOKIE] ?? ''));
+        $parts = explode('.', self::cookieValue(self::DEVICE_COOKIE, time() + 31536000));
         return $u !== null && count($parts) === 3 && $parts[0] === $u['id'] && isset(self::devices($u)[$parts[1]])
             && hash_equals(hash_hmac('sha256', $parts[0] . '.' . $parts[1], Crypto::appKey()), $parts[2]) ? $parts[1] : null;
     }
@@ -397,9 +633,10 @@ final class Auth
      */
     public static function setupAllowed(string $code): bool
     {
-        // locked by the address that tries it only: the code cannot be guessed (some 100 bits), and the locks of the name and
-        // of everybody (failures from anywhere) kept the administrator out of the first run for as long as anyone liked
-        $keys = ['ip:' . Http::clientIp()];
+        // locked by the address that tries it only (an IPv6 one by its /64, as a sign-in: addressKey): the code cannot be
+        // guessed (80 bits), and the locks of the name and of everybody (failures from anywhere) kept the administrator out of
+        // the first run for as long as anyone liked
+        $keys = ['ip:' . self::addressKey()];
         if ((Store::read('ratelimit')[$keys[0]]['until'] ?? 0) > time()) {
             Audit::anonymous() && Audit::log('setup_fail', ['reason' => 'locked'], null, false);
             return false;
@@ -427,11 +664,13 @@ final class Auth
 
     /**
      * Returns 'ok', 'second' (TOTP code or passkey needed) or 'invalid'. Every answer takes LOGIN_TIME and wrong
-     * user, wrong password, disabled account and lock look the same, so nothing can be learnt from them.
+     * user, wrong password, disabled account and lock look the same, so nothing can be learnt from them. With Windows accounts
+     * on, 'ad_chars' in place of 'invalid' for a name with characters not known here (see windows()), whoever's it is.
      */
     public static function login(string $name, string $password, string $code = ''): string
     {
-        return self::timed(static fn() => self::attempt($name, $password, $code));
+        $r = self::timed(static fn() => self::attempt($name, $password, $code), $windows = WindowsLogin::enabled());
+        return $r === 'invalid' && $windows && $code === '' && ($n = WindowsLogin::userName($name)) !== '' && WindowsNames::alike($n) === null ? 'ad_chars' : $r;
     }
 
     /**
@@ -444,7 +683,19 @@ final class Auth
         return self::timed(static fn() => self::passkeyAttempt($in));
     }
 
-    private static function timed(callable $fn): string
+    /**
+     * The session of the first administrator $u, just made by the setup. Before, the setup signed in as anybody does, and did
+     * not look at the answer: with the sign-in locked (wrong setup codes count), it ended at the sign-in page.
+     */
+    public static function firstSession(array $u, #[\SensitiveParameter] string $password): void
+    {
+        $dek = Crypto::unwrapKey($password, $u['dek'], $u['id']);
+        session_regenerate_id(true);
+        $dek !== null && self::storeKey($dek);
+        self::finish($u, self::keys($u['username'], $u), 'password');
+    }
+
+    private static function timed(callable $fn, bool $windows = false): string
     {
         $start          = hrtime(true);
         self::$deadline = $start + (int)(self::LOGIN_TIME * 0.8e9);   // reading the audit after a sign-in stops here
@@ -453,18 +704,42 @@ final class Auth
         if ($r === 'locked_ip') {      // answered at once: the lock of the caller's own IP says nothing about users
             return 'invalid';          // and waiting would only keep a PHP process busy
         }
+        // with Windows accounts on, every name but a local user's is checked against the domain: a failure takes WINDOWS_FAIL,
+        // the domain's answer within it, and the domain out of reach is a wrong password to the page (said in the audit).
+        // Before, the longer wait and "cannot be checked now" told local users' names from the others
+        $fail = $windows && in_array($r, ['invalid', 'ad_unavailable'], true);
+        $r    = $r === 'ad_unavailable' ? 'invalid' : $r;
         // until the fixed time is over: usleep() may wake early (in PHP's web server on Windows, 0.72 s asked for gave 0.70 s
         // and answers came after 0.78 s), and an answer sooner than the others says something
-        $end = $start + (int)(self::LOGIN_TIME * 1e9);
+        $end = $start + (int)(($fail ? self::WINDOWS_FAIL : self::LOGIN_TIME) * 1e9);
         while (($left = $end - hrtime(true)) > 0) {
             usleep((int)ceil($left / 1e3));
         }
         return $r;
     }
 
+    /**
+     * The password step waiting for its second one (code or passkey): for 5 minutes, while the user's password is the one it
+     * was given with (before, a password changed or reset meanwhile, as when an account taken over is given back, left the
+     * step of the old one valid). Otherwise forgotten.
+     */
+    public static function pending(): ?array
+    {
+        $p = $_SESSION['pending'] ?? null;
+        if (!is_array($p)) {
+            return null;
+        }
+        $u = ($p['exp'] ?? 0) > time() ? Users::get((string)($p['uid'] ?? '')) : null;
+        if ($u === null || (int)($u['sv'] ?? 1) !== (int)($p['sv'] ?? 1)) {
+            unset($_SESSION['pending']);
+            return null;
+        }
+        return $p;
+    }
+
     private static function passkeyAttempt(array $in): string
     {
-        $pending = ($_SESSION['pending']['exp'] ?? 0) > time() ? $_SESSION['pending'] : null;
+        $pending = self::pending();
         $uid     = $pending['uid'] ?? WebAuthn::unb64u((string)($in['userHandle'] ?? ''));
         $u       = $uid === '' ? null : Users::get($uid);
         $keys    = self::keys($u['username'] ?? '#passkey', $u);
@@ -525,12 +800,12 @@ final class Auth
     {
         $name    = strlen($name) > 256 ? '' : $name;   // longer than any user name: never kept as a lock key or in the audit
         // second step (TOTP code) only while the password step is valid; the lock keys follow the same user as the check
-        $pending = ($_SESSION['pending']['exp'] ?? 0) > time() && $code !== '' ? $_SESSION['pending'] : null;
+        $pending = $code !== '' ? self::pending() : null;
         $u       = $pending !== null ? Users::get($pending['uid']) : Users::byName($name);
         $windows = $pending === null && WindowsLogin::enabled() && ($u === null || ($u['source'] ?? '') === 'ad');
         if ($windows) {                   // a Windows account: one name (and one lock) however its domain is typed
             $name = WindowsLogin::userName($name);
-            $u    = Users::byName($name);
+            $u    = Users::byName($name) ?? WindowsNames::exact(Users::all(), $name);   // (its case, also of a letter such as Ñ)
         }
         $keys    = self::keys($pending['name'] ?? $name, $u);
         if (($lock = self::reserve($keys)) !== null) {   // (counted as a failure from here: given back when it is not one)
@@ -555,7 +830,12 @@ final class Auth
                 Audit::log('login_fail', ['method' => 'password', 'reason' => 'bad_password'], $name, false);
                 return 'invalid';
             }
-            self::giveBack($keys);            // (the user's password: no failure)
+            if (!$windows) {
+                // (the user's password: no failure; a Windows one was given back by windows(). Before, given back twice: each
+                // sign-in of one's own Windows account took a failure more off the address, and the address and global locks
+                // never stopped someone who tried other names' passwords between them)
+                self::giveBack($keys);
+            }
             if (!Users::withinHours($u)) {   // said before the second step, which could not open a session either
                 Audit::log('login_fail', ['method' => 'password', 'reason' => 'outside_hours'], $u['username'], false);
                 return 'outside_hours';
@@ -565,26 +845,35 @@ final class Auth
                 // stays usable with a new key, but what the old one opened is lost, so it is said, never done in silence
                 Audit::log('saved_passwords_lost', ['reason' => 'key_unreadable'], $u['username'], false);
                 error_log('MuDeskClient: the data key of user ' . $u['username'] . ' could not be opened with the right password; a new one was made and the saved RDP passwords were removed');
-                Users::setPassword($u['id'], $password, null, $u['must_change']);
+                Users::setPassword($u['id'], $password, null, $u['must_change'], false, $u);   // (the same password: its link kept)
                 $u   = Users::get($u['id']);
-                $dek = Crypto::unwrapKey($password, $u['dek'], $u['id']);
+                $dek = $u === null ? null : Crypto::unwrapKey($password, $u['dek'], $u['id']);
+                if ($dek === null) {                       // (changed or deleted meanwhile)
+                    return 'invalid';
+                }
             }
             if (Crypto::needsRewrap($u['dek'])) {
-                // wrapped with fewer rounds than new keys get (200,000 up to 1.0.0): wrapped again now that the password is
-                // known, once (under the users' lock, only if no password change replaced it meanwhile)
-                Users::update($u['id'], static function (array &$x) use ($u, $dek, $password): void {
+                // wrapped with fewer rounds than new keys get (200,000 up to 1.0.0, 400,000 up to 1.4.0): wrapped again now that the password is
+                // known, once (written only if no password change replaced it meanwhile; worked out before the users' lock)
+                $key = Crypto::wrapKey($password, $dek, $u['id']);
+                Users::update($u['id'], static function (array &$x) use ($u, $key): void {
                     if (($x['dek'] ?? null) === $u['dek']) {
-                        $x['dek'] = Crypto::wrapKey($password, $dek, $u['id']);
+                        $x['dek'] = $key;
                     }
                 });
             }
             if (!isset($u['source']) && password_needs_rehash($u['pass'], PASSWORD_BCRYPT, Users::HASH)) {   // (never the Windows password)
-                Users::update($u['id'], static fn(array &$x) => $x['pass'] = Users::hash($password));
+                $hash = Users::hash($password);              // (as above: before, it undid an administrator's reset made meanwhile)
+                Users::update($u['id'], static function (array &$x) use ($u, $hash): void {
+                    if (($x['pass'] ?? null) === $u['pass']) {
+                        $x['pass'] = $hash;
+                    }
+                });
             }
             session_regenerate_id(true);
             self::storeKey($dek);
             if (!empty($u['totp']['enabled']) || !empty($u['passkeys'])) {
-                $_SESSION['pending'] = ['uid' => $u['id'], 'name' => $u['username'], 'exp' => time() + 300];
+                $_SESSION['pending'] = ['uid' => $u['id'], 'name' => $u['username'], 'exp' => time() + 300, 'sv' => (int)($u['sv'] ?? 1)];
                 Audit::log('login_step', ['method' => 'password', 'next' => 'second_factor'], $u['username'], true);
                 return 'second';
             }
@@ -592,6 +881,13 @@ final class Auth
         }
         if ($u === null || empty($u['totp']['enabled'])) {
             self::giveBack($keys);                         // (no code to try: not counted)
+            return 'invalid';
+        }
+        if (!$u['enabled']) {
+            // disabled after the password step: refused and counted, as the password step does (before, the code signed in:
+            // its sign-in audited, its browser made a known one and its user lock cleared, until the next request closed it)
+            unset($_SESSION['pending']);
+            Audit::log('login_fail', ['method' => 'totp', 'reason' => 'disabled'], $u['username'], false);
             return 'invalid';
         }
         $secret = Crypto::decrypt(Crypto::appKey(), $u['totp']['secret'], 'totp:' . $u['id']);
@@ -628,12 +924,27 @@ final class Auth
     private static function windows(string $name, #[\SensitiveParameter] string $password, ?array $u, array $keys): array|string
     {
         $login = WindowsLogin::userName($name);
-        $u   ??= Users::byName($login);
+        $u   ??= Users::byName($login) ?? WindowsNames::exact(Users::all(), $login);
         if ($u !== null && ($u['source'] ?? '') !== 'ad') {
-            self::giveBack($keys);
-            return 'invalid';                      // a local user typed as DOMAIN\name: never checked against Windows
+            // a local user typed as DOMAIN\name: never checked against Windows; counted and audited as any other failure (before,
+            // neither: that told local users' names from the others)
+            Audit::log('login_fail', ['method' => 'windows', 'reason' => 'local_user'], $name, false);
+            return 'invalid';
         }
-        $r = $login === '' || $password === '' ? 'auth_failed' : WindowsLogin::check($login, $password);
+        if ($u === null && $login !== '' && WindowsNames::alike($login) === null) {
+            // a name with characters whose equals are not known here: never made a user, so the domain is not asked. Before,
+            // it was, and each way of hiding one in somebody's name (a soft hyphen, which Windows leaves out) had five tries more.
+            // Counted as any other failure
+            Audit::log('login_fail', ['method' => 'windows', 'reason' => 'name_unknown'], $name, false);
+            return 'invalid';
+        }
+        $down = $login === '' || $password === '' ? null : WindowsLogin::down();
+        $r    = $login === '' || $password === '' ? 'auth_failed' : ($down ?? WindowsLogin::check($login, $password));
+        if ($down === null && ($r === 'unreachable' || $r === 'timeout')) {
+            WindowsLogin::noteDown($r);
+        } elseif ($down === null && $login !== '' && $password !== '') {
+            WindowsLogin::noteUp();
+        }
         if (in_array($r, ['unreachable', 'timeout', 'nla_unavailable', 'ad_cert', 'mitm', 'protocol', 'kerberos', 'kerberos_integrity', 'credssp_unpatched'], true)) {
             // the computer that checks them did not (down, not the one pinned, or its CredSSP without the 2018 update): not
             // the user's failure, so not counted
@@ -644,6 +955,14 @@ final class Auth
         if ($r !== 'ok' || ($u !== null && !$u['enabled'])) {   // (counted: see reserve)
             Audit::log('login_fail', ['method' => 'windows', 'reason' => $r === 'ok' ? 'disabled' : ($u === null && $r === 'auth_failed' ? 'unknown_user' : $r)], $name, false);
             return 'invalid';
+        }
+        if ($u === null && ($twin = WindowsNames::taken(Users::all(), $login)) !== null) {
+            // the domain took the password of a user already here whose name is written another way (an accent more or less, a
+            // letter of another width): never a second user for the same account (before, one disabled here came back in that
+            // way: see WindowsNames)
+            self::giveBack($keys);                // (the domain's password: no failure)
+            Audit::log('login_fail', ['method' => 'windows', 'reason' => 'name_alike', 'target' => $twin['username']], $name, false);
+            return 'ad_name';
         }
         if ($u === null) {
             if (!Settings::get('ad_create')) {   // (counted: see reserve)
@@ -665,9 +984,10 @@ final class Auth
             // kept go with the old one, and the user's other sessions end (as with a password change)
             $old     = $u['dek'];
             $renewed = false;
-            Users::update($u['id'], static function (array &$x) use ($password, $old, &$renewed): void {
+            $key     = Crypto::wrapKey($password, random_bytes(32), $u['id']);   // (before the lock)
+            Users::update($u['id'], static function (array &$x) use ($key, $old, &$renewed): void {
                 if (($x['dek'] ?? null) === $old) {
-                    $x['dek'] = Crypto::wrapKey($password, random_bytes(32), $x['id']);
+                    $x['dek'] = $key;
                     foreach ($x['passkeys'] ?? [] as $i => $p) {
                         $x['passkeys'][$i]['dek'] = null;
                     }
@@ -678,6 +998,11 @@ final class Auth
             if ($renewed) {
                 Connections::forgetPasswords($u['id']);
                 Audit::log('saved_passwords_lost', ['reason' => 'windows_password_changed'], $u['username'], false);
+                // and the files for native clients and their tunnels, as with a password changed here (before, they went on
+                // working for up to a day: see RdGateway::passwordChanged)
+                RdGateway::passwordChanged($u['id']);
+                // and the remote sessions opened with the password before (as when one is reset here; before, they went on)
+                Sessions::killUser($u['id']);
             }
             $u = Users::get($u['id']);
             if (Crypto::unwrapKey($password, $u['dek'], $u['id']) === null) {
@@ -749,8 +1074,8 @@ final class Auth
         self::success($keys);
         Audit::log('login_ok', ['method' => $how], null, true);
         if ($known === null) {
-            setcookie(self::DEVICE_COOKIE, $u['id'] . '.' . $dev . '.' . hash_hmac('sha256', $u['id'] . '.' . $dev, Crypto::appKey()),
-                ['expires' => time() + 31536000, 'path' => '/', 'secure' => Http::isHttps(), 'httponly' => true, 'samesite' => 'Strict']);
+            self::setCookie(self::cookie(self::DEVICE_COOKIE), $u['id'] . '.' . $dev . '.' . hash_hmac('sha256', $u['id'] . '.' . $dev, Crypto::appKey()),
+                time() + 31536000);
             Audit::log('device_add', ['known_browsers' => count(self::$user['devices'] ?? [])], null, true);
         }
         return 'ok';
@@ -780,11 +1105,10 @@ final class Auth
     /** Signs out: the remote sessions opened from this sign-in end too (before, they went on, input and all). */
     public static function logout(): void
     {
-        if (isset($_SESSION['uid'])) {
-            Audit::log('logout');
-            Sessions::killWeb((string)($_SESSION['wid'] ?? ''));
-        }
-        self::clear();
+        $wid = isset($_SESSION['uid']) ? (string)($_SESSION['wid'] ?? '') : '';
+        isset($_SESSION['uid']) && Audit::log('logout');
+        self::clear();                               // first: a session registering now finds the sign-in gone (stillSignedIn)
+        $wid !== '' && Sessions::killWeb($wid);
         header('Clear-Site-Data: "cache"');      // images of the shared folder kept by the browser go too
     }
 
@@ -799,19 +1123,22 @@ final class Auth
         $_SESSION    = ['csrf' => bin2hex(random_bytes(16))];
         self::$user  = null;
         session_regenerate_id(true);
-        setcookie(self::KEY_COOKIE, '', ['expires' => 1, 'path' => '/', 'secure' => Http::isHttps(), 'httponly' => true, 'samesite' => 'Strict']);
+        foreach ([self::cookie(self::KEY_COOKIE), ...self::before(self::KEY_COOKIE)] as $name) {   // (the names before too: none left behind)
+            self::setCookie($name, '', 1);
+        }
     }
 
     // ---- data key: half in the session file, half in a cookie ----
 
-    /** After the user's own password change: this session stays open, the others close. */
-    public static function keepSession(): void
+    /** After the user's own password change ($sv: what it made the user's "sv"): this session stays open, the others close. */
+    public static function keepSession(int $sv): void
     {
-        $_SESSION['sv'] = Users::get($_SESSION['uid'])['sv'] ?? 1;
+        $_SESSION['sv'] = $sv;                  // (not as read now: an administrator's reset since closes this one too)
         self::$user     = null;
         session_regenerate_id(true);            // a copied cookie of this session no longer works either
         $_SESSION['csrf'] = bin2hex(random_bytes(16));
         Sessions::killUser($_SESSION['uid'], self::wid());   // remote sessions of the other sign-ins end with them
+        RdGateway::passwordChanged($_SESSION['uid']);        // and every file for native clients, this sign-in's too
     }
 
     public static function storeKey(string $dek): void
@@ -849,14 +1176,13 @@ final class Auth
 
     private static function cookieKey(): ?string
     {
-        $k = base64_decode(strtr((string)($_COOKIE[self::KEY_COOKIE] ?? ''), '-_', '+/'), true);
+        $k = base64_decode(strtr(self::cookieValue(self::KEY_COOKIE), '-_', '+/'), true);
         return $k === false || strlen($k) !== 32 ? null : $k;
     }
 
     private static function keyCookie(string $k): void
     {
-        setcookie(self::KEY_COOKIE, rtrim(strtr(base64_encode($k), '+/', '-_'), '='),
-            ['expires' => 0, 'path' => '/', 'secure' => Http::isHttps(), 'httponly' => true, 'samesite' => 'Strict']);
-        $_COOKIE[self::KEY_COOKIE] = rtrim(strtr(base64_encode($k), '+/', '-_'), '=');
+        self::setCookie(self::cookie(self::KEY_COOKIE), rtrim(strtr(base64_encode($k), '+/', '-_'), '='), 0);
+        $_COOKIE[self::cookie(self::KEY_COOKIE)] = rtrim(strtr(base64_encode($k), '+/', '-_'), '=');
     }
 }

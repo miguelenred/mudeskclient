@@ -16,6 +16,9 @@ export const SCANCODES = {
   NumLock: 0x45, ScrollLock: 0x46, Numpad7: 0x47, Numpad8: 0x48, Numpad9: 0x49, NumpadSubtract: 0x4a,
   Numpad4: 0x4b, Numpad5: 0x4c, Numpad6: 0x4d, NumpadAdd: 0x4e, Numpad1: 0x4f, Numpad2: 0x50, Numpad3: 0x51,
   Numpad0: 0x52, NumpadDecimal: 0x53, IntlBackslash: 0x56, F11: 0x57, F12: 0x58, IntlRo: 0x73, IntlYen: 0x7d,
+  // the keypad's = and the Brazilian keypad's other separator (ABNT2), F13 to F24: before, missing, those keys were dropped
+  NumpadEqual: 0x59, NumpadComma: 0x7e, F13: 0x64, F14: 0x65, F15: 0x66, F16: 0x67, F17: 0x68, F18: 0x69, F19: 0x6a, F20: 0x6b,
+  F21: 0x6c, F22: 0x6d, F23: 0x6e, F24: 0x76,
   NumpadEnter: E | 0x1c, ControlRight: E | 0x1d, NumpadDivide: E | 0x35, PrintScreen: E | 0x37, AltRight: E | 0x38,
   Home: E | 0x47, ArrowUp: E | 0x48, PageUp: E | 0x49, ArrowLeft: E | 0x4b, ArrowRight: E | 0x4d, End: E | 0x4f,
   ArrowDown: E | 0x50, PageDown: E | 0x51, Insert: E | 0x52, Delete: E | 0x53,

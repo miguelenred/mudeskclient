@@ -8,6 +8,12 @@ namespace MuDesk;
 final class Files
 {
     /**
+     * What a folder counts in the quota besides the files in it (about what one takes on the disk). Before, folders counted
+     * nothing: a user made thousands of them a request (mkdirs), past any quota, until the disk had no room for more.
+     */
+    public const ENTRY = 4096;
+
+    /**
      * The quota counter last used, kept open until the request ends (a session's drive updates it all along): opening the
      * file right after it was written is slow where an antivirus scans it (10 ms against 0.2 ms).
      * @var array<string, resource>
@@ -28,8 +34,11 @@ final class Files
      * take (255 bytes) or names a file the web server or PHP would read as configuration (.htaccess, .htpasswd, web.config,
      * .user.ini; Windows drops trailing dots and spaces, so "web.config." is the same file), or a Windows device (NUL, CON,
      * AUX, PRN, COM1-9, LPT1-9, CONIN$, CONOUT$, CLOCK$, also with an extension: older Windows map "nul.txt" to it too).
+     * On a Windows server ($windows) each name without the dots and spaces at its end, as Windows itself makes it. Before,
+     * PHP 8.1 looked for "in /a.txt", found nothing, and wrote at the end of in/a.txt; since 8.4 such a name, sent from a
+     * Mac or Linux, could not be written.
      */
-    public static function clean(string $rel): ?string
+    public static function clean(string $rel, bool $windows = PHP_OS_FAMILY === 'Windows'): ?string
     {
         if (!preg_match('//u', $rel)) {
             return null;                       // not UTF-8: the checks below (which need it) would be skipped
@@ -44,6 +53,9 @@ final class Files
                 || preg_match('~^(?:con|prn|aux|nul|com[0-9\x{b9}\x{b2}\x{b3}]|lpt[0-9\x{b9}\x{b2}\x{b3}]|conin\$|conout\$|clock\$) *(?:\.|$)~iu', rtrim($p, '. '))) {   // ("nul .txt" is the device too)
                 return null;
             }
+            if ($windows && ($p = rtrim($p, '. ')) === '') {
+                return null;                   // dots and spaces only
+            }
             $parts[] = $p;
         }
         return implode('/', $parts);
@@ -56,6 +68,55 @@ final class Files
     public static function partOf(string $path): string
     {
         return dirname($path) . '/.mudesk-upload-' . substr(hash('sha256', basename($path)), 0, 16);
+    }
+
+    /** Whether $path is the part of an upload (by its name on the disk: a short name of Windows, or another case, too). */
+    public static function isPart(string $path): bool
+    {
+        return preg_match('~^\.mudesk-upload-[0-9a-f]{16}$~Di', basename((string)(realpath($path) ?: $path))) === 1;
+    }
+
+    /**
+     * Renames $src to $dst, both in the user's folder (the file manager, and the remote computer through the shared folder).
+     * The parts of uploads are not moved: one by itself is refused, those inside a folder moved go (their upload would not
+     * find them). The quota is let be passed by a part only until it takes its file's place (files.php): before, one moved
+     * away was never found again, and twice the quota stayed for good. $tick: called while a folder is walked (a session's
+     * keep-alive: walking 20,000 files takes longer than the page waits before it connects again).
+     */
+    public static function rename(string $uid, string $src, string $dst, ?callable $tick = null): bool
+    {
+        if (self::isPart($src)) {
+            return false;
+        }
+        $root = self::root($uid);
+        $in   = [];
+        $noted = static function () use ($uid): array {
+            $f = Config::dir("tmp/upload-$uid.parts");
+            return is_file($f) ? array_filter(explode("\n", (string)@file_get_contents($f)), 'strlen') : [];
+        };
+        if (is_dir($src)) {
+            // (nothing inside it past the longest path PHP opens: moved into a deep folder, its files were there no more, for
+            // the quota or to be deleted)
+            if (strlen($dst) > strlen($src) && strlen($dst) + self::deepest($src, PHP_MAXPATHLEN, $tick) >= PHP_MAXPATHLEN - 64) {
+                return false;
+            }
+            $real = (string)realpath($src) . DIRECTORY_SEPARATOR;
+            foreach ($noted() as $rel) {                        // (by its real path: noted in another case on Windows)
+                $p = (string)realpath(self::partOf("$root/$rel"));
+                str_starts_with($p, $real) && $in[] = substr($p, strlen($real));
+            }
+        }
+        if (!@rename($src, $dst)) {
+            return false;
+        }
+        clearstatcache();
+        foreach (is_dir($dst) ? $noted() : [] as $rel) {        // (and one begun meanwhile)
+            str_starts_with("$root/$rel", "$src/") && $in[] = substr(self::partOf("$root/$rel"), strlen($src) + 1);
+        }
+        foreach (array_unique($in) as $p) {
+            is_file("$dst/$p") && self::isPart("$dst/$p") && self::delete($uid, "$dst/$p");
+        }
+        return true;
     }
 
     /**
@@ -197,10 +258,13 @@ final class Files
         if (file_exists($dst) && realpath($dst) !== $real) {   // the same file: only the case changes
             return 'exists';
         }
-        return @rename($src, $dst) ? null : 'move_failed';     // e.g. open in a remote session (Windows)
+        return self::rename($uid, $src, $dst) ? null : 'move_failed';   // e.g. open in a remote session (Windows)
     }
 
-    /** Creates the folders $dirs (relative to $base, with their parents); those that exist are left as they are. Null or the error key. */
+    /**
+     * Creates the folders $dirs (relative to $base, with their parents); those that exist are left as they are. Null or the
+     * error key ('quota': each folder made counts ENTRY).
+     */
     public static function mkdirs(string $uid, string $base, array $dirs): ?string
     {
         $root = self::path($uid, $base);
@@ -219,11 +283,34 @@ final class Files
             if (!self::confined(self::root($uid), $p)) {
                 return 'invalid_name';
             }
-            if (!is_dir($p) && !@mkdir($p, 0777, true) && !is_dir($p)) {
-                return file_exists($p) ? 'exists' : 'invalid_name';
+            if (!is_dir($p) && ($err = self::mkdir($uid, $p, $root)) !== null) {
+                return $err;
             }
         }
         return null;
+    }
+
+    /**
+     * Makes folder $path with the parents it lacks below $under, each counted in the user's quota (ENTRY) before it is made;
+     * what could not be made is given back. Null or the error key ('quota', 'exists', 'invalid_name').
+     */
+    public static function mkdir(string $uid, string $path, string $under): ?string
+    {
+        $missing = static function () use ($path, $under): int {
+            clearstatcache();
+            for ($n = 0, $q = $path; strlen($q) > strlen($under) && !is_dir($q); $q = dirname($q)) {
+                $n++;
+            }
+            return $n;
+        };
+        $need = $missing();
+        if ($need > 0 && !self::charge($uid, $need * self::ENTRY)) {
+            return 'quota';
+        }
+        $made = @mkdir($path, 0777, true) || is_dir($path);   // (made by another request at once: there)
+        $left = $missing();
+        $left > 0 && self::charge($uid, -min($need, $left) * self::ENTRY);
+        return $made ? null : (file_exists($path) ? 'exists' : 'invalid_name');
     }
 
     /**
@@ -239,6 +326,7 @@ final class Files
             return null;
         }
         $out  = [];
+        $seen = [];
         $over = false;
         $walk = static function (string $path, string $name, int $depth = 0) use (&$walk, &$out, &$over, $max): void {
             if ($over || self::isLink($path)) {
@@ -264,7 +352,10 @@ final class Files
             if ($n === null || $n === '' || str_contains($n, '/') || !file_exists("$root/$n")) {
                 return null;
             }
-            $walk("$root/$n", $n);
+            if (!isset($seen[$n])) {                           // (asked for twice, once: 300 times the same folder was walked 300 times)
+                $seen[$n] = true;
+                $walk("$root/$n", $n);
+            }
         }
         return $over ? false : $out;
     }
@@ -283,13 +374,14 @@ final class Files
         foreach (preg_split('~[\\\\/]+~', $path, -1, PREG_SPLIT_NO_EMPTY) ?: [] as $p) {
             $p = rtrim(preg_replace('~[\x00-\x1F\x7F<>:"|?*\x{FF0E}\x{FF0F}\x{FF3C}\x{FF1A}\x{2215}\x{2044}\x{FE68}\x{A5}\x{20A9}]~u', '_', $p) ?? '_', '. ');
             if ($p !== '') {
-                $parts[] = preg_match('~^(CON|PRN|AUX|NUL|COM[0-9\x{B9}\x{B2}\x{B3}]|LPT[0-9\x{B9}\x{B2}\x{B3}]|CONIN\$|CONOUT\$|CLOCK\$)(\..*)?$~iu', $p) ? "_$p" : $p;
+                // (spaces before its dot too, as clean() takes them: "nul .txt" is the device; before, it was left as it was)
+                $parts[] = preg_match('~^(CON|PRN|AUX|NUL|COM[0-9\x{B9}\x{B2}\x{B3}]|LPT[0-9\x{B9}\x{B2}\x{B3}]|CONIN\$|CONOUT\$|CLOCK\$) *(\..*)?$~iu', $p) ? "_$p" : $p;
             }
         }
         return implode('/', $parts);
     }
 
-    /** Bytes of a file, or of all the files in a folder. */
+    /** Bytes of a file, or of all the files in a folder and ENTRY for each folder in it (not for itself). */
     public static function size(string $path): int
     {
         if (self::isLink($path)) {             // what a link leads to is not the user's
@@ -300,7 +392,16 @@ final class Files
         }
         $total = 0;
         $dirs  = new \RecursiveCallbackFilterIterator(new \RecursiveDirectoryIterator($path, \FilesystemIterator::SKIP_DOTS),
-            static fn(\SplFileInfo $f, string $k, \RecursiveDirectoryIterator $i): bool => !$i->hasChildren() || !self::isLink($f->getPathname()));
+            static function (\SplFileInfo $f, string $k, \RecursiveDirectoryIterator $i) use (&$total): bool {
+                if (!$i->hasChildren()) {
+                    return true;
+                }
+                if (self::isLink($f->getPathname())) {
+                    return false;
+                }
+                $total += self::ENTRY;           // a folder in it (counted here: a walk of the leaves never sees one)
+                return true;
+            });
         // (a folder removed during the walk is skipped: it threw, and the request ended in an error 500)
         foreach (new \RecursiveIteratorIterator($dirs, \RecursiveIteratorIterator::LEAVES_ONLY, \RecursiveIteratorIterator::CATCH_GET_CHILD) as $f) {
             $total += $f->isFile() && !$f->isLink() ? $f->getSize() : 0;
@@ -317,12 +418,16 @@ final class Files
         // the folder is walked outside the counter's lock: walked under it (seconds with many files), a session's writes
         // waited for it
         $limit  = self::limit($uid);
+        $gone   = static fn(): bool => (glob(Config::dir("tmp/gone-$uid-*")) ?: []) !== [];
+        $doubt  = $recount && $limit !== 0 && $gone();
         $before = $recount && $limit !== 0 ? self::counter($uid, static fn(int &$used): int => $used) : 0;
         $size   = self::size(self::root($uid));
-        if ($recount && $limit !== 0 && !Sessions::active($uid)) {
-            // what was charged while the folder was walked (an upload of another request) is kept: set to the walk alone, it was lost
+        if ($recount && $limit !== 0 && !$doubt && !$gone() && !Sessions::active($uid)) {
+            // what was charged while the folder was walked (an upload of another request) is kept: set to the walk alone, it was
+            // lost. Something deleted meanwhile, or being deleted (set aside: see delete()), in the walk or not: counted again
+            // the next time (before, its room was given back twice)
             self::counter($uid, static function (int &$used) use ($size, $before): void {
-                $used = max(0, $size + $used - $before);
+                $used >= $before && $used = $size + $used - $before;
             });
         }
         return $size;
@@ -341,19 +446,25 @@ final class Files
         return self::limit($uid) === 0 ? null : self::counter($uid, static fn(int &$used): int => $used);
     }
 
-    /** Bytes left of the user's quota (PHP_INT_MAX without a quota). */
-    public static function quotaLeft(string $uid): int
+    /**
+     * Bytes left of the user's quota (PHP_INT_MAX without a quota); $beyond: bytes it may be passed by (see charge()).
+     */
+    public static function quotaLeft(string $uid, int $beyond = 0): int
     {
         $limit = self::limit($uid);
-        return $limit === 0 ? PHP_INT_MAX : self::counter($uid, static fn(int &$used): int => max(0, $limit - $used));
+        return $limit === 0 ? PHP_INT_MAX : self::counter($uid, static fn(int &$used): int => max(0, $limit + $beyond - $used));
     }
 
-    /** Charges $bytes to the user's quota if that many are left (false: nothing charged); negative bytes give them back. */
-    public static function charge(string $uid, int $bytes): bool
+    /**
+     * Charges $bytes to the user's quota if that many are left (false: nothing charged); negative bytes give them back.
+     * $beyond: bytes the quota may be passed by, the size of a file being replaced (files.php), whose room comes back only
+     * once its replacement takes its place.
+     */
+    public static function charge(string $uid, int $bytes, int $beyond = 0): bool
     {
         $limit = self::limit($uid);
-        return $limit === 0 || $bytes === 0 || self::counter($uid, static function (int &$used) use ($bytes, $limit): bool {
-            if ($bytes > 0 && $used + $bytes > $limit) {
+        return $limit === 0 || $bytes === 0 || self::counter($uid, static function (int &$used) use ($bytes, $limit, $beyond): bool {
+            if ($bytes > 0 && $used + $bytes > $limit + max(0, $beyond)) {
                 return false;
             }
             $used = max(0, $used + $bytes);
@@ -361,18 +472,93 @@ final class Files
         });
     }
 
-    /** Removes a file or folder of the user's and gives its quota back. */
+    /**
+     * Whether the bytes counted stay within the quota once $freed more are given back (true without a quota): a replacement
+     * at its last chunk (files.php), $freed what it really replaces.
+     */
+    public static function fits(string $uid, int $freed): bool
+    {
+        $limit = self::limit($uid);
+        return $limit === 0 || self::counter($uid, static fn(int &$used): bool => $used - $freed <= $limit);
+    }
+
+    /** Bytes of the longest path under $dir, from it on (looked for up to $most), no link followed. $tick: called meanwhile. */
+    private static function deepest(string $dir, int $most, ?callable $tick = null): int
+    {
+        $max = 0;
+        foreach (@scandir($dir) ?: [] as $n) {
+            if ($n !== '.' && $n !== '..' && $max < $most) {
+                $tick !== null && $tick();
+                $p   = "$dir/$n";
+                $max = max($max, 1 + strlen($n) + (is_dir($p) && !self::isLink($p) ? self::deepest($p, $most, $tick) : 0));
+            }
+        }
+        return $max;
+    }
+
+    /**
+     * Runs $fn, which makes something of the user's smaller or takes it away and returns the bytes that gave back, under the
+     * quota counter's lock: measured, done and given back in one go. Before, two sessions emptying one file at the same moment
+     * both gave its size back, and so round after round past the quota. $fn never comes back to the counter.
+     */
+    public static function freed(string $uid, callable $fn): int
+    {
+        return self::limit($uid) === 0 ? $fn() : self::counter($uid, static function (int &$used) use ($fn): int {
+            $n    = $fn();
+            $used = max(0, $used - $n);
+            return $n;
+        });
+    }
+
+    /** Removes a file or folder of the user's and gives its quota back (ENTRY for each folder too, itself included). */
     public static function delete(string $uid, string $path): void
     {
         if (self::limit($uid) === 0) {
-            self::remove($path);
+            self::remove($path, true);
             return;
         }
-        self::counter($uid, static function (int &$used) use ($path): void {
-            $size = self::size($path);
-            self::remove($path);
-            $used = max(0, $used - $size + self::size($path));   // what could not be removed still counts
-        });
+        // a folder set aside first (it goes at once for the user); one that cannot be (a file open in it, on Windows), where it
+        // is. Then each file deleted and its room given back under the counter's lock, one by one: a big folder in one go held
+        // it, and with it every session and upload of the user, and the registry of everybody's sessions waiting for it; its
+        // size taken ahead counted twice a file a session emptied meanwhile. The counter read first: one to be counted again is
+        // counted with the folder still there
+        self::counter($uid, static fn(int &$used): int => $used);
+        self::deleteIn($uid, is_dir($path) && !self::isLink($path) ? self::aside($uid, $path) ?? $path : $path);
+    }
+
+    /** A folder of the user's moved to tmp/gone-<uid>-..., to be deleted there (Maintenance does if this is cut off); null: it could not be. */
+    private static function aside(string $uid, string $path): ?string
+    {
+        $gone = Config::dir("tmp/gone-$uid-" . bin2hex(random_bytes(8)));
+        is_dir(dirname($gone)) || @mkdir(dirname($gone), 0700, true);
+        if (!@rename($path, $gone)) {
+            return null;
+        }
+        @touch($gone);                                       // (Maintenance takes it once old: from now on)
+        clearstatcache();
+        return $gone;
+    }
+
+    private static function deleteIn(string $uid, string $path): void
+    {
+        if (!is_dir($path) || self::isLink($path)) {
+            self::freed($uid, static function () use ($path): int {
+                $count = static function () use ($path): int {
+                    clearstatcache(true, $path);
+                    return is_file($path) && !self::isLink($path) ? (int)@filesize($path) : 0;
+                };
+                $size = $count();
+                self::remove($path, true);
+                return $size - $count();                     // (what could not be removed still counts)
+            });
+            return;
+        }
+        foreach (@scandir($path) ?: [] as $n) {
+            if ($n !== '.' && $n !== '..') {
+                self::deleteIn($uid, "$path/$n");
+            }
+        }
+        self::freed($uid, static fn(): int => @rmdir($path) ? self::ENTRY : 0);
     }
 
     /** Bytes of the quota of each user's folder, 0 without one. */
@@ -408,7 +594,7 @@ final class Files
         $file = self::counterFile($uid);
         if (!isset(self::$counters[$file])) {
             self::closeCounters('');                 // one kept: a request works for one user (tests go through many)
-            self::$counters[$file] = fopen($file, 'c+');
+            self::$counters[$file] = Store::lockFile($file, 'c+');   // (this account's only: its lock held by another, every write waited)
         }
         $h = self::$counters[$file];
         if ($h === false || !flock($h, LOCK_EX)) {
@@ -442,8 +628,17 @@ final class Files
         }
     }
 
-    public static function remove(string $path): void
+    /**
+     * Removes $path, a folder with all it holds. $free (a user's files, their quota given back): each file deleted is also
+     * emptied through a handle of its own, so that its bytes go now even if a session's drive or another request still holds
+     * it open. Before, they stayed on the disk until that stream was closed, the quota given back already: delete, write
+     * again, delete, past the quota as many times as streams were held open.
+     */
+    public static function remove(string $path, bool $free = false, float $until = INF): void
     {
+        if (microtime(true) > $until) {        // (housekeeping inside somebody's request: the rest another time)
+            return;
+        }
         self::closeCounters($path);
         if (self::isLink($path)) {             // the link goes, never what it leads to (a junction is removed as a folder)
             @unlink($path) || @rmdir($path);
@@ -452,18 +647,27 @@ final class Files
         if (is_dir($path)) {
             foreach (scandir($path) ?: [] as $n) {
                 if ($n !== '.' && $n !== '..') {
-                    self::remove($path . '/' . $n);
+                    self::remove($path . '/' . $n, $free, $until);
                 }
             }
             @rmdir($path);
         } else {
-            @unlink($path);
+            $keep = $free && @filesize($path) ? (@fopen($path, 'r+b') ?: null) : null;
+            $gone = @unlink($path);
+            if ($keep) {
+                $gone && ftruncate($keep, 0);  // (Windows too: a file deleted while open is only marked, its bytes stayed)
+                fclose($keep);
+            }
         }
     }
 
+    /** A deleted user's files: set aside first, so that Maintenance finishes when the request is cut off (before, they stayed for good). */
     public static function removeAll(string $uid): void
     {
-        self::remove(Config::dir('files/' . $uid));
+        $dir = Config::dir('files/' . $uid);
+        self::closeCounters($dir);
+        $gone = is_dir($dir) && !self::isLink($dir) ? self::aside($uid, $dir) : null;
         self::remove(self::counterFile($uid));
+        self::remove($gone ?? $dir);
     }
 }

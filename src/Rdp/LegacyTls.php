@@ -42,6 +42,7 @@ final class LegacyTls
     /** named curve => [OpenSSL's name, its OID (DER), coordinate bytes] */
     private const CURVES = [23 => ['prime256v1', "\x06\x08\x2A\x86\x48\xCE\x3D\x03\x01\x07", 32], 24 => ['secp384r1', "\x06\x05\x2B\x81\x04\x00\x22", 48]];
 
+    private int $at = 0;                              // where the next record starts in $in (one cut per read, not per record)
     private string $in = '';                           // bytes received, not yet a whole record
     private string $hsIn = '';                         // handshake bytes received, not yet a whole message
     private string $hs = '';                           // the handshake's messages so far (for the Finished messages)
@@ -168,14 +169,15 @@ final class LegacyTls
     /** Takes bytes received; returns the application data of the whole records so far (the rest waits for its end). */
     public function open(string $data): string
     {
-        $this->in .= $data;
+        $this->in = ($this->at > 0 ? substr($this->in, $this->at) : $this->in) . $data;
+        $this->at = 0;
         $out = '';
-        while (!$this->closed && strlen($this->in) >= 5) {
-            $len = unpack('n', $this->in, 3)[1];
+        while (!$this->closed && strlen($this->in) - $this->at >= 5) {
+            $len = unpack('n', $this->in, $this->at + 3)[1];
             if ($len > self::RECORD_MAX) {
                 throw new ProtocolException('TLS: record too large', 'tls');
             }
-            if (strlen($this->in) < 5 + $len) {
+            if (strlen($this->in) - $this->at < 5 + $len) {
                 break;
             }
             [$type, $body] = $this->take($len);
@@ -235,26 +237,27 @@ final class LegacyTls
     /** The next whole record: [type, body]. */
     private function nextRecord(\Closure $read): array
     {
-        while (strlen($this->in) < 5 || strlen($this->in) < 5 + unpack('n', $this->in, 3)[1]) {
-            if (strlen($this->in) >= 5 && unpack('n', $this->in, 3)[1] > self::RECORD_MAX) {
+        while (($have = strlen($this->in) - $this->at) < 5 || $have < 5 + unpack('n', $this->in, $this->at + 3)[1]) {
+            if ($have >= 5 && unpack('n', $this->in, $this->at + 3)[1] > self::RECORD_MAX) {
                 throw new ProtocolException('TLS: record too large', 'tls');
             }
             $d = $read();
             if ($d === '') {
                 throw new ProtocolException('TLS: the connection ended during the handshake', 'tls');
             }
-            $this->in .= $d;
+            $this->in = substr($this->in, $this->at) . $d;      // (cut once per read)
+            $this->at = 0;
         }
-        return $this->take(unpack('n', $this->in, 3)[1]);
+        return $this->take(unpack('n', $this->in, $this->at + 3)[1]);
     }
 
     /** The record at the start of what was received, decrypted when encryption is on that way. */
     private function take(int $len): array
     {
-        $type     = ord($this->in[0]);
-        $body     = substr($this->in, 5, $len);
-        $major    = ord($this->in[1]);
-        $this->in = substr($this->in, 5 + $len);
+        $type     = ord($this->in[$this->at]);
+        $body     = substr($this->in, $this->at + 5, $len);
+        $major    = ord($this->in[$this->at + 1]);
+        $this->at += 5 + $len;
         if ($major !== 3) {
             throw new ProtocolException('TLS: not a TLS record', 'tls');
         }

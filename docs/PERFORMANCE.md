@@ -97,7 +97,7 @@ The workloads are not exactly repeatable (the console lists at a different speed
 
 ## Conclusions
 
-- **PHP (the hosting).** With compressed bitmaps PHP decompresses everything to keep the history shared with the server: 6–15 % of a core with text or windows and 35–52 % with full-screen animation. Without compression it spends only 2–3 %, but sends 6 to 26 times more data than XCRUSH. **With the graphics pipeline it spends 0.4–2 % in every case**: the mode that allows the most sessions per server. PHP memory per connection is 2–16 MB.
+- **PHP (the hosting).** With compressed bitmaps PHP decompresses everything to keep the history shared with the server: 3–30 % of a core with text or windows (6.5 % at 16 bpp with XCRUSH) and 35–52 % with full-screen animation. Without compression it spends only 2–3 %, but sends 6 to 26 times more data than XCRUSH. **With the graphics pipeline it spends 0.4–2 % in every case**: the mode that allows the most sessions per server. PHP memory per connection is 2–16 MB.
 - **Bandwidth.** The graphics pipeline uses the least with text (38–60 KB/s against 119 with XCRUSH) and when dragging windows (35 KB/s against 150; 60 with drawing orders). With the animation, 170–200 KB/s against 750–1200 for compressed bitmaps and 5.4 MB/s uncompressed. Idle costs nothing: the server only sends what changes.
 - **Browser.** Decoding CPU is moderate (4–25 %) except for the animation with RemoteFX progressive (≈100 % of a core on this computer, already after making that decoder 5.6 times faster; in the browser it runs in a Web Worker and the canvas composes faster than this test). With H.264 it drops to 42 % because WebCodecs decodes the video (usually on the GPU). Decoder memory is 30 to 110 MB.
 - **Colour depth.** 16 bpp is the best trade-off: 24 and 32 bpp nearly double traffic and PHP CPU with bitmaps; 15 bpp does not save noticeably against 16. The graphics pipeline always works at 32 bpp and still uses less.
@@ -114,7 +114,7 @@ The workloads are not exactly repeatable (the console lists at a different speed
 | Windows XP, Server 2003 | 16-bit bitmaps with MPPC (the only compression they have) and drawing orders | No graphics pipeline; with *Standard RDP Security* PHP also decrypts everything with RC4 |
 | xrdp | 16-bit bitmaps with MPPC (all it supports) and drawing orders | xrdp 0.9 has no graphics pipeline |
 
-The **Graphics: Automatic** option (the default) chooses this way: graphics pipeline (with H.264 when the browser decodes it) when the NLA sign-in reports Windows 8.1 / Server 2012 R2 or later, and bitmaps at the connection colour depth otherwise. A RemoteApp connection always uses bitmaps and drawing orders (no graphics pipeline).
+The **Graphics: Automatic** option (the default) chooses this way: graphics pipeline (with H.264 when the browser decodes it) when the NLA sign-in reports Windows 8.1 / Server 2012 R2 or later (or is Kerberos's, which reports no version: a Windows of a domain), and bitmaps at the connection colour depth otherwise. A RemoteApp connection chooses the same way, each window on a surface of its own; `'remoteapp_graphics' => false` in `config.php` keeps bitmaps and drawing orders for every RemoteApp.
 
 ## Other measurements (second review)
 
@@ -141,7 +141,7 @@ Measured on this computer (the browser's sending on browser doubles with a virtu
 | A batch of compressed updates (the FreeRDP fixtures) reaching the browser: MPPC 40.5 KB / NCRUSH 107 KB / XCRUSH 21 KB | after 20 / 128 / 97 ms | after 0.11 / 0.07 / 0.39 ms (the same decompression, done after) |
 | Graphics-pipeline frame acknowledgements while the mouse moves: longest time without one | 771 ms | 259–299 ms |
 | A key pressed while the mouse moves: wait, median / most | 31 / 120 ms | 0 / 21 ms |
-| Input reaching the session on a Windows server | up to 20 ms (queue file) | at once (TCP port of this computer) |
+| Input reaching the session on a Windows server | up to 20 ms (queue file) | at once (TCP port of this computer, with PHP's `sockets` extension; without it, the queue file as before) |
 | Listing a folder in the file manager, 20,000 files in the user's folder | 7.5–17 s (the whole folder walked) | milliseconds (the quota counter; walked when opened or refreshed) |
 | Saving a connection of the administrator for 100 users | 1.1 s | about 2 ms |
 | One copy of 64 × 16 pixels within a 1920 × 1080 screen (a console line scrolling) | 6.7 ms (the canvas copied whole) | 12 µs (through a scratch canvas) |
@@ -215,7 +215,7 @@ Known limit: a burst of hundreds of full-screen scrolls from an old server (ScrB
 
 ## Microphone
 
-Measured on the test computer (Windows 11 Pro, Edge with its simulated microphone, 30 s of *Settings → Sound → Test your microphone*):
+Measured on the test computer (Windows 11 Pro, Edge with its simulated microphone, 30 s of *Settings → Sound → Test your microphone*) when the page sent 16-bit PCM only. It now sends IMA ADPCM, mono, when the server offers it, as Windows 11 does (about 11 KB/s upwards at the 22 kHz it chose, measured live); the PCM below goes only to a server that does not:
 
 | What | Measured |
 |---|---|
@@ -226,11 +226,11 @@ Measured on the test computer (Windows 11 Pro, Edge with its simulated microphon
 | From the remote program asking to the first audio | about half a second (the browser opening the microphone; asked once by the browser the first time) |
 | Level measured by Windows | 99 % with the simulated microphone's tone (3 % before, with no microphone) |
 
-The page resamples in an audio worklet (a 4th-order low-pass filter first when the rate goes down) and joins the pieces waiting to be sent, at most a second: on a slow network the remote computer hears a little later, never more and more later.
+The page resamples in an audio worklet (a 4th-order low-pass filter first when the rate goes down), encodes IMA ADPCM itself when that is the format, and joins the pieces waiting to be sent, at most a second: on a slow network the remote computer hears a little later, never more and more later.
 
 ## Camera and a folder of this computer (1.1)
 
-Measured on the test computer (Windows 11 Pro), through the dev server on the same computer:
+Measured on the test computer (Windows 11 Pro), through the dev server on the same computer, when the camera's pictures were JPEG only. They are now H.264 where the browser encodes it (WebCodecs: about 1 KB a picture at 640 × 480, measured live with a simulated camera), and the JPEG below elsewhere:
 
 | What | Measured |
 |---|---|
@@ -261,3 +261,51 @@ Measured again after the review of speed and memory (the same computer; Windows'
 | A session of the WebSocket service (Linux, PHP 8.3) | a PHP started for it: 15.9 MB resident, 8.2 MB of its own; a copy of the service, which compiled the code once (what it makes with `pcntl`): nothing of its own when made, its code shared with the service and every other session (some 5 to 8 MB less each, before what the session itself uses) |
 | The browser's frame acknowledgements made 60 and 120 ms late (as over HTTP) | 24 and 22 frames a second against 14–28 at once (a full-screen animation, H.264 encoded by Windows' software): Windows keeps several frames in flight, so the HTTP round trip of each acknowledgement does not set the frame rate |
 | Windows Server 2022 in a virtual machine (graphics pipeline 8.1: ClearCodec and RemoteFX progressive, no H.264) | a full-screen animation at 38–44 frames a second, 0.7–0.9 MB/s, the gateway at 5–6 % of one core and 4 MB |
+
+## Fifth review: the WebSocket service, the RD Gateway server and the browser (1.5.0)
+
+Measured on this computer with the same loads before and after:
+
+| What | Measured |
+|---|---|
+| The RD Gateway server's tunnel | 77 MB/s relayed instead of 38, with 66 % less CPU (nothing buffered, several reads a turn) |
+| The relay of the Windows service between the web server and a session's PHP | 2.8 times the throughput, 41 % less CPU in bursts |
+| The browser | ClearCodec 3–8 times faster, ZGFX decompression 40 % less time, RemoteFX progressive's inverse wavelet 15 % less; the worker's messages to the page grouped |
+
+Then a live session, three rounds before and three after (medians, the three in brackets): the web server in WSL 1 on this computer (Apache 2.4, PHP 8.3 and the WebSocket service), the desktop this Windows 11, the page in Edge driven by its DevTools protocol (real keys and clicks), default options:
+
+| What | Before | After |
+|---|---:|---:|
+| From the click on *Connect* to the desktop drawn | 15.9 s (17.5 / 3.5 / 15.9) | 8.7 s (8.7 / 6.8 / 11.2) |
+| Text scrolling without pause (15 s): frames drawn by the page | 22.9 a second | 24.7 a second |
+| The same: bandwidth / the server's memory | 309 KB/s / 116 MB | 333 KB/s / 107 MB |
+| Still desktop (10 s): bandwidth | 0.5 KB/s | 0.1 KB/s |
+| A key to its drawing (25 keys in the Run box) | 91 ms (91 / 203 / 58) | 257 ms (257 / 283 / 170) |
+
+The connection time is set mostly by Windows' logon and varies a lot. The keys were split afterwards: the browser 20–25 ms (the key sent, the picture drawn), the session's PHP 0.4 ms from the key to Windows, Windows' answer 181 ms median (40–957 ms on this computer, which also runs the web server, the browser and virtual machines). The rest is WSL 1 (below).
+
+The RD Gateway server with a native client (FreeRDP 3 to Windows Server 2022 in a virtual machine, the service in WSL 1): 0.7 % of one core with text scrolling; 0.48 s of CPU for a 99-second session of about 1 MB.
+
+A message between two PHP processes waiting in `stream_select` (the WebSocket service and a session's or a tunnel's process): 0.19 ms on Windows (PHP 8.3). In WSL 1 it depends on how busy the computer is: 0.17 ms with it free (0.5–0.7 ms p90), tens of milliseconds with it loaded (45 ms median and 90 ms p90 the day of the measures above, with virtual machines running). A session whose frames go through the service crosses it once each way (one that holds its browser's connection itself, see [WEBSOCKET](WEBSOCKET.md), never), and so does a tunnel of the RD Gateway server: in WSL 1, that day, a round trip through the gateway took 260–550 ms longer than straight to the computer. WSL 1 does for tests, not to serve sessions.
+
+Against 1.4.0, the session's side alone (`tests/bench.mjs`: the session's PHP on this Windows' PHP 8.3, the page's decoders in Node, no browser, the graphics pipeline), to this Windows 11, the two versions taking turns at going first in each round (medians):
+
+| What | 1.4.0 | 1.5.0 |
+|---|---:|---:|
+| Text scrolling (4 rounds of 15 s): frames | 18.7 a second | 22.9 a second |
+| The same: the session's PHP, CPU per 100 KB from the server | 1.49 % of one core | 1.11 % |
+| A window moved in circles (8 rounds of 20 s): frames | 19.6 a second | 19.2 a second |
+| The same: the session's PHP, CPU | 1.6 % of one core | 1.2 % |
+| The same: the decoders' memory | 58 MB | 42 MB |
+
+The frames follow what Windows draws, which varies by ±20 % between rounds; the same load in 4 rounds of 15 s gave the window's CPU the other way round (0.95 % and 1.55 %), within that noise.
+
+Against 1.4.0, the WebSocket's path alone on Linux (WSL 1 with the computer free, Apache 2.4, PHP 8.3): a test client, the web server, the service or the session, an RDP test server that answers at once, and back. 8 rounds, the two versions taking turns at going first (medians):
+
+| What | 1.4.0 | 1.5.0 |
+|---|---:|---:|
+| A key, round trip (150 a round) | 1.93 ms | 1.26 ms (−35 %) |
+| An image of 200 KB, from the key to its last byte (150 a round) | 6.0 ms | 5.0 ms (−18 %) |
+| 40 MB without pause | 29.7 MB/s | 27.5 MB/s (−7 %) |
+
+The session now holds its browser's connection itself: one process less on the way of each key and image. Without pause it is the other way round: the session reads and decrypts (1 s for each 52 MB), splits the messages (0.2 s) and writes them to the web server (0.5 s) in turn, while in 1.4.0 the service wrote as the session went on reading. Larger reads and a larger send buffer did not change it. 27 MB/s is about 220 Mbit/s for one session; the text scrolling above takes 0.3 MB/s.

@@ -8,21 +8,28 @@ namespace MuDesk;
  * Whether the web server lets browsers read the data folder (users, connections, the audit...). While it does, nothing of
  * MuDeskClient works: every entry point answers a page that says so (503 data_exposed), until the folder is protected.
  *
- * Found in two ways. The server asks itself, as a browser would, for data/web-check.txt beside the page asked for (every 10
- * minutes while it is not readable, every 30 s while it is: it works again soon after the folder is protected). Where it
- * cannot (PHP's built-in server, which answers one request at a time; a hosting that does not let it reach itself), the
- * page's browser reads that file on each load and proves it could: the file carries a random code that changes, and only that
- * code, sent back, stops the gateway (nobody stops it with a false word, nor with a code seen before). Stopped so, it is
- * looked at again after 5 minutes (the next page that loads proves it again while it is still readable). The code changes
- * each time it is looked at; on PHP's built-in server, which never asks itself, every 10 minutes (before, it never had one
- * there, and no browser could stop it).
+ * Found in two ways. The server asks itself, as a browser would, for data/web-check.txt beside the page asked for, and at
+ * the data folder's own place when it lies elsewhere in the web root (every 10 minutes while it is not readable, every 30 s
+ * while it is: it works again soon after the folder is protected). Where it cannot (PHP's built-in server, which answers
+ * one request at a time; a hosting that does not let it reach itself), the page's browser reads that file on each load and
+ * proves it could: the file carries a random code that changes, and only that code, sent back, stops the gateway (nobody
+ * stops it with a false word, nor with a code seen before). Stopped so, it is looked at again after 5 minutes (the next page
+ * that loads proves it again while it is still readable). The code changes each time it is looked at; on PHP's built-in
+ * server, which never asks itself, every 10 minutes (before, it never had one there, and no browser could stop it).
  *
  * Where it was found readable (the address, port, name and folder) is kept, and asked again with the request's: a request
  * with another name or path (another of the server's names, a path after the script's) never finds it protected alone.
+ *
+ * What a request names can steer where the server asks (a web server builds its name from the request's Host; its port is
+ * never taken from the request, see target), so only this site's answers count: readable only with the file's code now (no other site has it), protected only where
+ * this site answered (its own script, OURS, read there too). Elsewhere it is not known.
  */
 final class Exposure
 {
     public const AGAIN_OK = 600, AGAIN_EXPOSED = 30, PROOF_FOR = 300;
+
+    /** A line of public/assets/datacheck.js, read beside the page: the server asked is this site, not another one. */
+    private const OURS = 'export async function checkDataFolder(';
 
     /** Called by Http::guard on every request: stops it while the data folder can be read from the web. */
     public static function guard(): void
@@ -40,28 +47,53 @@ final class Exposure
 
     /**
      * What is known: ['state' => 'ok'|'exposed'|'unknown', 'at' => when, 'by' => 'server'|'browser', 'token' => the file's code,
-     * 'where' => where it was found readable (see target), or null].
+     * 'where' => where it was found readable (see target), or null, 'seen' => when the server last found it readable].
      */
     public static function state(): array
     {
-        $none = ['state' => 'unknown', 'at' => 0, 'by' => 'server', 'token' => '', 'where' => null];
+        $none = ['state' => 'unknown', 'at' => 0, 'by' => 'server', 'token' => '', 'where' => null, 'seen' => 0];
         $s    = json_decode((string)@file_get_contents(Config::dir('run/exposure.json')), true);
         return is_array($s) && in_array($s['state'] ?? '', ['ok', 'exposed', 'unknown'], true) ? $s + $none : $none;
     }
 
     /**
-     * Where request $srv ($_SERVER) came: the address and port it came to, TLS, the site's name, and its script's folder
+     * Where request $srv ($_SERVER) came: the address it came to, the site's port and TLS, its name, and its script's folder
      * (from SCRIPT_NAME, the server's: never a path the client adds after the script). The name is public_url's when set,
      * else the server's own (SERVER_NAME), never the request's Host: with another site's (a neighbour on a shared server that
-     * serves such a file), the gateway asked that site, and stopped for everyone.
+     * serves such a file), the gateway asked that site, and stopped for everyone. The port and TLS are public_url's too when
+     * set, else 443 or 80 as the request came with TLS or not: never SERVER_PORT, which a web server may build from the
+     * request's Host (Apache does by default; before, a request with "Host: name:25" made the server ask its own port 25).
+     * A web server may still build SERVER_NAME from the Host: what is found there counts only as probe() says (this site's
+     * answers).
      */
     public static function target(array $srv): array
     {
         $script = (string)($srv['SCRIPT_NAME'] ?? '');
         $path   = $script !== '' ? $script : (string)parse_url((string)($srv['REQUEST_URI'] ?? '/'), PHP_URL_PATH) . 'x';
-        return ['SERVER_ADDR' => (string)($srv['SERVER_ADDR'] ?? ''), 'SERVER_PORT' => (int)($srv['SERVER_PORT'] ?? 0),
-            'HTTPS' => (string)($srv['HTTPS'] ?? ''), 'HTTP_HOST' => Config::publicUrl()['host'] ?? (string)($srv['SERVER_NAME'] ?? ''),
+        $pub    = Config::publicUrl();
+        $tls    = $pub !== null ? str_starts_with($pub['origin'], 'https:') : (($srv['HTTPS'] ?? '') !== '' && ($srv['HTTPS'] ?? '') !== 'off');
+        $port   = $pub !== null && preg_match('~:(\d+)$~', $pub['origin'], $m) ? (int)$m[1] : ($tls ? 443 : 80);
+        return ['SERVER_ADDR' => (string)($srv['SERVER_ADDR'] ?? ''), 'SERVER_PORT' => $port,
+            'HTTPS' => $tls ? 'on' : '', 'HTTP_HOST' => $pub['host'] ?? (string)($srv['SERVER_NAME'] ?? ''),
             'dir' => rtrim(str_replace('\\', '/', dirname('/' . ltrim($path, '/'))), '/')];
+    }
+
+    /**
+     * The path of data/web-check.txt at the data folder's own place, when it lies inside the web root of request $srv
+     * (DOCUMENT_ROOT, the server's) under another name or in another place than beside the page (data_dir in config.php);
+     * null when it does not. Before, only the places beside the page were asked: a data folder put elsewhere in the web root
+     * was never found readable, and everything worked while its users, keys and audit could be downloaded.
+     */
+    public static function ownPath(array $srv): ?string
+    {
+        $real = static fn(string $p): string => $p === '' ? '' : rtrim(str_replace('\\', '/', (string)@realpath($p)), '/');
+        $root = $real((string)($srv['DOCUMENT_ROOT'] ?? ''));
+        $data = $real(Config::dir(''));
+        $win  = DIRECTORY_SEPARATOR === '\\';                // (Windows: a name in any case is the same)
+        if ($root === '' || $data === '' || !str_starts_with($win ? strtolower($data) : $data, ($win ? strtolower($root) : $root) . '/')) {
+            return null;
+        }
+        return self::path(substr($data, strlen($root)) . '/web-check.txt');
     }
 
     /** Whether the server should look again now: after 10 minutes, or 30 s while exposed (5 minutes when a browser proved it). */
@@ -74,14 +106,21 @@ final class Exposure
     }
 
     /**
-     * Looks now, from the request $srv describes ($_SERVER): data/web-check.txt asked for at the address and port the request
-     * came to, with the site's name (see target), next to the page's folder and one above it (where the project's root is
-     * served, or public/ under it). One reader at a time (the others keep what is known: null). The file gets a new code each
-     * time.
+     * Looks now, from the request $srv describes ($_SERVER): data/web-check.txt asked for at the address the request came to,
+     * with the site's port and name (see target), next to the page's folder and one above it (where the project's root is
+     * served, or public/ under it), and at the data folder's own place when it lies elsewhere in the web root (ownPath). One
+     * reader at a time (the others keep what is known: null). The file gets a new code each time.
+     *
+     * Readable only when the file comes with its code now (before, any file with its first line counted: a neighbour's
+     * site, or another installation, asked through a Host the client chose, stopped this one); protected only where this
+     * site answered, its own script read beside the page (before, any other answer counted: a port of another server,
+     * named in the Host, made an exposed folder look protected for 10 minutes). Found readable by the server, a look that
+     * cannot tell (no answer, or not this site's) keeps it so while it was seen within AGAIN_OK (before, one such look made
+     * it work again, 10 minutes).
      */
     public static function probe(array $srv): ?array
     {
-        $lock = @fopen(Config::dir('run/exposure.lock'), 'c');
+        $lock = @Store::lockFile(Config::dir('run/exposure.lock'));
         if ($lock === false || !flock($lock, LOCK_EX | LOCK_NB)) {
             $lock && fclose($lock);
             return null;
@@ -93,17 +132,25 @@ final class Exposure
             if ($was['state'] === 'exposed' && is_array($was['where']) && $was['where'] != $where[0]) {
                 $where[] = $was['where'];
             }
+            $seenAt = (int)$was['seen'] ?: (int)$was['at'];   // (when found readable; kept by an earlier version: its time)
+            $code   = self::code();                // (none yet, as the folder is made: one now)
+            $code   = $code !== '' ? $code : self::save($was['state'], $was['by'], $was['where'], $seenAt)['token'];
             [$states, $found] = [[], null];
+            $own = self::ownPath($srv);
             foreach ($where as $w) {
                 $seen = [];
-                foreach (array_unique([self::path("{$w['dir']}/../data/web-check.txt"), self::path("{$w['dir']}/data/web-check.txt")]) as $path) {
-                    $seen[] = self::fetch($w, $path);
+                foreach (array_unique(array_filter([self::path("{$w['dir']}/../data/web-check.txt"), self::path("{$w['dir']}/data/web-check.txt"), $own])) as $path) {
+                    $seen[] = self::fetch($w, $path, Config::WEB_CHECK . "\n" . $code);
                 }
-                $states[] = in_array(true, $seen, true) ? 'exposed' : (in_array(false, $seen, true) ? 'ok' : 'unknown');
+                $states[] = in_array(true, $seen, true) ? 'exposed'
+                    : (in_array(false, $seen, true) && self::fetch($w, self::path("{$w['dir']}/assets/datacheck.js"), self::OURS) === true ? 'ok' : 'unknown');
                 $found ??= in_array(true, $seen, true) ? $w : null;
             }
             $state = in_array('exposed', $states, true) ? 'exposed' : (in_array('unknown', $states, true) ? 'unknown' : 'ok');
-            return self::save($state, 'server', $found);
+            if ($state === 'unknown' && $was['state'] === 'exposed' && $was['by'] === 'server' && time() - $seenAt < self::AGAIN_OK) {
+                return self::save('exposed', 'server', $was['where'], $seenAt);
+            }
+            return self::save($state, 'server', $found, $state === 'exposed' ? time() : 0);
         } finally {
             flock($lock, LOCK_UN);
             fclose($lock);
@@ -124,13 +171,38 @@ final class Exposure
         return true;
     }
 
-    /** Keeps what was found and writes the file again with a new code (the old one no longer proves anything). */
-    public static function save(string $state, string $by, ?array $where = null): array
+    /**
+     * Keeps what was found and writes the file again with a new code (the old one no longer proves anything); $seen: when
+     * the server found it readable.
+     */
+    public static function save(string $state, string $by, ?array $where = null, int $seen = 0): array
     {
-        $s = ['state' => $state, 'at' => time(), 'by' => $by, 'token' => bin2hex(random_bytes(16)), 'where' => $state === 'exposed' ? $where : null];
-        @file_put_contents(Config::dir('web-check.txt'), Config::WEB_CHECK . "\n" . $s['token'] . "\n", LOCK_EX);
-        @file_put_contents(Config::dir('run/exposure.json'), json_encode($s), LOCK_EX);
+        $s = ['state' => $state, 'at' => time(), 'by' => $by, 'token' => bin2hex(random_bytes(16)), 'where' => $state === 'exposed' ? $where : null,
+              'seen' => $state === 'exposed' ? $seen : 0];
+        self::put(Config::dir('web-check.txt'), Config::WEB_CHECK . "\n" . $s['token'] . "\n");
+        self::put(Config::dir('run/exposure.json'), (string)json_encode($s));
         return $s;
+    }
+
+    /**
+     * Writes $file whole, in one step (a file beside it put in its place): before, it was emptied and then written, and a
+     * request that read it meanwhile found nothing known ('unknown': the application worked, exposed). Where it cannot be
+     * replaced (Windows, read meanwhile), written in place, as before.
+     */
+    private static function put(string $file, string $data): void
+    {
+        $tmp = $file . '.' . bin2hex(random_bytes(4)) . '.tmp';
+        if (@file_put_contents($tmp, $data) !== strlen($data) || !@rename($tmp, $file)) {
+            @unlink($tmp);
+            @file_put_contents($file, $data, LOCK_EX);
+        }
+    }
+
+    /** The code data/web-check.txt has now: '' when it has none (as the data folder is first made: see Config). */
+    private static function code(): string
+    {
+        $f = explode("\n", (string)@file_get_contents(Config::dir('web-check.txt')));
+        return $f[0] === Config::WEB_CHECK && preg_match('~^[0-9a-f]{32}$~D', $f[1] ?? '') ? $f[1] : '';
     }
 
     /** A URL path with its "." and ".." resolved (never above the root). */
@@ -148,11 +220,14 @@ final class Exposure
     }
 
     /**
-     * Asks the server the request came to ($srv: SERVER_ADDR, SERVER_PORT, HTTPS, HTTP_HOST) for $path: true when it gives the
-     * check file, false when it answers anything else, null when it could not be asked (2 s at most).
+     * Asks the server the request came to ($srv: SERVER_ADDR, SERVER_PORT, HTTPS, HTTP_HOST) for $path: true when it gives
+     * the file with $expect (the check file's first line, unless said), false when it answers anything else, null when it
+     * could not be asked (2 s at most). Each part of the path is sent encoded: before, a folder with a space ("/Mu Desk/")
+     * made a request a strict server refused (400), taken for "protected".
      */
-    public static function fetch(array $srv, string $path): ?bool
+    public static function fetch(array $srv, string $path, string $expect = Config::WEB_CHECK): ?bool
     {
+        $path = implode('/', array_map('rawurlencode', explode('/', $path)));
         $addr = (string)($srv['SERVER_ADDR'] ?? '');
         $addr = $addr === '' || $addr === '0.0.0.0' || $addr === '::' ? '127.0.0.1' : $addr;
         $tls  = ($srv['HTTPS'] ?? '') !== '' && ($srv['HTTPS'] ?? '') !== 'off';
@@ -179,6 +254,6 @@ final class Exposure
         if (!preg_match('~^HTTP/\d(?:\.\d)? (\d{3})~', $r, $m)) {
             return null;
         }
-        return (int)$m[1] === 200 && str_contains($r, Config::WEB_CHECK);
+        return (int)$m[1] === 200 && str_contains($r, $expect);
     }
 }

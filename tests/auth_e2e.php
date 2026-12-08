@@ -1,10 +1,15 @@
 <?php
 // MuDeskClient - https://miguelenred.es/mudeskclient - Apache License 2.0
 declare(strict_types=1);
+// (a command-line tool: nothing when a web server runs it, as OpenLiteSpeed without its rewriting did)
+if (PHP_SAPI !== 'cli' && PHP_SAPI !== 'phpdbg') {
+    exit;
+}
 // Login security against a running copy with an EMPTY data folder and 'trusted_proxies' => ['127.0.0.1']:
 //   php tests/auth_e2e.php http://127.0.0.1:8200 /path/to/that/data
 // Checks: one-time setup code, password rules, constant answer time, per-IP / per-user / global locks with the
-// known-browser exemption, session bound to the browser, other sessions closed on password change, and the audit
+// known-browser exemption, session bound to the browser, other sessions closed on password change, "__Host-" cookies over
+// HTTPS, new sessions limited per address, and the audit
 // of all of it (reasons, old/new values, no passwords, search, export, tamper detection); malformed requests and
 // errors answered with 4xx codes, the page language, second factor required for everybody, a TOTP code used twice.
 
@@ -156,7 +161,7 @@ $ok->api('state');
 $times[] = $t;
 check('login ok', $c === 200);
 // the failures (no such user, a wrong password) take the same second; the sign-in that works, at least that second: opening
-// its data key (PBKDF2, 400,000 rounds) and checking the password can take more on a slow computer (0.9 to 1.2 s here with
+// its data key (PBKDF2, 600,000 rounds) and checking the password can take more on a slow computer (0.9 to 1.2 s here with
 // PHP 8.1 and 8.2), which says nothing the answer does not (before, all three compared, failing there by chance)
 check('every login answer takes at least a second, every failure the same', abs($times[0] - $times[1]) < 0.15 && min($times) >= 0.95,
     implode(' / ', array_map(static fn($x) => sprintf('%.2fs', $x), $times)));
@@ -232,7 +237,7 @@ check('under a distributed attack an unknown browser is refused', $c === 401);
 // other sessions closed on password change (Store::read is cached per request, so two separate requests)
 $s1 = $known;
 $s2 = new Browser('10.5.0.1');
-$s2->cookies = array_intersect_key($known->cookies, ['MUDESKD' => 1]);   // same browser, second session
+$s2->cookies = array_filter($known->cookies, static fn($k) => str_starts_with((string)$k, '__Host-MUDESKD_'), ARRAY_FILTER_USE_KEY);   // same browser, second session
 $s2->api('state');
 [$c] = $s2->api('login', ['username' => 'admin', 'password' => $pass]);
 check('second session of the owner', $c === 200);
@@ -243,6 +248,41 @@ check('password changed', $c === 200);
 check('the session that changed it stays open', $c === 200);
 [$c] = $s2->api('conns.list');
 check('the other session is closed', $c === 401);
+
+// over HTTPS (here through the trusted proxy) every cookie is a "__Host-" one: the browser takes it only from this host, so a
+// page of a sibling subdomain cannot set its own session in the user's browser; the same session's cookies without the
+// prefix (as such a page could set them) are not taken
+$names = array_keys($s1->cookies);
+$plain = new Browser($s1->ip, $s1->agent);
+foreach ($s1->cookies as $k => $v) {
+    $plain->cookies[preg_replace('/^__Host-/', '', (string)$k)] = $v;
+}
+$plain->csrf = $s1->csrf;
+[$c] = $plain->api('conns.list');
+check('over HTTPS the cookies are "__Host-" ones; without the prefix the session is not taken',
+    [count(preg_grep('/^__Host-MUDESK(SID|K|D)_[0-9a-f]{8}$/', $names)), in_array($c, [401, 403], true)] === [3, true],
+    implode(',', $names) . " HTTP $c");
+[$c] = $s1->api('conns.list');
+check('...and the session itself goes on', $c === 200, "HTTP $c");
+
+// new sessions from one address: at most 1000 an hour (before, each request without one made a session file, without limit:
+// enough of them filled the disk or the hosting's file quota); a browser with its session goes on from it
+for ($i = 0; $i < 2; $i++) {
+    $hour = intdiv(time(), 3600);
+    file_put_contents("$data/sessionlimit.json", json_encode(['hour' => $hour, 'ip' => ['10.14.0.1' => 1000]]));
+    [$c1, $j1] = (new Browser('10.14.0.1'))->api('state');
+    [$c2]      = (new Browser('10.14.0.2'))->api('state');
+    $ip0       = $s1->ip;
+    $s1->ip    = '10.14.0.1';
+    [$c3]      = $s1->api('conns.list');
+    $s1->ip    = $ip0;
+    if (intdiv(time(), 3600) === $hour) {        // (again if the hour turned meanwhile: its count starts again)
+        break;
+    }
+}
+@unlink("$data/sessionlimit.json");
+check('new sessions from one address: at most 1000 an hour; another address, and a browser with its session, go on',
+    [$c1, $j1['error'] ?? '', $c2, $c3] === [429, 'too_many_new_sessions', 200, 200], "$c1 $c2 $c3");
 
 
 // audit: every step above recorded with its outcome and reason, searchable, tamper-evident
@@ -469,21 +509,27 @@ check('own activity: only the own remote sessions, without their token; one of a
     [array_column($j['sessions'] ?? [], 'sid'), isset($j['sessions'][0]['token']), $c1, $c2, $find(['event' => 'session_kill'])[0]['by'] ?? ''] === [[$own], false, 404, 200, 'owner'],
     "$c1 $c2 " . json_encode($j['sessions'] ?? null));
 
-// after signing in, once: the previous sign-in and the failed attempts with the user name since then
-[$c] = $s1->api('admin.user.save', ['username' => 'leo', 'password' => $pass, 'role' => 'user', 'enabled' => true]);
-for ($i = 1; $i <= 3; $i++) {
-    $a = new Browser("10.13.0.$i");
-    $a->api('state');
-    $a->api('login', ['username' => 'LEO', 'password' => 'bad-password-xx']);
+// after signing in, once: the previous sign-in and the failed attempts with the user name since then (again with another
+// user when the server was too busy to read the log within the answer's time: 'partial', the count may be short)
+foreach (['leo', 'leon'] as $leoName) {
+    [$c] = $s1->api('admin.user.save', ['username' => $leoName, 'password' => $pass, 'role' => 'user', 'enabled' => true]);
+    for ($i = 1; $i <= 3; $i++) {
+        $a = new Browser("10.13.0.$i");
+        $a->api('state');
+        $a->api('login', ['username' => strtoupper($leoName), 'password' => 'bad-password-xx']);
+    }
+    $leo = new Browser('10.13.1.1');
+    $leo->api('state');
+    [, $j1] = $leo->api('login', ['username' => $leoName, 'password' => $pass]);
+    [, $j2] = $leo->api('state');
+    $leo2 = new Browser('10.13.1.2', 'Mozilla/5.0 (X11; Linux x86_64; rv:132.0) Gecko/20100101 Firefox/132.0');
+    $leo2->api('state');
+    [, $j3] = $leo2->api('login', ['username' => $leoName, 'password' => $pass]);
+    [$p1, $p3] = [$j1['previous'] ?? [], $j3['previous'] ?? []];
+    if (empty($p1['partial']) && empty($p3['partial'])) {
+        break;
+    }
 }
-$leo = new Browser('10.13.1.1');
-$leo->api('state');
-[, $j1] = $leo->api('login', ['username' => 'leo', 'password' => $pass]);
-[, $j2] = $leo->api('state');
-$leo2 = new Browser('10.13.1.2', 'Mozilla/5.0 (X11; Linux x86_64; rv:132.0) Gecko/20100101 Firefox/132.0');
-$leo2->api('state');
-[, $j3] = $leo2->api('login', ['username' => 'leo', 'password' => $pass]);
-[$p1, $p3] = [$j1['previous'] ?? [], $j3['previous'] ?? []];
 check('sign-in notice: failures since the last sign-in, once; then that sign-in',
     [$c, $p1['failures'] ?? null, $p1['failed']['ip'] ?? null, array_key_exists('login', $p1) && $p1['login'] === null,
      array_key_exists('previous', $j2) && $j2['previous'] === null, $p3['ip'] ?? null, $p3['failures'] ?? null] === [200, 3, '10.13.0.3', true, true, '10.13.1.1', 0],

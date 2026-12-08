@@ -1,6 +1,10 @@
 <?php
 // MuDeskClient - https://miguelenred.es/mudeskclient - Apache License 2.0
 declare(strict_types=1);
+// (a command-line tool: nothing when a web server runs it, as OpenLiteSpeed without its rewriting did)
+if (PHP_SAPI !== 'cli' && PHP_SAPI !== 'phpdbg') {
+    exit;
+}
 /*
  * Command-line probe: connects to an RDP server and prints what the browser would receive.
  * php tests/rdp_probe.php host port user password [domain] [seconds] [security] [bpp]

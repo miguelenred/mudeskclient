@@ -12,9 +12,9 @@ const FATAL = new Set(['app_not_opened', 'auth_failed', 'password_expired', 'acc
   'account_expired', 'logon_not_granted', 'target_denied', 'too_many_sessions', 'cert_changed', 'cert_new', 'cert_unexpected', 'nla_required',
   'nla_unavailable', 'rdp_security', 'rdp_unencrypted', 'tls_required', 'license', 'license_rds', 'user', 'killed', 'idle', 'invalid_request',
   'redirect', 'routing_token', 'gateway_auth', 'gateway_denied', 'gateway_not_allowed', 'gateway_unsupported', 'gateway_consent', 'gateway_unreachable', 'mitm', 'unreachable', 'auth', 'csrf', 'pending', 'signed_out', 'app_not_allowed', 'app_not_found', 'app_failed', 'app_locked',
-  'app_unsupported', 'record_failed', 'outside_hours']);
+  'app_unsupported', 'record_failed', 'outside_hours', 'conn_in_use']);
 // while reconnecting: the lost session may still count for a minute on the gateway, the computer may be restarting
-const RETRY_ON_RECONNECT = new Set(['too_many_sessions', 'unreachable', 'gateway_unreachable']);
+const RETRY_ON_RECONNECT = new Set(['too_many_sessions', 'conn_in_use', 'unreachable', 'gateway_unreachable']);
 const NO_RECONNECT_ERRORINFO = new Set([0x1, 0x2, 0x3, 0x4, 0x5, 0x6, 0x7, 0x9, 0xa, 0xb, 0xc]);
 // a running session cut off with no reason from its server: connected again at once and without saying so, its picture kept
 // and the keys typed meanwhile (up to HUSH_KEYS) sent once it is back. Cut by the server's side (the hosting ended its PHP
@@ -95,6 +95,7 @@ const GUEST_MSG = new Set([MSG.INPUT, MSG.TEXT, MSG.PASTE, MSG.TOUCH]);   // wha
 const SC = { minimize: 0xF020, maximize: 0xF030, restore: 0xF120, close: 0xF060 };   // RemoteApp window commands (SC_*)
 const DIAG_MAX = 300;                                    // browser notes per session in diagnostic mode
 const REC_BACKLOG = 32 << 20;                            // bytes of a recording made in the page waiting to go, at most
+const CAM_QUEUE = 30;                                    // the camera's H.264 pictures waiting to go at most (about a second)
 const REC_TRIES = 10;                                    // times a piece of it is sent (again with each next piece, about a second apart)
 const INPUT_RETRY = [50, 100, 200, 400, 800];            // ms before each new try of an input request that did not get there (1.55 s in all)
 const REFUSED = new Set([429, 503, 508]);                // answered without being run (a hosting's limit of processes at once, its own rate limit)
@@ -155,9 +156,15 @@ export class RdpSession {
     // a second old the sum was NaN and every such order was left out
     this.ropAt = -Infinity;
     this.ropPx = 0;
+    // every other drawing order's budget (see #pxNow), the same way: its second, the pixels, the bitmaps and the glyph
+    // bits made in it, its most pixels and the desktop's size then (one small object: an addition and a comparison an order)
+    this.pxb = { at: -Infinity, px: 0, built: 0, bits: 0, max: 0, sw: 0, sh: 0 };
     this.counts = { frames: 0, bytes: 0, bytesAt: 0, rtt: 0 };   // quality indicator: painted frames, bytes received (and when), input latency (ms)
     this.tap = { at: 0, x: -1, y: -1, keyboard: null };   // last touch tap: the text cursor after it opens the keyboard
     this.touchOn = false;                                // multitouch to Windows (the gateway's {"touch": true})
+    this.touchpad = false;                               // the fingers move a pointer, as a laptop's touchpad (see setTouchpad)
+    this.pad = null;                                     // ... its pointer: {el, at: [x, y] on the remote desktop}
+    this.padG = null;                                    // ... the fingers on it now (see #padTouch)
     this.contacts = new Map();                           // pointerId -> {id, x, y, state, after}
     this.down = new Set();
     this.events = [];
@@ -182,7 +189,7 @@ export class RdpSession {
     this.mic = null;                                     // MicCapture when the microphone is offered
     this.cam = null;                                     // CamCapture when the camera is offered (with the microphone)
     this.folder = null;                                  // LocalFolder: a folder of this computer shared in the session
-    this.lane = { busy: 0, cam: null, folder: [], rec: [], recOut: false, recWait: false };   // the out-of-order lane: what waits to go, how many requests are out
+    this.lane = { busy: 0, cam: null, camQ: [], camKey: false, folder: [], rec: [], recOut: false, recWait: false };   // the out-of-order lane: what waits to go, how many requests are out
     this.recorder = null;                                // a recording started in the session, made in this page (pagerec.js)
     this.#bindPointer(this.canvas, this.views[0]);
     this.#bindKeyboard(this.keyboard);
@@ -258,6 +265,7 @@ export class RdpSession {
     const sid = [...crypto.getRandomValues(new Uint8Array(16))].map((b) => b.toString(16).padStart(2, '0')).join('');
     this.nextMons = null;
     this.pendingLayout = false;
+    this.sized = false;                                  // (the desktop's size not yet said by the server on this connection)
     // the screens whose window is open now; the same as before (connected again quietly, or before the hosting's cut): the
     // picture kept as it is (before, every screen went black until the server drew it all again)
     if (this.multi) { const next = this.#wanted(); if (!this.#sameLayout(next)) this.#setLayout(next); }
@@ -273,8 +281,8 @@ export class RdpSession {
     // autoShift, cmd: a new connection's computer has no key held, so a Shift still held is pressed there again by the next
     // key's own state, see #syncShift: kept, Shift+Arrow went as Arrow)
     Object.assign(this, { sid: null, token: null, viaWs: false, seq: 0, inflight: 0, gen: (this.gen || 0) + 1, outbox: [], events: [], move: null, ack: null, ackOwed: false,
-      locks: -1, inView: true, disp: false, ended: null, again: 0, down: new Set(), autoShift: false, cmd: null, bcache: new Map(), gcache: new Map(),
-      lane: { busy: 0, cam: null, folder: [], rec: [], recOut: false, recWait: false } });
+      locks: -1, inView: true, disp: false, ended: null, again: 0, down: new Set(), autoShift: false, cmd: null, bcache: new Map(), braw: new Map(), gcache: new Map(),
+      lane: { busy: 0, cam: null, camQ: [], camKey: false, folder: [], rec: [], recOut: false, recWait: false } });
     if (this.rail) {                                     // the server sends its windows again
       clearTimeout(this.rail.closing);
       Object.assign(this.rail, { active: 0, ready: false, seen: false, closing: 0, asked: 0 });
@@ -289,7 +297,7 @@ export class RdpSession {
     const wk = this.worker = new Worker(new URL('./stream-worker.js', import.meta.url), { type: 'module' });
     let spoke = false;                                   // (whether it ever said anything: see onerror)
     wk.onmessage = ({ data: m }) => {
-      if (wk !== this.worker) { m.op?.frame?.close?.(); return; }   // (a video frame of a worker replaced: freed)
+      if (wk !== this.worker) { m.op?.frame?.close?.(); for (const o of m.ops || []) o.frame?.close?.(); return; }   // (a video frame of a worker replaced: freed)
       spoke = true;
       if (m.t === 'rects') {                             // bitmaps of an update
         for (const r of m.rects) {
@@ -299,8 +307,14 @@ export class RdpSession {
           }
         }
       }
-      else if (m.t === 'op') this.#order(m.cmd);
-      else if (m.t === 'gfx') this.gfx.apply(m.op);
+      else if (m.t === 'ops') {                          // the orders of an update (see stream-worker.js)
+        this.#pxNow();
+        for (const c of m.cmds) {
+          try { this.#order(c); } catch (e) { reportError(e); }   // (one that throws stops none of the others)
+        }
+      }
+      else if (m.t === 'op') { this.#pxNow(); this.#order(m.cmd); }
+      else if (m.t === 'gfx') { if (m.ops) this.gfx.applyAll(m.ops); else this.gfx.apply(m.op); }
       else if (m.t === 'frame') this.#frame(m.type, m.d, m.ms);
       else if (m.t === 'cap') {                          // a recording made into a video: its picture now, then the next frames
         Promise.resolve(this.onCapture?.(m.ms)).then(() => { if (wk === this.worker) wk.postMessage({ cmd: 'ack' }); }, () => this.stop());
@@ -346,6 +360,7 @@ export class RdpSession {
         body: JSON.stringify({ link: this.guest.link }) });
       return;
     }
+    this.#askedSize(this.multi && !one ? this.mons : [{ w, h }]);
     wk.postMessage({
       url: new URL('rdp.php?a=stream', location.href).href,
       ws: this.ws ? new URL(this.ws, location.href).href.replace(/^http/, 'ws') : undefined,
@@ -354,14 +369,33 @@ export class RdpSession {
         // RemoteApp: again, reconnected after the connection dropped; resume, the program was open in this page: either way
         // it is started only if its windows do not come back (no second one)
         again: this.rail && this.connectedOnce ? true : undefined, resume: this.resumed || undefined, ...this.lost,
+        logon: (this.lost && this.logon) || undefined,   // (this computer says when the user is in: the keys wait for it, see Client::$holdInput)
         scale: this.scaleNow > 100 ? this.scaleNow : undefined }),
     });
+  }
+
+  /**
+   * The worker told the size of the desktop asked for (its monitors' bounding box, in the remote computer's pixels: with the
+   * sharpest picture, the screen's), so that the graphics surfaces are measured against it, not only against what the
+   * server declares (see GfxPipeline#room).
+   */
+  #askedSize(mons) {
+    const xs = mons.map((m) => m.vx || 0), ys = mons.map((m) => m.vy || 0);
+    const w = Math.max(...mons.map((m) => (m.vx || 0) + m.w)) - Math.min(...xs), h = Math.max(...mons.map((m) => (m.vy || 0) + m.h)) - Math.min(...ys);
+    const k = this.scaleNow > 100 ? this.scaleNow / 100 : 1;
+    this.worker?.postMessage({ cmd: 'size', area: Math.ceil(w * h * k * k) });
   }
 
   /** The graphics pipeline's surfaces and cache, new (a new connection, or the same stream connected again). */
   #newGfx() {
     const g = this.gfx = new GfxSurfaces({
       out: () => ({ ctx: this.sctx }),
+      // RemoteApp's windows on surfaces of their own: where each one is on the desktop (shown, not minimized), their order
+      place: (id) => {
+        const w = this.rail?.wins.get(id), [ox, oy] = this.rail ? this.#railOffset() : [0, 0];
+        return w && w.x !== undefined && w.show !== 0 && w.show !== 2 && !w.cloaked ? [ox + w.x, oy + w.y] : null;
+      },
+      zorder: () => this.rail?.order || [],
       dirty: (x, y, w, h) => this.#dirty(x, y, w, h),
       reset: (w, h) => this.#resize(w, h),
       ack: (frame, decoded) => {                 // only the latest acknowledgement is kept: it covers the earlier frames
@@ -393,6 +427,8 @@ export class RdpSession {
     this.cam?.stop();                                    // ... or uses the camera
     this.folder?.reset();                                // its open files went with the connection (the folder stays chosen)
     this.lane.cam = null;
+    this.lane.camQ = [];
+    this.lane.camKey = false;
     this.lane.folder = [];
   }
 
@@ -409,7 +445,8 @@ export class RdpSession {
     const look = () => {
       if (this.stopped || !this.token) return;
       const now = Date.now();
-      if (this.recorder || this.viewers > 0) {           // (looked at again while the cut has not come)
+      // (nor while files go through the clipboard or this computer's folder: before, a transfer was cut halfway)
+      if (this.recorder || this.viewers > 0 || this.clipboard?.busy || this.folder?.busy) {   // (looked at again while the cut has not come)
         if (now < t0 + ms) this.renewTimer = setTimeout(look, 1000);
         return;
       }
@@ -536,10 +573,10 @@ export class RdpSession {
       case 17: this.folder?.onRequest(d); break;
       case 14:                                           // connected again for a guest: everything is drawn anew
         this.#newGfx();
-        Object.assign(this, { bcache: new Map(), gcache: new Map(), ack: null });
+        Object.assign(this, { bcache: new Map(), braw: new Map(), gcache: new Map(), ack: null });
         this.cam?.stop();                                // (the camera and its pictures of before: asked for again if still used)
         this.folder?.reset();                            // (the folder announced again by the gateway: its files opened anew)
-        Object.assign(this.lane, { cam: null, folder: [] });   // (answers to the connection before: no longer waited for)
+        Object.assign(this.lane, { cam: null, camQ: [], camKey: false, folder: [] });   // (answers to the connection before: no longer waited for)
         break;
       case 15: this.#ownerPointer(d[0] | (d[1] << 8), d[2] | (d[3] << 8)); break;
       case 8: this.onPrint?.(JSON.parse(new TextDecoder().decode(d))); break;
@@ -554,15 +591,18 @@ export class RdpSession {
   #status(s) {
     if (s.token) {
       this.token = s.token;
+      this.up = false;                                   // (its input goes from now on; its desktop, once connected)
       this.sid = this.pendingSid;
       if (this.viaWs) this.worker?.postMessage({ cmd: 'token', token: s.token });   // (the service takes the input with it)
       this.lost = null;                                  // (its place was given back: not asked for again)
+      this.clipboard?.connected();                       // (before the keys kept: a Ctrl+V among them sends its text again)
       for (const k of this.hushKeys || []) k.text !== undefined ? this.typeText(k.text) : this.#input(k);   // typed while cut off: first, in order
       if (this.hushKeys) this.hushKeys = [];
       this.#pump();
       this.#lanePump();
       if (this.pendingLayout) { this.pendingLayout = false; this.#sizeSoon(); }   // a window opened, closed or resized while connecting
     }
+    if (s.logon) this.logon = true;
     if (s.trace) { this.diagLeft = DIAG_MAX; this.worker?.postMessage({ cmd: 'diag' }); }
     if (s.waking) this.onState('waking', s);           // Wake-on-LAN: the computer did not answer and is being turned on
     if (s.watch && this.guest) {                       // a guest: watching (with control, its input goes with the link's secret)
@@ -600,7 +640,7 @@ export class RdpSession {
     if (s.connected) {
       if (s.scale) this.scaleNow = this.scaleGiven = s.scale;   // (the sharpest picture: what the gateway gave, its sizes from now on)
       this.attempt = 0;
-      this.connectedOnce = true;
+      this.connectedOnce = this.up = true;
       this.connectedAt = Date.now();
       this.#unhush(false);
       // a stream that stops coming (the network gone without a word: the browser keeps waiting) is taken as cut off after
@@ -622,6 +662,11 @@ export class RdpSession {
 
   #resize(w, h) {
     if (!w || !h || w > 32766 || h > 32766 || w * h > 1 << 26) return;   // the gateway refuses them too (Client::demandActive)
+    // the desktop's size, said by the server: the window's own size compared with it from now on (see #checkSize)
+    if (!this.sized) {
+      this.sized = true;
+      if (this.pendingLayout && this.sid) { this.pendingLayout = false; this.#sizeSoon(); }
+    }
     const n = this.nextMons;                             // several monitors resized: the new layout, as the server took it
     if (this.multi && n && Math.max(...n.map((m) => m.vx + m.w)) - Math.min(...n.map((m) => m.vx)) === w
       && Math.max(...n.map((m) => m.vy + m.h)) - Math.min(...n.map((m) => m.vy)) === h) {
@@ -840,23 +885,21 @@ export class RdpSession {
 
   #order(o) {
     if (o.op === 'window' || o.op === 'desktop') { this.#railOrder(o); return; }
-    if (o.op === 'glyph') { this.gcache.set(o.key, glyphPath(o)); return; }
-    if (o.op === 'cache') {                              // cache bitmap v2: kept as a small canvas for MemBlt
-      const b = document.createElement('canvas');
-      b.width = o.w;
-      b.height = o.h;
-      b.getContext('2d').putImageData(new ImageData(new Uint8ClampedArray(o.px.buffer, o.px.byteOffset, o.px.byteLength), o.w, o.h), 0, 0);
-      this.bcache.set(o.id * 65536 + o.idx, b);
-      return;
-    }
+    // a glyph made into its path within a budget (#glyph), a cached bitmap kept as it came (braw) and made into a canvas
+    // when first drawn (#bitmap). Before, both made at once, unbudgeted: one cell defined again and again with a 2 KB glyph
+    // made 65 million rectangles of paths an update, 65,535 bitmaps as many canvases, none of them ever drawn
+    if (o.op === 'glyph') { this.#glyph(o); return; }
+    if (o.op === 'cache') { const key = o.id * 65536 + o.idx; this.braw.set(key, o); this.bcache.delete(key); return; }
     if (o.op === 'text') { if (this.#textOk(o)) drawText(this.sctx, o, this.gcache); this.#dirty(o.x, o.y, o.w, o.h); return; }
+    const pb = this.pxb;                                 // (its budget, see #pxNow)
+    if ((pb.px += Math.min(Math.max(0, o.w), pb.sw) * Math.min(Math.max(0, o.h), pb.sh)) > pb.max) { this.#pxLeft(); return; }
     const c = this.sctx;
     if (o.clip) { c.save(); c.beginPath(); c.rect(o.clip.l, o.clip.t, o.clip.r - o.clip.l + 1, o.clip.b - o.clip.t + 1); c.clip(); }
     // (restored also when a drawing throws: before, its clip stayed on the desktop for good, and only that rectangle drew)
     try {
     if (o.op === 'copy') this.#selfCopy(o.sx, o.sy, o.w, o.h, o.x, o.y);
     else if (o.op === 'mem') {
-      const b = this.bcache.get(o.id * 65536 + o.idx);
+      const b = this.#bitmap(o.id * 65536 + o.idx);
       if (b && o.rop === 0xcc) c.drawImage(b, o.sx, o.sy, o.w, o.h, o.x, o.y, o.w, o.h);
       else if (b && this.#ropOk(o)) drawRop(c, o, b);    // SRCAND, SRCPAINT, SRCINVERT...: pixel by pixel
     }
@@ -905,6 +948,139 @@ export class RdpSession {
     if (this.mark) this.#ownerPointer(...this.pointerAt);
     this.textCursor = !!ptr.text;
     if (this.textCursor && performance.now() - this.tap.at < 1000) { this.tap.at = 0; this.showKeyboard(this.tap.keyboard); }
+    if (this.pad) this.#padDraw();
+  }
+
+  /**
+   * Touchpad (on) or touch (off, as it comes): with it, the fingers move a pointer drawn over the picture, as a laptop's
+   * touchpad, instead of clicking where they touch. One finger moves it (further the quicker it goes); a tap clicks where it
+   * is (two, a double click; a tap and then a finger that moves, a drag); a long press or a tap of two fingers, the right
+   * button; two fingers scroll where it is, or pinch to zoom (the picture then follows it). Multitouch to Windows gives way
+   * to it while on. On one screen (phones and tablets).
+   */
+  setTouchpad(on) {
+    this.touchpad = !!on;
+    if (on && !this.pad) {
+      const el = this.container.appendChild(Object.assign(document.createElement('div'), { className: 'owner-pointer pad-pointer' }));
+      el.setAttribute('aria-hidden', 'true');
+      this.pad = { el, at: this.mouseAt ? [...this.mouseAt] : [this.surface.width >> 1, this.surface.height >> 1] };
+    }
+    if (!on && this.padG?.drag) this.#padButton(0x1000);   // (a drag under way ends)
+    this.padG = null;
+    if (this.pad) this.#padDraw();
+  }
+
+  /** The touchpad's pointer drawn where it is on the remote desktop, with the remote pointer's shape (as a guest's mark). */
+  #padDraw() {
+    const p = this.pad;
+    p.el.classList.toggle('hidden', !this.touchpad);
+    if (!this.touchpad) return;
+    // where the remote pointer is until a finger moves it (the desktop's middle before its size is known, then again)
+    if (!p.used) p.at = this.mouseAt ? [...this.mouseAt] : [this.surface.width >> 1, this.surface.height >> 1];
+    const c = this.canvas.getBoundingClientRect(), b = this.container.getBoundingClientRect(), k = c.width / this.canvas.width || 1;
+    const ptr = this.ptr, url = ptr?.url;
+    p.el.classList.toggle('picture', !!url);
+    p.el.style.backgroundImage = url ? `url(${url})` : '';
+    p.el.style.transform = `translate(${Math.round(c.left - b.left + p.at[0] * k - (url ? ptr.hx : 0))}px, ${Math.round(c.top - b.top + p.at[1] * k - (url ? ptr.hy : 0))}px)`;
+  }
+
+  /** A button of the touchpad's pointer, where it is (flags: MS-RDPBCGR's pointer flags). */
+  #padButton(flags) {
+    this.#input(ev.mouse(flags, this.pad.at[0], this.pad.at[1]));
+  }
+
+  /** A click of a button (0x1000 left, 0x2000 right) where the touchpad's pointer is. */
+  #padClick(button) {
+    this.#padButton(0x0800);
+    this.#padButton(button | 0x8000);
+    this.#padButton(button);
+  }
+
+  /**
+   * The touchpad's pointer moved by a finger's (dx, dy) CSS pixels in dt ms: as far as the picture shows it, further the
+   * quicker the finger goes (up to 3 times), kept on the desktop; zoomed in, the picture follows it.
+   */
+  #padMove(dx, dy, dt) {
+    const p = this.pad, c = this.canvas, r = c.getBoundingClientRect();
+    const k = (c.width / (r.width || 1)) * Math.min(3, 1 + 0.8 * Math.hypot(dx, dy) / Math.max(1, dt));
+    p.used = true;
+    p.at = [Math.max(0, Math.min(this.surface.width - 1, Math.round(p.at[0] + dx * k))), Math.max(0, Math.min(this.surface.height - 1, Math.round(p.at[1] + dy * k)))];
+    this.mouseAt = p.at;
+    this.#input(ev.mouse(0x0800, p.at[0], p.at[1]), true);
+    if (this.zoom.z > 1) {                               // zoomed in: the picture moves so that the pointer stays in sight
+      const b = this.container.getBoundingClientRect(), z = r.width / c.width, m = 40;
+      const x = r.left + p.at[0] * z, y = r.top + p.at[1] * z;
+      this.pan(x < b.left + m ? b.left + m - x : x > b.right - m ? b.right - m - x : 0, y < b.top + m ? b.top + m - y : y > b.bottom - m ? b.bottom - m - y : 0);
+    }
+    this.#padDraw();
+  }
+
+  /** A finger on the picture with the touchpad on: down, move, up or cancel (taken by the system: never a click). */
+  #padTouch(e, kind) {
+    this.inputSeen = true;                               // in use: the web session is kept alive
+    this.inputAt = Date.now();                           // (in use: see #planRenew)
+    const g = this.padG ??= { pts: new Map(), one: null, two: null, lastTap: -Infinity, drag: false, timer: 0 };
+    const now = performance.now();
+    if (kind === 'down') {
+      g.pts.set(e.pointerId, e);
+      clearTimeout(g.timer);
+      if (g.pts.size === 1) {
+        // a finger down right after a tap: if it moves, it drags (the left button held, as a touchpad's tap and drag)
+        g.one = { id: e.pointerId, sx: e.clientX, sy: e.clientY, x: e.clientX, y: e.clientY, t: now, at: now, moved: false, right: false, armed: now - g.lastTap < 300 };
+        g.timer = setTimeout(() => {                     // a long press: the right button
+          if (g.one && !g.one.moved && g.pts.size === 1) { g.one.right = true; this.#padClick(0x2000); }
+        }, 600);
+      } else if (g.pts.size === 2) {
+        if (g.drag) { g.drag = false; this.#padButton(0x1000); }
+        g.one = null;
+        const [a, b] = [...g.pts.values()], mx = (a.clientX + b.clientX) / 2, my = (a.clientY + b.clientY) / 2;
+        g.two = { pts: g.pts, d0: Math.hypot(a.clientX - b.clientX, a.clientY - b.clientY), z0: this.zoom.z, pinch: false, mx, my, x0: mx, y0: my, t: now, moved: false };
+      }
+      return;
+    }
+    if (kind === 'move') {
+      if (!g.pts.has(e.pointerId)) return;
+      g.pts.set(e.pointerId, e);
+      if (g.pts.size >= 2) {
+        if (g.pts.size === 2 && g.two) {
+          this.#twoFingers(g.two, e);                    // (scrolls where the pointer is: see #wheel)
+          if (g.two.pinch || Math.hypot(g.two.mx - g.two.x0, g.two.my - g.two.y0) > 10) g.two.moved = true;
+        }
+        return;
+      }
+      const o = g.one;
+      if (!o || o.id !== e.pointerId || o.right) return;
+      if (!o.moved) {
+        if (Math.hypot(e.clientX - o.sx, e.clientY - o.sy) < 8) return;   // (a tap's finger moves a little)
+        o.moved = true;
+        clearTimeout(g.timer);
+        if (o.armed) { g.drag = true; this.#padButton(0x1000 | 0x8000); }
+      }
+      const co = e.getCoalescedEvents?.(), last = co?.length ? co[co.length - 1] : e;
+      this.#padMove(last.clientX - o.x, last.clientY - o.y, now - o.at);
+      Object.assign(o, { x: last.clientX, y: last.clientY, at: now });
+      return;
+    }
+    g.pts.delete(e.pointerId);                           // up or cancel
+    if (g.two) {
+      if (g.pts.size === 0) {
+        if (kind === 'up' && !g.two.moved && now - g.two.t < 300) this.#padClick(0x2000);   // a tap of two fingers: the right button
+        g.two = null;
+      }
+      return;
+    }
+    const o = g.one;
+    if (!o || o.id !== e.pointerId) return;
+    clearTimeout(g.timer);
+    g.one = null;
+    if (g.drag) { g.drag = false; this.#padButton(0x1000); return; }
+    if (kind === 'up' && !o.moved && !o.right && now - o.t < 300) {   // a tap: a click where the pointer is
+      this.#padClick(0x1000);
+      g.lastTap = now;
+      const k = this.views[0].keyboard;                  // on a text box (the remote text cursor): the phone's keyboard
+      if (this.textCursor) this.showKeyboard(k);
+      else Object.assign(this.tap, { at: performance.now(), keyboard: k });
+    }
   }
 
   /** A recording being played: pause, play, or speed (v: 1, 2, 4, 8). */
@@ -966,6 +1142,54 @@ export class RdpSession {
     if (this.ropPx <= 20 * sw * sh) return true;
     if (!this.ropSaid) { this.ropSaid = true; this.#log('drawing: ROP operations past 20 desktops a second left out'); }
     return false;
+  }
+
+  /**
+   * The budget of every other drawing order (copies, fills, patterns, cached bitmaps: #order), 150 desktops of pixels a
+   * second at most, of the cached bitmaps made into canvases (#bitmap), 4,096, and of the glyphs made into paths (#glyph),
+   * started anew here each second, for the message about to be drawn: a server repeating one ScrBlt of the whole desktop
+   * with one byte an order (65,535 an update, from 65 KB) froze the page. Windows' own are a few desktops a second; past
+   * the budget they are left out, said once, and the whole picture asked for again a second later (what was left out is
+   * missing until then).
+   */
+  #pxNow() {
+    const now = performance.now(), b = this.pxb;
+    if (now - b.at > 1000) Object.assign(b, { at: now, px: 0, built: 0, bits: 0, sw: this.surface.width, sh: this.surface.height, max: 150 * this.surface.width * this.surface.height });
+  }
+
+  /**
+   * Glyphs made into paths, 8 million of their bits a second at most (every glyph cell offered, filled whole, is about 2
+   * million): one cell defined again and again with a 2 KB glyph made 65 million rectangles of paths an update. Past it, a
+   * glyph is left out (its cell emptied: its text draws without it) and said once.
+   */
+  #glyph(o) {
+    const b = this.pxb;
+    if ((b.bits += o.w * o.h) <= 8e6) { this.gcache.set(o.key, glyphPath(o)); return; }
+    this.gcache.delete(o.key);
+    if (!this.glyphSaid) { this.glyphSaid = true; this.#log('drawing: glyphs past 8 million bits a second left out'); }
+  }
+
+  /** An order left out by #order or #bitmap: said once, and the whole picture asked for again a second later. */
+  #pxLeft() {
+    this.pxLate ||= setTimeout(() => { this.pxLate = 0; if (this.sid) this.refresh(); }, 1000);
+    if (!this.pxSaid) { this.pxSaid = true; this.#log('drawing: orders past 150 desktops (or 4,096 new bitmaps) a second left out'); }
+    return false;
+  }
+
+  /** Cached bitmap key's canvas for MemBlt, made from the bitmap as it came (braw) at its first use: 4,096 a second at most. */
+  #bitmap(key) {
+    const b = this.bcache.get(key);
+    if (b) return b;
+    const raw = this.braw.get(key);
+    if (!raw) return undefined;
+    if (++this.pxb.built > 4096) { this.#pxLeft(); return undefined; }
+    const c = document.createElement('canvas');
+    c.width = raw.w;
+    c.height = raw.h;
+    c.getContext('2d').putImageData(new ImageData(new Uint8ClampedArray(raw.px.buffer, raw.px.byteOffset, raw.px.byteLength), raw.w, raw.h), 0, 0);
+    this.bcache.set(key, c);
+    this.braw.delete(key);
+    return c;
   }
 
   /**
@@ -1031,6 +1255,7 @@ export class RdpSession {
   #railSoon() {
     if (!this.rail?.soon) return;
     this.rail.soon = 0;
+    this.gfx?.windows();                                 // (their surfaces where the windows are now, in their order)
     this.#railPaint();
     this.onRail?.(this.railWindows());
   }
@@ -1202,23 +1427,25 @@ export class RdpSession {
    * Microphone audio (16-bit PCM): joined to the piece still waiting to be sent, if any, of which at most max bytes are kept
    * (the oldest go, whole frames): a slow network delays it a little, not more and more.
    */
-  sendMic(pcm, max, frame) {
+  /** The microphone's next audio as it goes (16-bit PCM, or IMA ADPCM blocks: frame is a block), and as 16-bit PCM. */
+  sendMic(data, max, frame, pcm = data) {
     if (!this.token) return;
     this.recorder?.micData(pcm);                         // (what the remote computer hears: in a recording made in this page too)
+    if (!data.length) return;                            // (IMA ADPCM: no whole block yet)
     const i = this.outbox.findIndex((m) => m[0] === MSG.MIC);
     if (i < 0) {
-      const m = new Uint8Array(pcm.length + 1);
+      const m = new Uint8Array(data.length + 1);
       m[0] = MSG.MIC;
-      m.set(pcm, 1);
+      m.set(data, 1);
       this.#post(m);
       return;
     }
-    const old = this.outbox[i], len = old.length - 1 + pcm.length, keep = Math.min(len, max - (max % frame));
+    const old = this.outbox[i], len = old.length - 1 + data.length, keep = Math.min(len, max - (max % frame));
     const m = new Uint8Array(keep + 1);
     m[0] = MSG.MIC;
     const from = len - keep;                             // bytes dropped from the start (whole frames: both lengths are)
     if (from < old.length - 1) m.set(old.subarray(1 + from), 1);
-    m.set(pcm.subarray(Math.max(0, from - (old.length - 1))), 1 + Math.max(0, old.length - 1 - from));
+    m.set(data.subarray(Math.max(0, from - (old.length - 1))), 1 + Math.max(0, old.length - 1 - from));
     this.outbox[i] = m;
   }
 
@@ -1250,13 +1477,31 @@ export class RdpSession {
     this.recorder?.abandon();                            // (its REC_FAILED, the next piece: the gateway finds the gap and ends it)
   }
 
-  sendCam(jpeg, no) {
+  /**
+   * A picture of the camera for the start numbered `no`: a JPEG (key undefined) waits alone, the newest in place of the one
+   * before; an H.264 picture (u8 flags: 1 a key picture) goes after the others, in order (each one is made from the one
+   * before): more than CAM_QUEUE of them waiting, they are dropped up to the next key picture, which the camera is asked for.
+   */
+  sendCam(pic, no, key) {
     if (!this.token || this.guest) return;
-    const m = new Uint8Array(jpeg.length + 2);
+    const h264 = key !== undefined;
+    if (h264 && this.lane.camKey && !key) return;        // (dropped: until a key picture)
+    const m = new Uint8Array(pic.length + 2 + (h264 ? 1 : 0));
     m[0] = MSG.CAM;
     m[1] = no;
-    m.set(jpeg, 2);
-    this.lane.cam = m;
+    if (h264) m[2] = key ? 1 : 0;
+    m.set(pic, h264 ? 3 : 2);
+    m.h264 = h264;
+    if (!h264) this.lane.cam = m;
+    else {
+      this.lane.camKey = false;
+      this.lane.camQ.push(m);
+      if (this.lane.camQ.length > CAM_QUEUE) {
+        this.lane.camQ = [];
+        this.lane.camKey = true;
+        this.cam?.keyFrame();
+      }
+    }
     this.#lanePump();
   }
 
@@ -1304,8 +1549,8 @@ export class RdpSession {
   #lanePump() {
     const gen = this.gen;
     const recNext = () => !this.lane.recOut && !this.lane.recWait && this.lane.rec.length;
-    while (this.token && this.lane.busy < 2 && (this.lane.folder.length || recNext() || this.lane.cam)) {
-      const payload = this.lane.folder.length ? this.lane.folder.shift() : recNext() ? this.lane.rec.shift() : this.lane.cam;
+    while (this.token && this.lane.busy < 2 && (this.lane.folder.length || recNext() || this.lane.camQ.length || this.lane.cam)) {
+      const payload = this.lane.folder.length ? this.lane.folder.shift() : recNext() ? this.lane.rec.shift() : this.lane.camQ.length ? this.lane.camQ.shift() : this.lane.cam;
       if (payload === this.lane.cam) this.lane.cam = null;
       const rec = payload[0] === MSG.REC;
       if (rec) this.lane.recOut = true;
@@ -1327,6 +1572,11 @@ export class RdpSession {
           refused = rec && !r?.ok;                        // (404: not a piece the gateway takes)
         })
         .catch(() => {
+          if (payload.h264) {                            // (an H.264 picture lost: the next ones cannot be decoded without it)
+            this.lane.camQ = [];
+            this.lane.camKey = true;
+            this.cam?.keyFrame();
+          }
           if (rec) again = (payload.tries = (payload.tries ?? 0) + 1) < REC_TRIES ? -1 : 0;
           else if (payload[0] !== MSG.CAM && (payload.tries = (payload.tries ?? 0) + 1) <= 3) again = 500 * payload.tries;
           refused = rec && !again;
@@ -1561,6 +1811,7 @@ export class RdpSession {
 
     c.addEventListener('contextmenu', (e) => e.preventDefault());
     c.addEventListener('pointermove', (e) => {
+      if (e.pointerType === 'touch' && this.touchpad) { this.#padTouch(e, 'move'); return; }
       if (e.pointerType === 'touch' && this.touchOn) { this.#touch(e, 1); return; }
       if (e.pointerType === 'touch') {
         touch.pts.set(e.pointerId, e);
@@ -1592,6 +1843,7 @@ export class RdpSession {
     });
     c.addEventListener('pointerdown', (e) => {
       view.keyboard.focus({ preventScroll: true });
+      if (e.pointerType === 'touch' && this.touchpad) { this.#padTouch(e, 'down'); return; }
       if (e.pointerType === 'touch' && this.touchOn) { this.#touch(e, 0); return; }
       if (e.pointerType === 'touch') {
         touch.pts.set(e.pointerId, e);
@@ -1619,6 +1871,7 @@ export class RdpSession {
       e.preventDefault();
     });
     const up = (e) => {
+      if (e.pointerType === 'touch' && this.touchpad) { this.#padTouch(e, 'up'); return; }
       if (e.pointerType === 'touch' && this.touchOn) { this.#touch(e, 2); return; }
       if (e.pointerType === 'touch') {
         touch.pts.delete(e.pointerId);
@@ -1642,6 +1895,7 @@ export class RdpSession {
     };
     c.addEventListener('pointerup', up);
     c.addEventListener('pointercancel', (e) => {
+      if (e.pointerType === 'touch' && this.touchpad) { this.#padTouch(e, 'cancel'); return; }
       if (e.pointerType === 'touch' && this.touchOn) { this.#touch(e, 3); return; }
       if (e.pointerType !== 'touch') { up(e); return; }
       // the browser took the touch (a system gesture starting on the screen): never a click; a drag under way ends there
@@ -1747,9 +2001,17 @@ export class RdpSession {
       // the keys typed meanwhile wait for the Ctrl+V, PASTE_CAP ms at most: files or an image going up for minutes held every
       // key (clicks went on); after that the keys go and the Ctrl+V is left to the user (the files say when they are ready
       // to paste). Nothing put on the remote clipboard (its upload failed): no Ctrl+V, it pasted what was there before.
-      // (done: only for this paste, not one started after the cap)
-      const timer = this.pasteTimer = setTimeout(() => done(false), PASTE_CAP);
+      // (done: only for this paste, not one started after the cap.) Cut off and connecting again quietly, the keys wait for the
+      // new connection anyway: the cap counts from when the desktop is back, twice as long, as Windows starts its clipboard
+      // again (before, a Ctrl+V pressed then was dropped)
+      let timer, left = PASTE_CAP + 250;
       const done = (ok) => { if (this.pasteTimer === timer) this.#pasteDone(ok); };
+      const look = () => {
+        left = this.hushSince || (this.token && this.up === false) ? 2 * PASTE_CAP : left - 250;
+        if (left <= 0) done(false);
+        else timer = this.pasteTimer = setTimeout(look, 250);
+      };
+      look();
       if (this.clipboard) this.clipboard.fromPasteEvent(e.clipboardData).then((r) => done(r !== false), () => done(false));
       else done(true);
     });
@@ -1783,6 +2045,7 @@ export class RdpSession {
     this.resizeObs = new ResizeObserver(() => {
       this.fit();
       this.#sizeSoon();
+      if (this.pad) this.#padDraw();
     });
     this.resizeObs.observe(this.container);
   }
@@ -1801,7 +2064,7 @@ export class RdpSession {
     if (!t.pinch && Math.abs(d - t.d0) > 24) t.pinch = true;
     if (t.pinch) this.setZoom(t.z0 * d / t.d0, mx, my);
     if (this.zoom.z > 1) this.pan(mx - t.mx, my - t.my);
-    else if (!t.pinch) this.#wheel(0, (t.my - my) * 2, e);
+    else if (!t.pinch) this.#wheel(0, (t.my - my) * 2, e, this.touchpad ? this.pad?.at : null);
     t.mx = mx;
     t.my = my;
   }
@@ -1822,6 +2085,7 @@ export class RdpSession {
     zm.x = zm.z === 1 ? 0 : Math.min(0, Math.max(w * (1 - zm.z), zm.x + dx));
     zm.y = zm.z === 1 ? 0 : Math.min(0, Math.max(h * (1 - zm.z), zm.y + dy));
     this.canvas.style.transform = zm.z === 1 ? '' : `translate(${zm.x}px, ${zm.y}px) scale(${zm.z})`;
+    if (this.pad) this.#padDraw();
   }
 
   /** Taps a key from the on-screen key panel; Ctrl, Alt, Shift and Win stay pressed until the next key. */
@@ -1843,8 +2107,8 @@ export class RdpSession {
     this.onSticky?.();
   }
 
-  #wheel(dx, dy, e) {
-    const p = this.#pos(e);
+  #wheel(dx, dy, e, at = null) {
+    const p = at || this.#pos(e);
     if (!p) return;
     const [x, y] = p;
     this.wheel.x += dx * 1.2;
@@ -1954,13 +2218,24 @@ export class RdpSession {
     if (!this.sid) { if (this.worker) this.pendingLayout = true; return; }
     if (this.multi) { this.#checkMonitors(); return; }
     if (this.conn.resize !== 'dynamic' || this.softKeyboard) return;
+    // the server has not said the desktop's size yet (Windows draws a session taken back a few seconds after it connects):
+    // compared once it does. Before, the canvas's size of before connecting (1024 x 768) was compared, found different,
+    // and, Display Control not open yet, the session was connected again 1.6 s after connecting, nearly every time: two
+    // sessions opened for one, and the desktop seconds later
+    if (!this.sized) { this.pendingLayout = true; return; }
+    if (!this.#sizeOff()) return;
     const { w, h } = this.viewSize();
-    if (Math.abs(w - this.canvas.width) < 4 && Math.abs(h - this.canvas.height) < 4) return;
-    if (this.disp) this.#post([MSG.RESIZE, w & 0xff, w >> 8, h & 0xff, h >> 8]);
+    if (this.disp) { this.#askedSize([{ w, h }]); this.#post([MSG.RESIZE, w & 0xff, w >> 8, h & 0xff, h >> 8]); }
     else {                                             // no display control channel: reconnect with the new size
-      clearTimeout(this.reconnectTimer);
-      this.reconnectTimer = setTimeout(() => { if (this.sid && !this.disp) this.#reconnectNow(); }, 1200);
+      clearTimeout(this.reconnectTimer);                 // (if still different then: the server may have taken it meanwhile)
+      this.reconnectTimer = setTimeout(() => { if (this.sid && !this.disp && this.#sizeOff()) this.#reconnectNow(); }, 1200);
     }
+  }
+
+  /** Whether the window's size is not the remote desktop's (one monitor). */
+  #sizeOff() {
+    const { w, h } = this.viewSize();
+    return Math.abs(w - this.canvas.width) >= 4 || Math.abs(h - this.canvas.height) >= 4;
   }
 
   /**
@@ -1980,6 +2255,7 @@ export class RdpSession {
       return;
     }
     this.nextMons = next;
+    this.#askedSize(next);
     if (next.length === 1) { const { w, h } = next[0]; this.#post([MSG.RESIZE, w & 0xff, w >> 8, h & 0xff, h >> 8]); return; }
     const json = new TextEncoder().encode(JSON.stringify(next.map((m) => [m.vx, m.vy, m.w, m.h, m.primary ? 1 : 0])));
     const msg = new Uint8Array(json.length + 1);

@@ -79,7 +79,17 @@ final class ErrorPage
     public static function send(int $status, string $error): never
     {
         self::output($status, $error);
-        exit(PHP_SAPI === 'cli' && Http::$serviceIn === null ? 1 : 0);
+        exit(PHP_SAPI === 'cli' && self::service() === null ? 1 : 0);
+    }
+
+    /**
+     * The WebSocket service's session being run (Http::$serviceIn), else null. Http itself is not loaded for it: it is
+     * written for PHP 8, and loaded on an older PHP it ended the page that says so with a parse error (the service
+     * loads it before it runs a session).
+     */
+    private static function service()
+    {
+        return class_exists(Http::class, false) ? Http::$serviceIn : null;
     }
 
     /**
@@ -88,11 +98,11 @@ final class ErrorPage
      */
     public static function output(int $status, string $error): void
     {
-        if (PHP_SAPI === 'cli' && Http::$serviceIn === null) {
+        if (PHP_SAPI === 'cli' && self::service() === null) {
             fwrite(STDERR, "MuDeskClient: $error\n");
             return;
         }
-        if (Http::$serviceIn !== null) {               // the WebSocket service: what the page would read over HTTP
+        if (self::service() !== null) {                // the WebSocket service: what the page would read over HTTP
             echo '{"error":"' . $error . '"}';
             return;
         }
@@ -104,6 +114,8 @@ final class ErrorPage
             header('X-Content-Type-Options: nosniff');
             header('Referrer-Policy: no-referrer');
             header('Cross-Origin-Resource-Policy: same-origin');
+            header('Cross-Origin-Opener-Policy: same-origin');
+            header_remove('X-Powered-By');
             header("Content-Security-Policy: default-src 'none'; style-src 'self'; img-src 'self'; frame-ancestors 'none'; base-uri 'none'; form-action 'none'");
         }
         echo $html ? self::html($status, $error, I18n::accept((string)($_SERVER['HTTP_ACCEPT_LANGUAGE'] ?? ''))) : '{"error":"' . $error . '"}';
@@ -122,7 +134,7 @@ final class ErrorPage
         return '<!doctype html><html lang="' . $lang . '"><head><meta charset="utf-8">'
             . '<meta name="viewport" content="width=device-width,initial-scale=1"><meta name="color-scheme" content="light dark">'
             . '<meta name="robots" content="noindex"><title>' . $e($t[0]) . ' - MuDeskClient</title>'
-            . '<link rel="icon" href="assets/icon.svg" type="image/svg+xml"><link rel="stylesheet" href="assets/app.css?v=' . VERSION . '">'
+            . '<link rel="icon" href="assets/icon.svg" type="image/svg+xml"><link rel="stylesheet" href="assets/app.css?v=' . (int)@filemtime(dirname(__DIR__) . '/public/assets/app.css') . '">'
             . '</head><body><div class="center"><div class="auth">'
             . '<div class="brand"><img src="assets/icon.svg" alt="">MuDeskClient</div>'
             . '<h1>' . $e($t[0]) . '</h1><p>' . $e($t[1]) . '</p><p class="muted">' . $e($t[2]) . '</p>' . $retry

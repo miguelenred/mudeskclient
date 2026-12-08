@@ -9,24 +9,41 @@ final class Config
 {
     private static array $c = [];
 
-    public static function load(string $file): void
+    /**
+     * config.php and what it leaves out. Something wrong in it: the error page; with $live (a program that already runs with
+     * a good one: tools/ws-server.php) an exception, and all stays as it was (before, a wrong value saved while the WebSocket
+     * service ran ended it, with everybody's sessions).
+     */
+    public static function load(string $file, bool $live = false): void
     {
-        $user    = is_file($file) ? (array)require $file : [];
+        $was  = self::$c;
+        $user = is_file($file) ? (array)require $file : [];
+        $bad  = static function (string $what) use ($live, $was): void {
+            if (!$live) {
+                ErrorPage::send(500, $what);
+            }
+            self::$c = $was;
+            throw new \RuntimeException("config.php: $what");
+        };
         self::$c = $user + [
             'data_dir'         => dirname(__DIR__) . '/data',
             'trusted_proxies'  => [],     // IPs whose X-Forwarded-For is trusted
+            // a text the proxies send as X-MuDesk-Proxy (the one in front of the WebSocket service, those in trusted_proxies):
+            // then X-Forwarded-For and X-Forwarded-Proto are believed only with it (see Http::proxyVouched). '': not asked
+            'proxy_secret'     => '',
             'force_https'      => true,   // refuse plain HTTP (except localhost)
             // a computer or gateway never seen confirmed by the user (its fingerprints shown) before anything is sent to it;
             // false: trusted on its first use, as before 1.2 (a man in the middle of that first connection is not noticed)
             'confirm_new_certificates' => true,
-            // CredSSP 2 to 4 (no 2018 update: CVE-2018-0886) refused, as Windows does; true allows them (see CredSsp)
             // the optional WebSocket service (tools/ws-server.php): the page tries it at <public>/ws and uses it when it answers;
             // false: never tried. Where the service listens, behind the web server
             'websocket'        => true,
             'websocket_listen' => '127.0.0.1:8091',
+            // CredSSP 2 to 4 (no 2018 update: CVE-2018-0886) refused, as Windows does; true allows them (see CredSsp)
             'credssp_unpatched' => false,
             'ipc'            => 'auto', // 'auto' (Unix socket if possible) or 'file' (queue file, for restricted hostings)
             'drawing_orders'   => true,   // copy/fill commands and caches instead of bitmaps (less bandwidth); validated with xrdp and Windows 11
+            'remoteapp_graphics' => true, // RemoteApp with the graphics pipeline (HiDef: its windows on surfaces, H.264); false: bitmaps
             'bulk_compression' => 'rdp61', // highest bulk compression offered: 'rdp61' (XCRUSH), 'rdp6' (NCRUSH), 'mppc' or false
             // remote sessions one user may start in a minute (0: no limit): an account taken over that opens and closes its
             // sessions in a loop holds PHP processes and connections; reconnections count too, so not too low
@@ -40,12 +57,16 @@ final class Config
             $b = is_string($p) ? @inet_pton(trim($p, " []")) : false;
             if ($b === false) {
                 error_log('MuDeskClient: config.php, trusted_proxies: ' . (is_string($p) ? $p : gettype($p)) . ' is not an IP address (ranges and names are not taken)');
-                ErrorPage::send(500, 'config_proxies');
+                $bad('config_proxies');
             }
             $proxies[] = (string)inet_ntop($b);
         }
         self::$c['trusted_proxies'] = $proxies;
+        self::$c['proxy_secret']    = is_string(self::$c['proxy_secret']) ? self::$c['proxy_secret'] : '';
         $dir = self::$c['data_dir'];
+        if ($live && (!is_string($dir) || !is_dir($dir))) {
+            $bad('data_dir');                     // (a new data folder is made by the page, with its setup: never by a service that runs)
+        }
         foreach (['', '/connections', '/hosts', '/audit', '/run', '/sessions', '/files', '/tmp'] as $sub) {
             if (!is_dir($dir . $sub) && in_array($sub, ['/connections', '/hosts', '/audit', '/files'], true)
                 && time() - (int)@file_get_contents("$dir/run/restoring") < 300) {
@@ -53,7 +74,7 @@ final class Config
             }
             if (!is_dir($dir . $sub) && !mkdir($dir . $sub, 0700, true) && !is_dir($dir . $sub)) {
                 error_log("MuDeskClient: the web server cannot create $dir$sub: give the account that runs it permission to modify $dir");
-                ErrorPage::send(500, 'data_dir');
+                $bad('data_dir');
             }
         }
         // the data folder may sit under the web root: deny it to the web server, whatever folder it is

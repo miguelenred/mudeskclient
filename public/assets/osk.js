@@ -16,6 +16,7 @@ const US = {
   Backquote: ['`', '~'], Digit1: ['1', '!'], Digit2: ['2', '@'], Digit3: ['3', '#'], Digit4: ['4', '$'], Digit5: ['5', '%'], Digit6: ['6', '^'],
   Digit7: ['7', '&'], Digit8: ['8', '*'], Digit9: ['9', '('], Digit0: ['0', ')'], Minus: ['-', '_'], Equal: ['=', '+'], BracketLeft: ['[', '{'],
   BracketRight: [']', '}'], Semicolon: [';', ':'], Quote: ["'", '"'], Backslash: ['\\', '|'], Comma: [',', '<'], Period: ['.', '>'], Slash: ['/', '?'],
+  IntlBackslash: ['<', '>'],                             // (not on a US keyboard: the other layouts' 102nd key, as most type it)
 };
 const SPANISH = [0x040A, 0x0C0A];
 const letters = (s) => [...s].map((c) => 'Key' + c);
@@ -26,6 +27,9 @@ const letters = (s) => [...s].map((c) => 'Key' + c);
  */
 export function keyboardRows(kbd, t, local = null) {
   const es = SPANISH.includes(kbd);
+  // every layout but the US one has the 102nd key (IntlBackslash) beside the left Shift, as its keyboards (ISO). Before, only
+  // the Spanish ones: on the others (UK, French, German, Nordic...), < > and | (\ and | on the UK one) could not be typed
+  const iso = kbd !== 0x0409;
   const labels = es ? ES : US, mine = !es && kbd !== 0x0409 && local;   // other layouts: the browser's labels, when it gives them
   const key = (code, w = 0) => {
     if (mine && local.get(code)) return [code, local.get(code).toUpperCase(), '', w];
@@ -41,7 +45,7 @@ export function keyboardRows(kbd, t, local = null) {
       es ? special('Enter', '⏎', 1.3) : key('Backslash', 1.3)],
     [special('CapsLock', t('key_caps'), 1.8), ...letters('ASDFGHJKL').map((c) => key(c)), key('Semicolon'), key('Quote'),
       es ? key('Backslash') : special('Enter', '⏎', 2)],
-    [special('ShiftLeft', '⇧ ' + t('key_shift'), es ? 1.3 : 2.3), ...(es ? [key('IntlBackslash')] : []), ...letters('ZXCVBNM').map((c) => key(c)),
+    [special('ShiftLeft', '⇧ ' + t('key_shift'), iso ? 1.3 : 2.3), ...(iso ? [key('IntlBackslash')] : []), ...letters('ZXCVBNM').map((c) => key(c)),
       key('Comma'), key('Period'), key('Slash'), special('ShiftRight', '⇧ ' + t('key_shift'), 2.4)],
     [special('ControlLeft', 'Ctrl', 1.3), special('MetaLeft', 'Win', 1.1), special('AltLeft', 'Alt', 1.1), special('Space', '', 6.5),
       special('AltRight', es ? 'Alt Gr' : 'Alt', 1.1), special('ArrowLeft', '←'), special('ArrowUp', '↑'), special('ArrowDown', '↓'), special('ArrowRight', '→')],

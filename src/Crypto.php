@@ -10,11 +10,12 @@ use RuntimeException;
 final class Crypto
 {
     /**
-     * PBKDF2-SHA256 rounds of the key that wraps a user's data key: 400,000 since 1.0.1 (200,000 before; a key wrapped
-     * with fewer is wrapped again at the next sign-in, see needsRewrap()). Computed by OpenSSL, which gives the same key
-     * as hash_pbkdf2() in 30 % less time: 400,000 take about as long as 200,000 did, within the second of a sign-in.
+     * PBKDF2-SHA256 rounds of the key that wraps a user's data key: 600,000, what OWASP asks for PBKDF2-SHA256 (400,000 from
+     * 1.0.1 to 1.4.0, 200,000 before; a key wrapped with fewer is wrapped again at the next sign-in, see needsRewrap()).
+     * Computed by OpenSSL, which gives the same key as hash_pbkdf2() in 30 % less time: about half as long again as
+     * 400,000. Only a sign-in that works computes it (on a slow server it takes a little over its second; the failures never).
      */
-    private const KDF_ITER = 400000;
+    private const KDF_ITER = 600000;
 
     private const KEY_HEAD = "<?php exit; ?>\n";
 
@@ -39,7 +40,8 @@ final class Crypto
 
     /**
      * What the server key's secrets are kept in (null: nothing yet): the audit's lines (their MACs), session recordings,
-     * two-step codes, the OIDC provider's secret. A secret.php found damaged is made again only when nothing is.
+     * two-step codes, the OIDC provider's secret, the key that signs the .rdp files. A secret.php found damaged is made
+     * again only when nothing is.
      */
     public static function appKeyUse(): ?string
     {
@@ -49,6 +51,7 @@ final class Crypto
             (glob(Recording::dir() . '/*') ?: []) !== []         => 'session recordings',
             $users !== []                                       => 'two-step codes',
             (string)(Store::read('settings')['oidc_secret'] ?? '') !== '' => 'the OIDC secret',
+            is_array(Store::read('settings')['rdg_sign'] ?? null) => 'the key that signs the .rdp files',
             default                                             => null,
         };
     }
@@ -67,7 +70,7 @@ final class Crypto
         if ($valid($c)) {
             return $c;
         }
-        $l = fopen($file . '.lock', 'c');
+        $l = Store::lockFile($file . '.lock');                 // (this account's only, as the stores' locks)
         if ($l === false || !flock($l, LOCK_EX)) {
             throw new RuntimeException('Cannot lock ' . basename($file));
         }
@@ -90,8 +93,17 @@ final class Crypto
             }
             $c   = $make();
             $tmp = $file . '.' . bin2hex(random_bytes(4)) . '.tmp';
-            $ok  = file_put_contents($tmp, $c) === strlen($c);    // (a full disk: a part written is no key)
-            @chmod($tmp, 0600);                                   // before it takes the name: never readable by others
+            // made this account's only (umask), not only once it is written: before, made with the server's umask (0644),
+            // another account of a shared server could open it in the moment between and read the key whole
+            $old = umask(0077);
+            try {
+                $h  = @fopen($tmp, 'xb');                          // (a full disk: a part written is no key; on the disk before it
+                $ok = $h !== false && fwrite($h, $c) === strlen($c) && fflush($h) && fsync($h);   // takes the name, as the stores)
+                $h && fclose($h);
+            } finally {
+                umask($old);
+            }
+            @chmod($tmp, 0600);                                   // (also where umask is not honoured) before it takes the name
             if (!$ok || !@rename($tmp, $file)) {
                 @unlink($tmp);
                 throw new RuntimeException("Cannot write $name");

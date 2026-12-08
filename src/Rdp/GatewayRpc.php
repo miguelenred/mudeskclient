@@ -453,21 +453,28 @@ trait GatewayRpc
         }
         $this->stream();
         $len = strlen($this->pkt);
-        for ($o = 0; $len - $o >= 16;) {
-            $n = unpack('v', $this->pkt, $o + 8)[1];
-            if ($n < 16) {
-                throw new ProtocolException("Gateway: RPC PDU of $n bytes", 'gateway');
+        // (each PDU taken before it is read, and what was read let go even when one ends the tunnel: before, the end's close
+        // read those again, their signatures' numbers already used, failed on the first, and closed at once, without the
+        // gateway's answer; it could then take one channel's end before the close the other carried)
+        $o = 0;
+        try {
+            while ($len - $o >= 16) {
+                $n = unpack('v', $this->pkt, $o + 8)[1];
+                if ($n < 16) {
+                    throw new ProtocolException("Gateway: RPC PDU of $n bytes", 'gateway');
+                }
+                if ($len - $o < $n) {
+                    break;
+                }
+                $at = $o;
+                $o += $n;
+                if ($this->rpcOne(substr($this->pkt, $at, $n))) {   // (the old OUT channel ended: what came after its end is not read)
+                    $o = $len;
+                }
             }
-            if ($len - $o < $n) {
-                break;
-            }
-            $switched = $this->rpcOne(substr($this->pkt, $o, $n));
-            $o += $n;
-            if ($switched) {                                 // (the old OUT channel ended: what came after its end is not read)
-                $o = $len;
-            }
+        } finally {
+            $this->pkt = $o > 0 ? substr($this->pkt, $o) : $this->pkt;
         }
-        $this->pkt = $o > 0 ? substr($this->pkt, $o) : $this->pkt;
     }
 
     /** One PDU of the gateway; true when it was the last of an OUT channel made again (the new one read from then on). */

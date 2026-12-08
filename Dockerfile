@@ -13,7 +13,8 @@ RUN docker-php-ext-install pcntl \
  && a2enmod ssl headers setenvif mime proxy proxy_http proxy_wstunnel \
  && a2dissite 000-default \
  && sed -i 's/^Listen 80$//' /etc/apache2/ports.conf \
- && mkdir -p /etc/mudesk/tls
+ && mkdir -p /etc/mudesk/tls \
+ && find / -xdev -type f -perm /6000 -exec chmod a-s {} +   # (no program that gains privileges: nothing here needs one)
 COPY docker/apache.conf /etc/apache2/sites-available/mudesk.conf
 COPY docker/php.ini /usr/local/etc/php/conf.d/mudesk.ini
 COPY docker/entrypoint.sh /usr/local/bin/mudesk-entrypoint
@@ -31,3 +32,7 @@ HEALTHCHECK --interval=30s --timeout=5s --start-period=30s --retries=3 \
     CMD php -r '$c = stream_context_create(["ssl" => ["verify_peer" => false, "verify_peer_name" => false], "http" => ["timeout" => 4]]); exit(@file_get_contents("https://127.0.0.1/health.php", false, $c) === false ? 1 : 0);'
 ENTRYPOINT ["mudesk-entrypoint"]
 CMD ["apache2-foreground"]
+# stopped with TERM, which the entrypoint takes: the WebSocket service first, its sessions ended in order (audited, their
+# files removed), then Apache. Before, the base image's SIGWINCH went to Apache alone, and the service's sessions were
+# ended with the container, with no end audited (give it 45 s: compose.yaml's stop_grace_period, the chart's pod)
+STOPSIGNAL SIGTERM

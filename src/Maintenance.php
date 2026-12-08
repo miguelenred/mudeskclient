@@ -10,23 +10,25 @@ namespace MuDesk;
  * a hosting turns PHP's own session cleanup off: the temporary files of unfinished writes, the part of a file an upload was
  * replacing left half way, the files of sessions no longer running (their uploads, print jobs and socket, also one in the
  * system's temporary folder), web sessions past their life,
- * the lock files of deleted users, and what the retention settings let go (traces, recordings, audit days).
+ * the lock files of deleted users, and what the retention settings let go (traces, recordings, audit days, the marks of
+ * the session ids used). Lock files an earlier version made readable by others are made this account's only.
  */
 final class Maintenance
 {
     public const EVERY = 3600;               // seconds between two runs
     public const OLD   = 3600;               // a temporary file this old is a leftover (a write takes milliseconds)
+    private const GONE = 5;                  // seconds each run spends on the folders left half deleted
 
     /** Runs it if an hour went by since the last run (one request at a time; the others go on at once). */
     public static function maybe(): void
     {
         $stamp = Config::dir('run/maintenance');
         $last  = @filemtime($stamp);
-        if ($last !== false && time() - $last < self::EVERY) {
+        if ($last !== false && $last <= time() + 60 && time() - $last < self::EVERY) {   // (not a date ahead: the clock put right since)
             return;
         }
         @mkdir(Config::dir('run'), 0700, true);
-        $l = @fopen(Config::dir('run/maintenance.lock'), 'c');
+        $l = @Store::lockFile(Config::dir('run/maintenance.lock'));
         if ($l === false || !flock($l, LOCK_EX | LOCK_NB)) {
             $l && fclose($l);
             return;
@@ -34,7 +36,7 @@ final class Maintenance
         try {
             clearstatcache(true, $stamp);
             $last = @filemtime($stamp);
-            if ($last === false || time() - $last >= self::EVERY) {
+            if ($last === false || $last > time() + 60 || time() - $last >= self::EVERY) {
                 @touch($stamp);
                 self::run();
             }
@@ -143,15 +145,15 @@ final class Maintenance
             }
         }
         // the part of a file being replaced by an upload, left half way a day ago (the browser closed, the network gone): removed,
-        // and the file it was to replace counts in the quota again (as files.php does with one it drops). Found through the
-        // notes files.php keeps (Files::notePart): the users' folders are not walked. Not while that user uploads (its lock)
+        // its room given back (the file it was to replace kept its own all along, see files.php). Found through the notes
+        // files.php keeps (Files::notePart): the users' folders are not walked. Not while that user uploads (its lock)
         foreach (glob(Config::dir('tmp/upload-*.parts')) ?: [] as $f) {
             $uid = substr(basename($f), 7, -6);
             if (!isset($users[$uid])) {
                 @unlink($f);
                 continue;
             }
-            $l = @fopen(Config::dir("tmp/upload-$uid.lock"), 'c');
+            $l = @Store::lockFile(Config::dir("tmp/upload-$uid.lock"));
             if ($l === false || !flock($l, LOCK_EX | LOCK_NB)) {
                 $l && fclose($l);
                 continue;
@@ -166,7 +168,6 @@ final class Maintenance
                 if (self::older($part, $now - 86400)) {
                     Files::delete($uid, $part);
                     clearstatcache();
-                    is_file($path) && Files::charge($uid, (int)filesize($path));
                     $out['tmp']++;
                 }
                 if (is_file($part)) {
@@ -188,11 +189,46 @@ final class Maintenance
                 $out['locks']++;
             }
         }
+        // the lock files made readable by others (the server's umask, 0644) before they were made this account's only
+        // (Store::lockFile): another account of a shared server could open one and hold its lock, and every request that
+        // needed it waited. Not on Windows, where a file's mode is only whether it can be written
+        if (DIRECTORY_SEPARATOR === '/') {
+            foreach (['', 'connections', 'hosts', 'run', 'tmp'] as $dir) {
+                foreach (glob(Config::dir($dir === '' ? '*.lock' : "$dir/*.lock")) ?: [] as $f) {
+                    self::own($f);
+                }
+            }
+            foreach (glob(Config::dir('files/*.quota')) ?: [] as $f) {   // (each user's quota counter: locked by every write)
+                self::own($f);
+            }
+            self::own(Config::dir('audit/.lock'));
+        }
         // what the retention settings let go, also on a site nobody signs in to for a while
         Rdp\Trace::cleanup();
         Recording::cleanup();
         Audit::purge();
+        Sessions::forgetUsed($now);                   // (the marks of the session ids used, as long as the audit's lines)
+        // a folder of a user's being deleted when its request was cut off (Files::delete), or a deleted user's: the last, and
+        // GONE seconds of it each time (this is somebody's request: before, a big one kept it waiting until all of it went)
+        $until = microtime(true) + self::GONE;
+        foreach (glob(Config::dir('tmp/gone-*')) ?: [] as $f) {
+            if (microtime(true) < $until && self::older($f, $old)) {
+                $was = (int)@filemtime($f);
+                Files::remove($f, true, $until);
+                clearstatcache();
+                is_dir($f) ? @touch($f, $was) : $out['tmp']++;        // (as old as it was: the rest at the next run)
+            }
+        }
         return $out;
+    }
+
+    /** File $f made this account's only (0600) when others may read it. */
+    private static function own(string $f): void
+    {
+        $mode = @fileperms($f);
+        if ($mode !== false && ($mode & 0077) !== 0 && is_file($f)) {
+            @chmod($f, 0600);
+        }
     }
 
     private static function older(string $f, int $than): bool

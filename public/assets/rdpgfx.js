@@ -57,8 +57,10 @@ export class Zgfx {
       return at + data.length;
     }
     if (!data.length) return at;
-    const end = Math.min(buf.length, at + 65535), h = this.hist;
-    let o = at, hpos = this.hpos, remaining = (data.length - 1) * 8 - data[data.length - 1];
+    // written into the history only (one store a byte, not two), then copied out of it whole at the end (a segment is at most
+    // 65535 bytes, far less than the ring: it cannot overwrite itself there)
+    const end = Math.min(buf.length, at + 65535), h = this.hist, h0 = this.hpos;
+    let o = at, hpos = h0, remaining = (data.length - 1) * 8 - data[data.length - 1];
     // bit reader in local variables (it is the hot loop): cur holds the curBits bits read ahead from data[p - 1] back,
     // zeros past the end of the data; each read below is: refill, then take n bits, most significant first
     let p = 0, cur = 0, curBits = 0, n = 0, v = 0;
@@ -77,7 +79,8 @@ export class Zgfx {
       }
       if (!ZGFX_MATCH[t]) {
         if (o === end) throw new Error('ZGFX: segment too long');
-        buf[o++] = h[hpos] = ZGFX_BASE[t] + v;
+        o++;
+        h[hpos] = ZGFX_BASE[t] + v;
         if (++hpos === HISTORY) hpos = 0;
         continue;
       }
@@ -107,10 +110,18 @@ export class Zgfx {
         if (o + count > end) throw new Error('ZGFX: segment too long');
         if (dist > HISTORY) throw new Error('ZGFX: match beyond the history');   // (its tokens reach 33 MB back: it read before the ring)
         let src = (hpos - dist + HISTORY) % HISTORY;
-        for (let i = 0; i < count; i++) {                // byte by byte: the source may overlap what is written
-          buf[o++] = h[hpos] = h[src];
-          if (++src === HISTORY) src = 0;
-          if (++hpos === HISTORY) hpos = 0;
+        o += count;
+        if (count >= 16 && hpos >= dist && hpos + count <= HISTORY) {
+          // a long one away from the ring's ends: copied a block at a time, each no longer than what is already there (a source
+          // overlapping what it writes repeats its first dist bytes: blocks of dist, 2 dist, 4 dist...: the same bytes)
+          for (let f = 0; f < count;) { const n = Math.min(dist + f, count - f); h.copyWithin(hpos + f, src, src + n); f += n; }
+          if ((hpos += count) === HISTORY) hpos = 0;
+        } else {
+          for (let i = 0; i < count; i++) {              // byte by byte: the source may overlap what is written
+            h[hpos] = h[src];
+            if (++src === HISTORY) src = 0;
+            if (++hpos === HISTORY) hpos = 0;
+          }
         }
       } else {                                       // literal run, byte aligned
         while (curBits < 15) { cur = ((cur << 8) | data[p++]) >>> 0; curBits += 8; }
@@ -119,16 +130,17 @@ export class Zgfx {
         remaining -= curBits + count * 8;
         cur = curBits = 0;
         if (o + count > end || p + count > data.length) throw new Error('ZGFX: bad literal run');
-        const lit = data.subarray(p, p + count);
-        buf.set(lit, o);
         this.hpos = hpos;
-        this.#keep(lit);
+        this.#keep(data.subarray(p, p + count));
         hpos = this.hpos;
         o += count;
         p += count;
       }
     }
     this.hpos = hpos;
+    const len = o - at, first = Math.min(len, HISTORY - h0);   // what it wrote, out of the ring (wrapping at its end)
+    buf.set(h.subarray(h0, h0 + first), at);
+    if (first < len) buf.set(h.subarray(0, len - first), at + first);
     return o;
   }
 
@@ -222,8 +234,12 @@ const bgr = (s, p) => (0xff000000 | (s[p + 2]) | (s[p + 1] << 8) | (s[p] << 16))
 
 export class ClearCodec {
   constructor() {
-    this.vbars = new Array(32768);
-    this.short = new Array(16384);
+    // the vBar caches as flat arrays (made on the first band): an entry's pixels at index * VBAR, its length in vlen / slen
+    // (0: never set). Before, two or three small arrays a column of every band (a short vBar, the vBar, a view of it)
+    this.vbars = null;                                   // 32768 vBars of up to 52 pixels
+    this.vlen = null;
+    this.short = null;                                   // 16384 short vBars (their first 52 pixels)
+    this.slen = null;
     this.vCursor = 0;
     this.sCursor = 0;
   }
@@ -274,6 +290,11 @@ export class ClearCodec {
   }
 
   #bands(s, out, width, height) {
+    if (!this.vbars) {
+      this.vbars = new Uint32Array(32768 * 52); this.vlen = new Uint8Array(32768);
+      this.short = new Uint32Array(16384 * 52); this.slen = new Uint8Array(16384);
+    }
+    const vbars = this.vbars, vlen = this.vlen, short = this.short, slen = this.slen;
     const dv = new DataView(s.buffer, s.byteOffset, s.byteLength);
     let p = 0;
     while (p + 11 <= s.length) {
@@ -283,28 +304,33 @@ export class ClearCodec {
       p += 11;
       const h = yEnd - yStart + 1;
       if (h < 1 || h > 52) throw new Error('ClearCodec: bad band height');   // a vBar has 52 pixels at most
+      const rows = Math.min(h, height - yStart);           // (the band's rows inside the rectangle)
       for (let x = xStart; x <= xEnd; x++) {
         const hdr = dv.getUint16(p, true);
         p += 2;
-        let vbar;
+        let v, n;                                        // the vBar: its entry, and how many of its pixels there are
         if ((hdr & 0xc000) === 0x4000 || (hdr & 0xc000) === 0x0000) {   // short vBar: hit or miss
-          let yOn, pix;
-          if (hdr & 0x4000) { pix = this.short[hdr & 0x3fff]; yOn = s[p++]; }
+          let yOn, si, count;
+          if (hdr & 0x4000) { si = hdr & 0x3fff; yOn = s[p++]; count = slen[si]; }
           else {
             yOn = hdr & 0xff;
-            const count = ((hdr >> 8) & 0x3f) - yOn;
-            pix = new Uint32Array(Math.max(0, count));
-            for (let i = 0; i < count; i++, p += 3) pix[i] = bgr(s, p);
-            this.short[this.sCursor] = pix;
-            this.sCursor = (this.sCursor + 1) % 16384;
+            count = Math.max(0, ((hdr >> 8) & 0x3f) - yOn);
+            si = this.sCursor;
+            // (52 pixels kept at most: no band is taller, so no more is ever drawn of it)
+            for (let i = 0, d = si * 52; i < count; i++, p += 3, d++) if (i < 52) short[d] = bgr(s, p);
+            slen[si] = count;
+            this.sCursor = (si + 1) % 16384;
           }
-          vbar = new Uint32Array(h).fill(bkg);
-          if (pix) vbar.set(pix.subarray(0, Math.max(0, Math.min(pix.length, h - yOn))), Math.min(yOn, h));
-          this.vbars[this.vCursor] = vbar;
-          this.vCursor = (this.vCursor + 1) % 32768;
-        } else vbar = this.vbars[hdr & 0x7fff] || new Uint32Array(h);   // full vBar cache hit (unknown: left untouched)
+          v = this.vCursor;
+          const vb = v * 52, at = Math.min(yOn, h), k = Math.max(0, Math.min(count, h - yOn));
+          vbars.fill(bkg, vb, vb + h);
+          for (let i = 0, d = vb + at, q = si * 52; i < k; i++) vbars[d + i] = short[q + i];
+          vlen[v] = n = h;
+          this.vCursor = (v + 1) % 32768;
+        } else { v = hdr & 0x7fff; n = vlen[v]; }        // full vBar cache hit (unknown: n 0, left untouched)
         if (x >= width) continue;
-        for (let y = 0; y < h && yStart + y < height; y++) out[(yStart + y) * width + x] = vbar[y];
+        const vb = v * 52;
+        for (let y = 0, o = yStart * width + x; y < rows; y++, o += width) out[o] = y < n ? vbars[vb + y] : 0;
       }
     }
   }
@@ -364,10 +390,23 @@ function avcCodec(nal) {                         // codec string from the SPS (a
   }
   return null;
 }
-const isKey = (nal) => {
-  for (let i = 0; i + 3 < nal.length; i++) if (nal[i] === 0 && nal[i + 1] === 0 && nal[i + 2] === 1 && (nal[i + 3] & 0x1f) === 5) return true;
-  return false;
-};
+/**
+ * An access unit as a chunk for the decoder: a key frame when its first slice is an IDR one (every slice of a picture is of
+ * one kind), its SPS rewritten (fixColour) only when one comes before that slice, where an SPS must be. The scan stops at
+ * that first slice: before, every P frame was gone through whole twice (an IDR NAL looked for, then an SPS), 0.1 ms each
+ * for 60 KB.
+ */
+function avcChunk(nal, timestamp) {
+  let type = 0, sps = false;
+  for (let i = 0; i + 3 < nal.length; i++) {
+    if (nal[i] !== 0 || nal[i + 1] !== 0 || nal[i + 2] !== 1) continue;
+    const t = nal[i + 3] & 0x1f;
+    if (t === 7) sps = true;
+    else if (t >= 1 && t <= 5) { type = t; break; }
+    i += 2;
+  }
+  return new EncodedVideoChunk({ type: type === 5 ? 'key' : 'delta', timestamp, data: sps || type === 5 ? fixColour(nal) : nal });
+}
 
 // AVC420 in RDP is BT.709 full range, but the SPS usually does not say so and decoders then assume limited range.
 // The SPS is rewritten with that colour description (VUI video signal type), which every browser honours.
@@ -619,6 +658,17 @@ const DESKTOP_MAX = 1 << 26;                       // largest desktop accepted, 
 const GFX_CODECS = { 0: 'uncompressed', 3: 'remoteFX', 8: 'clearCodec', 10: 'planar', 11: 'avc420', 12: 'alpha', 14: 'avc444', 15: 'avc444v2' };
 const STALL = 1000;                                // ms an H.264 decoder may owe pictures without giving any (see #unstall)
 const REFRESH_GAP = 2000;                          // ms between two full pictures asked for (see #refresh)
+// the pixels one message may draw, decode, fill or copy: 16 times the output (#room). A whole RemoteFX picture is about 3
+// times (its rectangle, its tiles, their conversion), H.264 or planar once; past it, the message's drawing is left out
+// and a full picture asked for. Before, any number of its PDUs: 68 bytes made 3 GiB of pixels, 213 bytes 65,535 fills
+// of the whole surface (minutes of the page's thread)
+const MSG_SCREENS = 16;
+// what a new surface, a mapping or a change of output counts in that at least (some 8,000 of them in a message for a
+// 1920 x 1080 page). Before, nothing: 45 bytes from a server made 4,000 desktops of another size, one after another
+const OP_PX = 4096;
+// surfaces with an H.264 decoder of their own, at most (a monitor's, a RemoteApp window's): past it, the one used least
+// lately is closed (its next picture asked for whole). Before, any number: 2,000 surfaces of 1 x 1 had 2,000 decoders
+const AVC_MAX = 8;
 
 export class GfxPipeline {
   constructor(emit) {
@@ -632,6 +682,7 @@ export class GfxPipeline {
     this.argb = new Set();                          // surfaces with an alpha channel
     this.sizes = new Map();                         // surfaceId -> [width, height]
     this.outArea = 0;                               // pixels of the graphics output (ResetGraphics)
+    this.asked = 0;                                 // the most pixels the page asked for its desktop (0: not known): see #room
     this.slots = new Map();                         // cache slot -> its bytes (CACHE_MAX in all)
     this.cached = 0;
     this.queue = [];                                // ordered ops waiting for asynchronous video frames
@@ -642,6 +693,10 @@ export class GfxPipeline {
     this.watched = 0;
     this.refreshed = -Infinity;                     // when a full picture was last asked for (#refresh)
     this.stats = null;                              // diagnostic mode: message and codec counts
+    this.spent = 0;                                 // pixels the message being read drew so far, and its most (see MSG_SCREENS)
+    this.budget = 0;
+    this.resets = 0;                                // the message's changes of output (the first one is free)
+    this.videos = new Map();                        // surfaces with an H.264 decoder, the one used least lately first (AVC_MAX)
   }
 
   #out(op, transfer = []) {
@@ -667,9 +722,14 @@ export class GfxPipeline {
     const data = this.zgfx.decompress(u8);
     const dv = new DataView(data.buffer, data.byteOffset, data.byteLength);
     let p = 0;
+    this.spent = this.resets = 0;
+    this.budget = MSG_SCREENS * this.#room();
     while (p + 8 <= data.length) {
       const cmd = dv.getUint16(p, true), len = dv.getUint32(p + 4, true);
       if (len < 8 || p + len > data.length) break;
+      // past its budget, the message's drawing (wire to surface, fills, copies, cache, new surfaces, mappings, outputs) is
+      // left out; the rest still counts
+      if (this.spent > this.budget && (cmd <= 7 && cmd !== 3 || cmd === 9 || cmd >= 14 && cmd !== 0x13)) { p += len; continue; }
       if (this.stats) {                              // (the codec of a PDU long enough to have one: outside the try below, it threw)
         const k = cmd === 0x0001 && len >= 12 ? 'wireToSurface1:' + (GFX_CODECS[dv.getUint16(p + 10, true)] ?? dv.getUint16(p + 10, true)) : GFX_CMDS[cmd] ?? 'cmd' + cmd;
         this.stats[k] = (this.stats[k] || 0) + 1;
@@ -687,6 +747,13 @@ export class GfxPipeline {
     return { l: dv.getUint16(o, true), t: dv.getUint16(o + 2, true), r: dv.getUint16(o + 4, true), b: dv.getUint16(o + 6, true) };
   }
 
+  /** px more pixels drawn by the message (see MSG_SCREENS): past its budget, it throws (said once: the rest is left out). */
+  #spend(px) {
+    if ((this.spent += px) <= this.budget) return;
+    this.#refresh();
+    throw new Error(`GFX: a message drawing over ${MSG_SCREENS} times the output (the rest of its drawing left out)`);
+  }
+
   /** $n rectangles from $o on: as they are up to RECTS_MAX, else their bounding box (see RECTS_MAX). */
   #rects(dv, o, n) {
     const rects = [];
@@ -700,65 +767,87 @@ export class GfxPipeline {
     return box.r > box.l && box.b > box.t ? [box] : [];
   }
 
+  /**
+   * The output's pixels the surfaces are measured against: the output the server declared, but no more than the page asked
+   * for its desktop (a quarter more: a monitor of its own size, a scale) when the page said it (asked), and 1920 x 1080 at
+   * least. Before, the server's word alone: a hostile one declaring a 8192 x 8192 output made the browser hold a gigabyte
+   * of surfaces; now 4 times what this page shows, and a quarter, at most (some 40 MB for a 1920 x 1080 one).
+   */
+  #room() {
+    return Math.max(this.asked > 0 ? Math.min(this.outArea, Math.ceil(this.asked * 1.25)) : this.outArea, 1920 * 1080);
+  }
+
   #pdu(cmd, s, dv) {
     switch (cmd) {
       case 0x0009: {
         const id = dv.getUint16(0, true), w = dv.getUint16(2, true), h = dv.getUint16(4, true);
-        if (w > OUTPUT_MAX || h > OUTPUT_MAX) throw new Error(`GFX: surface of ${w} x ${h}`);
+        // (none of no size: the page cannot copy a canvas of 0 pixels, and its throwing lost the rest of the message, the
+        // end of frame too)
+        if (!w || !h || w > OUTPUT_MAX || h > OUTPUT_MAX) throw new Error(`GFX: surface of ${w} x ${h}`);
         // all the surfaces together within 4 times the output (each monitor has one; Windows adds a few more): a hostile
         // server could otherwise ask for any number of them, each up to 32766 x 32766
         // each no larger than the output (a monitor's: before, one of 16384 x 16384, a gigabyte, passed within the 4 times)
-        if (w * h > Math.max(this.outArea, 1920 * 1080)) throw new Error(`GFX: surface of ${w} x ${h} larger than the output`);
+        if (w * h > this.#room()) throw new Error(`GFX: surface of ${w} x ${h} larger than the output`);
         const [ow, oh] = this.sizes.get(id) || [0, 0];
         let area = w * h - ow * oh;
         for (const [sw, sh] of this.sizes.values()) area += sw * sh;
-        if (area > 4 * Math.max(this.outArea, 1920 * 1080)) throw new Error(`GFX: surfaces of ${area} pixels`);
+        if (area > 4 * this.#room()) throw new Error(`GFX: surfaces of ${area} pixels`);
+        this.#spend(Math.max(w * h, OP_PX));
         if (s[6] === 0x21) this.argb.add(id); else this.argb.delete(id);
         this.prog.deleteSurface(id);                   // (an id used again: the progressive tiles of the surface before are not its)
+        this.prog.fit(4 * this.#room());               // (its tile states within the surfaces' bound, see fit)
         this.sizes.set(id, [w, h]);
         this.#out({ op: 'create', id, w, h });
         break;
       }
       case 0x000a: {
-        const id = dv.getUint16(0, true), d = this.decoders.get(id), y = this.yuv.get(id);
-        if (d) {                                       // close() outputs nothing more and calls no error: free the waiting frames
-          for (const e of d.pending) e.ready = true;
-          d.pending = [];
-          d.dec.close();
-          this.decoders.delete(id);
-        }
-        if (y) {                                       // (AVC444: its two decoders, and the pictures they still owed)
-          for (const k of ['luma', 'chroma']) if (y[k]) { y[k].dec.close(); y[k] = null; }
-          for (const job of y.jobs) {
-            for (const e of job.entries) e.ready = true;
-            job.luma?.frame?.close();                  // (pictures of a browser without planes, held for the other stream's)
-            job.chroma?.frame?.close();
-          }
-          y.jobs = [];                                 // (a picture still being read finds nothing left to draw)
-          this.yuv.delete(id);
-          this.#flush();
-        }
+        const id = dv.getUint16(0, true);
+        this.#closeVideo(id);
+        this.videos.delete(id);
         this.prog.deleteSurface(id);
         this.sizes.delete(id);
         this.#out({ op: 'delete', id });
         break;
       }
-      case 0x000f: case 0x0017:                        // map surface to output (scaled: same fields first; it comes 1:1)
-        this.#out({ op: 'map', id: dv.getUint16(0, true), x: dv.getUint32(4, true), y: dv.getUint32(8, true) }); break;
+      case 0x0015: case 0x0018: {                      // map surface to a RemoteApp window (scaled: its target size after)
+        const id = dv.getUint16(0, true), win = dv.getUint32(2, true), w = dv.getUint32(10, true), h = dv.getUint32(14, true);
+        const scaled = cmd === 0x0018 && dv.byteLength >= 26;
+        this.#spend(OP_PX);                            // (the windows are drawn once for the message: GfxSurfaces.applyAll)
+        this.#out({ op: 'mapWindow', id, win, w, h, tw: scaled ? dv.getUint32(18, true) : w, th: scaled ? dv.getUint32(22, true) : h });
+        break;
+      }
+      case 0x000f: case 0x0017: {                      // map surface to output (scaled: same fields first; it comes 1:1)
+        const id = dv.getUint16(0, true), [sw, sh] = this.sizes.get(id) || [0, 0];
+        this.#spend(Math.max(sw * sh, OP_PX));         // (all of it copied to the desktop)
+        this.#out({ op: 'map', id, x: dv.getUint32(4, true), y: dv.getUint32(8, true) });
+        break;
+      }
       case 0x000e: {
         const w = dv.getUint32(0, true), h = dv.getUint32(4, true);
         if (w > OUTPUT_MAX || h > OUTPUT_MAX || w * h > DESKTOP_MAX) throw new Error(`GFX: output of ${w} x ${h}`);
+        if (this.resets++) this.#spend(Math.max(w * h, OP_PX));
         this.outArea = w * h;
+        this.budget = Math.max(this.budget, MSG_SCREENS * this.#room());   // (the output it said, from now on)
+        this.prog.fit(4 * this.#room());
         this.#out({ op: 'reset', w, h });
         break;
       }
       case 0x000b: break;                              // start frame
       case 0x000c: this.#out({ op: 'end', frame: dv.getUint32(0, true) }); break;
       case 0x0004: {
+        const id = dv.getUint16(0, true), [sw, sh] = this.sizes.get(id) || [0, 0];
         const color = (0xff000000 | (s[4] | (s[3] << 8) | (s[2] << 16))) >>> 0;   // after the surface id: B, G, R, XA
         const n = dv.getUint16(6, true), rects = [];
-        for (let i = 0; i < n; i++) rects.push(this.#rect(dv, 8 + i * 8));
-        this.#out({ op: 'fill', id: dv.getUint16(0, true), color, rects });
+        // each rectangle within its surface (one the wrong way round, as the page drew it: to the left or above), those of
+        // no size left out, their pixels counted (see MSG_SCREENS)
+        for (let i = 0, o = 8; i < n; i++, o += 8) {
+          const a = dv.getUint16(o, true), b = dv.getUint16(o + 2, true), c = dv.getUint16(o + 4, true), d = dv.getUint16(o + 6, true);
+          const l = Math.min(a, c, sw), t = Math.min(b, d, sh), r = Math.min(Math.max(a, c), sw), bt = Math.min(Math.max(b, d), sh);
+          if (r <= l || bt <= t) continue;
+          this.#spend((r - l) * (bt - t));
+          rects.push({ l, t, r, b: bt });
+        }
+        if (rects.length) this.#out({ op: 'fill', id, color, rects });
         break;
       }
       case 0x0005: {                                   // surface to surface: the rectangle inside its surface, each copy inside the other
@@ -766,6 +855,7 @@ export class GfxPipeline {
         const [sw, sh] = this.sizes.get(src) || [0, 0], [dw, dh] = this.sizes.get(dst) || [0, 0];
         // (as FreeRDP checks: one of 65535 x 65535 grew the page's scratch canvas to that size, kept for good)
         if (r.r < r.l || r.b < r.t || r.r > sw || r.b > sh) throw new Error('GFX: copy rectangle outside its surface');
+        this.#spend(n * (r.r - r.l) * (r.b - r.t));
         for (let i = 0; i < n; i++) {
           const x = dv.getUint16(14 + i * 4, true), y = dv.getUint16(16 + i * 4, true);
           if (x + r.r - r.l > dw || y + r.b - r.t > dh) throw new Error('GFX: copy outside its surface');
@@ -780,15 +870,17 @@ export class GfxPipeline {
         if (slot < 1 || slot > SLOTS_MAX) throw new Error('GFX: cache slot out of range');   // (65,536 tiny canvases were possible)
         const bytes = (r.r - r.l) * (r.b - r.t) * 4;
         if (this.cached - (this.slots.get(slot) || 0) + bytes > CACHE_MAX) throw new Error('GFX: bitmap cache over 100 MB');
+        this.#spend(bytes >> 2);
         this.cached += bytes - (this.slots.get(slot) || 0);
         this.slots.set(slot, bytes);
         this.#out({ op: 's2c', id, slot, rect: r });
         break;
       }
       case 0x0007: {
-        const n = dv.getUint16(4, true), pts = [];
+        const slot = dv.getUint16(0, true), n = dv.getUint16(4, true), pts = [];
+        this.#spend(n * ((this.slots.get(slot) || 0) >> 2));   // (each copy the slot's pixels)
         for (let i = 0; i < n; i++) pts.push([dv.getUint16(6 + i * 4, true), dv.getUint16(8 + i * 4, true)]);
-        this.#out({ op: 'c2s', slot: dv.getUint16(0, true), id: dv.getUint16(2, true), pts });
+        this.#out({ op: 'c2s', slot, id: dv.getUint16(2, true), pts });
         break;
       }
       case 0x0008: {
@@ -802,7 +894,13 @@ export class GfxPipeline {
       case 0x0002: {                                   // wire to surface 2: progressive, the whole surface
         const id = dv.getUint16(0, true), [w, h] = this.sizes.get(id) || [0, 0];
         if (dv.getUint16(2, true) !== 0x0009 || !w) break;
-        for (const b of this.prog.decode(id, s.subarray(13, 13 + dv.getUint32(9, true)), w, h)) {
+        let boxes;
+        try {
+          boxes = this.prog.decode(id, s.subarray(13, 13 + dv.getUint32(9, true)), w, h, this.budget - this.spent);
+        } finally {
+          this.#spend(this.prog.work);                 // (its tiles, their pixels and its boxes: see ProgressiveDecoder.decode)
+        }
+        for (const b of boxes) {
           this.#out({ op: 'px', id, x: b.x, y: b.y, w: b.w, h: b.h, px: b.px, blend: true, parts: b.parts }, [b.px.buffer]);
         }
         break;
@@ -818,6 +916,7 @@ export class GfxPipeline {
   #wire(id, codec, r, data) {
     const w = r.r - r.l, h = r.b - r.t, argb = this.argb.has(id), [sw, sh] = this.sizes.get(id) || [0, 0];
     if (w < 0 || h < 0 || r.r > sw || r.b > sh) throw new Error('GFX: rectangle outside the surface');   // as FreeRDP checks
+    this.#spend(w * h);
     let px;
     switch (codec) {
       case 0x0000: {                                   // uncompressed 32 bpp (B, G, R, A): a word at a time, red and blue swapped
@@ -839,7 +938,14 @@ export class GfxPipeline {
         this.#out({ op: 'px', id, x: r.l, y: r.t, w, h, px: c.px, blend: true, glyph: c.glyph < 4000 && w * h <= 1024 ? c.glyph : -1 }, [c.px.buffer]);
         return;
       }
-      case 0x0003: px = this.rfx.decode(data, w, h); this.#out({ op: 'px', id, x: r.l, y: r.t, w, h, px, blend: true }, [px.buffer]); return;
+      case 0x0003:
+        try {
+          px = this.rfx.decode(data, w, h, this.budget - this.spent);
+        } finally {
+          this.#spend(this.rfx.work);                  // (its tiles and their pixels: see RfxDecoder.decode)
+        }
+        this.#out({ op: 'px', id, x: r.l, y: r.t, w, h, px, blend: true }, [px.buffer]);
+        return;
       case 0x000c: { const a = this.#alpha(data, w * h); this.#out({ op: 'alpha', id, x: r.l, y: r.t, w, h, a }, [a.buffer]); return; }
       case 0x000b: case 0x000e: case 0x000f:
         // (not offered without WebCodecs: Drdynvc; one sent anyway queued its places and then stopped every later picture)
@@ -867,10 +973,44 @@ export class GfxPipeline {
     return a;
   }
 
+  /** Surface id's H.264 decoders closed (AVC420's, AVC444's two), the pictures they still owed freed. */
+  #closeVideo(id) {
+    const d = this.decoders.get(id), y = this.yuv.get(id);
+    if (d) {                                         // close() outputs nothing more and calls no error: free the waiting frames
+      for (const e of d.pending) e.ready = true;
+      d.pending = [];
+      d.dec.close();
+      this.decoders.delete(id);
+    }
+    if (y) {                                         // (AVC444: its two decoders, and the pictures they still owed)
+      for (const k of ['luma', 'chroma']) if (y[k]) { y[k].dec.close(); y[k] = null; }
+      for (const job of y.jobs) {
+        for (const e of job.entries) e.ready = true;
+        job.luma?.frame?.close();                    // (pictures of a browser without planes, held for the other stream's)
+        job.chroma?.frame?.close();
+      }
+      y.jobs = [];                                   // (a picture still being read finds nothing left to draw)
+      this.yuv.delete(id);
+    }
+    this.#flush();
+  }
+
+  /** Surface id uses H.264 now: past AVC_MAX surfaces, the decoders of the one used least lately are closed. */
+  #useVideo(id) {
+    const v = this.videos;
+    if (!v.delete(id) && v.size >= AVC_MAX) {
+      const old = v.keys().next().value;
+      v.delete(old);
+      this.#closeVideo(old);
+    }
+    v.set(id, true);
+  }
+
   #avc(id, data) {
     const dv = new DataView(data.buffer, data.byteOffset, data.byteLength);
     const n = data.length >= 4 ? dv.getUint32(0, true) : -1;
     if (n < 0 || 4 + n * 10 > data.length) throw new Error('GFX: AVC420 metablock beyond its data');
+    this.#useVideo(id);
     const rects = this.#rects(dv, 4, n);
     const nal = data.subarray(4 + n * 10);
     let d = this.decoders.get(id);
@@ -909,7 +1049,7 @@ export class GfxPipeline {
     d.pending.push(entry);
     try {
       if (nal.length) {
-        d.dec.decode(new EncodedVideoChunk({ type: isKey(nal) ? 'key' : 'delta', timestamp: this.ts++, data: fixColour(nal) }));
+        d.dec.decode(avcChunk(nal, this.ts++));
         this.#watch();
         return;
       }
@@ -939,6 +1079,7 @@ export class GfxPipeline {
       if (n < 0 || 4 + n * 10 > s.length) throw new Error('GFX: AVC444 metablock beyond its data');
       job.parts.push([kind, this.#rects(dv, 4, n), s.subarray(4 + n * 10)]);
     }
+    this.#useVideo(id);
     if (this.stats) {                                // (diagnostic mode: which streams come, and the first ones' NAL unit types)
       this.stats['avc444:LC' + lc] = (this.stats['avc444:LC' + lc] || 0) + 1;
       if ((this.avcNotes = (this.avcNotes || 0) + 1) <= 6) {
@@ -973,7 +1114,7 @@ export class GfxPipeline {
       if (!d.pending.length) d.last = performance.now();
       d.pending.push(p);
       try {
-        d.dec.decode(new EncodedVideoChunk({ type: isKey(nal) ? 'key' : 'delta', timestamp: this.ts++, data: fixColour(nal) }));
+        d.dec.decode(avcChunk(nal, this.ts++));
         this.#watch();
       } catch (e) {                                   // e.g. a delta frame first: nothing will come out for it
         this.emit({ op: 'log', msg: 'H.264: ' + e.message });
@@ -1139,6 +1280,7 @@ export class GfxPipeline {
     for (const e of this.queue) if (e.op.op === 'video') e.op.frame?.close();   // (an end of frame's is its number)
     this.decoders.clear();
     this.yuv.clear();
+    this.videos.clear();
     this.queue = [];
     for (const r of this.idlers.splice(0)) r();
   }

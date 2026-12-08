@@ -23,6 +23,13 @@ spec:
         {{- toYaml . | nindent 8 }}
         {{- end }}
     spec:
+      # time to stop in order (the WebSocket service's sessions, up to 30 s, then Apache: see the image's entrypoint)
+      terminationGracePeriodSeconds: 45
+      # (it never speaks to Kubernetes: no token of the cluster in it; the runtime's default system call filter)
+      automountServiceAccountToken: false
+      securityContext:
+        seccompProfile:
+          type: RuntimeDefault
       containers:
         - name: mudeskclient
           image: "{{ .Values.image.repository }}:{{ .Values.image.tag | default .Chart.AppVersion }}"
@@ -38,6 +45,10 @@ spec:
             {{- with .Values.workers }}
             - name: MUDESK_WORKERS
               value: {{ . | quote }}
+            {{- end }}
+            {{- if .Values.olderTransport }}
+            - name: MUDESK_GATEWAY_OLDER_TRANSPORT
+              value: "1"
             {{- end }}
           securityContext:
             allowPrivilegeEscalation: false
@@ -83,6 +94,7 @@ spec:
           {{- if .Values.tls.existingSecret }}
           secret:
             secretName: {{ .Values.tls.existingSecret }}
+            defaultMode: 0400                   # (the key readable by root alone: Apache reads it before it becomes www-data)
             items:
               - key: tls.crt
                 path: cert.pem

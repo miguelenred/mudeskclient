@@ -1,6 +1,10 @@
 <?php
 // MuDeskClient - https://miguelenred.es/mudeskclient - Apache License 2.0
 declare(strict_types=1);
+// (a router of PHP's built-in server: nothing when another web server runs it, as OpenLiteSpeed without its rewriting did)
+if (PHP_SAPI !== 'cli' && PHP_SAPI !== 'phpdbg' && PHP_SAPI !== 'cli-server') {
+    exit;
+}
 // An OpenID Connect provider for the tests (a router for PHP's built-in server): its configuration, its key (RS256) and its
 // token endpoint, which checks the client's secret and its PKCE verifier. The authorization step is the test's: the "code"
 // carries what a real provider would have kept from it (base64url JSON: nonce, challenge, the claims to give).

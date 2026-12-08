@@ -10,6 +10,7 @@ import { drawPicture } from './pagerec.js';
 const RATE = 48000;                                      // Opus's own rate: the sound is taken to it
 const KEY_EVERY = 5000;                                  // ms between key frames (where a player can start)
 const QUEUE = 8;                                         // pictures waiting for the encoder before the next is taken
+const SOUND_QUEUE = 16;                                  // seconds of sound waiting for the encoder before the rest waits here
 
 /** Whether this browser makes videos (Chrome and Edge 94, Firefox 130, Safari 26 and later). */
 export const canMakeVideo = () => typeof VideoEncoder === 'function' && typeof VideoFrame === 'function';
@@ -85,16 +86,66 @@ export class Resampler {
  * page plays them, see audio.js), apart from it after a pause or a lag; what is placed over something adds up, as it
  * would sound. What lies before the time the pictures (or the sound) reached is final: given to the encoder (silence
  * where there was none).
+ *
+ * Given as the encoder takes it: while it holds SOUND_QUEUE seconds (queued(), its encodeQueueSize), the rest waits here
+ * in order (silence as its length only) and goes on by itself as the encoder takes some (wait(): until it did); drain()
+ * until none waits. Before, everything up to a time went at once: after an hour still and silent, 3,600 seconds of
+ * silence in one loop, 1.3 GB held for the encoder and the page frozen for seconds.
  */
 export class SoundLine {
-  constructor(encode) {
+  constructor(encode, { queued = () => 0, wait = () => new Promise((r) => setTimeout(r, 0)) } = {}) {
     this.encode = encode;                                // (f32-planar left and right, sample index of the first)
-    this.done = 0;                                       // samples given to the encoder
+    this.queued = queued;
+    this.wait = wait;
+    this.backlog = [];                                   // what waits for the encoder: { planar (null: silence), n, first }
+    this.pumping = null;                                 // (the promise of what gives it, while it runs)
+    this.done = 0;                                       // samples final (given to the encoder, or waiting for it in order)
     this.end = 0;                                        // the furthest sample placed (a piece placed apart may end before it)
     this.buf = [new Float32Array(RATE), new Float32Array(RATE)];   // from `done` on
     // each source: its formats, the format its resampler is for, the sample where its next piece goes on
     this.remote = { formats: [], inUse: null, rs: null, next: 0 };
     this.mic = { fmt: null, inUse: null, rs: null, next: 0 };
+  }
+
+  /** Samples final from `first` on (planar: null for silence): to the encoder now, or after what waits for it. */
+  #give(planar, n, first) {
+    if (!this.backlog.length && this.queued() < SOUND_QUEUE) {
+      this.encode(planar ?? this.#silence(n), n, first);
+      return;
+    }
+    const last = this.backlog.at(-1);
+    if (!planar && last && !last.planar && last.first + last.n === first) last.n += n;   // silence after silence: one
+    else this.backlog.push({ planar, n, first });
+    this.pumping ??= this.#pump();
+  }
+
+  #silence(n) {
+    if (!this.zero || this.zero.length < n * 2) this.zero = new Float32Array(RATE * 2);
+    return this.zero.subarray(0, n * 2);                 // (the encoder copies what it is given)
+  }
+
+  async #pump() {
+    await null;                                          // (`pumping` is set before it can end)
+    try {
+      while (this.backlog.length) {
+        if (this.queued() >= SOUND_QUEUE) { await this.wait(); continue; }
+        const s = this.backlog[0], n = Math.min(s.n, RATE), first = s.first;
+        if (s.planar || n === s.n) this.backlog.shift();
+        else { s.n -= n; s.first += n; }
+        this.encode(s.planar ?? this.#silence(n), n, first);
+      }
+    } catch (e) {
+      this.backlog = [];                                 // (the encoder closed or failed: said by it)
+      this.failed = e;
+    } finally {
+      this.pumping = null;
+    }
+  }
+
+  /** Until nothing waits for the encoder (what waits went to it). */
+  async drain() {
+    while (this.pumping || this.backlog.length) await (this.pumping ??= this.#pump());
+    if (this.failed) throw this.failed;
   }
 
   /** The session's sound (frame 7): 'F' + its formats, 'W' + u16 the format + the samples. */
@@ -154,16 +205,21 @@ export class SoundLine {
     this.buf = this.buf.map((b) => { const a = new Float32Array(n); a.set(b); return a; });
   }
 
-  /** Everything before ms is final: to the encoder, in pieces of a second at most. */
+  /** Everything before ms is final: to the encoder, in pieces of a second at most (see #give). */
   upTo(ms) {
     const end = Math.round(ms * RATE / 1000);
     while (this.done < end) {
       const n = Math.min(end - this.done, RATE);
+      if (this.end <= this.done) {                       // nothing placed from here on: silence, nothing to copy or move
+        this.#give(null, n, this.done);
+        this.done += n;
+        continue;
+      }
       this.#room(this.done + n);
       const planar = new Float32Array(n * 2);
       planar.set(this.buf[0].subarray(0, n));
       planar.set(this.buf[1].subarray(0, n), n);
-      this.encode(planar, n, this.done);
+      this.#give(planar, n, this.done);
       const used = Math.max(n, this.end - this.done);   // (what was placed: moved to the start, the rest silence again)
       for (const b of this.buf) { b.copyWithin(0, n, used); b.fill(0, used - n, used); }
       this.done += n;
@@ -261,6 +317,10 @@ export async function recordingVideo({ sid, info, csrf, onProgress = () => {}, s
       } finally {
         data.close();                                    // (as the pictures: also when the encoder threw)
       }
+    }, {
+      queued: () => aenc.encodeQueueSize,
+      // until the encoder took some (at most 50 ms: a browser without its event, or one that failed and never says)
+      wait: () => new Promise((r) => { if ('ondequeue' in aenc) aenc.addEventListener('dequeue', r, { once: true }); setTimeout(r, 50); }),
     });
   }
 
@@ -284,7 +344,10 @@ export async function recordingVideo({ sid, info, csrf, onProgress = () => {}, s
   const take = async (ms) => {
     if (failed) throw failed;
     if (signal?.aborted) throw new Error('stopped');
-    sound?.upTo(ms);
+    if (sound) {
+      sound.upTo(ms);
+      await sound.drain();                               // (the sound as far as the picture, taken by its encoder: see SoundLine)
+    }
     drawPicture(octx, s.surface, s.ptr, s.pointerAt);
     const frame = new VideoFrame(out, { timestamp: Math.round(ms * 1000) });
     const key = ms - lastKey >= KEY_EVERY;
@@ -317,6 +380,7 @@ export async function recordingVideo({ sid, info, csrf, onProgress = () => {}, s
     if (failed) throw failed;
     const total = Math.max(end, (info.seconds || 0) * 1000);
     sound?.finish(total);
+    await sound?.drain();
     await venc.flush();
     if (aenc) await aenc.flush();
     if (failed) throw failed;

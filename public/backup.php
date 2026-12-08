@@ -11,7 +11,7 @@ require __DIR__ . '/../src/bootstrap.php';
 //                          encrypted as it is sent
 //   POST ?a=upload&id=&o=  a backup to restore, in pieces of the raw body (o: where it goes); restored by admin.backup.restore
 Http::guard();
-if (!isset($_COOKIE['MUDESKSID'])) {             // signed out: no session file is made for the request
+if (!Auth::hasCookie()) {             // signed out: no session file is made for the request
     Http::fail('auth', 401);
 }
 Auth::start();

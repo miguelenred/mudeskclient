@@ -22,7 +22,6 @@ namespace MuDesk;
  */
 final class Recording
 {
-    public const DAYS  = 30;                  // kept by default
     /**
      * Frame types kept: the picture and its size, the pointer and where the owner's mouse is, the state, the sound, the
      * microphone's format (13: what the browser is told when a program there starts recording) and what it sent (MIC), a
@@ -38,7 +37,35 @@ final class Recording
     private const PIECE = 1 << 20;            // plain bytes kept before they are encrypted and written
     /** Bytes a second a recording made in the browser may grow by at most (its video's highest bit rate is 6 Mbit/s and sound) */
     public const PAGE_RATE = 1 << 20;
+    /**
+     * Free disk a recording made in the browser leaves to everything else (the connections' recordings, the data, the
+     * audit): it stops before (said). Before, the page's recordings could take the disk whole, and then every connection
+     * recorded by policy ended for lack of room
+     */
+    public const RESERVE = 1 << 30;
     private const EVERY = 1.0;                // seconds: a piece at least this often (little is lost if the process dies)
+    /**
+     * Seconds after one recording made in the browser that its session's user may start the next one: started and stopped
+     * in a loop (the page's own requests), each was a recording more, its files and audit lines (before, without end)
+     */
+    public const GAP = 5;
+    /** Pieces after which a recording made in the browser looks again at what its user's take together (record_user_max_mb) */
+    private const CAP_EVERY = 10;
+
+    /**
+     * Of each session (its sid), when its first recording made in the browser started and the bytes of those already closed:
+     * the rate a page may send is counted over all its recordings of that session. Before, each new one could send 10 s
+     * more at once, and stopping and starting again without end went past PAGE_RATE
+     * @var array<string, array{float, int}>
+     */
+    private static array $pages = [];
+    /**
+     * Of each session (its sid), when its user last started a recording made in the browser (see GAP)
+     * @var array<string, float>
+     */
+    private static array $begun = [];
+    private float $rateT0;
+    private int $rateBefore = 0;
 
     /** @var resource|null */
     private $fh;
@@ -55,9 +82,12 @@ final class Recording
 
     private function __construct(public readonly string $sid, private array $meta, private int $max)
     {
-        $this->t0    = $this->last = microtime(true);
-        $this->size  = strlen(self::MAGIC);
-        $this->video = ($meta['kind'] ?? '') === 'video';
+        $this->t0     = $this->last = $this->rateT0 = microtime(true);
+        $this->size   = strlen(self::MAGIC);
+        $this->video  = ($meta['kind'] ?? '') === 'video';
+        if ($this->video) {
+            [$this->rateT0, $this->rateBefore] = self::$pages[(string)($meta['sid'] ?? '')] ??= [$this->t0, 0];
+        }
     }
 
     public static function dir(): string
@@ -100,9 +130,28 @@ final class Recording
         if (!is_dir($dir)) {
             @mkdir($dir, 0700, true);
         }
+        // one made in the browser: not when the disk is near full (RESERVE), nor past what its user's may take together
+        // (config.php 'record_user_max_mb', none by default), nor one its session's user starts less than GAP seconds after
+        // the last one they started there (an administrator's is not held back)
+        $ses = (string)($meta['sid'] ?? $sid);
+        $own = ($meta['kind'] ?? '') === 'video' && ($meta['started_as'] ?? '') === 'owner';
+        if (self::lowDisk(0)) {
+            return null;
+        }
+        if (($meta['kind'] ?? '') === 'video') {
+            if (self::userFull((string)($meta['uid'] ?? ''))) {
+                return null;
+            }
+            if ($own && microtime(true) - (self::$begun[$ses] ?? 0.0) < self::GAP) {
+                return null;
+            }
+        }
         $fh = @fopen(self::path($sid, 'rec'), 'xb');
         if ($fh === false) {
             return null;
+        }
+        if ($own) {
+            self::$begun[$ses] = microtime(true);
         }
         @chmod(self::path($sid, 'rec'), 0600);
         fwrite($fh, self::MAGIC);
@@ -173,7 +222,29 @@ final class Recording
      */
     public function overRate(): bool
     {
-        return $this->video && $this->size + strlen($this->buf) > (microtime(true) - $this->t0 + 10) * self::PAGE_RATE;
+        return $this->video && $this->rateBefore + $this->size + strlen($this->buf) > (microtime(true) - $this->rateT0 + 10) * self::PAGE_RATE;
+    }
+
+    /**
+     * Whether the recordings made in the browser of user $uid take together what config.php 'record_user_max_mb' lets them
+     * (none by default): no new one starts then, and one being made stops (see write()).
+     */
+    private static function userFull(string $uid): bool
+    {
+        $cap = max(0, (int)(Config::get('record_user_max_mb') ?? 0)) << 20;
+        if ($cap === 0) {
+            return false;
+        }
+        clearstatcache();                           // (the sizes PHP kept for this process: one being made grows)
+        return array_sum(array_map(static fn(array $m): int => (int)@filesize(self::path((string)$m['id'], 'rec')),
+            self::all(static fn(array $m): bool => ($m['uid'] ?? null) === $uid && ($m['kind'] ?? '') === 'video'))) >= $cap;
+    }
+
+    /** Whether the disk of the recordings would keep less than RESERVE free once $bytes more are written. */
+    private static function lowDisk(int $bytes): bool
+    {
+        $free = @disk_free_space(self::dir());
+        return $free !== false && $free - $bytes < self::RESERVE;
     }
 
     /** Called from the session's loop: what waits is written once a second. */
@@ -202,8 +273,13 @@ final class Recording
             return;
         }
         $rec = pack('V', 28 + strlen($ct)) . $iv . $tag . $ct;
-        if ($this->size + strlen($rec) > $this->max) {     // full: what comes later is not kept (said in its details)
+        // full: what comes later is not kept (said in its details); one made in the browser also when the disk would keep
+        // less than RESERVE free (looked at once a piece), and then it stops (failed: rdp.php stops it, the session goes on)
+        // (a connection's own too, whose session ends then: before, they took the disk whole, and nothing could be written)
+        $low = self::lowDisk(strlen($rec));
+        if ($low || $this->size + strlen($rec) > $this->max) {
             $this->full = true;
+            $this->failed = $this->failed || $low;
             $this->meta['truncated'] = true;
             $this->meta();
             return;
@@ -216,9 +292,20 @@ final class Recording
         }
         $this->size += strlen($rec);
         $this->piece++;
+        // one made in the browser, once its user's take together what they may (userFull, looked at after its first piece
+        // and then each CAP_EVERY): it stops there, whole up to it (failed: rdp.php stops it, the session goes on). Before,
+        // only when one started: one already running went on past it for as long as its session lasted
+        if ($this->video && $this->piece % self::CAP_EVERY === 1 && self::userFull((string)($this->meta['uid'] ?? ''))) {
+            $this->full = $this->failed = true;
+            $this->meta['truncated'] = true;
+            $this->meta();
+        }
     }
 
-    /** The session ended, or the recording was stopped: what waits is written and the details completed (end, duration, size). */
+    /**
+     * The session ended, or the recording was stopped: what waits is written and the details completed (end, duration, size);
+     * one made in the browser of which no video came is removed.
+     */
     public function close(array $end = []): void
     {
         if ($this->fh === null) {
@@ -227,6 +314,16 @@ final class Recording
         $this->write();
         fclose($this->fh);
         $this->fh   = null;
+        if ($this->video) {                        // (what the session's next one may send counts this one's bytes too)
+            self::$pages[(string)($this->meta['sid'] ?? '')][1] = $this->rateBefore + $this->size;
+        }
+        // one made in the browser of which no video came (stopped at once, or its page could not record): nothing to watch,
+        // removed with its details (its start and stop stay in the audit). Before, kept: started and stopped in a loop, a
+        // recording more each time
+        if ($this->video && $this->piece === 0 && @unlink(self::path($this->sid, 'rec'))) {
+            @unlink(self::path($this->sid, 'json'));
+            return;
+        }
         $this->meta = $end + ['ended' => date('c'), 'seconds' => (int)round(microtime(true) - $this->t0), 'bytes' => $this->size] + $this->meta;
         $this->meta();
     }
@@ -234,7 +331,12 @@ final class Recording
     private function meta(): void
     {
         $tmp = self::path($this->sid, 'json') . '.' . bin2hex(random_bytes(4)) . '.tmp';
-        if (@file_put_contents($tmp, json_encode($this->meta)) === false) {
+        $j = (string)json_encode($this->meta, JSON_INVALID_UTF8_SUBSTITUTE);
+        $h = @fopen($tmp, 'xb');                    // (on the disk before it takes the place of the one there, as the stores)
+        $w = $h !== false && fwrite($h, $j) === strlen($j) && fflush($h) && fsync($h);
+        $h && fclose($h);
+        if (!$w) {
+            @unlink($tmp);
             return;
         }
         @chmod($tmp, 0600);
@@ -250,6 +352,8 @@ final class Recording
     /** The details of a recording (who, connection, start, end, seconds, bytes), or null when there is none. */
     public static function info(string $sid): ?array
     {
+        clearstatcache();                           // (PHP 8.1/8.2: one removed by another process was still there to a
+                                                    // process that had asked before, until it asked about another file)
         if (!Sessions::validSid($sid) || !is_file(self::path($sid, 'rec'))) {
             return null;
         }
@@ -311,10 +415,16 @@ final class Recording
     public static function all(?callable $only = null): array
     {
         $out = [];
-        foreach (glob(self::dir() . '/*.json') ?: [] as $f) {
-            $id = basename($f, '.json');
-            $m  = Sessions::validSid($id) ? json_decode((string)@file_get_contents($f), true) : null;
-            if (is_array($m) && ($only === null || $only($m)) && is_file(self::path($id, 'rec'))) {
+        foreach (glob(self::dir() . '/*.rec') ?: [] as $f) {
+            $id = basename($f, '.rec');
+            if (!Sessions::validSid($id)) {
+                continue;
+            }
+            $m = json_decode((string)@file_get_contents(self::path($id, 'json')), true);
+            // its details lost (a power cut): shown all the same, with what is left, to be watched or deleted (before, kept for
+            // good and never shown). Not one whose details are about to be written
+            $m = is_array($m) ? $m : (($at = (int)@filemtime($f)) > 0 && $at < time() - 60 ? ['sid' => $id, 'started' => date('c', $at)] : null);
+            if ($m !== null && ($only === null || $only($m)) && is_file($f)) {
                 $out[] = ['id' => $id] + $m + ['started_as' => 'policy', 'running' => self::running($m)];
             }
         }
@@ -329,6 +439,12 @@ final class Recording
     public static function running(array $info): bool
     {
         return !isset($info['ended']) && Sessions::alive((string)($info['sid'] ?? ''));
+    }
+
+    /** Whether recording $info's session goes on, whether the recording itself ended or not. */
+    public static function live(array $info): bool
+    {
+        return Sessions::alive((string)($info['sid'] ?? ''));
     }
 
     /** Removes recording $id and its details; one still being written is not (false). */
@@ -346,7 +462,8 @@ final class Recording
 
     /**
      * Recordings older than the days of the settings go; with 0 (by default), none: kept until deleted by hand (called when
-     * a session starts, when one is listed and by the hourly housekeeping).
+     * a session starts, when one is listed and by the hourly housekeeping). Said in the audit, one line a run (before, they
+     * went without a trace, while one deleted by hand had its line).
      */
     public static function cleanup(): void
     {
@@ -355,11 +472,15 @@ final class Recording
             return;                                 // (kept until deleted by hand)
         }
         clearstatcache();                           // (the dates PHP kept for this process: a recording just ended looked old, or the reverse)
+        $gone = [];
         foreach (glob(self::dir() . '/*.rec') ?: [] as $f) {
-            if ((int)@filemtime($f) < time() - $days * 86400) {
-                @unlink($f);
+            if ((int)@filemtime($f) < time() - $days * 86400 && @unlink($f)) {
                 @unlink(substr($f, 0, -4) . '.json');
+                $gone[] = basename($f, '.rec');
             }
+        }
+        if ($gone !== []) {
+            Audit::log('recording_purge', ['count' => count($gone), 'days' => $days, 'recs' => array_slice($gone, 0, 50)], null, true);
         }
     }
 }

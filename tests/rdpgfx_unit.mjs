@@ -29,7 +29,7 @@ check('non-SPS access unit untouched', fixColour(hex('0000000165b80004')).length
 
 // SolidFill: the colour (B, G, R, XA) follows the surface id (Windows fills white areas with it; they came out red)
 let fill;
-new GfxPipeline((o) => { if (o.op === 'fill') fill = o; }).onData(hex('E004' + '0400 0000 18000000 0700 10203000 0100 0100 0200 0300 0400'));
+new GfxPipeline((o) => { if (o.op === 'fill') fill = o; }).onData(hex('E004' + '0900 0000 0f000000 0700 2000 2000 20' + '0400 0000 18000000 0700 10203000 0100 0100 0200 0300 0400'));
 check('SolidFill colour and rectangle', fill?.id === 7 && fill.color === 0xff102030 && JSON.stringify(fill.rects) === '[{"l":1,"t":2,"r":3,"b":4}]');
 
 // RemoteFX progressive: a tile outside the region rectangles is skipped (it threw a RangeError while dragging windows on Windows)
@@ -692,6 +692,24 @@ check('H.264: SPS in the last bytes', avcLogs.length === 0, avcLogs.join());
   check('GFX: each surface no larger than the output', [ops.join(), logs.join()].join(' / ') === 'reset,create,log / gfx: GFX: surface of 7680 x 2160 larger than the output',
     [ops.join(), logs.join()].join(' / '));
 }
+// ... and measured against the desktop the page asked for when it said it (the worker's 'size': its bounding box, scaled),
+// not only against what the server declares: a hostile server declaring 8192 x 8192 for a 1920 x 1080 page gets surfaces
+// of 4 x (1920 x 1080 x 1.25) pixels at most (before, 4 x 8192 x 8192: a gigabyte); a page that asks for more later (a
+// larger window, more monitors) has room for it
+{
+  const ops = [], logs = [];
+  const g = new GfxPipeline((o) => { ops.push(o.op); if (o.op === 'log') logs.push(o.msg); });
+  g.asked = 1920 * 1080;
+  g.onData(msg(pdu(14, [...le32(8192), ...le32(8192), ...le32(0)]), surface(1, 2400, 1080), surface(2, 2400, 1080), surface(3, 2400, 1080), surface(4, 2400, 1080),
+    surface(5, 2400, 1080), surface(6, 4096, 4096)));
+  const hostile = [ops.join(), logs.join(' | ')];
+  ops.length = logs.length = 0;
+  g.asked = 3840 * 2160;                                 // (a 4K window asked later)
+  g.onData(msg(pdu(10, [5, 0]), pdu(14, [...le32(3840), ...le32(2160), ...le32(0)]), surface(7, 3840, 2160)));
+  check('GFX: surfaces measured against the desktop the page asked for, not only the output a server declares', JSON.stringify([hostile, ops.join(), logs.join()])
+    === JSON.stringify([['reset,create,create,create,create,log,log', 'gfx: GFX: surfaces of 12960000 pixels | gfx: GFX: surface of 4096 x 4096 larger than the output'],
+      'delete,reset,create', '']), JSON.stringify([hostile, ops, logs]));
+}
 
 // ZGFX: a match reaches 2.5 MB back at most, the history (its tokens reach 33 MB: it read before the ring, giving zeros)
 check('ZGFX: match beyond the history refused', attempt(() => new Zgfx().decompress(hex('e024bf0000000006'))) === 'ZGFX: match beyond the history');
@@ -860,7 +878,9 @@ check('ZGFX: match beyond the history refused', attempt(() => new Zgfx().decompr
     globalThis.onmessage = null;
     await import('../public/assets/stream-worker.js');
     const frame = (type, d) => { const b = Buffer.alloc(5); b[0] = type; b.writeUInt32LE(d.length, 1); return new Uint8Array(Buffer.concat([b, d])); };
-    const reads = [frame(9, Buffer.from(msg(create(1), both(1)))), frame(14, Buffer.alloc(0))];
+    // (and a surface's creation cut short: the pipeline's log, which moves nothing, goes to the page with the others; before,
+    // the worker's batch took every operation to come with a transfer list, and a log, a note or a refresh threw there)
+    const reads = [frame(9, Buffer.from(msg(pdu(9, [7]), create(1), both(1)))), frame(14, Buffer.alloc(0))];
     globalThis.fetch = async () => ({ ok: true, body: { getReader: () => ({ read: async () => (reads.length ? { value: reads.shift(), done: false } : { done: true }) }) } });
     decs.length = 0;
     await globalThis.onmessage({ data: { url: 'https://gateway.test/rdp.php?a=stream', headers: {}, body: '' } });
@@ -870,9 +890,53 @@ check('ZGFX: match beyond the history refused', attempt(() => new Zgfx().decompr
     globalThis.fetch = fetch0;
     const after = posted.slice(posted.findIndex((m) => m.t === 'frame' && m.type === 14));
     check('stream worker: connected again, the AVC444 decoders closed and none of their pictures sent', decs.length === 2 && decs.every((x) => x.closed)
-      && after.length > 0 && !after.some((m) => m.t === 'gfx' && ['video', 'px'].includes(m.op.op)), JSON.stringify({ closed: decs.map((x) => x.closed), after: after.map((m) => m.op?.op ?? m.t) }));
+      && after.length > 0 && !after.some((m) => m.t === 'gfx' && (m.ops || [m.op]).some((o) => ['video', 'px'].includes(o.op))), JSON.stringify({ closed: decs.map((x) => x.closed), after: after.map((m) => (m.ops || [m.op]).map((o) => o?.op).join('+') || m.t) }));
+    const logs = posted.filter((m) => m.t === 'log').map((m) => m.msg), gfxLogs = posted.filter((m) => m.t === 'gfx').flatMap((m) => m.ops).filter((o) => o.op === 'log');
+    check('stream worker: an operation that moves nothing (a log) goes with the others of its message, and the surface after it too',
+      logs.length === 0 && gfxLogs.length === 1 && posted.some((m) => m.t === 'gfx' && m.ops.some((o) => o.op === 'create' && o.id === 1)), JSON.stringify({ logs, gfxLogs }));
   }
   globalThis.VideoDecoder = Dec0;
+}
+
+// RemoteApp with the graphics pipeline (HiDef): a surface mapped to a window (MapSurfaceToWindow, its scaled form too) reaches
+// the page with the window and the sizes; there each window's surface is drawn where its window is, from the bottom one up
+// (the order the server gave, the topmost first), at its mapped size (scaled to its target), once at the frame's end, the
+// desktop cleared first; one whose window is not shown is not drawn; a surface mapped to the output again is no window's
+{
+  const got = [];
+  const g = new GfxPipeline((o) => got.push(o));
+  const mapWin = (id, win, w, h, tw, th) => {
+    const x = Buffer.alloc(tw === undefined ? 18 : 26);
+    x.writeUInt16LE(id, 0); x.writeUInt32LE(win, 2); x.writeUInt32LE(0, 6); x.writeUInt32LE(w, 10); x.writeUInt32LE(h, 14);
+    if (tw !== undefined) { x.writeUInt32LE(tw, 18); x.writeUInt32LE(th, 22); }
+    return pdu(tw === undefined ? 21 : 24, x);
+  };
+  g.onData(msg(surface(1, 300, 200), surface(2, 400, 300), mapWin(1, 0x10, 300, 200), mapWin(2, 0x20, 380, 290, 760, 580)));
+  const parsed = got.filter((o) => o.op === 'mapWindow').map((o) => [o.id, o.win, o.w, o.h, o.tw, o.th]);
+  const { GfxSurfaces } = await import('../public/assets/gfxsurfaces.js');
+  const doc0 = globalThis.document, calls = [], dirt = [];
+  const ctx = { canvas: { width: 1920, height: 1080 }, clearRect: (...a) => calls.push(['clear', ...a]), drawImage: (c, ...a) => calls.push(['draw', c.tag, ...a]),
+    putImageData() {}, fillRect() {}, save() {}, restore() {} };
+  let tags = 0;
+  globalThis.document = { createElement: () => ({ width: 0, height: 0, tag: ++tags, getContext: () => ({ putImageData() {}, fillRect() {}, drawImage() {}, clearRect() {} }) }) };
+  const wins = new Map([[0x10, [100, 50]], [0x20, [30, 40]]]);
+  let order = [0x10, 0x20];                              // (0x10 on top)
+  const page = new GfxSurfaces({ out: () => ({ ctx }), dirty: (...a) => dirt.push(a), reset() {}, ack() {}, log() {}, note() {}, place: (id) => wins.get(id) || null, zorder: () => order });
+  page.applyAll([{ op: 'create', id: 1, w: 300, h: 200 }, { op: 'create', id: 2, w: 400, h: 300 },
+    { op: 'mapWindow', id: 1, win: 0x10, w: 300, h: 200, tw: 300, th: 200 }, { op: 'mapWindow', id: 2, win: 0x20, w: 380, h: 290, tw: 760, th: 580 },
+    { op: 'fill', id: 1, color: 0xff00ff00, rects: [{ l: 0, t: 0, r: 10, b: 10 }] }, { op: 'end', frame: 1 }]);
+  const first = calls.splice(0);
+  order = [0x20, 0x10];                                  // (now 0x20 on top) and 0x10 minimized
+  wins.delete(0x10);
+  page.windows();
+  const second = calls.splice(0);
+  page.applyAll([{ op: 'map', id: 2, x: 0, y: 0 }, { op: 'end', frame: 2 }]);
+  const third = calls.filter((c) => c[0] === 'clear').length;
+  globalThis.document = doc0;
+  check('RemoteApp with the graphics pipeline: a surface mapped to a window drawn where the window is, in their order, at its mapped size; not when hidden',
+    JSON.stringify([parsed, first, second, third]) === JSON.stringify([[[1, 0x10, 300, 200, 300, 200], [2, 0x20, 380, 290, 760, 580]],
+      [['clear', 0, 0, 1920, 1080], ['draw', 2, 0, 0, 380, 290, 30, 40, 760, 580], ['draw', 1, 0, 0, 300, 200, 100, 50, 300, 200]],
+      [['clear', 0, 0, 1920, 1080], ['draw', 2, 0, 0, 380, 290, 30, 40, 760, 580]], 0]), JSON.stringify([parsed, first, second, third]));
 }
 
 // ZGFX: exactly the size said (shorter was taken, the size said allocated all the same); a cache slot within 1..25600;
@@ -926,6 +990,182 @@ check('ZGFX: match beyond the history refused', attempt(() => new Zgfx().decompr
   const parts = boxes.reduce((n, b) => n + b.parts.length, 0);
   check('RemoteFX and progressive: many overlapping rectangles as their bounding box, at once', progMs < 1000 && rfxMs < 1000 && parts <= 4 * T,
     `${progMs.toFixed(0)} ms, ${rfxMs.toFixed(0)} ms, ${parts} parts`);
+}
+
+// a message draws, decodes, fills and copies 16 times the output at most (#room): a SolidFill of 65,535 rectangles of the
+// whole surface (213 bytes from a server after ZGFX) and 40 planar pictures of the whole surface (68 bytes) stop at it,
+// said once, a full picture asked for; the end of frame still goes. A rectangle the wrong way round is filled as the page
+// drew it, each one cut to its surface, those of no size left out. Before, all of them: minutes of the page's thread, 3 GiB
+{
+  const W = 1920, H = 1080, ops = [];
+  const g = new GfxPipeline((o) => ops.push(o));
+  const fillPdu = (rects) => {
+    const b = Buffer.alloc(8 + rects.length * 8);
+    b.writeUInt16LE(1, 0); b.writeUInt16LE(rects.length, 6);
+    rects.forEach((r, i) => r.forEach((v, k) => b.writeUInt16LE(v, 8 + i * 8 + k * 2)));
+    return pdu(4, b);
+  };
+  g.onData(msg(surface(1, W, H), fillPdu([[30, 40, 10, 20], [1900, 1070, 2500, 1200], [5, 5, 5, 9]]), end(1)));
+  const small = ops.find((o) => o.op === 'fill')?.rects;
+  ops.length = 0;
+  const planar = () => { const b = Buffer.alloc(18); b.writeUInt16LE(1, 0); b.writeUInt16LE(0x0a, 2); b[4] = 0x20; b.writeUInt16LE(W, 9); b.writeUInt16LE(H, 11); b.writeUInt32LE(1, 13); b[17] = 0x20; return pdu(1, b); };
+  const t0 = performance.now();
+  g.onData(msg(fillPdu(Array.from({ length: 65535 }, () => [0, 0, W, H])), end(2)));
+  const first = ops.splice(0).map((o) => o.op).join();
+  g.onData(msg(...Array.from({ length: 40 }, planar), end(3)));
+  const ms = performance.now() - t0;
+  const second = ops.map((o) => o.op), pics = second.filter((k) => k === 'px').length, logs = ops.filter((o) => o.op === 'log').map((o) => o.msg);
+  check('GFX: a message\'s drawing within 16 times the output, said once, the end of frame still out; fills cut to their surface',
+    JSON.stringify(small) === '[{"l":10,"t":20,"r":30,"b":40},{"l":1900,"t":1070,"r":1920,"b":1080}]' && first === 'refresh,log,end'
+    && pics === 16 && logs.length === 1 && /over 16 times the output/.test(logs[0]) && second.at(-1) === 'end' && ms < 15000,
+    JSON.stringify({ small, first, pics, logs, ms: Math.round(ms) }));
+}
+
+// changes of output, mappings and new surfaces counted too: thousands in a message (a few dozen bytes after ZGFX) stop at 16
+// times the output, said once, the end of frame still out. The page makes only the last of several changes of size in a row,
+// and puts RemoteApp's windows together once for a message, whatever ends of frame it has. Before, nothing counted them:
+// 4,000 desktops of another size, the whole surface copied for each mapping, all the windows drawn at each end of frame
+{
+  const ops = [], g = new GfxPipeline((o) => ops.push(o));
+  const u32 = (...v) => { const b = Buffer.alloc(v.length * 4); v.forEach((x, i) => b.writeUInt32LE(x, i * 4)); return b; };
+  const resetTo = (w, h) => pdu(0x0e, Buffer.concat([u32(w, h, 0), Buffer.alloc(320)]));
+  const map = (id) => pdu(0x0f, u32(id, 0, 0)), win = (id) => { const b = Buffer.alloc(18); b.writeUInt16LE(id, 0); b.writeUInt32LE(7, 2); b.writeUInt32LE(64, 10); b.writeUInt32LE(64, 14); return pdu(0x15, b); };
+  const run = (list) => { ops.length = 0; g.onData(msg(...list, end(5))); return ops.reduce((n, o) => ({ ...n, [o.op]: (n[o.op] || 0) + 1 }), {}); };
+  const resets = run(Array.from({ length: 4000 }, (_, i) => resetTo(1920, 1080 - i % 2)));
+  g.onData(msg(surface(1, 1920, 1080), surface(2, 64, 64), end(1)));
+  const maps = run(Array.from({ length: 4000 }, () => map(1)));
+  const wins = run(Array.from({ length: 20000 }, () => win(2)));
+  const made = run(Array.from({ length: 20000 }, (_, i) => surface(3 + i % 2, 8, 8)));
+  const { GfxSurfaces } = await import('../public/assets/gfxsurfaces.js');
+  const doc0 = globalThis.document, stub = () => ({ drawImage() {}, clearRect() {} });
+  globalThis.document = { createElement: () => ({ width: 0, height: 0, getContext: stub }) };
+  const desk = { canvas: { width: 64, height: 64 }, drawImage() {}, clearRect: () => cleared++ }, sizes = [], acks = [];
+  let cleared = 0;
+  const page = new GfxSurfaces({ out: () => ({ ctx: desk }), dirty() {}, reset: (w, h) => sizes.push([w, h]), ack: (f) => acks.push(f), log() {}, note() {}, place: () => [0, 0], zorder: () => [7] });
+  page.applyAll([{ op: 'reset', w: 1, h: 1 }, { op: 'reset', w: 2, h: 2 }, { op: 'reset', w: 64, h: 64 }, { op: 'create', id: 1, w: 8, h: 8 },
+    ...Array.from({ length: 50 }, (_, i) => [{ op: 'mapWindow', id: 1, win: 7, w: 8, h: 8, tw: 8, th: 8 }, { op: 'end', frame: i }]).flat()]);
+  globalThis.document = doc0;
+  check('GFX: changes of output, mappings and new surfaces within the message\'s 16 times the output, said once, the end of frame still out; the page resizes once and draws RemoteApp\'s windows once a message',
+    [[resets, 'reset', 17], [maps, 'map', 16], [wins, 'mapWindow', 8100], [made, 'create', 8100]].every(([n, k, most]) => n[k] > 0 && n[k] <= most && n.log === 1 && n.end === 1)
+    && JSON.stringify(sizes) === '[[64,64]]' && cleared === 1 && acks.length === 50, JSON.stringify({ resets, maps, wins, made, sizes, cleared, acks: acks.length }));
+}
+
+// a surface of no size refused (the page's copy of it threw, and the rest of its message was lost); the page: a copy to the
+// desktop that throws loses nothing else of its message (the surface made after it, a video frame closed, the end of frame
+// acknowledged: before, applyAll threw and all of that was lost); a surface's copies in one message past its own area, one
+// copy of all of it and no more (100 fills of 10 x 10 on 64 x 64: 40 copies, then the whole; before, one for each)
+{
+  const logs = [];
+  new GfxPipeline((o) => { if (o.op === 'log') logs.push(o.msg); }).onData(msg(surface(1, 0, 64), surface(2, 64, 0)));
+  const { GfxSurfaces } = await import('../public/assets/gfxsurfaces.js');
+  const doc0 = globalThis.document, img0 = globalThis.ImageData, rep0 = globalThis.reportError;
+  const stub = () => ({ putImageData() {}, fillRect() {}, drawImage() {}, clearRect() {}, save() {}, restore() {}, beginPath() {}, rect() {}, clip() {} });
+  globalThis.document = { createElement: () => ({ width: 0, height: 0, getContext: stub }) };
+  globalThis.ImageData = class { constructor(d, w, h) { Object.assign(this, { d, w, h }); } };
+  const reported = [];
+  globalThis.reportError = (e) => reported.push(e.message);
+  let draws = 0, acked = null, closed = 0, fail = true;
+  const desk = { canvas: { width: 1920, height: 1080 }, drawImage: () => { draws++; if (fail) throw new Error('InvalidStateError'); } };
+  const page = new GfxSurfaces({ out: () => ({ ctx: desk }), dirty() {}, reset() {}, ack: (f) => { acked = f; }, log() {}, note() {} });
+  page.applyAll([{ op: 'create', id: 1, w: 64, h: 64 }, { op: 'map', id: 1, x: 0, y: 0 }, { op: 'create', id: 2, w: 64, h: 64 },
+    { op: 'video', id: 2, frame: { close: () => closed++ }, rects: [{ l: 0, t: 0, r: 8, b: 8 }] }, { op: 'end', frame: 9 }]);
+  const kept = [page.surfaces.has(2), closed, acked, reported.join()];
+  fail = false;
+  draws = 0;
+  page.applyAll([{ op: 'map', id: 2, x: 64, y: 0 }]);
+  draws = 0;
+  page.applyAll(Array.from({ length: 100 }, (_, i) => ({ op: 'fill', id: 2, color: 0, rects: [{ l: i % 50, t: 0, r: i % 50 + 10, b: 10 }] })));
+  const merged = draws;
+  globalThis.document = doc0;
+  globalThis.ImageData = img0;
+  globalThis.reportError = rep0;
+  check('GFX: a surface of no size refused; a copy that throws loses nothing else of its message; a surface\'s copies past its area, one of all of it',
+    logs.length === 2 && logs.every((m) => /surface of (0 x 64|64 x 0)$/.test(m)) && JSON.stringify(kept) === '[true,1,9,"InvalidStateError"]' && merged === 41,
+    JSON.stringify({ logs, kept, merged }));
+}
+
+// RemoteFX: a tile is decoded only where it meets the region within the destination, and once whatever copies of a
+// rectangle the region has (64 copies of one: before, each tile converted 64 times, 2,000 tiles of 19 bytes took 14 s); its
+// work counted, past the limit given it throws (65,535 tiles took some 8 minutes)
+{
+  const N = 2000;
+  const region = (rects) => {
+    const b = Buffer.alloc(8 + 3 + rects.length * 8 + 4);
+    b.writeUInt16LE(0xccc6, 0); b.writeUInt32LE(b.length, 2); b.writeUInt16LE(rects.length, 9);
+    rects.forEach((r, i) => r.forEach((v, k) => b.writeUInt16LE(v, 11 + i * 8 + k * 2)));
+    return b;
+  };
+  const tiles = (n, tx = 0) => {
+    const b = Buffer.alloc(8 + 14 + 5 + n * 19);
+    b.writeUInt16LE(0xccc7, 0); b.writeUInt32LE(b.length, 2); b[8 + 6] = 1; b.writeUInt16LE(n, 8 + 8); b.fill(0x66, 22, 27);
+    for (let i = 0, t = 27; i < n; i++, t += 19) { b.writeUInt16LE(0xcac3, t); b.writeUInt32LE(19, t + 2); b.writeUInt16LE(tx, t + 9); }
+    return b;
+  };
+  const d = new RfxDecoder();
+  const t0 = performance.now();
+  d.decode(new Uint8Array(Buffer.concat([region(Array(64).fill([0, 0, 64, 64])), tiles(N)])), 1920, 1080);
+  const ms = performance.now() - t0, work = d.work;
+  d.decode(new Uint8Array(Buffer.concat([region([[0, 0, 64, 64]]), tiles(N, 5)])), 1920, 1080);   // (column 5: outside the region)
+  const outside = d.work;
+  const thrown = attempt(() => d.decode(new Uint8Array(Buffer.concat([region([[0, 0, 64, 64]]), tiles(N)])), 1920, 1080, 100 * 4096));
+  check('RemoteFX: tiles decoded only where they show, converted once, their work limited', work === N * 8192 && outside === 0
+    && /past its budget/.test(thrown) && ms < 8000, JSON.stringify({ work, outside, thrown, ms: Math.round(ms) }));
+}
+
+// RemoteFX progressive: the tile states kept within the surfaces' area (the tiles that cover 4 times the output, and 1,024
+// more): 4,000 surfaces of 1 x 1, a first pass on each, keep 3,049 at most (24 to 48 KB each; before, up to 16,384: 768 MB)
+{
+  const reg = Buffer.alloc(18 + 8 + 5 + 16 + 23);
+  reg.writeUInt16LE(0xccc4, 0); reg.writeUInt32LE(reg.length, 2); reg[6] = 64; reg.writeUInt16LE(1, 7);
+  reg[9] = 1; reg[10] = 1; reg.writeUInt16LE(1, 12); reg.writeUInt16LE(1, 22); reg.writeUInt16LE(1, 24);
+  reg.fill(0x66, 26, 31); reg[31] = 0; reg.fill(0x11, 32, 47);
+  reg.writeUInt16LE(0xccc6, 47); reg.writeUInt32LE(23, 49); reg[61] = 0xff;   // a first pass of full quality, empty
+  const w2 = (id) => { const b = Buffer.alloc(13); b.writeUInt16LE(id, 0); b.writeUInt16LE(9, 2); b[8] = 0x20; b.writeUInt32LE(reg.length, 9); return pdu(2, Buffer.concat([b, reg])); };
+  const g = new GfxPipeline(() => {});
+  for (let id = 1; id <= 4000; id += 500) {
+    const parts = [];
+    for (let k = id; k < id + 500; k++) parts.push(pdu(9, [k & 255, k >> 8, 1, 0, 1, 0, 0x20]), w2(k));   // (surface k, 1 x 1)
+    g.onData(msg(...parts));
+  }
+  check('progressive: the tile states kept within the surfaces\' area', g.prog.kept.size === Math.ceil(4 * 1920 * 1080 / 4096) + 1024 && g.prog.maxTiles === 3049,
+    `${g.prog.kept.size} kept, ${g.prog.maxTiles} at most`);
+}
+
+// RemoteFX progressive: a region whose count of rectangles runs past its block takes only those inside it (before, it read
+// the rest from the tiles after it, rectangles the count of what is allocated never saw: 21 KB of them took 316 MB)
+{
+  const W = 1920, H = 1080, parts = [];
+  const a = Buffer.alloc(18 + 16);                     // two 1 x 1 rectangles in opposite corners (sparse)
+  a.writeUInt16LE(0xccc4, 0); a.writeUInt32LE(a.length, 2); a[6] = 64; a.writeUInt16LE(2, 7);
+  a.writeUInt16LE(1, 22); a.writeUInt16LE(1, 24); a.writeUInt16LE(W - 1, 26); a.writeUInt16LE(H - 1, 28); a.writeUInt16LE(1, 30); a.writeUInt16LE(1, 32);
+  parts.push(a);
+  for (let k = 0; k < 10; k++) {
+    const b = Buffer.alloc(18), r = Buffer.alloc(512);  // a block with none inside it, saying 64; then what would be read as them
+    b.writeUInt16LE(0xccc4, 0); b.writeUInt32LE(18, 2); b[6] = 64; b.writeUInt16LE(64, 7);
+    r.writeUInt16LE(512, 2);
+    for (let i = 1; i < 64; i++) { r.writeUInt16LE(W, i * 8 + 4); r.writeUInt16LE(H, i * 8 + 6); }
+    parts.push(b, r);
+  }
+  const boxes = new ProgressiveDecoder().decode(1, new Uint8Array(Buffer.concat(parts)), W, H);
+  const px = boxes.reduce((n, b) => n + b.w * b.h, 0);
+  check('progressive: a region\'s rectangles only from its own block', px === 2, `${boxes.length} boxes, ${px} pixels`);
+}
+
+// H.264: 8 surfaces with a decoder at most; the 9th closes the decoder of the one used least lately (before, any number:
+// 2,000 surfaces of 1 x 1 had 2,000 decoders), and that one starts again at its next key frame
+{
+  const Dec0 = globalThis.VideoDecoder, decs = [];
+  globalThis.VideoDecoder = class extends Dec0 { constructor(o) { super(o); decs.push(this); } };
+  const g = new GfxPipeline(() => {});
+  for (let id = 1; id <= 9; id++) g.onData(msg(create(id), avc(id, key(100)), end(id)));
+  g.onData(msg(avc(2, delta), end(10)));               // (2 used again: 3 is now the one used least lately)
+  g.onData(msg(create(10), avc(10, key(100)), end(11)));
+  g.onData(msg(avc(1, key(100)), end(12)));            // (1 again, with a key frame: a decoder of its own again)
+  const open = decs.filter((d) => !d.closed).length, closed = decs.map((d, i) => (d.closed ? i + 1 : 0)).filter(Boolean);
+  globalThis.VideoDecoder = Dec0;
+  await new Promise((r) => setTimeout(r, 20));
+  check('H.264: 8 surfaces with a decoder at most, the one used least lately closed', g.decoders.size === 8 && open === 8 && closed.join() === '1,3,4'
+    && [...g.decoders.keys()].sort((x, y) => x - y).join() === '1,2,5,6,7,8,9,10', JSON.stringify({ open, closed, ids: [...g.decoders.keys()] }));
 }
 
 console.log(failed ? `\n${failed} failed` : '\nAll tests passed');

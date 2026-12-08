@@ -1,8 +1,14 @@
 <?php
 // MuDeskClient - https://miguelenred.es/mudeskclient - Apache License 2.0
 declare(strict_types=1);
+// (a command-line tool: nothing when a web server runs it, as OpenLiteSpeed without its rewriting did)
+if (PHP_SAPI !== 'cli' && PHP_SAPI !== 'phpdbg') {
+    exit;
+}
 /*
  * Fuzz tests of the gateway: php tests/fuzz.php [--iterations=N] [--seed=S] [--target=NAME] [--case=K] [--strict]
+ *                            phpdbg -qrr tests/fuzz.php --guided=SECONDS [--target=NAME] [--seed=S]
+ *                            php tests/fuzz.php --replay=FILE
  *
  * Random and mutated server PDUs against the RDP core (fast-path, slow-path, licensing, MCS, NLA, bulk decompression)
  * and the channels (clipboard, with browser messages too; drive and printer; audio; dynamic channels; RemoteApp, with the
@@ -14,6 +20,13 @@ declare(strict_types=1);
  * Each case is built from the seed, the target and its number: the same seed always gives the same inputs.
  * N cases per target (100 to 300 each by default: a few seconds in all). KNOWN failures (found, not fixed yet) are
  * shown as pending and only fail with --strict.
+ *
+ * Guided (--guided=SECONDS, under phpdbg, which tells the lines of code each case ran): after its cases, each target is
+ * fuzzed for its share of the seconds from a corpus that starts with those cases: an input mutated from one of them (its
+ * messages mutated, dropped, repeated or spliced with another's) that runs a line of src/ no case of the corpus ran is
+ * kept in it, so mutation goes deeper into the parsers than random data reaches. Its failures are shown as the others,
+ * each input also saved to a file of the system's temporary folder that --replay=FILE runs again (with or without phpdbg);
+ * the lines covered and the corpus size per target are said.
  */
 
 use MuDesk\{Config, Files, Text};
@@ -701,7 +714,7 @@ $targets = [
             $b = new Bulk();
             foreach ($msgs as $m) {
                 if ($m !== '') {
-                    $b->decompress(substr($m, 1), ord($m[0]));
+                    $b->decompress(substr($m, 1), ord($m[0] ?? "\0"));
                 }
             }
         },
@@ -723,7 +736,7 @@ $targets = [
             $typing = new ReflectionProperty(Cliprdr::class, 'typing');
             foreach ($msgs as $m) {
                 $data = substr($m, 1);
-                switch ($m[0]) {
+                switch ($m[0] ?? '') {
                     case 'S':
                         $dl = (new ReflectionProperty(Cliprdr::class, 'dl'))->getValue($k);
                         if ($dl !== null && strlen($data) >= 12 && unpack('v', $data)[1] === 9 && unpack('V', $data, 8)[1] === STREAM) {
@@ -824,11 +837,11 @@ $targets = [
             $v = new Drdynvc(client($o), false, true);
             $v->onData("\x10\x07AUDIO_INPUT\0");
             foreach ($msgs as $m) {
-                if ($m[0] === 'c') {
+                if (($m[0] ?? '') === 'c') {
                     $v->onData("\x40\x07");
                     $v->onData("\x10\x07AUDIO_INPUT\0");
-                } elseif ($m[0] === 'a') {
-                    $v->micData(str_repeat("\x01", unpack('V', $m, 1)[1]));
+                } elseif (($m[0] ?? '') === 'a') {                      // (a guided input's length: up to the generator's)
+                    $v->micData(str_repeat("\x01", min(400000, unpack('V', str_pad(substr($m, 1, 4), 4, "\0"))[1])));
                 } else {
                     $v->onData("\x30\x07" . substr($m, 1));
                 }
@@ -865,13 +878,14 @@ $targets = [
             $run = static fn(): int => (new ReflectionProperty(Rdpecam::class, 'run'))->getValue((new ReflectionProperty(Drdynvc::class, 'cam'))->getValue($v));
             $v->onData("\x10\x08RDCamera_Device_Enumerator\0");
             foreach ($msgs as $m) {
-                match ($m[0]) {
+                $ch = $m[1] ?? "\0";
+                match ($m[0] ?? '') {
                     'e'     => $v->onData("\x30\x08" . substr($m, 1)),
-                    'o'     => $v->onData("\x10" . $m[1] . "RDCamera_Device_0\0"),
-                    'x'     => $v->onData("\x40" . $m[1]),
-                    'd'     => $v->onData("\x30" . $m[1] . substr($m, 2)),
+                    'o'     => $v->onData("\x10" . $ch . "RDCamera_Device_0\0"),
+                    'x'     => $v->onData("\x40" . $ch),
+                    'd'     => $v->onData("\x30" . $ch . substr($m, 2)),
                     'z'     => $v->stopCapture(),
-                    default => $v->camData(chr(ord($m[1]) ?: $run()) . str_repeat("\xFF", unpack('V', $m, 2)[1])),
+                    default => $v->camData(chr(ord($ch) ?: $run()) . str_repeat("\xFF", min(3000000, unpack('V', str_pad(substr($m, 2, 4), 4, "\0"))[1]))),
                 };
             }
         },
@@ -903,7 +917,7 @@ $targets = [
             $d->addLocal('Fotos', chance(30));
             foreach ($msgs as $m) {
                 $rest = substr($m, 1);
-                match ($m[0]) {
+                match ($m[0] ?? '') {
                     's'     => $d->onData(pack('vv', 0x4472, 0x4952) . substr($rest, 4)),
                     'r'     => $d->localReply($no(ord($rest[0] ?? "\0")) . substr($rest, 1)),
                     'l'     => $d->localList($no(ord($rest[0] ?? "\0")) . substr($rest, 1)),
@@ -944,10 +958,10 @@ $targets = [
             $v = new Drdynvc(client($o), false, false, true);
             $v->onData("\x10\x07Microsoft::Windows::RDS::Input\0");
             foreach ($msgs as $m) {
-                if ($m[0] === 'c') {
+                if (($m[0] ?? '') === 'c') {
                     $v->onData("\x40\x07");
                     $v->onData("\x10\x07Microsoft::Windows::RDS::Input\0");
-                } elseif ($m[0] === 'f') {
+                } elseif (($m[0] ?? '') === 'f') {
                     $v->touchData(substr($m, 1));
                 } else {
                     $v->onData("\x30\x07" . substr($m, 1));
@@ -1227,7 +1241,22 @@ function where(string $file, int $line, array $trace): string
     return basename($file) . ":$line";
 }
 
-$opt   = getopt('', ['iterations:', 'seed:', 'target:', 'case:', 'strict']);
+$opt   = getopt('', ['iterations:', 'seed:', 'target:', 'case:', 'strict', 'guided:', 'replay:']);
+$replay = null;                                                         // an input the guided part saved: run again
+if (isset($opt['replay'])) {
+    $replay = @unserialize((string)@file_get_contents((string)$opt['replay']), ['allowed_classes' => false]);
+    if (!is_array($replay) || !isset($targets[$replay['name'] ?? '']) || !is_int($replay['rs'] ?? null) || !is_array($replay['o'] ?? null) || !is_array($replay['msgs'] ?? null)) {
+        fwrite(STDERR, "--replay: not an input saved by --guided\n");
+        exit(2);
+    }
+    [$opt['target'], $opt['case']] = [$replay['name'], -1];
+    unset($opt['guided']);
+}
+$guided = isset($opt['guided']) ? max(1, (int)$opt['guided']) : 0;
+if ($guided && !function_exists('phpdbg_start_oplog')) {
+    fwrite(STDERR, "--guided needs phpdbg (it tells the lines each case runs): phpdbg -qrr tests/fuzz.php --guided=60\n");
+    exit(2);
+}
 $seed  = (int)($opt['seed'] ?? 1);
 $only  = isset($opt['target']) ? (string)$opt['target'] : null;
 $one   = isset($opt['case']) ? (int)$opt['case'] : null;
@@ -1259,8 +1288,14 @@ set_error_handler(static function (int $no, string $msg, string $file, int $line
 });
 
 /** Prints a failure with what replays it. */
-$show = static function (string $status, string $text, string $name, int $case, array $o, array $msgs) use ($seed, $one): void {
-    echo "$status $name case $case: $text\n     replay: php tests/fuzz.php --seed=$seed --target=$name --case=$case\n     options: " . json_encode($o) . "\n";
+$show = static function (string $status, string $text, string $name, int $case, array $o, array $msgs, ?int $rs = null) use ($seed, $one): void {
+    $again = "php tests/fuzz.php --seed=$seed --target=$name --case=$case";
+    if ($rs !== null) {                                                 // (a guided input: not made from the seed, saved)
+        $file = sys_get_temp_dir() . DIRECTORY_SEPARATOR . "mudesk-fuzz-$name-$seed-" . -$case . '.txt';
+        file_put_contents($file, serialize(['name' => $name, 'rs' => $rs, 'o' => $o, 'msgs' => $msgs]));
+        $again = "php tests/fuzz.php --replay=$file";
+    }
+    echo "$status $name case $case: $text\n     replay: $again\n     options: " . json_encode($o) . "\n";
     foreach ($msgs as $i => $m) {
         $m   = is_string($m) ? $m : serialize($m);   // (a target's input given in parts, a list: before, the report itself failed)
         $hex = bin2hex($m);
@@ -1270,6 +1305,10 @@ $show = static function (string $status, string $text, string $name, int $case, 
 
 $now = null;                                                            // the case under way, for fatal errors (time, memory)
 register_shutdown_function(static function () use (&$now, $show, $tmp): void {
+    set_time_limit(60);                                                 // (the case's limit would stop the report too)
+    if (function_exists('phpdbg_end_oplog')) {
+        @phpdbg_end_oplog();
+    }
     $e = error_get_last();
     if ($now !== null && $e !== null && in_array($e['type'], [E_ERROR, E_CORE_ERROR, E_COMPILE_ERROR], true)) {
         $show('FAIL', 'fatal: ' . $e['message'], ...$now);
@@ -1279,6 +1318,10 @@ register_shutdown_function(static function () use (&$now, $show, $tmp): void {
 });
 
 echo "Fuzz seed $seed", isset($opt['iterations']) ? ", {$opt['iterations']} cases per target" : '', "\n";
+if ($guided) {
+    echo 'Guided: the input under way kept in ', sys_get_temp_dir(), DIRECTORY_SEPARATOR, "mudesk-fuzz-TARGET-$seed-last.txt",
+        " (phpdbg reports nothing when the time limit stops it: run it again with --replay=FILE)\n";
+}
 $failed  = $pending = $messages = 0;
 $started = microtime(true);
 foreach ($only === null ? array_keys($targets) : [$only] as $name) {
@@ -1287,9 +1330,18 @@ foreach ($only === null ? array_keys($targets) : [$only] as $name) {
     $seen  = [];
     $t0    = microtime(true);
     $n     = 0;
+    $corpus = [];                                                       // guided: [o, msgs] whose lines were new, and the lines seen
+    $lines  = [];
     foreach ($one === null ? range(0, $cases - 1) : [$one] as $case) {
         mt_srand(crc32("$seed/$name/$case"));
         [$o, $msgs] = $gen();
+        if ($replay !== null) {                                         // (as the guided part ran it)
+            [$o, $msgs] = [$replay['o'], $replay['msgs']];
+            mt_srand($replay['rs']);
+        }
+        if ($guided) {
+            $corpus[] = [$o, $msgs];
+        }
         $n     += count($msgs);
         $now    = [$name, $case, $o, $msgs];
         $errors = [];
@@ -1338,6 +1390,117 @@ foreach ($only === null ? array_keys($targets) : [$only] as $name) {
                 $known ? $pending++ : $failed++;
             }
         }
+    }
+    // guided: inputs mutated from the corpus for this target's share of the seconds, those that run new lines of src/ kept
+    if ($guided && $corpus !== []) {
+        $src   = realpath(__DIR__ . '/../src');
+        $cover = static function (array $o, array $msgs) use ($run, $src): array {   // [lines of src/ it ran, error or null]
+            $err = null;
+            phpdbg_start_oplog();
+            try {
+                $run($o, $msgs);
+            } catch (ProtocolException) {
+            } catch (Throwable $e) {
+                $err = $e;
+            }
+            $ran = [];
+            foreach (phpdbg_end_oplog() as $file => $ls) {
+                if (str_starts_with((string)$file, $src)) {
+                    foreach (array_keys($ls) as $l) {
+                        $ran[basename((string)$file) . ":$l"] = true;
+                    }
+                }
+            }
+            return [$ran, $err];
+        };
+        foreach ($corpus as [$o, $msgs]) {                              // the lines the cases reach
+            $errors = [];
+            set_time_limit(120);
+            $lines += $cover($o, $msgs)[0];
+        }
+        $base  = count($lines);
+        // an input mutated keeping its shape: a list of messages (strings) has each mutated now and then, one dropped or
+        // repeated, or its end taken from another input's list; lists within (rail: messages, commands) the same, each
+        // (kerberos, rpc: each message at its own place in the list, so its length is kept)
+        $remix = static function (array $a, mixed $other, bool $keep = false) use (&$remix): array {
+            $strings = $a !== [] && array_is_list($a) && count(array_filter($a, 'is_string')) === count($a);
+            foreach ($a as $k => $v) {
+                if (is_string($v) && chance(40)) {
+                    $a[$k] = mutate($v);
+                } elseif (is_array($v)) {
+                    $a[$k] = $remix($v, is_array($other) ? ($other[$k] ?? null) : null);
+                }
+            }
+            if (!$strings || $keep) {
+                return $a;
+            }
+            if (count($a) > 1 && chance(10)) {
+                array_splice($a, rnd(count($a)), 1);
+            }
+            if (chance(10)) {
+                $a[] = $a[rnd(count($a))];
+            }
+            if (is_array($other) && $other !== [] && array_is_list($other) && count(array_filter($other, 'is_string')) === count($other) && chance(10)) {
+                $a = array_merge(array_slice($a, 0, 1 + rnd(count($a))), array_slice($other, rnd(count($other))));
+            }
+            return $a;
+        };
+        $until = microtime(true) + $guided / max(1, $only === null ? count($targets) : 1);
+        $tries = 0;
+        mt_srand(crc32("$seed/$name/guided"));
+        // the input under way kept in a file (phpdbg runs no shutdown function after the time limit: no report then)
+        $last = sys_get_temp_dir() . DIRECTORY_SEPARATOR . "mudesk-fuzz-$name-$seed-last.txt";
+        $lastF = fopen($last, 'c');
+        while (microtime(true) < $until) {
+            $tries++;
+            [$o, $msgs] = $corpus[rnd(count($corpus))];
+            $other      = $corpus[rnd(count($corpus))][1];
+            $msgs       = $remix($msgs, $other, in_array($name, ['kerberos', 'rpc'], true));
+            $rs         = crc32("$seed/$name/g$tries");                  // (what the runner draws: the same on --replay)
+            mt_srand($rs);
+            $now    = [$name, -$tries, $o, $msgs, $rs];
+            ftruncate($lastF, 0);
+            rewind($lastF);
+            fwrite($lastF, serialize(['name' => $name, 'rs' => $rs, 'o' => $o, 'msgs' => $msgs]));
+            $errors = [];
+            set_time_limit(120);                                         // (the lines logged slow it down many times)
+            $t = microtime(true);
+            [$ran, $e] = $cover($o, $msgs);
+            if ($e !== null && (!$e instanceof ErrorException || $errors === [])) {
+                $at       = where($e->getFile(), $e->getLine(), $e->getTrace());
+                $errors[] = [get_class($e) . ': ' . $e->getMessage() . " ($at)", get_class($e) . " $at"];
+            }
+            if (microtime(true) - $t > SLOW) {                           // slow only if so without the lines logged too
+                $keep = $errors;
+                mt_srand($rs);
+                $t = microtime(true);
+                try {
+                    $run($o, $msgs);
+                } catch (Throwable) {
+                }
+                $t      = microtime(true) - $t;
+                $errors = $keep;
+                if ($t > SLOW) {
+                    $errors[] = [sprintf('slow: %.1f s', $t), 'slow'];
+                }
+            }
+            foreach ($errors as [$text, $key]) {
+                $seen[$key] = ($seen[$key] ?? 0) + 1;
+                if ($seen[$key] === 1) {
+                    $known = isset($opt['strict']) ? [] : array_filter(KNOWN, static fn($re) => preg_match($re, $text) === 1, ARRAY_FILTER_USE_KEY);
+                    $show($known ? 'PEND' : 'FAIL', $text . ' (guided)' . ($known ? "\n     known issue: " . reset($known) : ''), $name, -$tries, $o, $msgs, $rs);
+                    $known ? $pending++ : $failed++;
+                }
+            }
+            if (array_diff_key($ran, $lines) !== []) {                   // new lines: kept, to go further from it
+                $lines   += $ran;
+                $corpus[] = [$o, $msgs];
+            }
+            $n += count($msgs);
+        }
+        fclose($lastF);
+        @unlink($last);
+        printf("     %s guided: %d inputs, corpus %d, lines of src/ %d (%d from the cases)\n", $name, $tries, count($corpus), count($lines), $base);
     }
     $now = null;
     foreach ($seen as $key => $count) {

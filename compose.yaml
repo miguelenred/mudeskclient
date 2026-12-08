@@ -7,18 +7,21 @@ services:
   mudesk:
     # the image of this version: it does not change by itself ("latest" would bring each new version without asking); to
     # update, put the new version's number here, then `docker compose pull` and `docker compose up -d`
-    image: ghcr.io/miguelenred/mudeskclient:1.4.0
+    image: ghcr.io/miguelenred/mudeskclient:1.5.0
     # build: .
     container_name: mudesk
     restart: unless-stopped
+    # time to stop in order (the WebSocket service's sessions, up to 30 s, then Apache): Docker's own 10 s ended them first
+    stop_grace_period: 45s
     ports:
       - "8443:443"
     volumes:
       - mudesk-data:/var/www/mudesk/data   # users, connections and settings: kept when the container is made again
-      - mudesk-tls:/etc/mudesk/tls         # the self-signed certificate made at the first start (or your cert.pem and key.pem)
+      - mudesk-tls:/etc/mudesk/tls         # the self-signed certificate (for your cert.pem and key.pem: ./tls:/etc/mudesk/tls)
     # environment:
     #   MUDESK_HOSTNAME: mudesk.example.com   # the name in the self-signed certificate
     #   MUDESK_WORKERS: 256                   # Apache processes at once (docs/HOSTING.md, Capacity)
+    #   MUDESK_GATEWAY_OLDER_TRANSPORT: 1     # the gateway's older transport, clients before Windows 10 (docs/RD-GATEWAY.md)
     # its logs rotated (Docker keeps them without limit otherwise) and no privilege gained inside; its health (health.php,
     # every 30 s, from the image) shows in `docker compose ps`
     logging:
@@ -28,6 +31,9 @@ services:
         max-file: "3"
     security_opt:
       - no-new-privileges:true
+    # no core files (a process's memory holds the users' cookies, passwords and screens)
+    ulimits:
+      core: 0
     # memory and CPU at most, for the sessions you expect (docs/HOSTING.md, Capacity: 2 GB and 2 CPUs, some 25–35 sessions)
     # deploy:
     #   resources:

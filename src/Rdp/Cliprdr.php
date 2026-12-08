@@ -13,9 +13,13 @@ use MuDesk\{Audit, Config, Files, Text};
  *   'X' utf-8 text | 'H' u32 length + utf-8 text + the same text as CF_HTML ("HTML Format", built by the browser)
  *   'B' image uploaded as tmp/<sid>/image.dib | 'F' JSON [{name,size}] files uploaded as tmp/<sid>/<n> | 'D' download the remote files
  * Server -> browser messages (frame F_CLIP, first byte):
- *   'A' local data announced | 'L' new remote list | 'T' UTF-16LE text | 'H' CF_HTML (after its 'T') | 'I' DIB image | 'F' JSON file list
+ *   'A' local data announced | 'L' new remote list ('L0': emptied) | 'T' UTF-16LE text | 'H' CF_HTML (after its 'T') | 'I' DIB image | 'F' JSON file list
  *   'C' u32 index + file data chunk | 'E' u32 index (file complete) | 'Z' all files done | 'R' JSON error
  *   'P' an application is pasting the files from the browser (it asked for their list)
+ *
+ * Which way it goes is the connection's (Connections::DIRECTIONS, for the clipboard and for its files): what may not come out
+ * of the remote computer is never read from it (the browser is not even told something was copied there), and what may not
+ * go into it is refused here, whatever the page sends ('R' {"error": "clip_way"}).
  */
 final class Cliprdr implements Channel
 {
@@ -33,6 +37,7 @@ final class Cliprdr implements Channel
 
     private bool $long = false;
     private bool $ready = false;        // Monitor Ready received: format lists may be sent
+    private bool $early = false;        // the browser's clipboard came before it: its answer ('A') goes with that list's
     private string $localText = '';
     private string $localHtml = '';
     private ?string $localImage = null;
@@ -59,8 +64,24 @@ final class Cliprdr implements Channel
     private array $files = [];
     private ?array $dl = null;
 
-    public function __construct(private Client $c, private string $sid, private string $conn = '')
+    private bool $in = true;            // text, HTML and images may go to the remote computer
+    private bool $out = true;           // ... and come out of it
+    private bool $filesIn = true;       // files the same (with the clipboard's way too)
+    private bool $filesOut = true;
+
+    /** $clipDir, $filesDir: which way the clipboard and its files may go (Connections::DIRECTIONS, or 'none' for files). */
+    public function __construct(private Client $c, private string $sid, private string $conn = '', string $clipDir = 'both', string $filesDir = 'both')
     {
+        $this->in       = $clipDir === 'both' || $clipDir === 'to_remote';     // (anything else: not that way)
+        $this->out      = $clipDir === 'both' || $clipDir === 'from_remote';
+        $this->filesIn  = $this->in && ($filesDir === 'both' || $filesDir === 'to_remote');
+        $this->filesOut = $this->out && ($filesDir === 'both' || $filesDir === 'from_remote');
+    }
+
+    /** Whether text may be pasted into the remote computer through its clipboard (the clipboard history's texts). */
+    public function takesIn(): bool
+    {
+        return $this->in;
     }
 
     private int $audited = 0;
@@ -128,7 +149,8 @@ final class Cliprdr implements Channel
             case 1: // monitor ready
                 [$this->ready, $this->lists, $this->acks] = [true, 0, []];   // lists sent before are not answered
                 $this->send(7, 0, pack('vvvvVV', 1, 0, 1, 12, 2, 0x2 | 0x4 | 0x8 | 0x20));
-                $this->announce();
+                $this->announce(false, $this->early);    // (an empty one too: Windows sends none of its own before it)
+                $this->early = false;
                 break;
             case 2: // remote format list
                 $this->send(3, 1);
@@ -201,7 +223,9 @@ final class Cliprdr implements Channel
         if ($this->dl !== null) {                       // a download of the previous files stops here
             $this->toBrowser('R' . json_encode(['error' => 'file']));
         }
-        $this->toBrowser('L');                          // new remote list: an 'H' without a 'T' before it has no text
+        if ($this->out) {
+            $this->toBrowser($this->remote === [] ? 'L0' : 'L');   // new remote list: an 'H' without a 'T' before it has no text
+        }
         $this->dl    = null;
         $this->queue = [];
         $this->owner = 'remote';
@@ -214,8 +238,12 @@ final class Cliprdr implements Channel
         $files       = array_search('FileGroupDescriptorW', $this->remote, true);
         $html        = array_search('HTML Format', $this->remote, true);
         $this->remoteHtml = $html === false ? null : $html;
-        if ($files !== false) {
-            $this->queue[] = $files;
+        if (!$this->out) {
+            // nothing may come out of the remote computer: not read (kept only to be put back after typing: see typeText())
+        } elseif ($files !== false) {
+            if ($this->filesOut) {                      // (files that may not come out: not even their names)
+                $this->queue[] = $files;
+            }
         } elseif (isset($this->remote[self::FMT_TEXT]) || $this->remoteHtml !== null) {
             if (isset($this->remote[self::FMT_TEXT])) {
                 $this->queue[] = self::FMT_TEXT;
@@ -350,6 +378,7 @@ final class Cliprdr implements Channel
     private function announce(bool $quiet = false, bool $ack = false): void
     {
         if (!$this->ready) {
+            $this->early = $this->early || $ack;         // (before, never answered: a Ctrl+V right after a reconnection came too soon)
             return;
         }
         $formats = [];
@@ -386,11 +415,16 @@ final class Cliprdr implements Channel
             $this->pasted();
             return;
         }
+        if ($fmt === self::FMT_DIB && $this->offer === null && $this->localImage !== null && ($f = @fopen($this->localImage, 'rb')) !== false) {
+            $size = (int)(fstat($f)['size'] ?? 0);         // read as it goes out (see Client::sendChannel)
+            $this->c->sendChannel('cliprdr', pack('vvV', 5, 1, $size), $f, $size);
+            fclose($f);
+            return;
+        }
         $data = match (true) {
             $this->offer !== null => $this->offer[$fmt][1] ?? (isset(self::NO_HISTORY[$fmt]) ? pack('V', 0) : null),
             $fmt === self::FMT_TEXT && $this->localText !== '' => $this->localText,
             $fmt === self::FMT_HTML && $this->localHtml !== '' => $this->localHtml,
-            $fmt === self::FMT_DIB && $this->localImage !== null => (string)@file_get_contents($this->localImage),
             $fmt === self::FMT_FILES && $this->localFiles !== [] => $this->descriptors(),
             $fmt === self::FMT_EFFECT => pack('V', 1),
             isset(self::NO_HISTORY[$fmt]) => pack('V', 0),
@@ -597,7 +631,14 @@ final class Cliprdr implements Channel
         if (($m[0] ?? '') === 'H' && strlen($m) < 5) {
             return;                                        // (never the page's: its text's length comes first) not read as one of 0
         }
-        if (in_array($m[0] ?? '', ['X', 'H', 'B', 'F'], true)) {
+        $kind = $m[0] ?? '';
+        if ((in_array($kind, ['X', 'H', 'B'], true) && !$this->in) || ($kind === 'F' && !$this->filesIn) || ($kind === 'D' && !$this->filesOut)) {
+            $this->audit('clip_refused', ['type' => ['X' => 'text', 'H' => 'html', 'B' => 'image', 'F' => 'files', 'D' => 'download'][$kind],
+                'way' => $kind === 'D' ? 'from_remote' : 'to_remote']);
+            $this->toBrowser('R' . json_encode(['error' => 'clip_way']));   // (the administrator's: not that way)
+            return;
+        }
+        if (in_array($kind, ['X', 'H', 'B', 'F'], true)) {
             if ($this->typing !== null) {                  // copied in the browser while typing: that stays
                 $this->typing['saved'] = null;
                 $this->finish();
@@ -642,6 +683,8 @@ final class Cliprdr implements Channel
                         array_filter($this->files, static fn($f) => !$f['dir'])))]);
                     $this->dl = ['i' => 0, 'pos' => 0, 'stream' => random_int(1, 0x7fffffff)];
                     $this->requestChunk();
+                } else {                                // (none now, as after a reconnection: before, no answer, and the page went on waiting)
+                    $this->toBrowser('R' . json_encode(['error' => 'file']));
                 }
                 break;
         }

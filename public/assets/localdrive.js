@@ -188,7 +188,8 @@ export class LocalFolder {
   async pick() {
     let fs = null;
     if (LocalFolder.writable()) {
-      try { fs = new HandleFs(await window.showDirectoryPicker({ id: 'mudesk-folder', mode: 'readwrite' })); } catch (e) {
+      // (read only when the connection's files only go to the remote computer: readOnly, the administrator's)
+      try { fs = new HandleFs(await window.showDirectoryPicker({ id: 'mudesk-folder', mode: this.readOnly ? 'read' : 'readwrite' })); } catch (e) {
         if (e?.name === 'AbortError') return false;
         throw e;
       }
@@ -204,6 +205,7 @@ export class LocalFolder {
       fs = new ListFs(files);
       fs.name ||= 'Folder';
     }
+    if (this.readOnly) fs.readonly = true;
     this.use(fs);
     return true;
   }
@@ -235,9 +237,13 @@ export class LocalFolder {
     this.handles.clear();
   }
 
+  /** Whether the server read or wrote a file of it in the last 3 s. */
+  get busy() { return Date.now() - (this.usedAt || 0) < 3000; }
+
   /** A request of the server (F_DRIVE: u32 its number, then the request from its DeviceId on): answered in turn, one at a time. */
   onRequest(d) {
     const req = new Uint8Array(d), gen = this.gen;       // (its own copy: the frame's buffer is used again)
+    if (req[16] === 3 || req[16] === 4) this.usedAt = Date.now();   // (a read or a write: see busy)
     this.queue = this.queue.then(() => gen === this.gen && this.#answer(req, gen)).catch(() => {});
   }
 

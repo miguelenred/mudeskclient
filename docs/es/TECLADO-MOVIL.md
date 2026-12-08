@@ -58,10 +58,10 @@ Se probaron y se descartaron:
 
 **Opción «Teclado del móvil por portapapeles»**
 
-- Está en la ficha de cada conexión: «Automático», «Siempre» o «Nunca».
+- Está en la ficha de cada conexión, en *Qué se comparte con el equipo remoto*: «Automático», «Siempre» o «Nunca».
 - En «Automático» se marca sola en los móviles y las tabletas (pantalla táctil sin ratón) y queda desmarcada en el ordenador.
-- En la ventana de conexión se puede marcar o desmarcar para esa sesión.
-- Necesita el portapapeles compartido.
+- En la ventana de conexión, en *Opciones de esta sesión*, se puede marcar o desmarcar para esa sesión.
+- Necesita el portapapeles compartido, y que el administrador lo deje ir hacia el equipo remoto (*Sentido del portapapeles*); si no, el texto se escribe.
 - El icono ⓘ junto a la opción explica el problema, las pruebas y las fuentes dentro de la propia aplicación.
 
 **Con la opción activada**
@@ -76,7 +76,7 @@ Se probaron y se descartaron:
 - **Dos pegados seguidos:** Windows responde al anuncio antes de aplicarlo, no avisa cuando lo aplica (con el equipo ocupado tardó más de 1 s) y no aplicaba una lista igual a la que ya tenía. Con dos pegados seguidos, el segundo Ctrl+V pegaba otra vez el texto anterior (en el cuadro Ejecutar, «control control» en vez de «control printers»). Ahora el portapapeles se repone justo después de cada pegado y cada lista lleva un formato propio que alterna, así que dos listas seguidas nunca son iguales; lea la lista que lea la aplicación, el texto se lo pide a la pasarela y recibe el nuevo. Medido en Windows 11 Pro: 21 de 21 pegados seguidos bien en el cuadro Ejecutar y 30 de 30 palabras en el Bloc de notas (antes, el fallo salía en el primer o segundo intento).
 - **Textos seguidos:** se unen en un solo pegado.
 - **Lo que llegue mientras tanto:** espera su turno y sale cuando la aplicación ha dibujado lo pegado.
-- **Lo que no se puede reponer** (archivos copiados en Windows, o más de 16 MB): el texto se escribe en vez de pegarse, para no perder lo copiado.
+- **Lo que no se puede reponer** (archivos copiados en Windows, o más de 16 MB): el texto se escribe en vez de pegarse, para no perder lo copiado. Escrito, va a una letra cada 100 ms y con 2.000 letras como mucho: el resto se descarta.
 
 Cada paso espera una señal de Windows, no un tiempo fijo. Solo hay límites por si Windows no responde: 10 s para leer lo copiado, 2 s para la respuesta al anuncio y 10 s para que la aplicación pida el texto (pasado cualquiera, el texto se escribe); y si la pantalla no ha cambiado en los 2 s siguientes a esa respuesta, se pulsa Ctrl+V igualmente.
 

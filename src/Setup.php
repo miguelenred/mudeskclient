@@ -17,17 +17,17 @@ final class Setup
     private const FUNCTIONS = ['stream_socket_client', 'stream_socket_enable_crypto', 'stream_socket_server', 'stream_select', 'set_time_limit',
         'ignore_user_abort', 'flock', 'random_bytes', 'hash_hmac', 'openssl_encrypt', 'password_hash', 'flush'];
 
-    /**
-     * The server's checks, in the order the page shows them: ['id' => ..., 'state' => 'ok' | 'warn' | 'fail', 'value' => what
-     * was found]. 'fail': something will not work; 'warn': it works, worse or less safely.
-     * @return list<array{id: string, state: string, value: string}>
-     */
     /** Whether a PHP (its PHP_VERSION_ID) is one MuDeskClient is tested with: 8.1 to 8.6. */
     public static function phpTested(int $id): bool
     {
         return $id >= 80100 && $id < 80700;
     }
 
+    /**
+     * The server's checks, in the order the page shows them: ['id' => ..., 'state' => 'ok' | 'warn' | 'fail', 'value' => what
+     * was found]. 'fail': something will not work; 'warn': it works, worse or less safely.
+     * @return list<array{id: string, state: string, value: string}>
+     */
     public static function checks(): array
     {
         $out = [];
@@ -60,8 +60,9 @@ final class Setup
     }
 
     /**
-     * How a session's short requests (keyboard, mouse) reach it: a Unix socket, or on Windows a local TCP port ('ok'); a
-     * file read every 20 ms ('warn', a little slower), where the hosting allows neither or config.php asks for it.
+     * How a session's short requests (keyboard, mouse) reach it: a Unix socket, or on Windows a local TCP port of its own,
+     * with PHP's sockets extension ('ok'); a file read every 20 ms ('warn', a little slower), where the hosting allows
+     * neither or config.php asks for it.
      */
     private static function input(): string
     {
@@ -69,7 +70,7 @@ final class Setup
             return 'warn';
         }
         $path = Config::dir('run/setup-' . bin2hex(random_bytes(4)) . '.sock');
-        $srv  = @stream_socket_server(PHP_OS_FAMILY === 'Windows' ? 'tcp://127.0.0.1:0' : 'unix://' . $path, $en, $es);
+        $srv  = PHP_OS_FAMILY === 'Windows' ? Sessions::listenLocal() ?? false : @stream_socket_server('unix://' . $path, $en, $es);
         if ($srv === false) {
             return 'warn';
         }
@@ -143,7 +144,9 @@ final class Setup
         while (ob_get_level()) {
             ob_end_clean();
         }
-        header('Content-Type: text/plain; charset=utf-8');
+        // (of a session's type, as the server treats it: OpenLiteSpeed compresses text, and held this check's lines for 3 s
+        // while it passed a session's stream at once)
+        header('Content-Type: application/octet-stream');
         header('Cache-Control: no-store, no-transform');
         header('X-Accel-Buffering: no');
         echo str_repeat(' ', 2048), "\n";

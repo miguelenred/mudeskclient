@@ -19,8 +19,14 @@
 // client offers (its session key AES). User "lejano": a clock error with the KDC three days ahead. User "dossal": a timestamp that does not open with the key of a second salt
 // answered with PREAUTH_REQUIRED naming that one (as when the account's keys changed meanwhile). "<user>@empresa.com": an alternate
 // UPN suffix of the user's account (an enterprise name). A request for another realm with an enterprise name:
-// KDC_ERR_WRONG_REALM, this realm in its crealm. Service TERMSRV/pc.otro.local: a referral to OTRO.LOCAL's KDC.
+// KDC_ERR_WRONG_REALM, this realm in its crealm. Service TERMSRV/pc.otro.local: a referral to OTRO.LOCAL's KDC, which this
+// one also is (asked with that referral's ticket, of that realm: "tgs <spn> ok OTRO.LOCAL"); TERMSRV/pc.lejos.local: two
+// referrals (OTRO.LOCAL's KDC refers to LEJOS.LOCAL's); TERMSRV/pc.bucle.local: OTRO.LOCAL's KDC refers back to TEST.LOCAL.
 declare(strict_types=1);
+// (a command-line tool: nothing when a web server runs it, as OpenLiteSpeed without its rewriting did)
+if (PHP_SAPI !== 'cli' && PHP_SAPI !== 'phpdbg') {
+    exit;
+}
 
 use MuDesk\Rdp\{Der, KerberosCrypto as KC, Rc4, Reader};
 use MuDesk\Text;
@@ -187,7 +193,13 @@ while ($c = @stream_socket_accept($srv, 120)) {
             $sname = $names($body[3]);
             $spn   = implode('/', $sname);
             $ap    = KrbFixture::fields($padata[1], 14);
-            [$cname, $tgtKey, $tgtType] = KrbFixture::openTicket($ap[3], KrbFixture::key('krbtgt/' . KrbFixture::REALM));
+            // the realm asked: this one's (the user's ticket), or the one a referral's ticket is for (krbtgt/<realm>), which
+            // the request's body must name
+            $as    = $names(KrbFixture::fields($ap[3], 1)[2])[1] ?? KrbFixture::REALM;
+            if ($as !== KrbFixture::REALM && Der::value($body[2]) !== $as) {
+                throw new RuntimeException('a referral asked of another realm than its own');
+            }
+            [$cname, $tgtKey, $tgtType] = KrbFixture::openTicket($ap[3], KrbFixture::key('krbtgt/' . $as));
             $auth  = KrbFixture::fields(KrbFixture::dec($tgtKey, 7, $ap[4]), 2);
             $ck    = Der::fields(Der::value($auth[3]));
             // the checksum over the request's body (HMAC-MD5, -138, with an RC4 session key)
@@ -195,12 +207,22 @@ while ($c = @stream_socket_accept($srv, 120)) {
                 || Der::toInt($ck[0]) !== ($tgtType === 23 ? -138 : 16)) {
                 throw new RuntimeException('body checksum');
             }
-            if ($spn === 'TERMSRV/pc.otro.local') {                    // another domain's: a ticket for its KDC (a referral)
-                echo "tgs $spn referral\n";
+            // another domain's: a ticket for the next one's KDC (a referral), or, in the service's own, its ticket
+            $route = ['TERMSRV/pc.otro.local' => ['TEST.LOCAL' => 'OTRO.LOCAL'], 'TERMSRV/pc.lejos.local' => ['TEST.LOCAL' => 'OTRO.LOCAL', 'OTRO.LOCAL' => 'LEJOS.LOCAL'],
+                      'TERMSRV/pc.bucle.local' => ['TEST.LOCAL' => 'OTRO.LOCAL', 'OTRO.LOCAL' => 'TEST.LOCAL']];
+            $home  = ['TERMSRV/pc.otro.local' => 'OTRO.LOCAL', 'TERMSRV/pc.lejos.local' => 'LEJOS.LOCAL'];
+            if (isset($route[$spn][$as])) {
+                $to = $route[$spn][$as];
+                echo "tgs $spn referral", $as !== KrbFixture::REALM ? " $as" : '', "\n";
                 $session = random_bytes(32);
-                $ticket  = KrbFixture::ticket(KrbFixture::key('krbtgt/OTRO.LOCAL'), ['krbtgt', 'OTRO.LOCAL'], $cname, $session, time() + 36000);
-                $out     = $reply(13, $cname, $ticket, $tgtKey, 8, $session, $nonce, ['krbtgt', 'OTRO.LOCAL'],
+                $ticket  = KrbFixture::ticket(KrbFixture::key('krbtgt/' . $to), ['krbtgt', $to], $cname, $session, time() + 36000);
+                $out     = $reply(13, $cname, $ticket, $tgtKey, 8, $session, $nonce, ['krbtgt', $to],
                     $tgtType === 23 ? static fn(string $p): string => KrbFixture::enc($tgtKey, 8, $p, 0, 23) : null);
+            } elseif ($as !== KrbFixture::REALM) {
+                echo "tgs $spn ", ($home[$spn] ?? '') === $as ? 'ok' : 'unknown', " $as\n";
+                $session = random_bytes(32);
+                $out = ($home[$spn] ?? '') !== $as ? $error(7) : $reply(13, $cname, KrbFixture::ticket(KrbFixture::key($spn), $sname, $cname, $session, time() + 36000),
+                    $tgtKey, 8, $session, $nonce, $sname);
             } elseif (!in_array($spn, $services, true)) {
                 echo "tgs $spn unknown\n";
                 $out = $error(7);

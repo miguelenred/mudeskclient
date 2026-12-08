@@ -200,8 +200,8 @@ function direcciones(string $name): array
 }
 
 /**
- * Si es una dirección a la que la aplicación no se conecta con todos los equipos permitidos (Access::unsafe): este mismo
- * servidor (loopback, 0.0.0.0/8, ::), enlace local (169.254.0.0/16 con los metadatos de la nube, fe80::/10) y los metadatos
+ * Si es una dirección a la que la aplicación no se conecta con todos los equipos permitidos (Access::unsafe y Access::own):
+ * este mismo servidor (loopback, 0.0.0.0/8, :: y sus propias direcciones), enlace local (169.254.0.0/16 con los metadatos de la nube, fe80::/10) y los metadatos
  * de otras nubes (100.100.100.200, fd00:ec2::254), también como IPv4 dentro de IPv6.
  */
 function inseguro(string $ip): bool
@@ -214,10 +214,40 @@ function inseguro(string $ip): bool
     if ($b === inet_pton('fd00:ec2::254')) {
         return true;
     }
+    if (in_array($b, propias(), true)) {          // las direcciones de este servidor (Access::own): se quedan en él, como 127.0.0.1
+        return true;
+    }
     if (strlen($b) === 4) {
         return $b[0] === "\0" || $b[0] === "\x7f" || substr($b, 0, 2) === "\xa9\xfe" || $b === "\x64\x64\x64\xc8";
     }
     return strlen($b) !== 16 || ltrim($b, "\0") === '' || ltrim($b, "\0") === "\1" || ($b[0] === "\xfe" && (ord($b[1]) & 0xc0) === 0x80);
+}
+
+/** Las direcciones de este servidor (sus interfaces de red y la de la petición), en binario e IPv4 dentro de IPv6 como IPv4. */
+function propias(): array
+{
+    static $propias = null;
+    if ($propias === null) {
+        $propias = array();
+        $todas   = array((string)(isset($_SERVER['SERVER_ADDR']) ? $_SERVER['SERVER_ADDR'] : ''));
+        foreach (function_exists('net_get_interfaces') ? (@net_get_interfaces() ?: array()) : array() as $if) {
+            foreach (isset($if['unicast']) ? (array)$if['unicast'] : array() as $u) {
+                $todas[] = (string)(isset($u['address']) ? $u['address'] : '');
+            }
+        }
+        foreach ($todas as $a) {
+            $b = @inet_pton($a);
+            if ($b === false) {
+                continue;
+            }
+            $p = substr($b, 0, 12);
+            if (strlen($b) === 16 && ($p === "\0\0\0\0\0\0\0\0\0\0\xff\xff" || $p === "\0\x64\xff\x9b\0\0\0\0\0\0\0\0" || $p === str_repeat("\0", 12))) {
+                $b = substr($b, 12);
+            }
+            $propias[] = $b;
+        }
+    }
+    return $propias;
 }
 
 function rdp(): void

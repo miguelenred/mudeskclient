@@ -17,6 +17,7 @@ final class Settings
         'rdp_idle_minutes'      => 0,
         'max_sessions_per_user' => 3,
         'max_sessions_total'    => 20,   // RDP sessions of all users at once (each one holds a PHP worker); 0 = no limit
+        'sharp_limit'           => 85,   // the sharpest picture (HiDPI) only under this % of max_sessions_total in use and of the processors busy
         'totp_required'         => false,
         'audit_retention_days'  => 90,   // 0 = keep everything
         'files_quota_mb'        => 500,
@@ -29,6 +30,9 @@ final class Settings
         'record_days'           => 0,      // session recordings are kept this long (Recording); 0: until deleted by hand
         'record_users'          => false,  // users who are not administrators may record their own sessions (start and stop it)
         'share_control_idle_minutes' => 15, // a guest given control loses it after this long without using it (0: never)
+        // links to a running session for guests: 'control' (to watch or with control, as before), 'view' (to watch only),
+        // 'off' (none)
+        'share_mode'            => 'control',
         'users_create_conns'    => false,  // users who are not administrators may create connections (and import .rdp files)
         'kerberos_rc4'          => false,  // Kerberos may use RC4 (a Windows Server 2003 domain): off, see Kerberos::types()
         'timezone'              => '',     // of the users' sign-in hours (an IANA name); empty: PHP's own
@@ -44,24 +48,39 @@ final class Settings
         'oidc_secret'           => null,   // encrypted with the server key; never sent to the page
         'oidc_label'            => '',     // the sign-in button says "Sign in with" this ('' = the provider's host)
         'oidc_claim'            => 'email',   // the claim that is the MuDeskClient user name: email or preferred_username
+        'oidc_groups_claim'     => 'groups',  // the claim with the user's groups at the provider, for MuDeskClient's groups ('' = none)
         'oidc_domains'          => [],     // e-mail domains allowed ([] = any)
         'oidc_create'           => false,  // an account of the provider without a MuDeskClient user gets one when it signs in
         // MuDeskClient as a Remote Desktop Gateway for the native clients (RdGateway): off; when on, only the administrator's
         // connections marked for it, and the hours a downloaded file's identifier has to open its first tunnel
         'rdg_enabled'           => false,
         'rdg_hours'             => 4,
+        // the certificate that signs those .rdp files (RdpSign), set only by signingCertificate(): its PEM, its private key
+        // encrypted with the server key, its names, its end and its thumbprint; null: unsigned. Only the last three reach the page
+        'rdg_sign'              => null,
     ];
 
-    /** The time zone the sign-in hours are read in: the setting, or PHP's own (date.timezone) when it is empty. */
     /** What the administration shows: everything but the OpenID Connect secret, of which only whether there is one. */
     public static function view(): array
     {
         $s = self::all();
         $s['oidc_secret_set'] = $s['oidc_secret'] !== null;
         unset($s['oidc_secret']);
+        $s['rdg_sign'] = is_array($s['rdg_sign']) ? array_intersect_key($s['rdg_sign'], array_flip(['subject', 'issuer', 'until', 'sha1'])) : null;
         return $s;
     }
 
+    /**
+     * The certificate that signs the gateway's .rdp files, as RdpSign::load checked it (its private key stored encrypted
+     * with the server key), or none (null).
+     */
+    public static function signingCertificate(?array $c): void
+    {
+        self::write(['rdg_sign' => $c === null ? null : ['cert' => (string)$c['cert'], 'key' => Crypto::encrypt(Crypto::appKey(), (string)$c['key'], 'rdg-sign')]
+            + array_intersect_key($c, array_flip(['subject', 'issuer', 'until', 'sha1']))]);
+    }
+
+    /** The time zone the sign-in hours are read in: the setting, or PHP's own (date.timezone) when it is empty. */
     public static function timeZone(): string
     {
         $tz = (string)self::get('timezone');
@@ -128,7 +147,7 @@ final class Settings
         $s    = self::all();
         $was  = $s;
         $ints = ['login_max_attempts' => [1, 100], 'login_lock_minutes' => [1, 1440], 'login_global_max' => [5, 100000], 'session_idle_minutes' => [5, 1440],
-                 'rdp_idle_minutes' => [0, 1440], 'max_sessions_per_user' => [1, 50], 'max_sessions_total' => [0, 10000], 'audit_retention_days' => [0, 36500], 'reconnect_attempts' => [0, 50],
+                 'rdp_idle_minutes' => [0, 1440], 'max_sessions_per_user' => [1, 50], 'max_sessions_total' => [0, 10000], 'sharp_limit' => [50, 100], 'audit_retention_days' => [0, 36500], 'reconnect_attempts' => [0, 50],
                  'files_quota_mb' => [0, 100000], 'record_days' => [0, 3650], 'share_control_idle_minutes' => [0, 1440], 'rdg_hours' => [1, 24]];
         foreach (['clients', 'targets'] as $k) {
             $a = $in[$k] ?? [];
@@ -139,7 +158,7 @@ final class Settings
         if (array_filter(array_intersect_key($in, $ints), 'is_array') !== [] || is_array($in['timezone'] ?? null)) {
             return 'invalid_input';
         }
-        foreach (['ad_host', 'ad_domain', 'oidc_issuer', 'oidc_client_id', 'oidc_secret', 'oidc_label', 'oidc_claim'] as $k) {
+        foreach (['ad_host', 'ad_domain', 'oidc_issuer', 'oidc_client_id', 'oidc_secret', 'oidc_label', 'oidc_claim', 'oidc_groups_claim'] as $k) {
             if (is_array($in[$k] ?? null)) {
                 return 'invalid_input';
             }
@@ -151,8 +170,10 @@ final class Settings
         }
         // signing in with a company account: each value on its own, as the others (only those sent change)
         if (isset($in['ad_host'])) {
-            $h = strtolower(trim((string)$in['ad_host'], " []"));
-            if ($h !== '' && @inet_pton($h) === false && !preg_match('~^[a-z0-9]([a-z0-9.-]*[a-z0-9])?$~', $h)) {
+            // (a line break at the end, as pasted, is taken off; one left inside is refused: before, "$" let one through at
+            // the end, and the name kept with it was never found)
+            $h = strtolower(trim(trim((string)$in['ad_host']), " []"));
+            if ($h !== '' && Access::pton($h) === false && !preg_match('~^[a-z0-9]([a-z0-9.-]*[a-z0-9])?$~D', $h)) {
                 return 'ad_host';
             }
             $s['ad_host'] = $h;
@@ -175,12 +196,25 @@ final class Settings
                 $s[$k] = Text::cut(trim((string)$in[$k]), $max);
             }
         }
+        if (isset($in['share_mode'])) {
+            if (!in_array($in['share_mode'], ['control', 'view', 'off'], true)) {
+                return 'invalid_input';
+            }
+            $s['share_mode'] = $in['share_mode'];
+        }
         if (isset($in['oidc_claim'])) {
             $s['oidc_claim'] = $in['oidc_claim'] === 'preferred_username' ? 'preferred_username' : 'email';
         }
+        if (isset($in['oidc_groups_claim'])) {                 // a claim's name (Entra ID: groups or roles; Keycloak: groups...)
+            $g = trim((string)$in['oidc_groups_claim']);
+            if (!preg_match('~^[A-Za-z0-9_:./-]{0,100}$~D', $g)) {
+                return 'invalid_input';
+            }
+            $s['oidc_groups_claim'] = $g;
+        }
         if (isset($in['oidc_domains'])) {
-            $s['oidc_domains'] = array_values(array_unique(array_filter(array_map(static fn($d) => strtolower(trim((string)$d, " @\t")),
-                is_array($in['oidc_domains']) ? array_filter($in['oidc_domains'], 'is_scalar') : []), static fn($d) => (bool)preg_match('~^[a-z0-9.-]+$~', $d))));
+            $s['oidc_domains'] = array_values(array_unique(array_filter(array_map(static fn($d) => strtolower(trim(trim((string)$d), " @\t")),
+                is_array($in['oidc_domains']) ? array_filter($in['oidc_domains'], 'is_scalar') : []), static fn($d) => (bool)preg_match('~^[a-z0-9.-]+$~D', $d))));
         }
         if ($s['ad_host'] !== '' && $s['ad_domain'] === '') {
             return 'ad_domain';                                 // which accounts: the domain's, or "." for that computer's own

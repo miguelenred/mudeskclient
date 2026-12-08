@@ -68,6 +68,7 @@ const ICONS = {
   stop: 'M7 7h10v10H7z',
   zap: 'M13 2L4 14h7l-1 8 9-12h-7z',
   zapoff: 'M13 2L4 14h7l-1 8 9-12h-7zM3 3l18 18',
+  touchpad: 'M3 4h18v16H3zM3 15h18M12 15v5',
 };
 const icon = (name) => {
   const s = document.createElementNS('http://www.w3.org/2000/svg', 'svg');
@@ -152,6 +153,13 @@ const errText = (code) => t('e_' + code) !== 'e_' + code ? t('e_' + code) : t('e
 
 class ApiError extends Error {}
 
+/**
+ * fetch; a request that got no answer at all (no network, the server down) said in the page's language. Before, the browser's
+ * own words in English ("Failed to fetch", "NetworkError when attempting to fetch resource.", "Load failed"). One stopped by
+ * its signal (AbortError) stays as it is.
+ */
+const reach = (url, o) => fetch(url, o).catch((e) => { throw e?.name === 'AbortError' ? e : new Error(t('r_network'), { cause: e }); });
+
 /** The fingerprint of this page's files (index.php); the gateway's, newer after an update, makes it offer to reload. */
 const BUILD = document.documentElement.dataset?.build || '';
 let updateShown = false;
@@ -164,7 +172,7 @@ function checkBuild(build) {
 }
 
 async function api(action, data = {}) {
-  const r = await fetch('api.php', {
+  const r = await reach('api.php', {
     method: 'POST', cache: 'no-store',
     headers: { 'Content-Type': 'application/json', 'X-CSRF': S?.csrf || '' },
     body: JSON.stringify({ action, ...data }),
@@ -252,10 +260,85 @@ function wsBadge() {
   return b;
 }
 
+/**
+ * The gateway for native clients (S.rdg: on, its hours): whether its path, fixed at the root of the address its .rdp files
+ * give (S.rdg_at: public_url's; another one than this page's when it was opened by another name, on the local network
+ * say: the page's policy allows it, Http::csp) by the protocol (/remoteDesktopGateway/), reaches the WebSocket service from
+ * here, as the Remote Desktop client of this computer will reach it: the service answers the page's check there and closes.
+ * Tried once.
+ */
+const RDG = { tried: null };
+function probeRdg() {
+  if (RDG.tried) return RDG.tried;
+  if (!S?.rdg || !S.rdg_at || typeof WebSocket !== 'function') return Promise.resolve(false);
+  // an IPv6 address cannot be named in the page's policy: another one than this page's cannot be checked from here, and the
+  // file is offered all the same (as without WebSocket). Before, the policy refused the check and the page said the path
+  // did not reach the service
+  if (S.rdg_at.startsWith('[') && S.rdg_at !== location.host) return Promise.resolve(true);
+  RDG.tried = new Promise((resolve) => {
+    let s = null, done = false;
+    const end = (ok) => { if (done) return; done = true; try { s?.close(); } catch { /* (closed) */ } resolve(ok); };
+    try { s = new WebSocket(`wss://${S.rdg_at}/remoteDesktopGateway/`); } catch { end(false); return; }
+    s.onopen = () => end(true);
+    s.onerror = s.onclose = () => end(false);
+    setTimeout(() => end(false), 3000);
+  });
+  return RDG.tried;
+}
+
+/**
+ * A connection the administrator marked for the native Remote Desktop client: its button, which downloads an .rdp file of
+ * one use (a new identifier each time), and the button of its advantages and disadvantages, which always opens. Without the
+ * WebSocket service, or with its path not reaching it, the first is shown disabled (never hidden), with why on hover, on
+ * focus and on a click or tap (no hover on touch screens), from the page's own checks.
+ */
+function rdgActions(c) {
+  const open = btn('', () => {}, 'small', 'win', t('rdg_open'));
+  const say = (why) => {
+    open.setAttribute('aria-disabled', why ? 'true' : 'false');
+    open.classList.toggle('off', !!why);
+    open.setAttribute('title', why || t('rdg_open'));
+    open.setAttribute('aria-label', why || t('rdg_open'));
+  };
+  say(t('rdg_checking'));
+  // (a browser without WebSocket cannot check the path: the file is offered all the same; without HTTPS or an address, never)
+  const check = typeof WebSocket !== 'function' ? Promise.resolve([true, true]) : Promise.all([probeWs(), probeRdg()]);
+  check.then(([ws, rdg]) => say(!S.rdg_at ? t(S.rdg_why === 'https' ? 'rdg_off_https' : 'e_rdg_host') : !S.ws ? t('rdg_off_config')
+    : !ws ? t('rdg_off_down', new URL(S.ws, location.href).pathname) : !rdg ? t('rdg_off_path', S.rdg_at) : ''));
+  open.addEventListener('click', () => {
+    if (open.getAttribute('aria-disabled') === 'true') {
+      toast(open.getAttribute('title'), false, 8000);
+      return;
+    }
+    attempt(async () => {
+      const r = await api('conns.rdg', { id: c.id });
+      saveBlob(new Blob([encodeRdp(r.lines.join('\r\n') + '\r\n')], { type: 'application/x-rdp' }), (c.name || c.host).replace(/[\\/:*?"<>|]+/g, '_') + '.rdp');
+      toast(t('rdg_saved', new Date(r.until * 1000).toLocaleString(getLang(), { dateStyle: 'short', timeStyle: 'short' })), false, 8000);
+    });
+  });
+  return [open, infoBtn(rdgInfo, t('rdg_info'))];
+}
+
+/** What the native client through the gateway gains, loses and keeps, against MuDeskClient in the browser. */
+function rdgInfo() {
+  const list = (k) => h('ul', {}, t(k).split('\n').map((x) => h('li', {}, x)));
+  modal(t('rdg_info_title'), h('div', { class: 'rdg-info' },
+    // (one hour in its own words: before, "the next 1 hours")
+    h('p', {}, t('rdg_info_intro', (S.rdg || 4) === 1 ? t('rdg_within_one') : t('rdg_within', S.rdg || 4))),
+    h('h3', {}, t('rdg_gain_h')), list('rdg_gain'),
+    h('h3', {}, t('rdg_lose_h')), list('rdg_lose'),
+    h('h3', {}, t('rdg_keep_h')), list('rdg_keep'),
+    h('h3', {}, t('rdg_cons_h')), list('rdg_cons')),
+  (close) => [btn(t('close'), () => close(true), 'primary')]);
+}
+
 async function loadState() {
   const j = await (await fetch('api.php', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: '{"action":"state"}' })).json()
     .catch(() => ({ error: 'internal' }));
   if (j.error) throw new ApiError(j.error);   // the server cannot start (data folder, HTTPS, IP not allowed...)
+  // the server takes this page for HTTPS and it came over plain HTTP (a proxy in front that serves both): no sign-in shown,
+  // whose password would go in clear (and the session's cookie, only for HTTPS, would not be kept)
+  if (j.https && !window.isSecureContext) throw new ApiError('https');
   S = j;
   checkBuild(j.build);
   applyLang();
@@ -269,7 +352,7 @@ async function loadState() {
 // that is not activity, or it would keep the session open: another window may have used it meanwhile) and, closed, says so
 // in a window; any request refused for it does the same. OK takes to the sign-in screen, and back here once signed in.
 let lastSeen = 0, sessionEnds = 0, expiryTimer = 0, ending = false;
-let currentRdp = null, forgetRdp = null;
+let currentRdp = null, forgetRdp = null;   // the remote session of this page, in any state, and how to forget its secrets
 /** Ends this page's remote session (its view left, signed out, or another one opened) with what its view added to the window. */
 function endRdp() {
   currentRdp?.stop();
@@ -277,11 +360,13 @@ function endRdp() {
   currentRdp?.dispose?.();
   forgetRdp?.();
   currentRdp = forgetRdp = null;
-}                 // the remote session of this page, in any state, and how to forget its secrets
+  closeScreens();                          // (before, they stayed open with the last picture after signing out in another tab)
+}
 // the windows of the other screens of that session: they close with this page (its tab closed or reloaded), as they do
 // when the session ends. Before, closing the tab left them open, showing nothing
 let screenWindows = [];
-addEventListener('pagehide', () => screenWindows.splice(0).forEach((w) => { try { w.close(); } catch { /* already gone */ } }));
+const closeScreens = () => screenWindows.splice(0).forEach((w) => { try { w.close(); } catch { /* already gone */ } });
+addEventListener('pagehide', closeScreens);
 /** An error that only says the session has ended (its window says so: no notice beside it). */
 const gone = (e) => ending || (e instanceof ApiError && (e.message === 'auth' || e.message === 'csrf'));
 /** The other tabs of this browser: signed out in one, the others end their remote sessions and say so. */
@@ -333,6 +418,7 @@ async function sessionEnded(reason) {
   if (ending) return;
   ending = true;
   signedOut();
+  document.querySelector('.session')?.remove();          // (the last picture, seen behind the window until OK was pressed)
   closeMenu();
   navigator.keyboard?.unlock?.();
   if (document.fullscreenElement) await document.exitFullscreen?.().catch(() => {});   // the window must be seen
@@ -386,7 +472,9 @@ function render() {
   if (r.view === 'rec' && !needSecond() && !toProfile) return viewRecording(r.arg);   // (the gateway gives each user only what they may watch)
   recFrom = location.hash;                               // where a recording's player goes back to
   const views = { conns: viewConns, files: viewFiles, recordings: viewMyRecordings, profile: viewProfile, admin: viewAdmin };
-  const view = needSecond() || toProfile ? 'profile' : (views[r.view] ? r.view : 'conns');
+  // (the administration's address typed by a user without it: their connections, not its empty tabs)
+  const mine = views[r.view] && (r.view !== 'admin' || ['admin', 'auditor'].includes(S.user.role));
+  const view = needSecond() || toProfile ? 'profile' : (mine ? r.view : 'conns');
   layout(view, views[view](r.arg));
 }
 
@@ -589,12 +677,21 @@ const hasPasskeys = !!window.PublicKeyCredential;
 const b64u = (buf) => btoa(String.fromCharCode(...new Uint8Array(buf))).replace(/\+/g, '-').replace(/\//g, '_').replace(/=+$/, '');
 const unb64u = (s) => Uint8Array.from(atob(s.replace(/-/g, '+').replace(/_/g, '/')), (c) => c.charCodeAt(0));
 
+/**
+ * The browser's refusal of a passkey said in the page's language: cancelled or timed out (NotAllowedError), or one already
+ * added on this authenticator (InvalidStateError). Before, the browser's own long text in English.
+ */
+const passkeyRefused = (e) => {
+  throw e?.name === 'NotAllowedError' ? new Error(t('e_passkey_cancelled'), { cause: e })
+    : e?.name === 'InvalidStateError' ? new Error(t('e_passkey_exists'), { cause: e }) : e;
+};
+
 /** navigator.credentials.get with server options; returns the fields the server verifies (prf when available). */
 async function passkeyGet(o) {
   const c = await navigator.credentials.get({ publicKey: {
     ...o, challenge: unb64u(o.challenge), allowCredentials: o.allowCredentials.map((x) => ({ ...x, id: unb64u(x.id) })),
     extensions: { prf: { eval: { first: unb64u(o.extensions.prf.eval.first) } } },
-  } });
+  } }).catch(passkeyRefused);
   const prf = c.getClientExtensionResults().prf?.results?.first;
   return { id: c.id, clientData: b64u(c.response.clientDataJSON), authData: b64u(c.response.authenticatorData),
     signature: b64u(c.response.signature), userHandle: c.response.userHandle ? b64u(c.response.userHandle) : '', prf: prf ? b64u(prf) : '' };
@@ -604,7 +701,7 @@ async function passkeyCreate(o) {
   const c = await navigator.credentials.create({ publicKey: {
     ...o, challenge: unb64u(o.challenge), user: { ...o.user, id: unb64u(o.user.id) },
     excludeCredentials: o.excludeCredentials.map((x) => ({ ...x, id: unb64u(x.id) })),
-  } });
+  } }).catch(passkeyRefused);
   return { clientData: b64u(c.response.clientDataJSON), attestation: b64u(c.response.attestationObject) };
 }
 
@@ -683,6 +780,21 @@ const viewForcePassword = () => passwordForm(render, h('p', {}, t('must_change')
 
 // ------------------------------------------------------------------ connections
 
+/**
+ * Who is using a computer with a limit of sessions at once (the administrator's), since when: "In use by ana since 9:12",
+ * with how many more; "Free" when no one. u: {limit, sessions: [[user, since]]} (none without a limit).
+ */
+function inUseLine(u) {
+  if (!u) return null;
+  const [first, ...more] = u.sessions;
+  const at = (iso) => new Date(iso).toLocaleTimeString(getLang(), { hour: '2-digit', minute: '2-digit' });
+  const full = u.sessions.length >= u.limit;
+  return h('div', { class: 'small' + (full ? '' : ' muted'), title: t('in_use_hint', u.limit) },
+    // (a user's own connection to a computer with a limit: not who, only that it is in use)
+    first ? [h('span', { class: 'badge' + (full ? ' rec' : '') }, t(full ? 'in_use_full' : 'in_use')), first[0] ? [' ', t('in_use_by', first[0], at(first[1])),
+      more.length ? ' ' + t('in_use_more', more.length) : ''] : ''] : t('in_use_free'));
+}
+
 function viewConns() {
   const box = h('div', {}, h('p', { class: 'muted' }, t('loading')));
   const search = h('input', { type: 'search', placeholder: t('search') });
@@ -700,9 +812,11 @@ function viewConns() {
         h('div', { class: 'muted small mono' }, (c.user ? (c.domain ? c.domain + '\\' : '') + c.user + ' @ ' : '') + c.host + (c.port !== 3389 ? ':' + c.port : '')),
         c.app && h('div', { class: 'small app-line', title: t('remote_app') }, h('span', { class: 'badge' }, 'RemoteApp'), ' ', h('span', { class: 'mono' }, appName(c.app))),
         c.record && h('div', { class: 'small' }, h('span', { class: 'badge rec', title: t('rec_notice') }, t('rec_conn'))),
+        inUseLine(data.in_use?.[c.id]),
         h('div', { class: 'row' },
           h('a', { class: 'btn primary small', href: '#/s/' + c.id, target: '_blank', rel: 'noopener' }, icon('play'), t('connect')),
           h('span', { class: 'spacer' }),
+          S.rdg > 0 && c.managed && c.rdg && rdgActions(c),   // (the native client through MuDeskClient's gateway: the administrator's; S.rdg its hours, 0 off)
           btn('', () => exportRdp(c), 'small', 'download', t('export_rdp')),
           btn('', () => editConn(c, data.keyboards, { locked: c.managed }).then((ok) => ok && load()), 'small', 'edit', t(c.managed ? 'managed_edit' : 'edit')),
           !c.managed && btn('', () => confirmDialog(t('confirm_delete', c.name)).then((ok) => ok && attempt(async () => { await api('conns.delete', { id: c.id }); load(); })), 'small danger', 'trash', t('delete')))))))));
@@ -777,7 +891,7 @@ async function importRdp(files, edit, save) {
       r.notes.forEach((n) => toast(`${r.file}: ${noteText(n)}`, false, 8000));
     } catch (e) { toast(`${r.file}: ${errText(e.message)}`, true); }
   }
-  if (ok) toast(t('rdp_imported', ok));
+  if (ok) toast(ok === 1 ? t('rdp_imported_one') : t('rdp_imported', ok));   // (one in its own words: before, "1 connections")
 }
 /** The connection as a .rdp file for Remote Desktop Connection (without its password: Windows keeps that its own way). */
 const exportRdp = (c) => saveBlob(new Blob([encodeRdp(toRdp(c))], { type: 'application/x-rdp' }), (c.name || c.host).replace(/[\\/:*?"<>|]+/g, '_') + '.rdp');
@@ -793,6 +907,8 @@ const KB_NAMES = {
 const GFX_MODES = () => ({ auto: t('gfx_auto'), on: t('gfx_on'), off: t('gfx_off') });
 /** Phone keyboard through the clipboard (see Cliprdr::typeText): 'auto' turns it on for touch screens without a mouse. */
 const PASTE_MODES = () => ({ auto: t('paste_auto'), on: t('paste_on'), off: t('paste_off') });
+/** Which way a connection's clipboard or files may go (Connections::DIRECTIONS). */
+const WAYS = () => ({ both: t('way_both'), to_remote: t('way_to_remote'), from_remote: t('way_from_remote') });
 const touchOnly = () => matchMedia('(pointer: coarse)').matches && !matchMedia('(any-pointer: fine)').matches;
 /** Chrome, Edge: the Window Management API lists the screens. Firefox and Safari: the other screen is looked for (probeScreen). */
 const hasScreenApi = () => 'getScreenDetails' in window;
@@ -977,64 +1093,96 @@ function editConn(c, keyboards, opts = {}) {
           : S.user.save_passwords ? field(t('rdp_password'), h('input', { name: 'password', type: 'password', autocomplete: 'new-password', placeholder: c.has_pass ? t('pw_saved') : t('pw_none') }), t('pw_warn'))
             : h('p', { class: 'small muted' }, t(S.user.no_key ? 'pw_no_key' : 'pw_not_allowed')),
         c.has_pass && check(t('forget_pw'), { name: 'forget' }))),
-    // the folded sections side by side where they fit
+    // who sees it (an administrator's connection): its groups and users, in sight below the basics
+    admin && usersPick(admin.users, admin.assigned, admin.groups),
+    // the rest in five folded sections by what they are for (the basics above them always in sight): what goes to the remote
+    // computer, the screen, a program or console, the network and security, and the administrator's rules. A section opens
+    // by itself when the connection uses something in it
     h('div', { class: 'conn-sections' },
-      // RemoteApp: unfolded for a connection with a program, folded for a desktop one; the user folds or unfolds it
-      h('details', { class: 'rail-fields', open: !!c.app }, h('summary', {}, t('remote_app_section')),
-        h('div', { class: 'cols' },
-          field(t('remote_app'), h('input', { name: 'app', value: appName(c.app), maxlength: 260, autocomplete: 'off', placeholder: t('app_placeholder') }), t('app_hint')),
-          field(t('app_args'), h('input', { name: 'app_args', value: c.app_args || '', maxlength: 1000, autocomplete: 'off' })))),
-      // Hyper-V: the console of a virtual machine of the host (unfolded when the connection has one)
-      h('details', { class: 'vm-fields', open: !!c.vm }, h('summary', {}, t('vm_section')),
-        field(t('vm_id'), h('input', { name: 'vm', value: c.vm || '', maxlength: 38, autocomplete: 'off', spellcheck: 'false', placeholder: '12345678-9ABC-DEF0-1234-56789ABCDEF0' })),
-        check(t('vm_enhanced'), { name: 'vm_enhanced', checked: !!c.vm_enhanced }),
-        h('small', { class: 'muted' }, t('vm_hint'))),
-      // a connection broker's load balance info and a Remote Desktop Gateway: unfolded when the connection has either
-      h('details', { class: 'farm-fields', open: !!(c.lb || c.gw) }, h('summary', {}, t('farm_section')),
-        h('div', { class: 'cols' },
-          field(t('gw_host'), h('input', { name: 'gw', value: c.gw || '', maxlength: 260, autocomplete: 'off', spellcheck: 'false', placeholder: t('gw_placeholder') }), t('gw_hint')),
-          field(t('lb_info'), h('input', { name: 'lb', value: c.lb || '', maxlength: 238, autocomplete: 'off', spellcheck: 'false', placeholder: t('lb_placeholder') }), t('lb_hint')))),
-      // Wake-on-LAN: unfolded when the connection has a MAC address
-      h('details', { class: 'wol-fields', open: !!c.wol }, h('summary', {}, t('wol_section')),
-        h('div', { class: 'cols' },
-          field(t('wol_mac'), h('input', { name: 'wol', value: c.wol || '', maxlength: 17, autocomplete: 'off', spellcheck: 'false', placeholder: 'AA:BB:CC:DD:EE:FF' })),
-          field(t('wol_ip'), h('input', { name: 'wol_ip', value: c.wol_ip || '', maxlength: 21, autocomplete: 'off', spellcheck: 'false', placeholder: '255.255.255.255' }))),
-        h('small', { class: 'muted' }, t('wol_hint')))),
-    admin && usersPick(admin.users, admin.assigned),
-    h('details', {}, h('summary', {}, t('advanced')),
-      h('div', { class: 'cols conn-selects' },
-        field(t('keyboard'), select('kbd', kb, c.kbd)),
-        field(t('color'), select('bpp', { 16: t('bpp16'), 15: t('bpp15'), 24: t('bpp24'), 32: t('bpp32') }, c.bpp)),
-        field(t('gfx'), select('gfx', GFX_MODES(), c.gfx)),
-        field(t('security'), select('security', { auto: t('sec_auto'), nla: t('sec_nla'), tls: t('sec_tls') }, c.security)),
-        field(t('resize'), select('resize', { dynamic: t('resize_dynamic'), fit: t('resize_fit') }, c.resize)),
+      h('details', { class: 'share-fields' }, h('summary', {}, t('sec_share')),
+        h('div', { class: 'conn-checks' },              // in columns, each box with its note
+          redirect(c, 'clipboard', t('clipboard')),
+          redirect(c, 'drive', t('drive')),
+          redirect(c, 'audio', t('audio')),
+          redirect(c, 'mic', t('mic')),
+          redirect(c, 'printer', t('printer')),
+          h('div', {}, check(t('touch_multi'), { name: 'touch', checked: !!c.touch }), h('small', { class: 'muted' }, t('touch_multi_hint')))),
         // (two columns wide where they fit: its choices are the longest)
-        h('div', { class: 'conn-paste' }, field([t('paste_typing'), ' ', infoBtn(pasteInfo)], select('paste', PASTE_MODES(), c.paste || 'auto'), t('paste_hint')))),
-      h('div', { class: 'conn-checks' },                // in columns, each box with its note
-        redirect(c, 'clipboard', t('clipboard')),
-        redirect(c, 'drive', t('drive')),
-        redirect(c, 'audio', t('audio')),
-        redirect(c, 'mic', t('mic')),
-        redirect(c, 'printer', t('printer')),
-        h('div', {}, check(t('touch_multi'), { name: 'touch', checked: !!c.touch }), h('small', { class: 'muted' }, t('touch_multi_hint'))),
-        // the administrator's to set: in their editors and in their own one (not a managed connection's, nor a manual one)
-        (admin || owner || (S.user.role === 'admin' && !locked && !occasional)) && h('div', {}, check(t('record'), { name: 'record', checked: !!c.record }), h('small', { class: 'muted' }, t('record_hint'))),
-        !occasional && check(t('ask'), { name: 'ask', checked: c.ask })),
-      h('p', { class: 'muted small', style: 'margin:.8rem 0 .4rem' }, t('perf')),
-      h('div', { class: 'cols conn-perf' }, ['wallpaper', 'themes', 'smoothing', 'animations', 'drag'].map((k) => check(t('perf_' + k), { name: 'perf_' + k, checked: c.perf?.[k] }))),
-      fixedIn && field(t('cert_fixed'), fixedIn, t('cert_fixed_hint')),
-      c.id && !admin && !owner && field(t('cert'), h('div', { class: 'row' }, h('span', { class: 'mono small' }, c.cert || t('cert_none')),
-        (c.cert || Object.keys(c.certs || {}).length > 0) && btn(t('forget_cert'), (e) => attempt(async () => { await api('conns.forget_cert', { id: c.id }); e.target.closest('.row').firstChild.textContent = t('cert_none'); }), 'small')))),
+        h('div', { class: 'cols conn-selects' },
+          h('div', { class: 'conn-paste' }, field([t('paste_typing'), ' ', infoBtn(pasteInfo)], select('paste', PASTE_MODES(), c.paste || 'auto'), t('paste_hint')))),
+        !occasional && h('div', { class: 'conn-checks' }, h('div', {}, check(t('ask'), { name: 'ask', checked: c.ask }), h('small', { class: 'muted' }, t('ask_hint'))))),
+      h('details', { class: 'screen-fields' }, h('summary', {}, t('sec_screen')),
+        h('div', { class: 'cols conn-selects' },
+          field(t('gfx'), select('gfx', GFX_MODES(), c.gfx)),
+          field(t('color'), select('bpp', { 16: t('bpp16'), 15: t('bpp15'), 24: t('bpp24'), 32: t('bpp32') }, c.bpp)),
+          field(t('resize'), select('resize', { dynamic: t('resize_dynamic'), fit: t('resize_fit') }, c.resize)),
+          field(t('keyboard'), select('kbd', kb, c.kbd))),
+        h('p', { class: 'muted small', style: 'margin:.8rem 0 .4rem' }, t('perf')),
+        h('div', { class: 'cols conn-perf' }, ['wallpaper', 'themes', 'smoothing', 'animations', 'drag'].map((k) => check(t('perf_' + k), { name: 'perf_' + k, checked: c.perf?.[k] })))),
+      // a program of its own (RemoteApp), a virtual machine's console (Hyper-V), the server's administration session
+      h('details', { class: 'prog-fields', open: !!(c.app || c.vm || c.console) }, h('summary', {}, t('sec_prog')),
+        h('div', { class: 'rail-fields' }, h('h4', {}, t('remote_app_section')),
+          h('div', { class: 'cols' },
+            field(t('remote_app'), h('input', { name: 'app', value: appName(c.app), maxlength: 260, autocomplete: 'off', placeholder: t('app_placeholder') }), t('app_hint')),
+            field(t('app_args'), h('input', { name: 'app_args', value: c.app_args || '', maxlength: 1000, autocomplete: 'off' })))),
+        h('div', { class: 'vm-fields' }, h('h4', {}, t('vm_section')),
+          field(t('vm_id'), h('input', { name: 'vm', value: c.vm || '', maxlength: 38, autocomplete: 'off', spellcheck: 'false', placeholder: '12345678-9ABC-DEF0-1234-56789ABCDEF0' })),
+          check(t('vm_enhanced'), { name: 'vm_enhanced', checked: !!c.vm_enhanced }),
+          h('small', { class: 'muted' }, t('vm_hint'))),
+        h('div', { class: 'conn-checks', style: 'margin-top:.8rem' },
+          h('div', {}, check(t('console_session'), { name: 'console', checked: !!c.console }), h('small', { class: 'muted' }, t('console_session_hint'))))),
+      // the network and security: how it is reached (security, gateway, broker, balancing group, Wake-on-LAN), its certificate
+      h('details', { class: 'net-fields', open: !!(c.lb || c.gw || c.pool?.length || c.wol) }, h('summary', {}, t('sec_net')),
+        h('div', { class: 'cols conn-selects' }, field(t('security'), select('security', { auto: t('sec_auto'), nla: t('sec_nla'), tls: t('sec_tls') }, c.security))),
+        h('div', { class: 'farm-fields' }, h('h4', {}, t('farm_section')),
+          h('div', { class: 'cols' },
+            field(t('gw_host'), h('input', { name: 'gw', value: c.gw || '', maxlength: 260, autocomplete: 'off', spellcheck: 'false', placeholder: t('gw_placeholder') }), t('gw_hint')),
+            field(t('lb_info'), h('input', { name: 'lb', value: c.lb || '', maxlength: 238, autocomplete: 'off', spellcheck: 'false', placeholder: t('lb_placeholder') }), t('lb_hint')),
+            // the gateway's own account, when it is not the computer's (empty: the connection's, as before)
+            field(t('gw_user'), h('input', { name: 'gw_user', value: c.gw_user || '', maxlength: 128, autocomplete: 'off', spellcheck: 'false', placeholder: t('gw_user_placeholder') }), t('gw_user_hint')),
+            field(t('gw_domain'), h('input', { name: 'gw_domain', value: c.gw_domain || '', maxlength: 128, autocomplete: 'off', spellcheck: 'false' })),
+            !occasional && !(admin || owner) && S.user.save_passwords && field(t('gw_password'), h('input', { name: 'gw_password', type: 'password', autocomplete: 'new-password',
+              placeholder: c.has_gw_pass ? t('pw_saved') : t('pw_none') })),
+            !occasional && c.has_gw_pass && check(t('forget_gw_pw'), { name: 'forget_gw' })),
+          // a balancing group: other computers that serve it as well (each session to one of them: see Connections::poolPick)
+          !occasional && field(t('pool'), h('textarea', { name: 'pool', rows: 2, spellcheck: 'false', placeholder: t('pool_placeholder') }, (c.pool || []).join('\n')), t('pool_hint'))),
+        h('div', { class: 'wol-fields' }, h('h4', {}, t('wol_section')),
+          h('div', { class: 'cols' },
+            field(t('wol_mac'), h('input', { name: 'wol', value: c.wol || '', maxlength: 17, autocomplete: 'off', spellcheck: 'false', placeholder: 'AA:BB:CC:DD:EE:FF' })),
+            field(t('wol_ip'), h('input', { name: 'wol_ip', value: c.wol_ip || '', maxlength: 21, autocomplete: 'off', spellcheck: 'false', placeholder: '255.255.255.255' }))),
+          h('small', { class: 'muted' }, t('wol_hint'))),
+        fixedIn && field(t('cert_fixed'), fixedIn, t('cert_fixed_hint')),
+        c.id && !admin && !owner && field(t('cert'), h('div', { class: 'row' }, h('span', { class: 'mono small' }, c.cert || t('cert_none')),
+          (c.cert || Object.keys(c.certs || {}).length > 0) && btn(t('forget_cert'), (e) => attempt(async () => { await api('conns.forget_cert', { id: c.id }); e.target.closest('.row').firstChild.textContent = t('cert_none'); }), 'small')))),
+      // the administrator's rules: set in their editors and their own one (not a managed connection's, nor a manual one); a
+      // user cannot change them
+      (admin || owner || (S.user.role === 'admin' && !locked && !occasional)) && h('details', { class: 'admin-fields', open: !!(c.record || c.rdg || c.max_conn
+        || (c.clip_dir && c.clip_dir !== 'both') || (c.files_dir && c.files_dir !== 'both')) }, h('summary', {}, t('sec_admin')),
+        h('div', { class: 'conn-checks' },
+          h('div', {}, check(t('record'), { name: 'record', checked: !!c.record }), h('small', { class: 'muted' }, t('record_hint'))),
+          // the native client through MuDeskClient's gateway: one of the administrator's connections, set in their editor
+          admin && h('div', {}, check(t('conn_rdg'), { name: 'rdg', checked: !!c.rdg }), h('small', { class: 'muted' }, t('conn_rdg_hint'), ' ', infoBtn(rdgInfo, t('rdg_info'))))),
+        h('div', { class: 'cols conn-selects' },
+          field(t('clip_dir'), select('clip_dir', WAYS(), c.clip_dir || 'both'), t('clip_dir_hint')),
+          field(t('files_dir'), select('files_dir', WAYS(), c.files_dir || 'both'), t('files_dir_hint')),
+          field(t('max_conn'), h('input', { name: 'max_conn', type: 'number', min: 0, max: 100, step: 1, value: c.max_conn || 0 }), t('max_conn_hint'))))),
     err);
-  if (locked) form.querySelectorAll('input,select').forEach((el) => { if (!['password', 'forget'].includes(el.getAttribute('name'))) el.disabled = true; });
-  else if (keepTarget) form.querySelectorAll('input,select').forEach((el) => { if (['host', 'port', 'user', 'domain', 'security', 'vm', 'wol', 'wol_ip', 'gw', 'lb'].includes(el.getAttribute('name'))) el.disabled = true; });
+  // the administrator's: only the user's own passwords, the computer's and the gateway's own account's (before, the gateway's
+  // field and its "forget" box were disabled too: never sent, that password could not be saved or forgotten)
+  if (locked) form.querySelectorAll('input,select,textarea').forEach((el) => { if (!['password', 'forget', 'gw_password', 'forget_gw'].includes(el.getAttribute('name'))) el.disabled = true; });
+  else if (keepTarget) form.querySelectorAll('input,select,textarea').forEach((el) => { if (['host', 'port', 'user', 'domain', 'security', 'vm', 'wol', 'wol_ip', 'gw', 'lb', 'pool'].includes(el.getAttribute('name'))) el.disabled = true; });
   if (fixedIn) ['host', 'port'].forEach((n) => form.querySelector(`[name=${n}]`)?.addEventListener('input', fixedFollow));
   let saving = false;
   const values = (d) => ({
     id: c.id, name: d.name, group: d.group, host: d.host ?? c.host, port: +(d.port ?? c.port), user: d.user ?? c.user, domain: d.domain ?? c.domain, kbd: +d.kbd, bpp: +d.bpp,
     security: d.security ?? c.security, resize: d.resize, clipboard: !!d.clipboard, paste: d.paste, drive: !!d.drive, audio: !!d.audio, mic: !!d.mic, printer: !!d.printer, gfx: d.gfx, ask: occasional || !!d.ask,
-    app: d.app || '', app_args: d.app_args || '', touch: !!d.touch, wol: (d.wol ?? c.wol ?? '').trim(), wol_ip: (d.wol_ip ?? c.wol_ip ?? '').trim(), vm: (d.vm ?? c.vm ?? '').trim(), vm_enhanced: !!d.vm_enhanced, gw: (d.gw ?? c.gw ?? '').trim(), lb: (d.lb ?? c.lb ?? '').trim(),
+    app: d.app || '', app_args: d.app_args || '', touch: !!d.touch, console: !!d.console, wol: (d.wol ?? c.wol ?? '').trim(), wol_ip: (d.wol_ip ?? c.wol_ip ?? '').trim(), vm: (d.vm ?? c.vm ?? '').trim(), vm_enhanced: !!d.vm_enhanced, gw: (d.gw ?? c.gw ?? '').trim(), lb: (d.lb ?? c.lb ?? '').trim(),
+    gw_user: (d.gw_user ?? c.gw_user ?? '').trim(), gw_domain: (d.gw_domain ?? c.gw_domain ?? '').trim(),
+    pool: String(d.pool ?? (c.pool || []).join('\n')).split(/[\s,;]+/).filter(Boolean),
     record: !!d.record,                                   // (only an administrator's editors have it: the gateway takes it only from one)
+    clip_dir: d.clip_dir, files_dir: d.files_dir,         // (the same; absent, left out: the gateway keeps them)
+    max_conn: d.max_conn === undefined ? undefined : +d.max_conn || 0,
+    rdg: !!d.rdg,                                         // (the same: an administrator's connections only)
     perf: Object.fromEntries(['wallpaper', 'themes', 'smoothing', 'animations', 'drag'].map((k) => [k, !!d['perf_' + k]])),
   });
   // a manual connection: kept in the web session by the gateway, its session opened in a new tab (that tab opened in the
@@ -1066,17 +1214,23 @@ function editConn(c, keyboards, opts = {}) {
       if (saving || !form.reportValidity()) return;      // a double click saved a new connection twice
       const d = formData(form);
       const once = (f) => { saving = true; attempt(async () => { try { await f(); } finally { saving = false; } }, err); };
-      if (locked) {                                       // the administrator's: only the user's own password
+      if (locked) {                                       // the administrator's: only the user's own passwords
         const password = d.password || (d.forget ? '' : null);
-        if (password === null) { close(false); return; }
-        once(async () => { await api('conns.save', { conn: { id: c.id, password } }); toast(t('saved')); close(true); });
+        const gwPassword = d.gw_password || (d.forget_gw ? '' : null);
+        if (password === null && gwPassword === null) { close(false); return; }
+        once(async () => { await api('conns.save', { conn: { id: c.id, ...(password !== null ? { password } : {}), ...(gwPassword !== null ? { gw_password: gwPassword } : {}) } }); toast(t('saved')); close(true); });
         return;
       }
       const conn = values(d);
       if (d.password) conn.password = d.password;
       else if (d.forget && !owner) conn.password = '';
-      const users = admin && (d.all_users ? ['*'] : admin.users.filter((u) => d['u_' + u.id]).map((u) => u.id));
-      const save = opts.save ? () => opts.save(conn, admin ? users : !!d.forget) : () => api('conns.save', { conn });
+      if (d.gw_password) conn.gw_password = d.gw_password;
+      else if (d.forget_gw && !owner) conn.gw_password = '';
+      const users = admin && (d.all_users ? ['*'] : [...(admin.groups || []).filter((g) => d['g_' + g.id]).map((g) => 'g:' + g.id),
+        ...admin.users.filter((u) => d['u_' + u.id]).map((u) => u.id)]);
+      // a user's own (owner): which saved password the administrator forgets, each by its box (before, only "forget", which
+      // the gateway took for both, and the gateway's box was ignored)
+      const save = opts.save ? () => opts.save(conn, admin ? users : { forget: !!d.forget, forget_gw: !!d.forget_gw }) : () => api('conns.save', { conn });
       const fixedNow = fixedIn ? fixedIn.value.trim() : null;   // (the computer's: fixed first, refused before anything is saved)
       once(async () => {
         if (fixedNow !== null && fixedNow !== fixedOf(conn.host, conn.port)) await api('admin.cert.fix', { host: conn.host, port: conn.port, fingerprint: fixedNow });
@@ -1086,19 +1240,22 @@ function editConn(c, keyboards, opts = {}) {
   ]));
 }
 /** Who sees a connection of the administrator: every user (also those created later), or the ones ticked. */
-function usersPick(users, assigned) {
+function usersPick(users, assigned, groups = []) {
   const all = h('input', { type: 'checkbox', name: 'all_users', checked: assigned.includes('*') });
   const list = h('div', { class: 'cols users-pick' }, users.map((u) => check(u.username, { name: 'u_' + u.id, checked: assigned.includes(u.id) })));
-  const sync = () => list.querySelectorAll('input').forEach((i) => { i.disabled = all.checked; });
+  // its groups (see Administration → Groups): their users, ticked or through the provider, now and later
+  const glist = groups.length > 0 && h('div', { class: 'cols users-pick' }, groups.map((g) => check(g.name, { name: 'g_' + g.id, checked: assigned.includes('g:' + g.id) })));
+  const sync = () => [list, glist].forEach((l) => l && l.querySelectorAll('input').forEach((i) => { i.disabled = all.checked; }));
   all.addEventListener('change', sync);
   sync();
-  return h('div', { class: 'field' }, h('span', {}, t('conn_users')), h('label', { class: 'check' }, all, t('all_users')), list);
+  return h('div', { class: 'field' }, h('span', {}, t('conn_users')), h('label', { class: 'check' }, all, t('all_users')),
+    glist && [h('span', { class: 'small muted' }, t('conn_groups')), glist, h('span', { class: 'small muted' }, t('conn_users_one'))], list);
 }
 
 // ------------------------------------------------------------------ shared folder: a file explorer
 
 async function filesApi(a, p, opts = {}) {
-  const r = await fetch(`files.php?a=${a}&p=${encodeURIComponent(p)}${opts.q || ''}`, {
+  const r = await reach(`files.php?a=${a}&p=${encodeURIComponent(p)}${opts.q || ''}`, {
     method: 'POST', headers: { 'X-CSRF': S.csrf, 'Content-Type': 'application/octet-stream' }, body: opts.body, signal: opts.signal,
   });
   const j = await r.json().catch(() => ({ error: 'internal' }));
@@ -1930,7 +2087,8 @@ function viewProfile() {
   // (with the password again, as a passkey or an authenticator app: see api.php)
   const oidcErr = errBox();
   const oidcPw = h('input', { type: 'password', placeholder: t('current_password'), autocomplete: 'current-password' });
-  const oidcCard = (u.oidc_link || u.oidc_linked) && h('div', { class: 'card' }, h('h2', {}, t('oidc_account')),
+  // (one linked and made administrator later does not sign in with it, see oidc.php: no card that says so)
+  const oidcCard = (u.oidc_link || (u.oidc_linked && (u.role !== 'admin' || u.source === 'oidc'))) && h('div', { class: 'card' }, h('h2', {}, t('oidc_account')),
     u.oidc_linked ? h('p', { class: 'muted' }, t('oidc_account_linked'))
       : [h('p', { class: 'small muted' }, t('oidc_account_help', u.oidc_link)),
         h('div', { class: 'row' }, oidcPw, btn(t('oidc_account_link', u.oidc_link),
@@ -2055,9 +2213,9 @@ function profileActivity() {
 // ------------------------------------------------------------------ administration
 
 function viewAdmin(tab) {
-  const tabs = S.user.role === 'auditor' ? ['audit', 'sessions', 'recordings', 'status'] : ['users', 'conns', 'settings', 'sessions', 'recordings', 'audit', 'status', 'backup', 'traces'];
+  const tabs = S.user.role === 'auditor' ? ['audit', 'sessions', 'recordings', 'status'] : ['users', 'groups', 'conns', 'settings', 'sessions', 'recordings', 'audit', 'status', 'backup', 'traces'];
   tab = tabs.includes(tab) ? tab : tabs[0];
-  const body = { users: adminUsers, conns: adminConns, settings: adminSettings, sessions: adminSessions, recordings: adminRecordings, audit: adminAudit,
+  const body = { users: adminUsers, groups: adminGroups, conns: adminConns, settings: adminSettings, sessions: adminSessions, recordings: adminRecordings, audit: adminAudit,
     status: adminStatus, backup: adminBackup, traces: adminTraces }[tab] || adminUsers;
   return h('div', {}, h('h1', {}, t('nav_admin')),
     h('nav', { class: 'tabs' }, tabs.map((k) => h('a', { href: '#/admin/' + k, class: k === tab ? 'active' : '' }, t(k)))),
@@ -2239,7 +2397,7 @@ function adminBackup() {
     const id = [...crypto.getRandomValues(new Uint8Array(8))].map((b) => b.toString(16).padStart(2, '0')).join('');
     for (let o = 0; o < f.size || o === 0; o += 2 << 20) {   // in pieces of 2 MB: within the hosting's limits
       fill(progress, t('bk_uploading', Math.floor((o / Math.max(1, f.size)) * 100)));
-      const r = await fetch(`backup.php?a=upload&id=${id}&o=${o}`, { method: 'POST', headers: { 'X-CSRF': S.csrf, 'Content-Type': 'application/octet-stream' },
+      const r = await reach(`backup.php?a=upload&id=${id}&o=${o}`, { method: 'POST', headers: { 'X-CSRF': S.csrf, 'Content-Type': 'application/octet-stream' },
         body: f.slice(o, o + (2 << 20)) });
       if (!r.ok) throw new ApiError((await r.json().catch(() => ({}))).error || 'internal');
       if (f.size === 0) break;
@@ -2289,11 +2447,12 @@ function adminConns() {
   const box = h('div', {}, h('div', { class: 'card' }, t('loading')));
   let data = null;
   const load = () => attempt(async () => { data = await api('admin.conns'); draw(); });
-  const who = (ids) => (ids.includes('*') ? t('all_users') : ids.map((id) => data.users.find((u) => u.id === id)?.username).filter(Boolean).join(', ') || t('nobody'));
+  const who = (ids) => (ids.includes('*') ? t('all_users') : ids.map((id) => (id.startsWith('g:') ? (data.groups || []).find((g) => 'g:' + g.id === id)?.name
+    && t('group_of', data.groups.find((g) => 'g:' + g.id === id).name) : data.users.find((u) => u.id === id)?.username)).filter(Boolean).join(', ') || t('nobody'));
   const target = (c) => (c.user ? (c.domain ? c.domain + '\\' : '') + c.user + ' @ ' : '') + c.host + (c.port !== 3389 ? ':' + c.port : '');
-  const managed = (c, notes) => editConn(c, data.keyboards, { notes, admin: { users: data.users, assigned: c?.users ?? ['*'] },
+  const managed = (c, notes) => editConn(c, data.keyboards, { notes, admin: { users: data.users, groups: data.groups || [], assigned: c?.users ?? ['*'] },
     save: (conn, users) => api('admin.conn.save', { conn, users }) }).then((ok) => ok && load());
-  const own = (u, c) => editConn(c, data.keyboards, { owner: u.username, save: (conn, forget) => api('admin.user.conn.save', { uid: u.id, conn, forget }) })
+  const own = (u, c) => editConn(c, data.keyboards, { owner: u.username, save: (conn, f) => api('admin.user.conn.save', { uid: u.id, conn, forget: f.forget, forget_gw: f.forget_gw }) })
     .then((ok) => ok && load());
   const actions = (...b) => h('td', { style: 'text-align:right;white-space:nowrap' }, ...b);
   const table = (heads, rows) => h('div', { class: 'table-wrap' }, h('table', { class: 'list' }, h('thead', {}, h('tr', {}, heads.map((x) => h('th', {}, x)))), h('tbody', {}, rows)));
@@ -2354,6 +2513,46 @@ function unlinkRow(u, err) {
   return row;
 }
 
+/**
+ * Groups of users: a connection of the administrator given to a group reaches its members, ticked here, and the users the
+ * single sign-on provider says are in one of its provider groups (by its groups claim, at each sign-in).
+ */
+function adminGroups() {
+  const box = h('div', {}, h('div', { class: 'card' }, t('loading')));
+  let data = null;
+  const load = () => attempt(async () => { data = await api('admin.groups'); draw(); });
+  const name = (id) => data.users.find((u) => u.id === id)?.username || id;
+  const draw = () => fill(box, h('section', { class: 'card' }, h('p', { class: 'small muted' }, t('groups_hint')),
+    data.groups.length ? h('div', { class: 'table-wrap' }, h('table', { class: 'list' },
+      h('thead', {}, h('tr', {}, [t('group_name'), t('group_users'), t('group_oidc'), ''].map((x) => h('th', {}, x)))),
+      h('tbody', {}, data.groups.map((g) => h('tr', {},
+        h('td', {}, g.name),
+        h('td', { class: 'small' }, g.users.length ? g.users.map(name).join(', ') : t('nobody')),
+        h('td', { class: 'small mono' }, g.oidc.join(', ')),
+        h('td', { style: 'text-align:right;white-space:nowrap' }, btn('', () => editGroup(g), 'small', 'edit', t('edit')),
+          btn('', () => confirmDialog(t('confirm_delete_group', g.name)).then((ok) => ok && attempt(async () => { await api('admin.group.delete', { id: g.id }); load(); })),
+            'small danger', 'trash', t('delete'))))))))
+      : h('p', { class: 'muted small' }, t('no_groups'))));
+  const editGroup = (g) => {
+    const err = errBox();
+    const form = h('form', { onsubmit: (e) => e.preventDefault() },
+      field(t('group_name'), h('input', { name: 'name', required: true, maxlength: 80, value: g?.name || '' })),
+      h('div', { class: 'field' }, h('span', {}, t('group_members')),
+        h('div', { class: 'cols users-pick' }, data.users.map((u) => check(u.username, { name: 'm_' + u.id, checked: !!g?.members.includes(u.id) })))),
+      field(t('group_oidc'), h('textarea', { name: 'oidc', rows: 3, spellcheck: 'false', placeholder: t('group_oidc_placeholder') }, (g?.oidc || []).join('\n')),
+        data.oidc ? t('group_oidc_hint', data.claim || '—') : t('group_oidc_off')),
+      err);
+    modal(g ? g.name : t('new_group'), form, (close) => [btn(t('cancel'), () => close(false)), btn(t('save'), () => {
+      if (!form.reportValidity()) return;
+      const d = formData(form);
+      const group = { id: g?.id, name: d.name, members: data.users.filter((u) => d['m_' + u.id]).map((u) => u.id), oidc: String(d.oidc || '').split('\n') };
+      attempt(async () => { await api('admin.group.save', { group }); toast(t('saved')); close(true); load(); }, err);
+    }, 'primary')]);
+  };
+  load();
+  return h('div', {}, h('div', { class: 'toolbar' }, h('span', { class: 'spacer' }), btn(t('new_group'), () => editGroup(null), 'primary', 'plus')), box);
+}
+
 function editUser(u) {
   const err = errBox();
   const form = h('form', { onsubmit: (e) => e.preventDefault() },
@@ -2382,6 +2581,39 @@ function editUser(u) {
   }, 'primary')]);
 }
 
+/**
+ * The certificate that signs the gateway's .rdp files (Windows then names the publisher, not "Unknown publisher"): which
+ * one there is (its names, its end, its thumbprint: the server never sends its key back), one given here (a .pfx or .p12
+ * with its password, or the certificate and its key in PEM, one file or two), or none. Its own fields: not the settings'.
+ */
+function rdgSignBox(sign) {
+  const box = h('div', { class: 'rdg-sign' });
+  const show = (c) => {
+    const err = errBox();
+    const file = h('input', { type: 'file', accept: '.pfx,.p12,.pem,.crt,.cer,.key', multiple: true, 'aria-label': t('rdg_sign_file') });
+    const pass = h('input', { type: 'password', autocomplete: 'new-password', 'aria-label': t('rdg_sign_password'), placeholder: t('rdg_sign_password') });
+    const send = (body) => attempt(async () => { show((await api('admin.rdg_sign', body)).settings.rdg_sign); toast(t('saved')); }, err);
+    const upload = async () => {
+      const files = [...file.files];
+      if (!files.length) { file.click(); return; }
+      // a PKCS#12 file as it is; PEM files (certificate, key) as one text
+      const bytes = files.length === 1 ? new Uint8Array(await files[0].arrayBuffer())
+        : new TextEncoder().encode((await Promise.all(files.map((f) => f.text()))).join('\n'));
+      let bin = '';
+      for (let i = 0; i < bytes.length; i += 0x8000) bin += String.fromCharCode(...bytes.subarray(i, i + 0x8000));
+      send({ file: btoa(bin), password: pass.value });
+    };
+    const expired = c && c.until * 1000 < Date.now();
+    fill(box, h('h3', {}, t('rdg_sign_h')), h('p', { class: 'small muted' }, t('rdg_sign_help')),
+      h('p', { class: expired ? 'small error' : 'small' }, !c ? t('rdg_sign_none') : expired ? t('rdg_sign_expired')
+        : t('rdg_sign_now', c.subject, c.issuer, new Date(c.until * 1000).toLocaleDateString(getLang()), c.sha1)),
+      field(t('rdg_sign_file'), file), field(t('rdg_sign_password'), pass),
+      h('div', { class: 'row' }, btn(t('rdg_sign_upload'), upload), c && btn(t('rdg_sign_remove'), () => send({ remove: true }), 'danger')), err);
+  };
+  show(sign);
+  return box;
+}
+
 function adminSettings() {
   const box = h('div', {}, t('loading'));
   attempt(async () => {
@@ -2395,8 +2627,8 @@ function adminSettings() {
       h('textarea', { name: k + '_list', rows: 5, class: 'mono', spellcheck: 'false' }, s[k].list.join('\n')),
       h('small', { class: 'muted' }, t('list_hint')));
     const nums = ['login_max_attempts', 'login_lock_minutes', 'login_global_max', 'session_idle_minutes', 'rdp_idle_minutes', 'max_sessions_per_user', 'max_sessions_total',
-      'reconnect_attempts', 'audit_retention_days', 'files_quota_mb', 'record_days', 'share_control_idle_minutes'];
-    const help = { max_sessions_total: t('s_max_sessions_total_help'), record_days: t('s_record_days_help'), share_control_idle_minutes: t('s_share_control_idle_minutes_help') };
+      'sharp_limit', 'reconnect_attempts', 'audit_retention_days', 'files_quota_mb', 'record_days', 'share_control_idle_minutes'];
+    const help = { max_sessions_total: t('s_max_sessions_total_help'), sharp_limit: t('s_sharp_limit_help'), record_days: t('s_record_days_help'), share_control_idle_minutes: t('s_share_control_idle_minutes_help') };
     const form = h('form', { onsubmit: (e) => e.preventDefault() },
       list('clients'), list('targets'),
       h('div', { class: 'card' }, h('div', { class: 'cols' }, nums.map((k) => field(t('s_' + k), h('input', { name: k, type: 'number', value: s[k] }), help[k]))),
@@ -2408,9 +2640,16 @@ function adminSettings() {
         check(t('s_save_passwords'), { name: 'save_passwords', checked: s.save_passwords }), h('small', { class: 'muted' }, t('s_save_passwords_help')),
         check(t('s_users_create_conns'), { name: 'users_create_conns', checked: !!s.users_create_conns }), h('small', { class: 'muted' }, t('s_users_create_conns_help')),
         check(t('s_record_users'), { name: 'record_users', checked: !!s.record_users }), h('small', { class: 'muted' }, t('s_record_users_help')),
+        field(t('s_share_mode'), select('share_mode', { control: t('s_share_mode_control'), view: t('s_share_mode_view'), off: t('s_share_mode_off') }, s.share_mode || 'control'),
+          t('s_share_mode_help')),
         check(t('s_kerberos_rc4'), { name: 'kerberos_rc4', checked: !!s.kerberos_rc4 }), h('small', { class: 'warn' }, t('s_kerberos_rc4_help')),
         field(t('s_timezone'), h('input', { name: 'timezone', value: s.timezone, list: 'tz-list', placeholder: serverTz, autocomplete: 'off', spellcheck: 'false' }), t('s_timezone_help', serverTz)),
         h('datalist', { id: 'tz-list' }, zones.map((z) => h('option', { value: z })))),
+      // the gateway for native clients: off by default; its advantages and disadvantages before turning it on
+      h('div', { class: 'card' }, h('h2', {}, t('rdg_h'), ' ', infoBtn(rdgInfo, t('rdg_info'))),
+        check(t('s_rdg_enabled'), { name: 'rdg_enabled', checked: !!s.rdg_enabled }), h('small', { class: 'muted' }, t('s_rdg_enabled_help')),
+        field(t('s_rdg_hours'), h('input', { name: 'rdg_hours', type: 'number', min: 1, max: 24, value: s.rdg_hours ?? 4 }), t('s_rdg_hours_help')),
+        rdgSignBox(s.rdg_sign)),
       h('div', { class: 'card' }, h('h2', {}, t('sso_h')),
         h('h3', {}, t('oidc_h')), h('p', { class: 'small muted' }, t('oidc_help')),
         field(t('oidc_redirect'), h('input', { value: oidcRedirect || '', readonly: true, class: 'mono', onfocus: (e) => e.target.select() })),
@@ -2420,7 +2659,9 @@ function adminSettings() {
           field(t('oidc_secret'), h('input', { name: 'oidc_secret', type: 'password', autocomplete: 'new-password', placeholder: s.oidc_secret_set ? t('pw_saved') : '' })),
           field(t('oidc_label'), h('input', { name: 'oidc_label', value: s.oidc_label || '', maxlength: 40, placeholder: 'Microsoft' })),
           field(t('oidc_claim'), select('oidc_claim', { email: t('oidc_claim_email'), preferred_username: t('oidc_claim_username') }, s.oidc_claim || 'email')),
-          field(t('oidc_domains'), h('input', { name: 'oidc_domains', value: (s.oidc_domains || []).join(' '), placeholder: 'empresa.com', autocomplete: 'off', spellcheck: 'false' }))),
+          field(t('oidc_domains'), h('input', { name: 'oidc_domains', value: (s.oidc_domains || []).join(' '), placeholder: 'empresa.com', autocomplete: 'off', spellcheck: 'false' })),
+          field(t('oidc_groups_claim'), h('input', { name: 'oidc_groups_claim', value: s.oidc_groups_claim ?? 'groups', maxlength: 100, autocomplete: 'off', spellcheck: 'false', placeholder: 'groups' }),
+            t('oidc_groups_claim_hint'))),
         check(t('oidc_create'), { name: 'oidc_create', checked: !!s.oidc_create }),
         h('h3', {}, t('ad_h')), h('p', { class: 'small muted' }, t('ad_help')),
         h('div', { class: 'cols' },
@@ -2438,9 +2679,12 @@ function adminSettings() {
           totp_required: !!d.totp_required, trace_all: !!d.trace_all, rdp_renew: !!d.rdp_renew, save_passwords: !!d.save_passwords, users_create_conns: !!d.users_create_conns,
           record_users: !!d.record_users,
           kerberos_rc4: !!d.kerberos_rc4,
+          share_mode: d.share_mode,
+          rdg_enabled: !!d.rdg_enabled, rdg_hours: +d.rdg_hours || 4,
           timezone: (d.timezone || '').trim(),
           oidc_issuer: d.oidc_issuer.trim(), oidc_client_id: d.oidc_client_id.trim(), oidc_secret: d.oidc_secret, oidc_label: d.oidc_label.trim(),
           oidc_claim: d.oidc_claim, oidc_domains: d.oidc_domains.split(/[\s,;]+/).filter(Boolean), oidc_create: !!d.oidc_create,
+          oidc_groups_claim: (d.oidc_groups_claim || '').trim(),
           ad_host: d.ad_host.trim(), ad_port: +d.ad_port, ad_domain: d.ad_domain.trim(), ad_create: !!d.ad_create, ad_repin: !!d.ad_repin,
           ...Object.fromEntries(nums.map((k) => [k, +d[k]])),
         };
@@ -2531,7 +2775,7 @@ function adminAudit() {
   // the gateway sends the export file itself; the JSON one, signed, is followed by its signature in base64: both are
   // kept byte for byte in a ZIP (audit.json and audit.json.sig). The CSV is made here and not signed.
   const save = (fmt) => attempt(async () => {
-    const r = await fetch('api.php', { method: 'POST', cache: 'no-store', headers: { 'Content-Type': 'application/json', 'X-CSRF': S.csrf },
+    const r = await reach('api.php', { method: 'POST', cache: 'no-store', headers: { 'Content-Type': 'application/json', 'X-CSRF': S.csrf },
       body: JSON.stringify({ action: 'admin.audit', filter: filter(), export: fmt === 'json' ? 'json' : 'rows' }) });
     if (!r.ok) throw new ApiError((await r.json().catch(() => ({}))).error || 'internal');
     const bytes = new Uint8Array(await r.arrayBuffer());
@@ -2544,7 +2788,7 @@ function adminAudit() {
       if (!sig.length) throw new ApiError('sign_missing');
       saveBlob(zipBlob([{ name: 'audit.json', parts: [file], crc: crc32(file) }, { name: 'audit.json.sig', parts: [sig], crc: crc32(sig) }]), name + '.zip');
     } else {
-      const q = (v) => '"' + String(v ?? '').replace(/^[=+\-@\t\r]/, "'$&").replace(/"/g, '""') + '"';   // no formulas in spreadsheets
+      const q = (v) => '"' + String(v ?? '').replace(/(^|[,;])(?=[=+\-@\t\r])/g, "$1'").replace(/"/g, '""') + '"';   // no formulas in spreadsheets (also after , or ;: split there by one that takes either for a separator)
       saveBlob(new Blob(['﻿date;user;ip;event;ok;details\r\n' + j.rows.map((x) => [x.t, x.user, x.ip, x.event, x.ok ?? '', brief(x)].map(q).join(';')).join('\r\n')],
         { type: 'text/csv' }), name + '.csv');
     }
@@ -2591,8 +2835,9 @@ function adminRecordings() {
         h('td', { class: 'small nowrap' }, fmtDate(r.started)), h('td', {}, r.user || ''), h('td', {}, r.conn || ''), h('td', { class: 'small' }, who(r)),
         h('td', { class: 'small nowrap' }, r.running ? h('span', { class: 'badge rec' }, t('rec_badge')) : r.ended ? clockText((r.seconds || 0) * 1000) : '—'),
         h('td', { class: 'small nowrap' }, fmtSize(r.bytes || 0)),
-        h('td', { style: 'text-align:right;white-space:nowrap' }, btn('', () => { location.hash = '#/rec/' + r.id; }, 'small', 'play', t('rec_play')),
-          canDownload(r) && btn('', () => downloadRecordingVideo(r.id, r), 'small', 'download', t('rec_video')),
+        // (one whose session goes on: played once it ends, see rdp.php's replay)
+        h('td', { style: 'text-align:right;white-space:nowrap' }, !r.running && !r.live && btn('', () => { location.hash = '#/rec/' + r.id; }, 'small', 'play', t('rec_play')),
+          !r.live && canDownload(r) && btn('', () => downloadRecordingVideo(r.id, r), 'small', 'download', t('rec_video')),
           S.user.role === 'admin' && !r.running && btn('', () => attempt(async () => {   // (an auditor only reads)
             if (!await confirmDialog(t('rec_delete_q'))) return;
             await api('admin.recordings.delete', { id: r.id });
@@ -2711,7 +2956,7 @@ async function viewSession(id) {
     watching.classList.toggle('hidden', !n);
     if (panelOpen === 'share') showShare();
   };
-  let panelOpen = null, extra = {}, clip = null, savePw = null, statsTimer = 0, sharpSaid = false;
+  let panelOpen = null, extra = {}, clip = null, savePw = null, statsTimer = 0, sharpSaid = false, everConnected = false;
   endRdp();                                              // a session left by a previous view of this page
   currentRdp = s;
   s.leave = new AbortController();                       // the window's listeners of this view go with it
@@ -2785,10 +3030,12 @@ async function viewSession(id) {
     const txt = h('textarea', { placeholder: t('clip_hint') }, clip.remoteText || '');
     const at = (ms) => new Date(ms).toLocaleTimeString(getLang(), { hour: '2-digit', minute: '2-digit' });
     const preview = (s) => { s = s.replace(/\s+/g, ' ').trim(); return s.length > 160 ? s.slice(0, 160) + '…' : s; };
-    fill(panel, panelHead(t('clipboard_panel')), h('p', { class: 'small muted' }, t('clip_hint')), txt,
+    fill(panel, panelHead(t('clipboard_panel')), h('p', { class: 'small muted' }, t('clip_hint')),
+      (!clip.in || !clip.out) && h('p', { class: 'small' }, t(clip.in ? 'clip_way_to_remote' : 'clip_way_from_remote')),   // (the administrator's)
+      txt,
       h('div', { class: 'row', style: 'margin:.6rem 0' },
         btn(t('clip_copy'), () => navigator.clipboard?.writeText(txt.value).then(() => toast(t('saved')), () => toast(t('clip_denied'), true)), 'small'),
-        btn(t('clip_send'), () => clip.sendText(txt.value).then(() => toast(t('saved'))), 'small primary')),
+        clip.in && btn(t('clip_send'), () => clip.sendText(txt.value).then(() => toast(t('saved'))), 'small primary')),
       // like Win+V: what went through the shared clipboard either way, to paste again
       h('h3', {}, t('clip_history')), h('p', { class: 'small muted' }, t('clip_history_hint')),
       clip.history.length ? h('ul', { class: 'clip-history' }, clip.history.map((it) => h('li', {},
@@ -2796,7 +3043,7 @@ async function viewSession(id) {
         h('div', { class: 'row' },
           h('span', { class: 'small muted' }, t(it.from === 'remote' ? 'clip_from_remote' : 'clip_from_local') + ' · ' + at(it.at)),
           h('span', { class: 'spacer' }),
-          !it.image && btn(t('clip_paste'), () => { clip.pasteItem(it); toast(t('clip_pasted')); }, 'small primary', null, t('clip_paste_hint')),
+          !it.image && clip.in && btn(t('clip_paste'), () => { clip.pasteItem(it); toast(t('clip_pasted')); }, 'small primary', null, t('clip_paste_hint')),
           btn(t('clip_copy_item'), () => clip.copyItem(it).then(() => toast(t('clip_copied'))), 'small', null, t('clip_copy_hint')),
           btn('', () => { clip.forget(it); showClip(); }, 'small', 'x', t('clip_remove'))))))
         : h('p', { class: 'small muted' }, t('clip_history_empty')),
@@ -2873,7 +3120,7 @@ async function viewSession(id) {
         h('div', { class: 'row' },
           btn(t('shot_save'), () => saveBlob(shot.blob, shotName()), 'small primary', 'download'),
           btn(t('shot_copy'), copyShot, 'small', 'copy', t('shot_copy_hint')),
-          clip && btn(t('shot_remote'), () => clip.sendImage(shot.blob).then(() => toast(t('shot_on_remote')), () => toast(t('shot_failed'), true)),
+          clip?.in && btn(t('shot_remote'), () => clip.sendImage(shot.blob).then(() => toast(t('shot_on_remote')), () => toast(t('shot_failed'), true)),
             'small', 'clip', t('shot_remote_hint')))]);
   }
 
@@ -2884,8 +3131,10 @@ async function viewSession(id) {
       attempt(async () => { ({ shares } = await api('session.shares', { sid: s.sid })); showShare(); });
       return;
     }
+    const control = S.user.share_mode !== 'view';         // (the administrator may allow watching only)
     const mode = h('select', { 'aria-label': t('share_mode'), onchange: () => { shareMode = mode.value; } },
-      h('option', { value: 'view', selected: shareMode === 'view' }, t('share_view')), h('option', { value: 'control', selected: shareMode === 'control' }, t('share_control')));
+      h('option', { value: 'view', selected: shareMode === 'view' || !control }, t('share_view')),
+      control && h('option', { value: 'control', selected: shareMode === 'control' }, t('share_control')));
     // how long the link lasts: as long as the session, or less
     const until = h('select', { 'aria-label': t('share_expiry'), onchange: () => { shareFor = +until.value; } },
       [0, 15, 60, 240].map((m) => h('option', { value: m, selected: shareFor === m }, t('share_exp_' + m))));
@@ -2917,16 +3166,18 @@ async function viewSession(id) {
   function showFiles() {
     const input = clip && h('input', { type: 'file', multiple: true, class: 'hidden', onchange: () => { clip.sendFiles([...input.files]); input.value = ''; } });
     const f = s.folder;
+    const way = conn.files_dir === 'to_remote' || conn.files_dir === 'from_remote' ? conn.files_dir : null;   // (the administrator's)
     fill(panel, panelHead(t('files_panel')),
-      clip && h('div', { class: 'drop-zone', 'data-drop': t('drop_files_here') },
+      way && h('p', { class: 'small' }, t('files_way_' + way)),
+      clip?.filesIn && h('div', { class: 'drop-zone', 'data-drop': t('drop_files_here') },
         h('p', { class: 'small muted' }, t('send_files_hint')), btn(t('send_files'), () => input.click(), 'small primary', 'upload'), input),
-      clip && h('div', { style: 'margin-top:1rem' }, clip.filesView()),
+      (clip?.filesIn || clip?.filesOut) && h('div', { style: 'margin-top:1rem' }, clip.filesView()),
       // a folder of this computer as a drive there: chosen here, while the session runs
       f && h('div', { style: clip ? 'margin-top:1rem' : '' }, h('h3', {}, t('local_folder_h')),
         f.shared
           ? [h('p', { class: 'small' }, t('local_folder_on', f.name), f.readonly ? ' ' + t('local_folder_ro') : ''),
             btn(t('local_folder_stop'), () => f.stop(), 'small', 'x')]
-          : [h('p', { class: 'small muted' }, t(LocalFolder.writable() ? 'local_folder_hint' : 'local_folder_hint_ro')),
+          : [h('p', { class: 'small muted' }, t(LocalFolder.writable() && way !== 'to_remote' ? 'local_folder_hint' : 'local_folder_hint_ro')),
             btn(t('local_folder_pick'), () => f.pick().catch(() => toast(t('local_folder_failed'), true)), 'small primary', 'folder')]));
   }
   /** The files of a drop; folders are left out (the clipboard takes files only) and said so. */
@@ -3159,7 +3410,7 @@ async function viewSession(id) {
 
   /** A document printed on MuDeskPDF: print it with the browser dialog or download it. */
   async function printJob(job) {
-    const r = await fetch(`rdp.php?a=print&sid=${s.sid}&job=${job.job}`, { method: 'POST', headers: { 'X-CSRF': S.csrf } });
+    const r = await reach(`rdp.php?a=print&sid=${s.sid}&job=${job.job}`, { method: 'POST', headers: { 'X-CSRF': S.csrf } });
     if (!r.ok) { toast(errText((await r.json().catch(() => ({}))).error || 'not_found'), true); return null; }   // e.g. 'csrf': session expired
     return r.blob();
   }
@@ -3225,16 +3476,18 @@ async function viewSession(id) {
 
   /** Enables the features chosen for this session and builds the toolbar. */
   function setup(opts) {
-    clip = opts.clipboard ? new ClipboardBridge(s, { toast, t, onChange: () => panelOpen === 'clip' && showClip() }, clipHistory) : null;
+    clip = opts.clipboard ? new ClipboardBridge(s, { toast, t, onChange: () => panelOpen === 'clip' && showClip() }, clipHistory,
+      { clip: conn.clip_dir, files: conn.files_dir }) : null;   // (which way they may go: the administrator's)
     s.clipboard = clip;
     s.audio = opts.audio ? new AudioPlayer() : null;
-    s.mic = opts.mic ? new MicCapture({ send: (pcm, max, frame) => s.sendMic(pcm, max, frame), onError: (k) => toast(t(k), true, 10000),
+    s.mic = opts.mic ? new MicCapture({ send: (data, max, frame, pcm) => s.sendMic(data, max, frame, pcm), onError: (k) => toast(t(k), true, 10000),
       onLive: (on) => { capturing.mic = on; drawCapture(); } }) : null;
     // the camera with the microphone (one option): a program there that uses it turns it on (an empty picture: it could not)
-    s.cam = opts.mic ? new CamCapture({ send: (jpeg, no) => s.sendCam(jpeg, no), fail: (no) => s.sendCam(new Uint8Array(0), no), onError: (k) => toast(t(k), true, 10000),
+    s.cam = opts.mic ? new CamCapture({ send: (pic, no, key) => s.sendCam(pic, no, key), fail: (no) => s.sendCam(new Uint8Array(0), no), onError: (k) => toast(t(k), true, 10000),
       onLive: (on) => { capturing.cam = on; drawCapture(); } }) : null;
     // a folder of this computer, with the shared folder's option (chosen in the Files panel)
     s.folder = opts.drive ? new LocalFolder({
+      readOnly: conn.files_dir === 'to_remote',          // (files only to the remote computer: nothing written here)
       send: (no, b) => s.sendFolderReply(no, b),
       list: (no, answer, rest) => s.sendFolderList(no, answer, rest),
       onChange: () => { s.folder.shared ? s.shareFolder(s.folder.name, s.folder.readonly) : s.unshareFolder(); if (panelOpen === 'files') showFiles(); },
@@ -3272,6 +3525,23 @@ async function viewSession(id) {
     }, 1000);
     // phones and tablets: their own keyboard; with a mouse there is none to open, so ours (any server, any layout)
     const kbBtn = barBtn('keyboard', t('show_keyboard'), () => (touchOnly() ? s.showKeyboard() : toggleOsk(kbBtn)));
+    // a touch screen: the fingers as a touchpad (a pointer they move) or where they touch (as it comes); remembered on this
+    // device. Not for a guest who only watches, nor with several screens
+    const padKey = 'mudesk.touchpad';
+    const padBtn = navigator.maxTouchPoints > 0 && !s.multi && barBtn('touchpad', t('touchpad'), () => {
+      s.setTouchpad(!s.touchpad);
+      padBtn.classList.toggle('on', s.touchpad);
+      padBtn.setAttribute('aria-pressed', String(s.touchpad));
+      try { localStorage.setItem(padKey, s.touchpad ? '1' : '0'); } catch { /* (not kept: private window, storage blocked) */ }
+      toast(t(s.touchpad ? 'touchpad_on' : 'touchpad_off'), false, 8000);
+    });
+    if (padBtn) {
+      let on = false;
+      try { on = localStorage.getItem(padKey) === '1'; } catch { /* (as it comes) */ }
+      if (on) s.setTouchpad(true);
+      padBtn.classList.toggle('on', on);
+      padBtn.setAttribute('aria-pressed', String(on));
+    }
     fill(bar,
       h('button', { type: 'button', class: 'grip', title: t('move_toolbar'), 'aria-label': t('move_toolbar') }, icon('grip')),
       h('span', { class: 'title' }, conn.name),
@@ -3285,6 +3555,7 @@ async function viewSession(id) {
       barBtn('lock', t('cad'), () => s.combo(['ControlLeft', 'AltLeft', 'Delete'])),
       barBtn('win', t('winkey'), () => s.combo(['MetaLeft'])),
       kbBtn,
+      padBtn,
       barBtn('keys', t('special_keys'), () => toggle('keys', showKeys), 'keys'),
       (s.multi || !hasScreenApi() && !touchOnly()) && barBtn('monitor', t('screens'), () => toggle('screens', showScreens), 'screens'),
       muteBtn,
@@ -3292,7 +3563,7 @@ async function viewSession(id) {
       barBtn('camera', t('shot'), () => toggle('shot', showShot), 'shot'),
       clip && barBtn('clip', t('clipboard_panel'), () => toggle('clip', showClip), 'clip'),
       (clip || s.folder) && barBtn('folder', t('files_panel'), () => toggle('files', showFiles), 'files'),
-      !conn.app && barBtn('share', t('share'), () => toggle('share', () => showShare(true)), 'share'),
+      !conn.app && S.user.share_mode !== 'off' && barBtn('share', t('share'), () => toggle('share', () => showShare(true)), 'share'),
       (recBtn = S.user.record_own && !conn.app ? barBtn('rec', t('rec_start'), () => attempt(async () => {
         if (!s.sid) return;
         await api('session.record', { sid: s.sid, on: !recOn });
@@ -3303,7 +3574,7 @@ async function viewSession(id) {
     drawRec();
     placeBar();                                          // where it was left (its width known now)
     if (clip) {
-      root.dataset.drop = t('drop_hint');                  // shown while files are dragged over the session
+      root.dataset.drop = t(clip.filesIn ? 'drop_hint' : 'e_clip_way_files');   // shown while files are dragged over the session
       // over an open panel: only to the remote clipboard (the Files panel shows them), never pasted on the screen behind it
       const onPanel = (e) => !panel.classList.contains('hidden') && panel.contains(e.target);
       root.addEventListener('dragover', (e) => {
@@ -3328,7 +3599,16 @@ async function viewSession(id) {
         if (p && panelOpen !== 'files') toggle('files', showFiles);
         clip.sendFiles(files, p ? null : s.pointOf(e));
       });
-      window.addEventListener('focus', () => clip.syncFromLocal(), { signal: s.leave.signal });
+      if (clip.in) {
+        const { signal } = s.leave;
+        window.addEventListener('focus', () => clip.syncFromLocal(), { signal });
+        // where the user may copy something on this computer (see ClipboardBridge.away): another window, this page outside
+        // the remote screen, the clipboard history that the Windows key opens
+        window.addEventListener('blur', () => clip.away(), { signal });
+        for (const type of ['copy', 'cut']) document.addEventListener(type, () => clip.away(), { signal, capture: true });
+        document.addEventListener('keydown', (e) => e.key === 'Meta' && clip.away(), { signal, capture: true });
+        document.addEventListener('pointerdown', (e) => e.target?.tagName !== 'CANVAS' && clip.away(), { signal, capture: true });
+      }
     }
   }
   bar.addEventListener('mouseenter', () => bar.classList.remove('tucked'));
@@ -3382,16 +3662,25 @@ async function viewSession(id) {
     setTimeout(() => { if (!window.closed) location.hash = '#/conns'; }, 300);
   };
   const closeX = () => h('button', { type: 'button', class: 'box-close', title: t('close_window'), 'aria-label': t('close_window'), onclick: closeTab }, icon('x'));
+  // a gateway with an account of its own whose password is not saved: asked in the dialog (it is shown for it)
+  const needsGwPw = !!(conn.gw && conn.gw_user && !conn.has_gw_pass);
   const credentialFields = () => [
     !conn.user && field(t('rdp_user'), h('input', { name: 'user', required: true, autocomplete: 'off', placeholder: t('user_forms') })),
     field(t('rdp_password'), h('input', { name: 'password', type: 'password', required: true, autocomplete: 'off' }))];
 
   /** Connect dialog: optional credentials and the features to use in this session. */
   function connectDialog() {
+    const optsSaid = h('span', { class: 'small muted' });   // (what is shared: see said below)
     const ask = !conn.has_pass;
+    const askGw = needsGwPw;                              // (the gateway's own account, its password not saved)
+    let sent = false;                                     // (submitted: see below)
     const form = h('form', {
       onsubmit: async (e) => {
         e.preventDefault();
+        // once: the dialog stays up while the password is sealed and a permission is asked; before, a double click or a
+        // second Enter meanwhile set the session up twice (each dropped file sent twice) and started it twice
+        if (sent) return;
+        sent = true;
         const d = formData(form);
         const opts = { audio: !!d.audio, mic: !!d.mic, clipboard: !!d.clipboard, paste: !!d.paste, drive: !!d.drive, printer: !!d.printer, gfx: d.gfx, bpp: +d.bpp };
         const paste = opts.paste === pasteFor('auto') ? 'auto' : opts.paste ? 'on' : 'off';   // what this device would pick stays automatic
@@ -3410,6 +3699,13 @@ async function viewSession(id) {
         savePw = ask && d.save_pw ? pw : null;
         extra = { ...extra, opts: { ...opts, trace: !!d.trace }, ...(ask ? { ...pw, ...(d.user ? { user: d.user } : {}) } : {}),
           cam: opts.mic && await CamCapture.present() };   // (a camera offered to the remote computer only if this one has one)
+        if (extra.cam) extra.cam_h264 = await CamCapture.h264();   // (its pictures in H.264 when this browser encodes it)
+        if (askGw) {                                     // (the gateway's own password: sealed as the computer's)
+          const g = await sealPassword(d.gw_password ?? '', s.csrf).catch(() => null);
+          delete extra.gw_password;
+          delete extra.gw_password_sealed;
+          extra = { ...extra, ...(g ? { gw_password_sealed: g } : { gw_password: d.gw_password ?? '' }) };
+        }
         if (s.leave.signal.aborted) return;
         setup(opts);
         s.start(extra);
@@ -3419,11 +3715,13 @@ async function viewSession(id) {
     conn.record && h('p', { class: 'notice small' }, t('rec_notice')),
     conn.app && h('p', { class: 'small muted' }, t('rail_session', appName(conn.app))),
     ask && credentialFields(),
+    askGw && field(t('gw_password_typed', conn.gw_user), h('input', { name: 'gw_password', type: 'password', required: true, autocomplete: 'off' })),
     ask && S.user.save_passwords && !conn.occasional && check(t('save_pw'), { name: 'save_pw' }),   // (a manual one: nothing saved)
-    // the options folded, unfolded to change them; then in two columns where the window is wide enough (one on a
-    // phone): Connect without scrolling down to it
-    h('details', { class: 'conn-more' }, h('summary', {}, t('connect_options')),
+    // the options folded, unfolded to change them, what is shared said beside their title; then in two columns where the
+    // window is wide enough (one on a phone), what is shared and the screen apart: Connect without scrolling down to it
+    h('details', { class: 'conn-more' }, h('summary', {}, t('connect_options'), optsSaid),
       h('div', { class: 'conn-opts' },
+        h('h4', { class: 'opts-h' }, t('opts_share')),
         redirect(conn, 'audio', t('audio')),
         h('div', { class: 'check-info' }, redirect(conn, 'mic', t('mic')), infoBtn(micInfo, t('more_info'))),
         redirect(conn, 'clipboard', t('clipboard')),
@@ -3431,6 +3729,7 @@ async function viewSession(id) {
           h('small', { class: 'muted', style: 'display:block;margin:-.2rem 0 .4rem 1.6rem' }, t('paste_hint'))),
         redirect(conn, 'drive', t('drive')),
         redirect(conn, 'printer', t('printer')),
+        h('h4', { class: 'opts-h' }, t('opts_screen')),
         hasScreenApi() ? screen.isExtended !== false   // only with several screens
           && h('div', { class: 'check-info' }, check(t('all_screens'), { name: 'multi', checked: conn.multi !== false }), infoBtn(screensInfo, t('more_info')))   // (on unless turned off and remembered)
           : !touchOnly() && h('div', {}, h('div', { class: 'check-info' }, check(t('all_screens'), { name: 'multi', checked: !!knownScreen() && conn.multi !== false }),   // Firefox, Safari: looked for (on once found)
@@ -3440,9 +3739,19 @@ async function viewSession(id) {
           infoBtn(fullInfo, t('more_info'))),
         !conn.app && field(t('gfx'), select('gfx', GFX_MODES(), conn.gfx)),
         field(t('color'), select('bpp', { 16: t('bpp16'), 15: t('bpp15'), 24: t('bpp24'), 32: t('bpp32') }, conn.bpp))),
-      !conn.occasional && check(t('remember_opts'), { name: 'remember' }),
       h('details', { class: 'small' }, h('summary', { class: 'muted' }, t('advanced')), check(t('trace_opt'), { name: 'trace' }), h('small', { class: 'muted' }, t('trace_hint')))),
+    // (in sight, under the options: whoever connects often finds it without unfolding them)
+    !conn.occasional && check(t('remember_opts'), { name: 'remember' }),
     h('button', { class: 'btn primary', style: 'width:100%' }, t('connect')));
+    // beside the options' title, what goes to the remote computer now (ticked or not, changed here), so that they need not
+    // be unfolded to know
+    const said = () => {
+      const on = [['audio', 'opt_sound'], ['mic', 'opt_mic'], ['clipboard', 'opt_clip'], ['drive', 'opt_drive'], ['printer', 'opt_printer']]
+        .filter(([n]) => form.querySelector(`[name=${n}]`)?.checked).map(([, k]) => t(k));
+      optsSaid.textContent = on.length ? on.join(', ') : t('opt_none');
+    };
+    form.addEventListener('change', said);
+    said();
     box(closeX(), form);
     // the first field, else Connect (not the info buttons: Enter opened the phone keyboard's explanation instead of connecting)
     (form.querySelector('input:not([type=checkbox])') || form.querySelector('button:not(.info)')).focus();
@@ -3498,8 +3807,11 @@ async function viewSession(id) {
       }, 'primary')]);
   }
   function askCredentials() {
+    let sent = false;                                    // (once, as the connect dialog: before, a double click started it twice)
     const form = h('form', { onsubmit: async (e) => {
       e.preventDefault();
+      if (sent) return;
+      sent = true;
       const { password, ...d } = formData(form);
       const pw = await sealedPw(password);
       if (savePw !== null) savePw = pw;                  // "save password" was ticked: keep the one tried now
@@ -3507,6 +3819,29 @@ async function viewSession(id) {
       s.start(extra);
     } },
       h('h2', {}, t('ask_credentials', conn.host)), credentialFields(),
+      h('button', { class: 'btn primary', style: 'width:100%' }, t('connect')));
+    box(closeX(), form);
+    form.querySelector('input').focus();
+  }
+  /**
+   * The gateway's own account (not the computer's) refused the password typed for it: that one asked again, the computer's
+   * kept as it was given. Before, the computer's password was asked instead.
+   */
+  function askGwCredentials() {
+    let sent = false;                                    // (once, as the connect dialog: before, a double click started it twice)
+    const form = h('form', { onsubmit: async (e) => {
+      e.preventDefault();
+      if (sent) return;
+      sent = true;
+      const typed = formData(form).gw_password ?? '';
+      const g = await sealPassword(typed, s.csrf).catch(() => null);
+      delete extra.gw_password;
+      delete extra.gw_password_sealed;
+      extra = { ...extra, ...(g ? { gw_password_sealed: g } : { gw_password: typed }) };
+      s.start(extra);
+    } },
+      h('h2', {}, t('ask_gw_credentials', conn.gw)),
+      field(t('gw_password_typed', conn.gw_user), h('input', { name: 'gw_password', type: 'password', required: true, autocomplete: 'off' })),
       h('button', { class: 'btn primary', style: 'width:100%' }, t('connect')));
     box(closeX(), form);
     form.querySelector('input').focus();
@@ -3536,8 +3871,11 @@ async function viewSession(id) {
         attempt(async () => { await api('conns.password', { id: conn.id, ...pw }); conn.has_pass = true; });
       }
       bar.classList.add('tucked');
-      s.focus();
-      if (s.multi && s.views.length < s.screens.length && panelOpen !== 'screens') toggle('screens', showScreens);
+      // (connected again by itself while its user writes in a panel of the page: the focus stays there. Before, what they
+      // typed went on into the remote program)
+      if (!everConnected || !document.activeElement?.closest?.('.panel, .modal-back')) s.focus();
+      everConnected = true;
+      if (s.multi && s.views.length < s.screens.length && !panelOpen) toggle('screens', showScreens);
       return;
     }
     if (state === 'ended' && restartAll) {               // stopped to come back with all the screens (after the old stream's stop)
@@ -3564,22 +3902,28 @@ async function viewSession(id) {
         h('div', { class: 'row end' }, info.end === 'cert_unexpected' && !all ? btn(t('close'), closeTab, 'primary')
           : [btn(t('cancel'), closeTab), btn(t('accept_cert'), () => { extra.trust = info.detail; extra.trust_all = !!all?.checked; s.start(extra); }, 'primary')]));
     }
-    if (['auth_failed', 'gateway_auth'].includes(info.end) && !conn.has_pass) return askCredentials();   // (the gateway's: the same password)
+    if (info.end === 'gateway_auth' && conn.gw_user && !conn.has_gw_pass) return askGwCredentials();   // (the gateway's own account's)
+    if (['auth_failed', 'gateway_auth'].includes(info.end) && !conn.has_pass && !(info.end === 'gateway_auth' && conn.gw_user)) return askCredentials();   // (the gateway's: the same password)
     const ei = info.errorInfo && t('ei_' + info.errorInfo) !== 'ei_' + info.errorInfo ? t('ei_' + info.errorInfo) : null;
-    const msg = ei || (t('r_' + info.end) !== 'r_' + info.end ? t('r_' + info.end) : t('disconnected'));
+    const msg = ei || (info.end === 'conn_in_use' && info.by ? t('r_conn_in_use_by', info.by, new Date(info.since).toLocaleTimeString(getLang(), { hour: '2-digit', minute: '2-digit' }))
+      : t('r_' + info.end) !== 'r_' + info.end ? t('r_' + info.end) : t('disconnected'));
     const again = btn(t('reconnect'), () => s.start(extra), 'primary');
     box(h('h2', {}, t('disconnected')), h('p', {}, msg), h('div', { class: 'row end' }, btn(t('close'), closeTab), again));
     again.focus();                                       // (the keyboard was left on the remote screen, with nothing behind it)
   }
 
-  if (conn.ask || !conn.has_pass) connectDialog();
+  if (conn.ask || !conn.has_pass || needsGwPw) connectDialog();
   else {
     setup(conn);
     extra = { ...extra, opts: { paste: pasteFor(conn.paste) } };   // only the browser knows whether it is a phone
     // without the dialog there is no click: full screen at once only where a policy allows it, else at the first press
     startFull = fullOk && conn.full !== false;
     if (startFull) mainFull.start();
-    (conn.mic ? CamCapture.present() : Promise.resolve(false)).then((cam) => { extra.cam = cam; s.start(extra); });
+    (async () => {                                       // (its camera in H.264 too: before, only from the dialog)
+      extra.cam = !!conn.mic && await CamCapture.present();
+      if (extra.cam) extra.cam_h264 = await CamCapture.h264();
+      s.start(extra);
+    })();
   }
 }
 
@@ -3692,12 +4036,16 @@ function viewPageVideo(sid, info, back) {
 async function viewRecording(sid) {
   document.title = t('app');
   fill(app, h('div', { class: 'center muted' }, t('loading')));
-  const info = (await attempt(() => api('recording.info', { sid })))?.recording;
+  let why = 'not_found';                                         // (or one still being made, not this user's: said so)
+  const info = (await attempt(() => api('recording.info', { sid }).catch((e) => {
+    if (e?.message !== 'recording_live') throw e;
+    why = e.message;
+  })))?.recording;
   if (route().view !== 'rec' || route().arg !== sid) return;     // the user went elsewhere meanwhile
   const back = ['#/admin/recordings', '#/admin/audit', '#/recordings'].includes(recFrom) ? recFrom
     : ['admin', 'auditor'].includes(S.user.role) ? '#/admin/recordings' : '#/recordings';
   if (!info) {
-    fill(app, h('div', { class: 'center' }, h('div', { class: 'auth' }, h('p', {}, errText('not_found')), h('a', { class: 'btn', href: back }, t('back')))));
+    fill(app, h('div', { class: 'center' }, h('div', { class: 'auth' }, h('p', {}, errText(why)), h('a', { class: 'btn', href: back }, t('back')))));
     return;
   }
   document.title = (info.conn || '') + ' · ' + t('rec_title') + ' · ' + t('app');

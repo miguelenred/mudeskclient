@@ -72,7 +72,7 @@ class El extends Node0 {
     return out;
   }
   querySelector(sel) { return this.querySelectorAll(sel)[0] ?? null; }
-  closest(sel) { for (let n = this; n instanceof El; n = n.parentNode) if (simple(n, sel)) return n; return null; }
+  closest(sel) { for (let n = this; n instanceof El; n = n.parentNode) if (sel.split(',').some((s) => simple(n, s.trim()))) return n; return null; }
   getBoundingClientRect() { return { left: 0, top: 0, width: 1024, height: 768 }; }
   get offsetHeight() { return 40; }
   getContext() { return new Proxy({}, { get: () => () => {} }); }
@@ -315,7 +315,7 @@ await settle();
   submit(form);
   wk = await newWorker(n0);
   await settle();
-  const body = JSON.parse(wk.sent?.[0]?.body || '{}');
+  const body = JSON.parse(wk.sent?.find((m) => m.url)?.body || '{}');   // (the stream's request: before it, the size asked)
   status(wk, { token: 't2' });
   status(wk, { connected: true });
   for (let i = 0; i < 5000 && !calls.some((c) => c.action === 'conns.password'); i++) await new Promise((r) => setImmediate(r));
@@ -374,6 +374,42 @@ await settle();
   await settle();
   check('session: the gateway\'s messages one window at a time, the same text once, three waiting at most; closed when the session ends',
     JSON.stringify([first, second, rest, open()]) === JSON.stringify([['Aviso 1'], ['Aviso 2'], [], []]), JSON.stringify([first, second, rest, open()]));
+}
+
+{
+  // the gateway's own account (not the computer's) refused the password typed for it: only that one asked again, the
+  // computer's sent again as it was (before, the computer's password was asked instead, and the gateway's never again)
+  const status = (wk, j) => wk.onmessage({ data: { t: 'frame', type: 3, d: new TextEncoder().encode(JSON.stringify(j)) } });
+  const list0 = answers['conns.list'];
+  answers['conns.list'] = () => ({ conns: [{ ...CONN, has_pass: false, gw: 'rdg.empresa.com', gw_user: 'pasarela', has_gw_pass: false }], keyboards: [0x040A] });
+  await go('#/profile');
+  await go('#/s/c1');
+  let form = appEl.querySelector('form');
+  const both = [!!form?.querySelector('[name=password]'), !!form?.querySelector('[name=gw_password]')];
+  form.querySelector('[name=password]').value = 'del-equipo';
+  form.querySelector('[name=gw_password]').value = 'mal';
+  submit(form);
+  for (let i = 0; i < 3; i++) await settle();
+  let wk = workers.at(-1);
+  status(wk, { token: 't' });
+  status(wk, { end: 'gateway_auth' });
+  wk.onmessage({ data: { t: 'end' } });
+  await settle();
+  form = appEl.querySelector('.overlay')?.querySelector('form');
+  const asked = [!!form?.querySelector('[name=gw_password]'), !!form?.querySelector('[name=password]'), (form?.textContent || '').includes(t('ask_gw_credentials', 'rdg.empresa.com'))];
+  if (form?.querySelector('[name=gw_password]')) {
+    form.querySelector('[name=gw_password]').value = 'buena';
+    submit(form);
+    for (let i = 0; i < 3; i++) await settle();
+  }
+  const body = JSON.parse(workers.at(-1).sent.find((m) => m.body)?.body || '{}');
+  check('session: the gateway\'s own account refusing its password asks that one only again; the computer\'s goes again as it was',
+    JSON.stringify([both, asked, 'gw_password_sealed' in body || 'gw_password' in body, 'password_sealed' in body || 'password' in body])
+    === JSON.stringify([[true, true], [true, false, true], true, true]), JSON.stringify({ both, asked, keys: Object.keys(body) }));
+  wk = workers.at(-1);
+  wk.onmessage({ data: { t: 'end' } });
+  await settle();
+  answers['conns.list'] = list0;
 }
 
 {
@@ -1151,6 +1187,34 @@ await settle();
     JSON.stringify(labels) === JSON.stringify([t('fullscreen'), t('exit_fullscreen')]) && JSON.stringify(fsCalls) === '["enter","enter","exit","enter"]'
     && sbar?.querySelector('.close')?.getAttribute('title') === t('close_this_screen') && JSON.stringify(left) === '[["resize",1920,1080]]'
     && JSON.stringify(icons) === JSON.stringify([true, true, '', t('close_this_screen')]), JSON.stringify({ labels, fsCalls, icons }));
+  // connected again while the user writes in a panel or a window of the page: the focus stays there (before, it went to the
+  // remote desktop, and the rest of what was typed with it); elsewhere, to the remote desktop as before
+  const panelNow = new El('div'), field = new El('input');
+  panelNow.className = 'panel';
+  panelNow.append(field);
+  appEl.querySelector('.session').append(panelNow);
+  field.focus();
+  status({ token: 't12' });
+  status({ connected: true });
+  await settle();
+  const kept = document.activeElement === field;
+  panelNow.remove();
+  document.activeElement = document.body;
+  status({ token: 't13' });
+  status({ connected: true });
+  await settle();
+  // signed out in another tab: the other screen's window closes and the picture of the desktop is taken away (before, both
+  // stayed, readable by whoever came next)
+  let closedPopup = 0;
+  const focusMoved = document.activeElement !== document.body, tab2 = new BroadcastChannel('mudesk');
+  popup.close = () => closedPopup++;
+  tab2.postMessage('logout');
+  for (let i = 0; i < 5; i++) { await new Promise((r) => setImmediate(r)); await settle(); }
+  const after = [!!appEl.querySelector('.session'), document.body.querySelector('.modal')?.textContent.includes(t('session_logout'))];
+  tab2.close();
+  for (let i = 0; i < 3 && document.body.querySelector('.modal'); i++) { byText(t('accept'), document.body)?.click(); await settle(); }
+  check('connected again: the focus stays in a panel; signed out in another tab, the other screens\' windows and the desktop\'s picture gone',
+    kept && focusMoved && closedPopup > 0 && JSON.stringify(after) === '[false,true]', JSON.stringify({ kept, focusMoved, closedPopup, after }));
   globalThis.matchMedia = media;
   window.open = open0;
   delete screen.isExtended;
@@ -1753,6 +1817,11 @@ await settle();
   const n = ok ? dv.getUint16(local + 26, true) : 0;
   const data = ok ? new TextDecoder().decode(z.subarray(local + 30 + n, local + 30 + n + dv.getUint32(local + 18, true))) : '';
   check('zip: entries point at their data when a file arrives shorter than announced', data === 'adios', data || 'no local header there');
+  // a device name with spaces before its extension is one for Windows too (it drops them): before, "nul .txt" was left as it was
+  const { zipName } = await import('../public/assets/zip.js');
+  const names = ['nul .txt', 'CON  .log', 'com1 .txt', 'NUL.txt', 'a/aux .c/b', 'nula .txt', 'console.txt'].map(zipName);
+  check('zip: device names with spaces before the extension made harmless too', JSON.stringify(names)
+    === JSON.stringify(['_nul .txt', '_CON  .log', '_com1 .txt', '_NUL.txt', 'a/_aux .c/b', 'nula .txt', 'console.txt']), JSON.stringify(names));
 }
 
 // ------------------------------------------------------------ the gateway busy (sessions of all users at their limit)
@@ -2025,8 +2094,9 @@ await settle();
   const modalEl = document.body.querySelector('.modal');
   const filled = ['name', 'host', 'port', 'user', 'domain'].map((n) => String(modalEl?.querySelector(`[name=${n}]`)?.value));
   const noted = modalEl?.querySelector('.notice')?.textContent || '';
-  const railFolded = modalEl?.querySelector('.rail-fields');   // no program: the RemoteApp fields folded (they can be unfolded)
-  const folded = [!!railFolded, railFolded?.getAttribute('open'), railFolded?.querySelector('summary')?.textContent, !!railFolded?.querySelector('[name=app]')];
+  // no program: the RemoteApp fields folded in their section (program, virtual machine or console), which can be unfolded
+  const railFolded = modalEl?.querySelector('.prog-fields');
+  const folded = [!!railFolded, railFolded?.getAttribute('open'), railFolded?.querySelector('summary')?.textContent, !!railFolded?.querySelector('.rail-fields')?.querySelector('[name=app]')];
   byText(t('save'), document.body)?.click();
   for (let i = 0; i < 3; i++) await settle();
   await choose([new File([encodeRdp('full address:s:uno\r\n')], 'Uno.rdp'), new File(['basura'], 'Mal.rdp'), new File([new TextEncoder().encode('full address:s:dos\n')], 'Dos.rdp')]);
@@ -2046,25 +2116,25 @@ await settle();
   // a RemoteApp: its program is shown and sent by its name, without the "||" (the gateway adds them)
   await choose([new File([encodeRdp('full address:s:rds\r\nremoteapplicationmode:i:1\r\nremoteapplicationprogram:s:||Excel\r\n')], 'Rds.rdp')]);
   const appField = document.body.querySelector('.modal')?.querySelector('[name=app]')?.value;
-  const unfolded = document.body.querySelector('.modal')?.querySelector('.rail-fields')?.getAttribute('open');   // a program: unfolded
+  const unfolded = document.body.querySelector('.modal')?.querySelector('.prog-fields')?.getAttribute('open');   // a program: unfolded
   byText(t('save'), document.body)?.click();
   for (let i = 0; i < 3; i++) await settle();
   check('connections: a RemoteApp program shown and saved by its name, without "||"', appField === 'Excel' && savedConns.at(-1)?.app === 'Excel',
     JSON.stringify({ appField, app: savedConns.at(-1)?.app }));
   check('connections: the editor\'s RemoteApp fields folded for a desktop connection, unfolded for one with a program',
-    JSON.stringify(folded) === JSON.stringify([true, null, t('remote_app_section'), true]) && unfolded === '', JSON.stringify({ folded, unfolded }));
+    JSON.stringify(folded) === JSON.stringify([true, null, t('sec_prog'), true]) && unfolded === '', JSON.stringify({ folded, unfolded }));
   // Wake-on-LAN in the editor: folded without a MAC address; what is typed is sent with the connection
   savedConns.length = 0;
   byText(t('new_conn'))?.click();
   await settle();
   const wm = document.body.querySelector('.modal');
-  const wolBox = wm?.querySelector('.wol-fields');
-  const wolFolded = !!wolBox && !wolBox.getAttribute('open') && wolBox.querySelector('summary')?.textContent === t('wol_section');
+  const wolBox = wm?.querySelector('.net-fields');                 // (in the network and security section)
+  const wolFolded = !!wolBox && !wolBox.getAttribute('open') && wolBox.querySelector('summary')?.textContent === t('sec_net') && !!wolBox.querySelector('.wol-fields')?.querySelector('[name=wol]');
   wm.querySelector('[name=host]').value = 'pc.apagado';
   wm.querySelector('[name=wol]').value = ' AA:BB:CC:DD:EE:02 ';
   wm.querySelector('[name=wol_ip]').value = '192.168.1.255';
-  const vmBox = wm.querySelector('.vm-fields');
-  const vmFolded = !!vmBox && !vmBox.getAttribute('open') && vmBox.querySelector('summary')?.textContent === t('vm_section');
+  const vmBox = wm.querySelector('.prog-fields');                   // (in the program, virtual machine or console section)
+  const vmFolded = !!vmBox && !vmBox.getAttribute('open') && vmBox.querySelector('summary')?.textContent === t('sec_prog') && !!vmBox.querySelector('.vm-fields')?.querySelector('[name=vm]');
   wm.querySelector('[name=vm]').value = '0f1e2d3c-4b5a-6978-8796-a5b4c3d2e1f0';
   wm.querySelector('[name=vm_enhanced]').checked = true;
   byText(t('save'), document.body)?.click();
@@ -2073,7 +2143,9 @@ await settle();
     wolFolded && savedConns[0]?.wol === 'AA:BB:CC:DD:EE:02' && savedConns[0]?.wol_ip === '192.168.1.255'
     && vmFolded && savedConns[0]?.vm === '0f1e2d3c-4b5a-6978-8796-a5b4c3d2e1f0' && savedConns[0]?.vm_enhanced === true, JSON.stringify({ wolFolded, vmFolded, saved: savedConns[0] }));
   // the editor in columns where they fit (app.css, .conn-edit): the password among the computer's fields, beside the user
-  // and the domain; the four folded sections side by side; the advanced options' lists, boxes and performance in columns
+  // and the domain; then folded sections by what they are for, side by side: what is shared, the screen, a program or
+  // console, the network and security, the administrator's rules (for an administrator, as here); their lists, boxes and
+  // performance in columns
   byText(t('new_conn'))?.click();
   await settle();
   const em = document.body.querySelector('.modal'), ef = em?.querySelector('form');
@@ -2084,7 +2156,9 @@ await settle();
     pw: ef?.querySelector('.cols')?.querySelector('.conn-pw')?.querySelector('[name=password]') ? 'beside' : 'apart',
     sections: ef?.querySelector('.conn-sections')?.querySelectorAll('details').map((d) => d.className),
     selects: inGroup('.conn-selects', ['kbd', 'bpp', 'gfx', 'security', 'resize', 'paste']),
-    checks: inGroup('.conn-checks', ['clipboard', 'drive', 'audio', 'mic', 'printer', 'touch', 'ask']),
+    checks: inGroup('.conn-checks', ['clipboard', 'drive', 'audio', 'mic', 'printer', 'touch', 'ask', 'console']),
+    within: [['share-fields', ['clipboard', 'paste', 'ask']], ['screen-fields', ['gfx', 'bpp', 'kbd', 'perf_drag']], ['prog-fields', ['app', 'vm', 'console']],
+      ['net-fields', ['security', 'gw', 'lb', 'pool', 'wol']]].filter(([k, names]) => names.every((n) => ef.querySelector(`[name=${n}]`)?.closest('details')?.className === k)).map(([k]) => k),
     perf: inGroup('.conn-perf', ['perf_wallpaper', 'perf_themes', 'perf_smoothing', 'perf_animations', 'perf_drag']).length,
     // (every modal window: its content scrolls between the title and the buttons, always in sight)
     scrolls: ef?.parentNode?.className === 'modal-body' && JSON.stringify(em.children.map((c) => c.tagName + '.' + c.className)) === '["H2.","DIV.modal-body","DIV.row end modal-foot"]',
@@ -2094,8 +2168,9 @@ await settle();
   await settle();
   check('connections: the editor in columns (the password beside the user, the folded sections side by side, the advanced options in columns); its content scrolls, its buttons always in sight',
     JSON.stringify(layout) === JSON.stringify({ form: 'conn-edit', main: ['name', 'group', 'host', 'port', 'user', 'domain', 'password'], pw: 'beside',
-      sections: ['rail-fields', 'vm-fields', 'farm-fields', 'wol-fields'], selects: ['kbd', 'bpp', 'gfx', 'security', 'resize', 'paste'],
-      checks: ['clipboard', 'drive', 'audio', 'mic', 'printer', 'touch', 'ask'], perf: 5, scrolls: true, buttons: [t('cancel'), t('save')] }), JSON.stringify(layout));
+      sections: ['share-fields', 'screen-fields', 'prog-fields', 'net-fields', 'admin-fields'], selects: ['kbd', 'bpp', 'gfx', 'security', 'resize', 'paste'],
+      checks: ['clipboard', 'drive', 'audio', 'mic', 'printer', 'touch', 'ask', 'console'], within: ['share-fields', 'screen-fields', 'prog-fields', 'net-fields'],
+      perf: 5, scrolls: true, buttons: [t('cancel'), t('save')] }), JSON.stringify(layout));
   delete answers['conns.save'];
 }
 
@@ -2798,9 +2873,10 @@ await settle();
     };
     // the options folded (credentials and Connect not), unfolded to change them
     const det = form.querySelector('.conn-more'), inside = (n) => form.querySelector(`[name=${n}]`)?.closest('.conn-more') === det;
+    // (beside their title, what is shared now, so that they need not be unfolded to know; "remember" in sight under them)
     folded.push({ open: !!det?.open || det?.getAttribute('open') != null, summary: det?.querySelector('summary')?.textContent,
       inside: ['audio', 'mic', 'clipboard', 'paste', 'drive', 'printer', 'multi', 'full', 'gfx', 'bpp', 'remember', 'trace'].filter(inside),
-      outside: ['user', 'password', 'save_pw'].filter((n) => form.querySelector(`[name=${n}]`) && !inside(n)),
+      outside: ['user', 'password', 'save_pw', 'remember'].filter((n) => form.querySelector(`[name=${n}]`) && !inside(n)),
       connect: !form.querySelectorAll('button').find((b) => b.textContent === t('connect'))?.closest('.conn-more') });
     const mic = read(beside('mic')), scr = read(beside('multi')), full = read(beside('full'));
     delete screen.isExtended;
@@ -2828,8 +2904,9 @@ await settle();
     'full-screen-api.exit-on.windowRaise'].every((s) => fi.text.includes(s)) && JSON.stringify(fi.cmds) === JSON.stringify(fullCmds) && noApi.full.text === fi.text;
   check('connect dialog: info beside "Start in full screen" (each browser, the policy\'s commands with this address, Firefox\'s settings)', fullOkInfo,
     JSON.stringify({ title: fi.title, cmds: fi.cmds, text: fi.text.slice(0, 120) }));
-  const want = JSON.stringify({ open: false, summary: t('connect_options'), inside: ['audio', 'mic', 'clipboard', 'paste', 'drive', 'printer', 'multi', 'full', 'gfx', 'bpp', 'remember', 'trace'],
-    outside: ['password', 'save_pw'], connect: true });
+  const said = [t('opt_sound'), t('opt_clip'), t('opt_drive'), t('opt_printer')].filter((k, i) => [CONN.audio !== false, CONN.clipboard !== false, CONN.drive !== false, CONN.printer !== false][i]);
+  const want = JSON.stringify({ open: false, summary: t('connect_options') + (said.join(', ') || t('opt_none')),
+    inside: ['audio', 'mic', 'clipboard', 'paste', 'drive', 'printer', 'multi', 'full', 'gfx', 'bpp', 'trace'], outside: ['password', 'save_pw', 'remember'], connect: true });
   check('connect dialog: the options folded under their summary (the password, saving it and Connect outside them)', folded.length === 2 && folded.every((f) => JSON.stringify(f) === want),
     JSON.stringify(folded));
   // with nothing to type (the password saved), Connect has the focus, not an info button: Enter connects
@@ -3370,9 +3447,11 @@ await settle();
   for (let i = 0; i < 3; i++) await settle();
   const allRows = () => appEl.querySelector('tbody')?.children || [];
   const del = (row) => row?.querySelectorAll('button').find((x) => x.getAttribute('title') === t('delete'));
+  const play = (row) => row?.querySelectorAll('button').find((x) => x.getAttribute('title') === t('rec_play'));
   const allListed = [allRows().length, allRows()[0]?.textContent.includes(t('rec_by_admin', 'jefa')), allRows()[1]?.textContent.includes(t('rec_by_policy')),
     allRows()[2]?.textContent.includes(t('rec_by_owner')), !!allRows()[0]?.querySelectorAll('button').find((x) => x.getAttribute('title') === t('rec_video')),
-    !!del(allRows()[0]), !del(allRows()[3]), allRows()[3]?.textContent.includes(t('rec_badge')), !!del(allRows()[4]), !allRows()[4]?.textContent.includes(t('rec_badge'))];
+    !!del(allRows()[0]), !del(allRows()[3]), allRows()[3]?.textContent.includes(t('rec_badge')), !!del(allRows()[4]), !allRows()[4]?.textContent.includes(t('rec_badge')),
+    !!play(allRows()[0]), !play(allRows()[3])];   // (one being recorded: played once it ends, no administrator's live view)
   const d0 = calls.length;
   del(allRows()[1])?.click();
   await settle();
@@ -3402,7 +3481,7 @@ await settle();
   [globalThis.VideoEncoder, globalThis.VideoFrame] = video0;
   await go('#/conns');
   check('recordings: every one in its tab for administrators (who started it, watched, a video); deleted by an administrator after yes (not one being recorded; one never closed, its process killed, yes), an auditor only reads; the player back to it',
-    JSON.stringify(allListed) === '[5,true,true,true,true,true,true,true,true,true]' && adminAsked && adminKept && adminDeleted && backToTab && auditorReads,
+    JSON.stringify(allListed) === '[5,true,true,true,true,true,true,true,true,true,true,true]' && adminAsked && adminKept && adminDeleted && backToTab && auditorReads,
     JSON.stringify({ allListed, adminAsked, adminKept, adminDeleted, backToTab, auditorReads }));
   check('my recordings: a section of their own in the menu of every user, administrators too (a user who may not record told so in a notice; an administrator never), listed (one being recorded marked, not deletable), watched, a video offered (the room it may take said first; one made in the page: its size, also without WebCodecs; Cancel makes nothing), deleted only after yes; one made in the page played by the browser; the player back to the section',
     JSON.stringify(inMenu) === '[true,true,true,true,true]' && JSON.stringify(listed) === '[true,3,true,true,true,true,true]' && roomSaid && nothingMade
@@ -3466,9 +3545,14 @@ await settle();
     await go('#/conns');
     await tick();
     const madeUp = toasts().includes('900') ? 'shown' : toasts().includes(t('e_oidc_provider'));
-    Object.assign(STATE.user, { oidc_link: null, oidc_linked: true });
+    // (one linked and made administrator later: no card, as the provider does not sign them in)
+    Object.assign(STATE.user, { oidc_link: null, oidc_linked: true, role: 'admin' });
     await go('#/profile');
-    const linked = appEl.textContent.includes(t('oidc_account_linked')) && !byText(t('oidc_account_link', 'Prueba'));
+    const noCard = !appEl.textContent.includes(t('oidc_account'));
+    STATE.user.role = 'user';
+    await go('#/conns');
+    await go('#/profile');
+    const linked = noCard && appEl.textContent.includes(t('oidc_account_linked')) && !byText(t('oidc_account_link', 'Prueba'));
     for (const k of Object.keys(STATE.user)) if (!(k in u0)) delete STATE.user[k];
     Object.assign(STATE.user, u0);
     delete answers['oidc.link'];
@@ -3628,7 +3712,7 @@ await settle();
   submit(form);
   for (let i = 0; i < 5000 && workers.length <= n0; i++) await new Promise((r) => setImmediate(r));
   await settle();
-  const sent = workers.at(-1)?.sent?.[0] || {};
+  const sent = workers.at(-1)?.sent?.find((m) => m.url) || {};
   check('a session opened in a page of its own: its stream through the WebSocket service once it answered (before, over HTTP)',
     workers.length > n0 && sent.ws === 'wss://gateway.test/ws', JSON.stringify({ workers: workers.length - n0, ws: sent.ws }));
   delete globalThis.WebSocket;
@@ -3658,6 +3742,231 @@ await settle();
     on?.[0] === 'ws-badge on' && on[1].startsWith('WebSocket en uso') && off?.[0] === 'ws-badge off' && off[1].startsWith('Sin WebSocket: el servicio no responde en /ws ')
       && off[1] === off[2] && said, JSON.stringify({ on, off, said }));
   delete globalThis.WebSocket;
+}
+
+// the gateway for native clients: on an administrator's connection marked for it, its button disabled with why. Not HTTPS:
+// said (the gateway works over HTTPS only). The address its .rdp files give (public_url's: here another than this page's,
+// as on a local network) checked from here at wss://that address/remoteDesktopGateway/; not answering: said with it
+{
+  const RDGC = { ...CONN, id: 'r1', name: 'Puesto', host: 'pc.rdg', managed: true, rdg: true };
+  const conns0 = answers['conns.list'];
+  answers['conns.list'] = () => ({ conns: [RDGC], keyboards: [0x040A] });
+  const opened = [];
+  globalThis.WebSocket = class {
+    constructor(url) {
+      this.url = url;
+      opened.push(url);
+      (async () => { for (let i = 0; i < 20; i++) await new Promise((r) => setImmediate(r)); url.includes('remoteDesktopGateway') ? this.onerror?.() : this.onopen?.(); })();
+    }
+    close() {}
+  };
+  const turns = async () => { for (let i = 0; i < 300; i++) await new Promise((r) => setImmediate(r)); };
+  const rdgBtn = () => appEl.querySelectorAll('button').find((b) => b.getAttribute('aria-disabled') !== null && b.getAttribute('aria-disabled') !== undefined);
+  const s0 = { rdg: STATE.rdg, rdg_at: STATE.rdg_at, rdg_why: STATE.rdg_why };
+  Object.assign(STATE, { rdg: 4, rdg_at: '', rdg_why: 'https' });
+  await go('#/profile');
+  appEl.querySelector('.ws-badge')?.dispatchEvent(new Ev('click'));      // (the service checked again: it answers now)
+  await turns();
+  await go('#/conns');
+  await turns();
+  const https = [rdgBtn()?.getAttribute('aria-disabled'), rdgBtn()?.getAttribute('title')];
+  // an IPv6 address, which the page's policy cannot name: not checked from here, the file offered (before, refused by the
+  // policy, the page said the path did not reach the service)
+  Object.assign(STATE, { rdg_at: '[fd00::10]:8443', rdg_why: '' });
+  await go('#/profile');
+  await go('#/conns');
+  await turns();
+  const v6 = [rdgBtn()?.getAttribute('aria-disabled'), opened.some((u) => u.includes('fd00'))];
+  check('gateway button: an IPv6 address of its files, not this page\'s, is not checked from here (the page\'s policy cannot name it): the file offered',
+    v6[0] === 'false' && v6[1] === false, JSON.stringify(v6));
+  Object.assign(STATE, { rdg_at: 'mudesk.example.com', rdg_why: '' });
+  await go('#/profile');
+  await go('#/conns');
+  await turns();
+  const path = [rdgBtn()?.getAttribute('aria-disabled'), rdgBtn()?.getAttribute('title')];
+  check('gateway button: without HTTPS disabled and said; the address of its files checked from here (another than this page\'s), not answering: said with it',
+    https[0] === 'true' && https[1] === t('rdg_off_https') && path[0] === 'true' && path[1] === t('rdg_off_path', 'mudesk.example.com')
+      && opened.includes('wss://mudesk.example.com/remoteDesktopGateway/'), JSON.stringify({ https, path, opened }));
+  Object.assign(STATE, s0);
+  answers['conns.list'] = conns0;
+  delete globalThis.WebSocket;
+}
+
+// the certificate that signs the gateway's .rdp files (Administration -> Settings): none said; a .pfx given with its password
+// sent as it is (base64), then the certificate shown by its names, its end and its thumbprint (never its key); removed
+{
+  const settings = { clients: { mode: 'all', list: [] }, targets: { mode: 'all', list: [] }, timezone: '', rdg_enabled: true, rdg_hours: 4, rdg_sign: null };
+  const until = Math.floor(Date.now() / 1000) + 86400 * 30;
+  const sent = [];
+  answers['admin.settings'] = () => ({ settings, server_timezone: 'UTC' });
+  answers['admin.rdg_sign'] = (b) => (sent.push(b), { settings: { ...settings, rdg_sign: b.remove ? null : { subject: 'Empresa SA', issuer: 'CA Empresa', until, sha1: 'AB'.repeat(20) } } });
+  await go('#/admin/settings');
+  const text = () => appEl.querySelector('.rdg-sign')?.textContent || '';
+  const none = text().includes(t('rdg_sign_none'));
+  const fileIn = appEl.querySelector('.rdg-sign')?.querySelectorAll('input').find((i) => i.getAttribute('type') === 'file');
+  const passIn = appEl.querySelector('.rdg-sign')?.querySelectorAll('input').find((i) => i.getAttribute('type') === 'password');
+  if (fileIn) fileIn.files = [new File([new Uint8Array([0x30, 0x82, 0x01, 0xff])], 'firma.pfx')];
+  if (passIn) passIn.value = 'Clave-pfx-1';
+  byText(t('rdg_sign_upload'))?.click();
+  for (let i = 0; i < 3; i++) await settle();
+  const shown = text().includes(t('rdg_sign_now', 'Empresa SA', 'CA Empresa', new Date(until * 1000).toLocaleDateString('es'), 'AB'.repeat(20)));
+  byText(t('rdg_sign_remove'))?.click();
+  for (let i = 0; i < 3; i++) await settle();
+  const gone = text().includes(t('rdg_sign_none'));
+  delete answers['admin.settings'];
+  delete answers['admin.rdg_sign'];
+  check('settings: the .rdp files\' signing certificate: none said; a .pfx sent as it is with its password, then shown by its names, end and thumbprint; removed',
+    none && sent[0]?.file === 'MIIB/w==' && sent[0]?.password === 'Clave-pfx-1' && shown && sent[1]?.remove === true && gone, JSON.stringify({ none, sent, shown, gone }));
+}
+
+// an administrator's connection with a gateway of its own account: the user saves, and forgets, that account's password in
+// its editor (before, its field and box were disabled with the rest: never sent)
+{
+  const GWC = { ...CONN, id: 'm7', name: 'Con puerta', host: 'rds', managed: true, has_pass: false, gw: 'gw.corp', gw_user: 'gwuser', has_gw_pass: true };
+  const list0 = answers['conns.list'], sent = [];
+  answers['conns.list'] = () => ({ conns: [GWC], keyboards: [0x040A] });
+  answers['conns.save'] = (b) => { sent.push(b.conn); return { conn: b.conn }; };
+  const edit = async () => {
+    await go('#/conns');
+    appEl.querySelectorAll('.conn').find((x) => x.textContent.includes('Con puerta'))?.querySelectorAll('button')
+      .find((b) => b.getAttribute('title') === t('managed_edit'))?.click();
+    await settle();
+    return document.body.querySelectorAll('.modal').at(-1);   // (the last one: earlier ones may still be open)
+  };
+  let m = await edit();
+  const enabled = ['gw_password', 'forget_gw', 'password'].map((n) => !!m?.querySelector(`[name=${n}]`) && !m.querySelector(`[name=${n}]`).disabled);
+  const others = ['host', 'gw', 'gw_user'].map((n) => !!m?.querySelector(`[name=${n}]`)?.disabled);
+  m.querySelector('[name=gw_password]').value = 'clave-gw';
+  byText(t('save'), m)?.click();
+  for (let i = 0; i < 3; i++) await settle();
+  m = await edit();
+  m.querySelector('[name=forget_gw]').checked = true;
+  byText(t('save'), m)?.click();
+  for (let i = 0; i < 3; i++) await settle();
+  answers['conns.list'] = list0;
+  delete answers['conns.save'];
+  check('administrator\'s connection: the user saves and forgets the password of its gateway\'s own account (only those fields enabled)',
+    JSON.stringify(enabled) === '[true,true,true]' && JSON.stringify(others) === '[true,true,true]'
+    && JSON.stringify(sent) === JSON.stringify([{ id: 'm7', gw_password: 'clave-gw' }, { id: 'm7', gw_password: '' }]), JSON.stringify({ enabled, others, sent }));
+}
+
+// a user's own connection changed by the administrator: each "forget" box sent by itself (before, only the computer's
+// password's, which the gateway took for both, and the gateway's box was ignored)
+{
+  const sent = [];
+  const users = [{ id: 'u1', username: 'ana', conns: [{ ...CONN, id: 'c9', name: 'De Ana', has_pass: true, gw: 'gw.corp', gw_user: 'gwuser', has_gw_pass: true }] }];
+  answers['admin.conns'] = () => ({ managed: [], users, keyboards: [0x040A] });
+  answers['admin.user.conn.save'] = (b) => { sent.push([b.forget, b.forget_gw]); return { conn: b.conn }; };
+  for (const box of ['forget_gw', 'forget']) {
+    await go('#/admin/conns');
+    appEl.querySelectorAll('tr').find((r) => r.textContent.includes('De Ana'))?.querySelectorAll('button').find((b) => b.getAttribute('title') === t('edit'))?.click();
+    await settle();
+    const f = document.body.querySelectorAll('.modal').at(-1);
+    if (f?.querySelector(`[name=${box}]`)) f.querySelector(`[name=${box}]`).checked = true;
+    byText(t('save'), f)?.click();
+    for (let i = 0; i < 3; i++) await settle();
+  }
+  ['admin.conns', 'admin.user.conn.save'].forEach((k) => delete answers[k]);
+  check('a user\'s own connection changed by the administrator: the gateway\'s password forgotten by its own box, the computer\'s by its own',
+    JSON.stringify(sent) === '[[false,true],[true,false]]', JSON.stringify(sent));
+}
+
+// the connect dialog and the two that ask for a password again, submitted twice at once (a double click, Enter twice): one
+// session started (before, the session was set up twice, each dropped file sent twice, and started twice)
+{
+  const status = (wk, j) => wk.onmessage({ data: { t: 'frame', type: 3, d: new TextEncoder().encode(JSON.stringify(j)) } });
+  const wait = async () => { for (let i = 0; i < 3; i++) await settle(); };
+  await go('#/s/c1');
+  let form = appEl.querySelector('.overlay')?.querySelector('form');
+  form.querySelector('[name=password]').value = 'clave';
+  let n0 = workers.length;
+  submit(form);
+  submit(form);
+  await wait();
+  const first = workers.length - n0;
+  const wk = workers.at(-1);
+  status(wk, { token: 't9' });
+  status(wk, { end: 'auth_failed' });
+  wk.onmessage({ data: { t: 'end' } });
+  await settle();
+  form = appEl.querySelector('.overlay')?.querySelector('form');   // asks again
+  form.querySelector('[name=password]').value = 'otra';
+  n0 = workers.length;
+  submit(form);
+  submit(form);
+  await wait();
+  const again = workers.length - n0;
+  check('session: the connect dialog and the password asked again start one session when submitted twice', first === 1 && again === 1, JSON.stringify({ first, again }));
+  await go('#/conns');
+}
+
+// errors of the browser itself said in the page's language: no answer from the server (the browser's words were English:
+// "Failed to fetch"...), a passkey cancelled or timed out
+{
+  answers['profile.lang'] = () => { throw new TypeError('Failed to fetch'); };
+  await go('#/profile');
+  document.body.querySelector('.toasts')?.replaceChildren();
+  const langSel = appEl.querySelectorAll('select').find((s) => s.getAttribute('name') === 'lang');
+  langSel?.dispatchEvent(new Ev('change'));
+  await settle();
+  const toasts = document.body.querySelector('.toasts')?.textContent || '';
+  delete answers['profile.lang'];
+  const nav0 = Object.getOwnPropertyDescriptor(globalThis, 'navigator');
+  Object.defineProperty(globalThis, 'navigator', { value: { ...globalThis.navigator,
+    credentials: { create: async () => { throw new DOMException('The operation either timed out or was not allowed. See: https://www.w3.org/TR/webauthn-2/#sctn-privacy-considerations-client.', 'NotAllowedError'); } } }, configurable: true });
+  answers['passkey.create.begin'] = () => ({ options: { challenge: 'AAAA', rp: { id: 'gateway.test', name: 'MuDeskClient' }, user: { id: 'AAAA', name: 'ana', displayName: 'ana' }, excludeCredentials: [] } });
+  await go('#/profile');
+  const pw = appEl.querySelectorAll('input[type=password]').filter((i) => !i.getAttribute('name'))[1];
+  if (pw) pw.value = 'pass-2';
+  byText(t('passkey_add'))?.click();
+  await settle();
+  const pkErr = appEl.querySelectorAll('.error').map((e) => e.textContent).filter(Boolean);
+  delete answers['passkey.create.begin'];
+  if (nav0) Object.defineProperty(globalThis, 'navigator', nav0);
+  check('errors of the browser in the page\'s language: no answer from the server, a passkey cancelled',
+    toasts.includes(t('r_network')) && !toasts.includes('Failed to fetch') && pkErr.includes(t('e_passkey_cancelled')), JSON.stringify({ toasts, pkErr }));
+}
+
+// the on-screen keyboard: the 102nd key (beside the left Shift) on every layout but the US one, its rows as wide as before
+{
+  const { keyboardRows } = await import('../public/assets/osk.js');
+  const has = (kbd) => keyboardRows(kbd, t).flat().some((k) => k[0] === 'IntlBackslash');
+  const widths = (kbd) => keyboardRows(kbd, t).map((r) => +r.reduce((a, k) => a + (k[3] || 1), 0).toFixed(1)).join();
+  const de = keyboardRows(0x0407, t).flat().find((k) => k[0] === 'IntlBackslash');
+  const uk = keyboardRows(0x0809, t, new Map([['IntlBackslash', '\\']])).flat().find((k) => k[0] === 'IntlBackslash');
+  check('on-screen keyboard: the 102nd key on the UK, German, French, Swedish, Latin American and Spanish layouts, not on the US one; rows as wide',
+    [0x0809, 0x0407, 0x040C, 0x041D, 0x080A, 0x040A].every(has) && !has(0x0409) && widths(0x0407) === widths(0x0409) && de?.slice(1, 3).join() === '<,>'
+    && uk?.[1] === '\\', JSON.stringify({ de, uk, de_w: widths(0x0407), us_w: widths(0x0409) }));
+}
+
+// one in its own words: one connection imported of several files, and the gateway's .rdp file of one hour
+{
+  const { encodeRdp } = await import('../public/assets/rdpfile.js');
+  answers['conns.save'] = (b) => ({ conn: { ...b.conn, id: 'n1' } });
+  await go('#/conns');
+  document.body.querySelector('.toasts')?.replaceChildren();
+  const p = appEl.querySelectorAll('input').find((i) => i.getAttribute('accept') === '.rdp');
+  p.files = [new File([encodeRdp('full address:s:uno\r\n')], 'Uno.rdp'), new File(['basura'], 'Mal.rdp')];
+  p.dispatchEvent(new Ev('change'));
+  for (let i = 0; i < 4; i++) await settle();
+  const toasts = document.body.querySelector('.toasts')?.textContent || '';
+  delete answers['conns.save'];
+  const RDGC = { ...CONN, id: 'r1', name: 'Puesto', host: 'pc.rdg', managed: true, rdg: true };
+  const conns0 = answers['conns.list'], s0 = { rdg: STATE.rdg, rdg_at: STATE.rdg_at, rdg_why: STATE.rdg_why };
+  answers['conns.list'] = () => ({ conns: [RDGC], keyboards: [0x040A] });
+  Object.assign(STATE, { rdg: 1, rdg_at: 'mudesk.example.com', rdg_why: '' });
+  await go('#/profile');
+  await go('#/conns');
+  appEl.querySelectorAll('button').find((b) => b.getAttribute('title') === t('rdg_info'))?.click();
+  await settle();
+  const infoBox = document.body.querySelectorAll('.modal').at(-1);
+  const info = infoBox?.textContent || '';
+  byText(t('close'), infoBox)?.click();
+  Object.assign(STATE, s0);
+  answers['conns.list'] = conns0;
+  await go('#/profile');
+  check('one in its own words: one connection imported, the .rdp file of one hour', toasts.includes(t('rdp_imported_one')) && !toasts.includes(t('rdp_imported', 1))
+    && info.includes(t('rdg_info_intro', t('rdg_within_one'))), JSON.stringify({ toasts, info: info.slice(0, 400) }));
 }
 
 console.log(failed ? `\n${failed} failed` : '\nAll tests passed');

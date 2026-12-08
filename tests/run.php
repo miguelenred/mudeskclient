@@ -1,6 +1,10 @@
 <?php
 // MuDeskClient - https://miguelenred.es/mudeskclient - Apache License 2.0
 declare(strict_types=1);
+// (a command-line tool: nothing when a web server runs it, as OpenLiteSpeed without its rewriting did)
+if (PHP_SAPI !== 'cli' && PHP_SAPI !== 'phpdbg') {
+    exit;
+}
 // Unit tests: php tests/run.php
 require __DIR__ . '/../src/bootstrap.php';
 require __DIR__ . '/fixtures/krb_fixture.php';
@@ -8,13 +12,31 @@ require __DIR__ . '/fixtures/krb_fixture.php';
 use MuDesk\Rdp\{Client, Ntlm, Rc4, Der, Rdpdr, Transport};
 use MuDesk\{Text, Totp, Access};
 
+// the PHPs these tests start (the web server, the WebSocket service and its sessions, fixtures) are given no -d options: they
+// load what their php.ini says. Run with one this run lacks, or the other way round (php -d extension=sockets), and what is
+// tested here is not what runs there: a session in another mode than the one expected, failures that mean nothing
+$extOf = static function (): string {
+    $p = proc_open([PHP_BINARY, '-r', 'echo implode(",", array_map("intval", [extension_loaded("sockets"), extension_loaded("pcntl"), extension_loaded("openssl")]));'],
+        [1 => ['pipe', 'w'], 2 => ['pipe', 'w']], $pp);
+    $out = trim((string)stream_get_contents($pp[1]));
+    proc_close($p);
+    return $out;
+};
+$extHere = implode(',', array_map('intval', [extension_loaded('sockets'), extension_loaded('pcntl'), extension_loaded('openssl')]));
+if (($extThere = $extOf()) !== $extHere) {
+    fwrite(STDERR, "The PHPs these tests start load other extensions (sockets, pcntl, openssl: $extThere) than this one ($extHere).\n"
+        . "Give the extensions in a php.ini they all read (PHPRC=<folder of a php.ini>), not with -d.\n");
+    exit(2);
+}
+unset($extOf, $extHere, $extThere);
+
 $fail = 0;
-function check(string $name, mixed $got, mixed $want): void
+function check(string $name, mixed $got, mixed $want, string $note = ''): void   // ($note: said when it fails)
 {
     global $fail;
     $ok = $got === $want;
     $fail += $ok ? 0 : 1;
-    echo ($ok ? 'OK   ' : 'FAIL ') . $name . ($ok ? '' : "\n     got  " . var_export($got, true) . "\n     want " . var_export($want, true)) . "\n";
+    echo ($ok ? 'OK   ' : 'FAIL ') . $name . ($ok ? '' : "\n     got  " . var_export($got, true) . "\n     want " . var_export($want, true) . ($note === '' ? '' : "\n     note " . substr($note, 0, 2000))) . "\n";
 }
 
 // MS-NLMP 4.2.4 NTLMv2 test vectors
@@ -399,7 +421,7 @@ $kfGot[] = [$kfKey(), MuDesk\Crypto::appKey() === $kfFirst];
 @mkdir("$kf/data/recordings", 0700, true);
 $kfNeeds = [];
 foreach ([["audit/2026-11-01.jsonl", "{}\n"], ['recordings/0123.json', '{}'], ['users.json', '{"u1":{"id":"u1","totp":{"enabled":true,"secret":"x"}}}'],
-          ['settings.json', '{"oidc_secret":"x"}']] as [$kfPath, $kfData]) {
+          ['settings.json', '{"oidc_secret":"x"}'], ['settings.json', '{"rdg_sign":{"cert":"x","key":"y"}}']] as [$kfPath, $kfData]) {
     file_put_contents("$kf/data/secret.php", '');
     file_put_contents("$kf/data/$kfPath", $kfData);
     $kfNeeds[] = $kfKey();
@@ -431,7 +453,8 @@ MuDesk\Config::load("$tmp/config.php");
 MuDesk\Crypto::forgetAppKey();
 check('key files: never seen empty or cut; one left so made again while nothing needs it, else it stops naming what does', $kfGot, [
     ['key', 1, 60], ['key', 1, 60], ['key', true],
-    [array_map(static fn($w) => "Data file secret.php damaged (needed by $w): restore it from a backup", ['the audit', 'session recordings', 'two-step codes', 'the OIDC secret']), 0],
+    [array_map(static fn($w) => "Data file secret.php damaged (needed by $w): restore it from a backup", ['the audit', 'session recordings', 'two-step codes', 'the OIDC secret',
+        'the key that signs the .rdp files']), 0],
     ['Invalid secret.key', false], [true, 1], [1, 64, []]]);
 // audit: daily files, chain, tamper detection, migration of monthly files, search. Nothing purged meanwhile: log() purges
 // once in 500 lines, and the day of 2020 is older than the retention (it went now and then, and the test failed at GitHub)
@@ -444,6 +467,46 @@ $day = "$tmp/data/audit/" . date('Y-m-d') . '.jsonl';
 check('audit: monthly file split into days', [is_file("$tmp/data/audit/2020-01.jsonl"), is_file("$tmp/data/audit/2020-01-05.jsonl")], [false, true]);
 $v = MuDesk\Audit::verify();
 check('audit: chain intact', [$v['ok'], $v['lines'], $v['unchained']], [true, 6, 1]);
+// a monthly file's line goes to its day only when its time names one: a "t" altered or damaged ("../../x", a list, none)
+// puts it in the month's first day, never in a file out of the audit's folder (before, "../../" in it wrote one there), with
+// no warning; the chain goes on whole
+MuDesk\Settings::save(['audit_retention_days' => 0]);       // (nothing purged meanwhile, as above)
+$mgDays = MuDesk\Audit::days();
+file_put_contents("$tmp/data/audit/2019-03.jsonl", implode("\n", ['{"t":"../../mgxy","event":"x"}', '{"t":["2019-03-09"],"event":"y"}', '7',
+    '{"t":"2019-03-04T10:00:00+00:00","event":"z"}']) . "\n");
+$mgWarn = 0;
+set_error_handler(static function (int $no) use (&$mgWarn): bool { $mgWarn += (error_reporting() & $no) ? 1 : 0; return true; });
+MuDesk\Audit::log('migrate_check', [], 'mg', true);
+restore_error_handler();
+$mgGot = [is_file("$tmp/mgxy.jsonl"), glob("$tmp/data/audit/[!0-9.]*.jsonl") ?: [], array_values(array_diff(MuDesk\Audit::days(), $mgDays, [date('Y-m-d')])),
+    count(file("$tmp/data/audit/2019-03-01.jsonl") ?: []), $mgWarn, MuDesk\Audit::verify()['problems']];
+array_map(static fn(string $f): bool => @unlink($f), ["$tmp/mgxy.jsonl", "$tmp/data/audit/Array.jsonl", "$tmp/data/audit/2019-03-01.jsonl", "$tmp/data/audit/2019-03-04.jsonl"]);
+check('audit: a monthly file\'s line never written out of its folder (a "t" that is no day: the month\'s first day), with no warning',
+    $mgGot, [false, [], ['2019-03-04', '2019-03-01'], 3, 0, []]);
+// two processes in time zones 26 hours apart (the WebSocket service's php.ini and the web server's) writing in turns: every
+// line in the newer day's file, never in an older one than a file already started (before, each to its own, interleaved, and
+// verify() reported lines missing that never were); a search up to today, in the time zone behind, finds them all
+$tzKeep = date_default_timezone_get();
+foreach (['Etc/GMT-14', 'Etc/GMT+12', 'Etc/GMT-14', 'Etc/GMT+12'] as $tzI => $tzName) {
+    date_default_timezone_set($tzName);
+    MuDesk\Audit::log('tz_check', ['n' => $tzI], 'tz', true);
+}
+$tzFound = MuDesk\Audit::search(['event' => 'tz_check', 'from' => date('Y-m-d', strtotime('-1 day')), 'to' => date('Y-m-d')])['total'];
+date_default_timezone_set($tzKeep);
+$tzIn = [];
+foreach (MuDesk\Audit::days() as $tzD) {
+    $tzN = count(array_filter(file(MuDesk\Config::dir("audit/$tzD.jsonl")) ?: [], static fn(string $l): bool => str_contains($l, ',"event":"tz_check"')));
+    $tzN > 0 && $tzIn[] = $tzN;
+}
+$tzGot = [$tzIn, MuDesk\Audit::verify()['problems'], $tzFound];
+foreach (MuDesk\Audit::days() as $tzD) {      // (a day ahead of today here: its lines back in today's file, the last ones written)
+    if ($tzD > date('Y-m-d')) {
+        file_put_contents(MuDesk\Config::dir('audit/' . date('Y-m-d') . '.jsonl'), (string)file_get_contents(MuDesk\Config::dir("audit/$tzD.jsonl")), FILE_APPEND);
+        unlink(MuDesk\Config::dir("audit/$tzD.jsonl"));
+    }
+}
+check('audit: lines of processes in time zones apart all go to the newer day\'s file (the chain whole), found by a search up to today',
+    $tzGot, [[4], [], 4]);
 $found = MuDesk\Audit::search(['from' => date('Y-m-d'), 'to' => date('Y-m-d'), 'ok' => '0']);
 check('audit: search failures', [$found['total'], $found['failures'], array_column($found['rows'], 'user')], [2, 2, ['u3', 'u1']]);
 $lines = file($day);
@@ -452,6 +515,19 @@ check('audit: edited line detected', MuDesk\Audit::verify()['problems'], [[date(
 unset($lines[1]);
 file_put_contents($day, implode('', $lines));
 check('audit: removed line detected', MuDesk\Audit::verify()['problems'], [[date('Y-m-d'), 2, 'missing_before']]);
+// a line that cannot be written (here its day is a folder; a full disk): nothing of it, .last not moved, the log as it was,
+// said in the server's log. Before, .last named it all the same, and the log said for good it had been cut
+$alBefore = [MuDesk\Audit::verify()['problems'], file_get_contents("$tmp/data/audit/.last")];
+rename($day, "$day.aside");
+mkdir($day);
+$elog = ini_set('error_log', "$tmp/audit-errors.log");
+MuDesk\Audit::log('lost_line', [], 'u7', true);
+ini_set('error_log', (string)$elog);
+rmdir($day);
+rename("$day.aside", $day);
+check('audit: a line that cannot be written leaves the log as it was (.last not moved), said in the server\'s log',
+    [MuDesk\Audit::verify()['problems'], file_get_contents("$tmp/data/audit/.last"), str_contains((string)@file_get_contents("$tmp/audit-errors.log"), 'lost_line')],
+    [...$alBefore, true]);
 MuDesk\Settings::save(['audit_retention_days' => 30]);
 MuDesk\Audit::purge();
 check('audit: old days purged and the purge recorded', [is_file("$tmp/data/audit/2020-01-05.jsonl"), MuDesk\Audit::search(['event' => 'audit_purge'])['total']], [false, 1]);
@@ -469,7 +545,8 @@ check('audit: text found in what is shown, never in field names or hashes; quote
     $whoFound(['q' => 'event']), $whoFound(['q' => 'true']), $whoFound(['q' => $hashOf]), $whoFound(['q' => 'JOSÉ']), $whoFound(['q' => '"Norte"']),
     $whoFound(['q' => 'reason=unknown']), $whoFound(['q' => 'Docs\\a']), $whoFound(['q' => 'audio=true']), $whoFound(['q' => 'mic']),
     $whoFound(['user' => 'JOSÉ']), $whoFound(['q' => 'u9']), $whoFound(['q' => 'Sala']),
-], [[], ['u9'], [], ['josé'], ['ana'], ['josé'], ['ana'], ['u9'], ['u9'], ['josé'], ['u9'], ['ana']]);
+    $whoFound(['q' => 'path']), $whoFound(['q' => 'path=C:\\Docs']),         // (a line with escapes: not by its field names either)
+], [[], ['u9'], [], ['josé'], ['ana'], ['josé'], ['ana'], ['u9'], ['u9'], ['josé'], ['u9'], ['ana'], [], ['ana']]);
 
 // sign-in (attempt() itself: no 1 s wait; no real session in the CLI, hence the @ for cookies and session ids)
 $att = new ReflectionMethod(MuDesk\Auth::class, 'attempt');
@@ -491,6 +568,24 @@ for ($i = 0; $i < 6; $i++) {                                   // other IPs, a c
 $_SERVER['REMOTE_ADDR'] = '10.20.9.1';
 check('sign-in: an expired second step does not move the failures to another user',
     [$step, isset(MuDesk\Store::read('ratelimit')['u:victim']), $try('victim', $pv)], ['second', true, 'invalid']);
+// the second step's code for an account disabled after its password step: refused, counted and audited (before, it signed in:
+// login_ok, a known browser, its user lock cleared, until the next request closed the session)
+$offPw = 'Off-later-' . bin2hex(random_bytes(6));
+$offU  = MuDesk\Users::create('offlater', $offPw, 'user', false);
+$offS  = MuDesk\Totp::secret();
+MuDesk\Users::update($offU['id'], static fn(array &$x) => $x['totp'] = ['enabled' => true, 'last' => 0,
+    'secret' => MuDesk\Crypto::encrypt(MuDesk\Crypto::appKey(), $offS, 'totp:' . $offU['id'])]);
+$_SESSION = [];
+$_SERVER['REMOTE_ADDR'] = '10.20.10.1';
+$offSeen = [$try('offlater', $offPw)];
+MuDesk\Users::update($offU['id'], static fn(array &$x) => $x['enabled'] = false);
+$offSeen[] = $try('offlater', '', MuDesk\Totp::code($offS, intdiv(time(), 30)));
+$offSeen[] = [$_SESSION['uid'] ?? null, isset($_SESSION['pending']), MuDesk\Store::read('ratelimit')['ip:10.20.10.1']['n'] ?? 0,
+    array_column(MuDesk\Audit::search(['event' => 'login_fail', 'user' => 'offlater'])['rows'], 'reason'), MuDesk\Users::get($offU['id'])['devices'] ?? []];
+MuDesk\Users::delete($offU['id']);
+$_SESSION = [];
+check('sign-in: the second step\'s code of an account disabled after its password refused, counted and audited', $offSeen,
+    ['second', 'invalid', [null, false, 1, ['disabled'], []]]);
 $_SERVER['REMOTE_ADDR'] = '10.21.0.1';
 $try(str_repeat('x', 100000), 'whatever-password-1');
 $lines = file($day);
@@ -529,6 +624,32 @@ MuDesk\Store::update('ratelimit', static function (array &$d) use ($rlSaved): vo
 @unlink("$tmp/race.php");
 check('sign-in: passwords tried at the same time against one user: no more checked than the lock allows; a right one counted as none',
     [$raceOut, $raceChecked, $raceLock, $raceOk], [array_fill(0, 8, 'invalid'), MuDesk\Settings::get('login_max_attempts'), MuDesk\Settings::get('login_max_attempts'), ['ok', 0]]);
+// a remote session registered while its sign-in ended (a sign-out, the password changed, the account disabled between
+// rdp.php's release() and the registration): Auth::stillSignedIn, asked before the session starts, says so (before, nothing
+// did: the sign-out had listed the running sessions before this one was among them, and it went on, input and all). In a
+// PHP of its own, as a request: its session file there, removed (signed out), another sign-in's, the user disabled
+$stUser = MuDesk\Users::create('stillin', 'Still-in-' . bin2hex(random_bytes(6)), 'user', false);
+file_put_contents("$tmp/still.php", '<?php require $argv[1]; MuDesk\Config::load($argv[2]); $_SERVER["HTTP_USER_AGENT"] = "StillTest/1";'
+    . ' $dir = MuDesk\Config::dir("sessions"); is_dir($dir) || mkdir($dir, 0700, true); $id = bin2hex(random_bytes(16));'
+    . ' ini_set("session.use_strict_mode", "0"); session_save_path($dir); session_id($id); session_start();'
+    . ' $_SESSION = ["uid" => $argv[3], "username" => "stillin", "sv" => (int)$argv[4], "wid" => "wid-still", "seen" => time(), "since" => time(), "csrf" => "x",'
+    . ' "bind" => (new ReflectionMethod(MuDesk\Auth::class, "binding"))->invoke(null)]; session_write_close();'
+    . ' $argv[5] === "gone" && unlink("$dir/sess_$id");'
+    . ' echo json_encode(MuDesk\Auth::stillSignedIn($argv[5] === "other" ? "wid-other" : "wid-still"));');
+$stRun = static function (string $how) use ($tmp, $stUser): string {
+    $p = proc_open([PHP_BINARY, "$tmp/still.php", __DIR__ . '/../src/bootstrap.php', "$tmp/config.php", $stUser['id'], (string)(MuDesk\Users::get($stUser['id'])['sv'] ?? 1), $how],
+        [1 => ['pipe', 'w'], 2 => ['pipe', 'w']], $pp);
+    $out = stream_get_contents($pp[1]) . (trim((string)stream_get_contents($pp[2])) !== '' ? ' +stderr' : '');
+    proc_close($p);
+    return $out;
+};
+$stRes = [$stRun('same'), $stRun('gone'), $stRun('other')];
+MuDesk\Users::update($stUser['id'], static fn(array &$x) => $x['enabled'] = false);
+$stRes[] = $stRun('same');
+MuDesk\Users::delete($stUser['id']);
+@unlink("$tmp/still.php");
+check('remote session registered as its sign-in ended (signed out, another sign-in, the account disabled): told before it starts',
+    $stRes, ['true', 'false', 'false', 'false']);
 // first run: the setup code works a day, then another one takes its place in its file (a copy of data/ that went astray
 // before the installation was finished gave the administrator for good); an address already locked is refused without
 // writing the failures again (each refused request wrote that file)
@@ -581,6 +702,25 @@ MuDesk\Store::update('ratelimit', static function (array &$d): void {
 });
 @unlink($setupFile);
 check('first run: the setup code locked by the address that tries it only, never by failures from others', $setupFree, true);
+// an IPv6 address counted by its /64 (one line's or machine's block), an IPv4 written as IPv6 as that IPv4: five wrong passwords
+// from five addresses of one /64 lock all of it, not another /64. Before, each address was counted apart: one computer had as
+// many tries as addresses, and reached the lock of everybody alone
+$v6Lock = [];
+foreach (range(1, 5) as $i) {
+    $_SERVER['REMOTE_ADDR'] = "2001:db8:77:1::$i";
+    $v6Lock[] = $try('v6-nobody' . $i, 'wrong-password-1');
+}
+$_SERVER['REMOTE_ADDR'] = '2001:db8:77:1:ffff::99';
+$v6Lock[] = $try('v6-nobody9', 'wrong-password-1');
+$_SERVER['REMOTE_ADDR'] = '2001:db8:77:2::1';
+$v6Lock[] = $try('v6-nobody9', 'wrong-password-1');
+MuDesk\Store::update('ratelimit', static function (array &$d): void {
+    $d = array_filter($d, static fn($k) => !str_contains((string)$k, '2001:db8:77:') && !str_starts_with((string)$k, 'u:v6-'), ARRAY_FILTER_USE_KEY);
+});
+$_SERVER['REMOTE_ADDR'] = '127.0.0.1';
+check('sign-in locks: an IPv6 address counted by its /64, an IPv4 written as IPv6 as that IPv4', [$v6Lock, MuDesk\Auth::addressKey('2001:DB8:1:2:3:4:5:6'),
+    MuDesk\Auth::addressKey('::ffff:192.0.2.7'), MuDesk\Auth::addressKey('192.0.2.7'), MuDesk\Auth::addressKey('fe80::1%8')],
+    [['invalid', 'invalid', 'invalid', 'invalid', 'invalid', 'locked_ip', 'invalid'], '2001:db8:1:2::/64', '192.0.2.7', '192.0.2.7', 'fe80::1%8']);
 // a data key that the right password cannot open (a damaged users file): the user signs in with a new one, and the loss of
 // the saved RDP passwords is in the audit and the log (it was done in silence)
 $pk_ = 'Key-lost-' . bin2hex(random_bytes(6));
@@ -593,7 +733,7 @@ $klost = [$try('keylost', $pk_), array_column(MuDesk\Audit::search(['event' => '
 ini_set('error_log', (string)$elog);
 check('sign-in: a data key the right password cannot open is replaced, and that is audited and logged', $klost, ['ok', ['key_unreadable'], true]);
 // a data key wrapped as up to 1.0.0 (hash_pbkdf2, 200,000 rounds): still opened (OpenSSL gives the same key), wrapped again
-// with 400,000 at the next sign-in, once, with the same data key inside (the saved RDP passwords stay readable); a wrong
+// with 600,000 at the next sign-in, once, with the same data key inside (the saved RDP passwords stay readable); a wrong
 // password changes nothing; a damaged round count is no minutes of work
 $po  = 'Old-wrap-' . bin2hex(random_bytes(6));
 $uo  = MuDesk\Users::create('oldwrap', $po, 'user', false);
@@ -607,11 +747,21 @@ $wrongOld = [$try('oldwrap', $po . 'x'), MuDesk\Users::get($uo['id'])['dek'] ===
 $okOld    = $try('oldwrap', $po);
 $new0     = MuDesk\Users::get($uo['id'])['dek'];
 $okAgain  = $try('oldwrap', $po);
-check('sign-in: a data key of 200,000 rounds opened and wrapped again with 400,000, once, the same key inside', [
+check('sign-in: a data key of 200,000 rounds opened and wrapped again with 600,000, once, the same key inside', [
     $wrongOld, $okOld, $new0['iter'], MuDesk\Crypto::unwrapKey($po, $new0, $uo['id']) === $dek0, MuDesk\Crypto::needsRewrap($new0),
     $okAgain, MuDesk\Users::get($uo['id'])['dek'] === $new0, MuDesk\Crypto::unwrapKey($po, ['iter' => 2000000000] + $new0, $uo['id']),
     MuDesk\Crypto::needsRewrap(MuDesk\Crypto::wrapKey('Another-pass-1', $dek0, 'u'))],
-    [['invalid', true], 'ok', 400000, true, false, 'ok', true, null, false]);
+    [['invalid', true], 'ok', 600000, true, false, 'ok', true, null, false]);
+// ... and one of 400,000 rounds (as from 1.0.1 to 1.4.0): opened, and wrapped again at the next sign-in, as new ones get 600,000
+$kdfDek  = random_bytes(32);
+$kdfSalt = random_bytes(16);
+$kdf400  = ['salt' => base64_encode($kdfSalt), 'iter' => 400000,
+    'key' => MuDesk\Crypto::encrypt(hash_pbkdf2('sha256', 'Kdf-pass-400', $kdfSalt, 400000, 32, true), $kdfDek, 'dek:kdf-u')];
+$kdfNew  = MuDesk\Crypto::wrapKey('Kdf-pass-400', $kdfDek, 'kdf-u');
+check('data keys: wrapped with 600,000 rounds; one of 400,000 opened and wrapped again at the next sign-in',
+    [$kdfNew['iter'], MuDesk\Crypto::needsRewrap($kdfNew), MuDesk\Crypto::needsRewrap($kdf400), MuDesk\Crypto::unwrapKey('Kdf-pass-400', $kdf400, 'kdf-u') === $kdfDek,
+     MuDesk\Crypto::unwrapKey('Kdf-pass-400', $kdfNew, 'kdf-u') === $kdfDek],
+    [600000, false, true, true, true]);
 // the rule counts characters, not bytes: three equal emojis are 12 bytes with 4 different ones; twelve accented letters, of
 // 24 bytes, are 12 characters; text that is not UTF-8 is refused
 check('password rule: characters, not bytes',
@@ -641,7 +791,8 @@ check('sign-in hours: within a working day, outside it, at the weekend, across m
     [true, true, false, false, false, true, true, false, false, false, true, true, true]);
 $ph = 'Hours-user-' . bin2hex(random_bytes(6));
 $uh = MuDesk\Users::create('hoursuser', $ph, 'user', false);
-$notToday = ['days' => [((int)(new DateTimeImmutable('now', new DateTimeZone('Europe/Madrid')))->format('N')) % 7 + 1], 'from' => '00:00', 'to' => '00:00'];
+// (three days on, not tomorrow: a run that goes past midnight was inside them by its later checks)
+$notToday = ['days' => [((int)(new DateTimeImmutable('now', new DateTimeZone('Europe/Madrid')))->format('N') + 2) % 7 + 1], 'from' => '00:00', 'to' => '00:00'];
 MuDesk\Users::update($uh['id'], static fn(array &$x) => $x['hours'] = $notToday);
 $_SESSION = [];
 $outside = $try('hoursuser', $ph);
@@ -710,8 +861,169 @@ MuDesk\WindowsLogin::$check = static fn(string $u, string $d, string $p): string
 $_SESSION = [];
 $cdLock0  = MuDesk\Store::read('ratelimit')['u:ana.win'] ?? null;
 $cdOld    = [$try('ana.win', 'Clave-Nueva-22'), (MuDesk\Store::read('ratelimit')['u:ana.win'] ?? null) === $cdLock0];
+// a sign-in of one's own Windows account gives its attempt back once: the address keeps the failures tried before it (before,
+// twice: each one took a failure more off the address, and the address and global locks never stopped someone who tried other
+// names' passwords between sign-ins of their own)
+MuDesk\WindowsLogin::$check = static fn(string $u, string $d, string $p): string => $p === 'Clave-Nueva-22' ? 'ok' : 'auth_failed';
+$_SERVER['REMOTE_ADDR'] = '10.24.0.9';
+$winOnce = [];
+foreach (range(0, 2) as $i) {
+    $_SESSION  = [];
+    $try('otro-win' . $i, 'Mala-clave-' . $i);
+    $_SESSION  = [];
+    $winOnce[] = [$try('ana.win', 'Clave-Nueva-22'), MuDesk\Store::read('ratelimit')['ip:10.24.0.9']['n'] ?? 0];
+}
+MuDesk\Store::update('ratelimit', static function (array &$d): void {
+    unset($d['ip:10.24.0.9'], $d['u:otro-win0'], $d['u:otro-win1'], $d['u:otro-win2']);
+});
 MuDesk\WindowsLogin::$check = null;
+check('Windows accounts: a sign-in of one\'s own gives its attempt back once, the address keeps the failures tried before it', $winOnce, [['ok', 1], ['ok', 2], ['ok', 3]]);
 check('Windows accounts: a computer with a CredSSP without the 2018 update says the domain cannot check them, not counted against the user', $cdOld, ['ad_unavailable', true]);
+// ... to the page, as a wrong password; and with Windows accounts on, a failed sign-in takes 3 s, a local user's as one checked
+// against the domain (before, "cannot be checked now" and the domain's longer answer told the names of local users)
+$adPad = MuDesk\Users::create('local-pad', 'Local-pad-clave-' . bin2hex(random_bytes(4)), 'user', false);
+$adAsked = 0;
+MuDesk\WindowsLogin::$check = static function (string $u, string $d, string $p) use (&$adAsked): string {
+    $adAsked++;
+    return 'unreachable';
+};
+$_SERVER['REMOTE_ADDR'] = '10.24.0.11';
+$adTime = static function (string $n, string $p): array {
+    $_SESSION = [];
+    $t = hrtime(true);
+    $r = MuDesk\Auth::login($n, $p);
+    return [$r, round((hrtime(true) - $t) / 1e9) >= 3];
+};
+$adSeen = [$adTime('nadie.win', 'Una-clave-1'), $adTime('local-pad', 'Mala-clave-1')];
+// ... the domain that did not answer twice in a row asked again only 15 s later (before, each name that is not a local user's
+// waited its 8 s, a local user's 3: told apart), not when the settings name another computer. Once alone says nothing (a
+// packet lost: before, nobody came in for 15 s), nor twice with an answer between them
+$adSeen[] = [MuDesk\WindowsLogin::down(), $adTime('nadie.win', 'Una-clave-1')];
+$adSeen[] = [MuDesk\WindowsLogin::down(), $adTime('nadie.win', 'Una-clave-1'), $adAsked];
+MuDesk\Settings::save(['ad_port' => 3390]);
+$adSeen[] = MuDesk\WindowsLogin::down();
+MuDesk\Settings::save(['ad_port' => 3389]);
+MuDesk\WindowsLogin::noteUp();
+MuDesk\WindowsLogin::noteDown('timeout');
+$adSeen[] = MuDesk\WindowsLogin::down();
+MuDesk\WindowsLogin::noteUp();
+// ... a local user typed as DOMAIN\name counted and audited as any failure (before, neither: a way to tell local users' names)
+$adLocal  = static fn(): array => [MuDesk\Store::read('ratelimit')['u:local-pad']['n'] ?? 0,
+    count(array_filter(MuDesk\Audit::search(['event' => 'login_fail'], 0, 50)['rows'], static fn(array $r): bool => ($r['reason'] ?? '') === 'local_user'))];
+$adBefore = $adLocal();
+$_SESSION = [];
+MuDesk\Auth::login('TEST\\local-pad', 'Mala-clave-1');
+$adCount  = array_map(static fn(int $a, int $b): int => $a - $b, $adLocal(), $adBefore);
+MuDesk\WindowsLogin::$check = null;
+MuDesk\Users::delete($adPad['id']);
+MuDesk\Store::update('ratelimit', static function (array &$d): void {
+    unset($d['ip:10.24.0.11'], $d['u:nadie.win'], $d['u:local-pad']);
+});
+$_SESSION = [];
+check('Windows accounts: the domain out of reach a wrong password to the page; a failure takes 3 s, a local user\'s too; asked again only a while later', $adSeen,
+    [['invalid', true], ['invalid', true], [null, ['invalid', true]], ['unreachable', ['invalid', true], 2], null, null]);
+check('Windows accounts: a local user typed as DOMAIN\name counted once and audited, as any other failure', $adCount, [1, 1]);
+// one name however it is typed, and given again the same: before, only the last "@..." went, each time it was asked, so
+// "ana.win@1@x" was locked as ana.win@1 and checked as ana.win (as many tries as numbers), and a user disabled here came back
+// in as ana.win@her.domain (a new account)
+$unNames = array_map([MuDesk\WindowsLogin::class, 'userName'], ['ana.win', 'TEST\\ana.win', 'ana.win@test.local', 'ana.win@1@x', 'TEST\\ ana.win', 'TEST\\ana.win@1@x', ' ana.win ']);
+$unAgain = array_map([MuDesk\WindowsLogin::class, 'userName'], $unNames);
+$unUser  = MuDesk\Users::byName('ana.win');
+$unAll   = count(MuDesk\Users::all());
+MuDesk\WindowsLogin::$check = static fn(string $u, string $d, string $p): string => $p === 'Clave-Nueva-22' ? 'ok' : 'auth_failed';
+$_SERVER['REMOTE_ADDR'] = '10.24.0.12';
+$unLock0  = MuDesk\Store::read('ratelimit')['u:ana.win']['n'] ?? 0;
+$_SESSION = [];
+$unSeen   = [$try('ana.win@1@x', 'Mala-clave-1'), (MuDesk\Store::read('ratelimit')['u:ana.win']['n'] ?? 0) - $unLock0];
+MuDesk\Users::update($unUser['id'], static function (array &$x): void { $x['enabled'] = false; });
+$_SESSION = [];
+$unSeen[] = $try('ana.win@test.local@x', 'Clave-Nueva-22');
+MuDesk\Users::update($unUser['id'], static function (array &$x): void { $x['enabled'] = true; });
+$unSeen[] = count(MuDesk\Users::all()) - $unAll;
+MuDesk\WindowsLogin::$check = null;
+MuDesk\Store::update('ratelimit', static function (array &$d): void {
+    unset($d['ip:10.24.0.12'], $d['u:ana.win']);
+});
+$_SESSION = [];
+check('Windows accounts: one name (one lock, one account) however it is typed; a disabled user stays out whatever domain is typed after the name',
+    [array_unique($unNames), array_unique($unAgain), $unSeen], [['ana.win'], ['ana.win'], ['invalid', 1, 'invalid', 0]]);
+// ... nor however it is written: a domain takes the password of ana.win for "ána.win", or with a letter of full width (seen on
+// Windows Server 2022: it compares names without accents, width or the characters it does not know). Before, each was a new
+// user here: one disabled came back in by adding an accent, and each way of writing it had its own tries
+$alLike = array_map([MuDesk\WindowsNames::class, 'alike'], ['ana.win', "\u{E1}na.win", "AN\u{C3}.WIN", "\u{FF41}na.win", "an\u{AD}a.win", "a\u{301}na.win", "\u{1D41A}na.win",
+    "S\u{F8}ren\u{DF}\u{C6}", "\u{39A}\u{3CE}\u{3C3}\u{3C4}\u{3B1}\u{3C2}", "\u{419}\u{43E}\u{451}", "\u{30AC}\u{3063}", "\u{5F20}\u{4E09}"]);
+// ... Persian, Georgian, the other Cyrillic letters; the Japanese long vowel mark, the vowel it stands for (as Windows takes it),
+// and the repetition mark: each only after a letter it goes with
+$alMore = array_map([MuDesk\WindowsNames::class, 'alike'], ["\u{67E}\u{698}", "\u{10D0}\u{10D1}", "\u{49A}", "\u{30AB}\u{30FC}\u{30FC}", "\u{30BF}\u{30ED}\u{30FC}", "\u{30F3}\u{30FC}", "\u{30FC}\u{30AB}",
+    "a\u{30FC}", "\u{4F50}\u{3005}", "\u{3005}\u{4F50}", "a\u{3005}", "\u{E01}\u{E02}"]);
+$alWas  = count(MuDesk\Users::all());
+MuDesk\WindowsLogin::$check = static fn(string $u, string $d, string $p): string => $p === 'Clave-Nueva-22' ? 'ok' : 'auth_failed';
+$alAs   = static function (string $ip, array $tries) use ($try): array {
+    $_SERVER['REMOTE_ADDR'] = $ip;
+    return array_map(static function (array $t) use ($try): string {
+        $_SESSION = [];
+        return $try($t[0], $t[1]);
+    }, $tries);
+};
+MuDesk\Users::update($unUser['id'], static function (array &$x): void { $x['enabled'] = false; });
+$alSeen = [$alAs('10.24.0.13', [["\u{E1}na.win", 'Clave-Nueva-22'], ["an\u{E3}.win@test.local", 'Clave-Nueva-22'], ["\u{FF41}na.win", 'Clave-Nueva-22'], ['ana.win', 'Clave-Nueva-22']])];
+MuDesk\Users::update($unUser['id'], static function (array &$x): void { $x['enabled'] = true; });
+$alLine   = MuDesk\Audit::search(['event' => 'login_fail', 'user' => "\u{E1}na.win"])['rows'][0] ?? [];
+$alSeen[] = [$alLine['reason'] ?? null, $alLine['target'] ?? null, count(MuDesk\Users::all()) - $alWas];
+// one lock for them all; a user whose name has an accent comes in whatever its case, and keeps the plain name from being another
+MuDesk\Store::update('ratelimit', static function (array &$d): void { unset($d['u:ana.win']); });
+$alAs('10.24.0.14', [["\u{E1}na.win", 'Mala-clave-1'], ["an\u{E4}.win", 'Mala-clave-1']]);
+$alSeen[] = MuDesk\Store::read('ratelimit')['u:ana.win']['n'] ?? 0;
+$alMade   = MuDesk\Users::createExternal("mu\u{F1}oz", 'ad', 'Clave-Nueva-22');
+$alSeen[] = [$alAs('10.24.0.15', [["MU\u{D1}OZ", 'Clave-Nueva-22'], ['munoz', 'Clave-Nueva-22']]), MuDesk\Users::createExternal('munoz', 'ad', 'x'), count(MuDesk\Users::all()) - $alWas];
+MuDesk\Users::delete($alMade['id']);
+// ... a name with characters not known here (a soft hyphen in it, which Windows leaves out) never asked of the domain: before,
+// each way of hiding one gave five tries more at ana.win's password there. Counted, said in the audit and to the page, which
+// has the same answer for a local user's name of that kind (no telling which names there are)
+$alAsks = 0;
+MuDesk\WindowsLogin::$check = static function (string $u, string $d, string $p) use (&$alAsks): string {
+    $alAsks++;
+    return $p === 'Clave-Nueva-22' ? 'ok' : 'auth_failed';
+};
+$alThai = MuDesk\Users::create("\u{E01}\u{E02}", 'Local-thai-clave-1', 'user', false);
+$_SERVER['REMOTE_ADDR'] = '10.24.0.16';
+$alHid  = [array_map(static fn(array $t): string => $adTime($t[0], $t[1])[0], [["an\u{AD}a.win", 'Clave-Nueva-22'], ["a\u{200D}na.win", 'Mala-clave-1'], ["\u{E01}\u{E02}", 'Mala-clave-1'], ["\u{E01}\u{E03}", 'Mala-clave-1']]), $alAsks,
+    MuDesk\Store::read('ratelimit')['ip:10.24.0.16']['n'] ?? 0, MuDesk\Audit::search(['event' => 'login_fail', 'user' => "an\u{AD}a.win"])['rows'][0]['reason'] ?? null, count(MuDesk\Users::all()) - $alWas];
+MuDesk\Users::delete($alThai['id']);
+MuDesk\Store::update('ratelimit', static function (array &$d): void {
+    unset($d['ip:10.24.0.16'], $d["u:an\u{AD}a.win"], $d["u:a\u{200D}na.win"], $d["u:\u{E01}\u{E02}"], $d["u:\u{E01}\u{E03}"]);
+});
+check('Windows accounts: a name with characters not known here never asked of the domain, counted as any failure; the same answer for a local user\'s', $alHid,
+    [['ad_chars', 'ad_chars', 'ad_chars', 'ad_chars'], 0, 4, 'name_unknown', 1]);
+check('Windows accounts: the long vowel and repetition marks, and letters of more alphabets, as Windows compares them', $alMore,
+    ["\u{67E}\u{698}", "\u{10D0}\u{10D1}", MuDesk\WindowsNames::alike("\u{49B}"), "\u{304B}\u{3042}\u{3042}", "\u{305F}\u{308D}\u{304A}", "\u{3093}\u{3093}", null, null, "\u{4F50}\u{3005}", null, null, null]);
+MuDesk\WindowsLogin::$check = null;
+MuDesk\Store::update('ratelimit', static function (array &$d): void {
+    unset($d['ip:10.24.0.13'], $d['ip:10.24.0.14'], $d['ip:10.24.0.15'], $d['u:ana.win'], $d['u:munoz']);
+});
+$_SESSION = [];
+check('Windows accounts: a name written another way that Windows takes as the same (accents, width) never a second user, nor more tries; said in the audit; its case never matters',
+    [$alLike, $alSeen], [['ana.win', 'ana.win', 'ana.win', null, null, null, null, 'sorenssae', "\u{3BA}\u{3C9}\u{3C3}\u{3C4}\u{3B1}\u{3C3}", "\u{438}\u{43E}\u{435}", "\u{304B}\u{3064}", "\u{5F20}\u{4E09}"],
+    [['ad_name', 'ad_name', 'invalid', 'invalid'], ['name_alike', 'ana.win', 0], 2, [['ok', 'ad_name'], null, 1]]]);
+// the setup's first session does not go through the sign-in's locks (wrong setup codes count in them): before, with the
+// address locked, the setup ended at the sign-in page
+$fsUser = MuDesk\Users::create('first-admin', 'Primera-clave-1', 'admin', false);
+MuDesk\Store::update('ratelimit', static function (array &$d): void {
+    $d['ip:10.24.0.13'] = ['n' => 500, 'first' => time(), 'until' => time() + 900];
+});
+$_SERVER['REMOTE_ADDR'] = '10.24.0.13';
+$_SESSION = [];
+$fsSeen   = [$try('first-admin', 'Primera-clave-1')];
+$_SESSION = [];
+@MuDesk\Auth::firstSession($fsUser, 'Primera-clave-1');
+$fsSeen[] = ($_SESSION['uid'] ?? null) === $fsUser['id'];
+MuDesk\Users::update($fsUser['id'], static function (array &$x): void { $x['role'] = 'user'; });   // (the only administrator here: never deleted as such)
+MuDesk\Users::delete($fsUser['id']);
+MuDesk\Store::update('ratelimit', static function (array &$d): void {
+    unset($d['ip:10.24.0.13'], $d['u:first-admin']);
+});
+$_SESSION = [];
+check('setup: the first administrator\'s session opened whatever the sign-in\'s locks say', $fsSeen, ['locked_ip', true]);
 MuDesk\Settings::save(['ad_host' => '']);
 $_SESSION = [];
 check('Windows accounts: only the computer pinned checks them (none pinned or another one: refused, not counted); one lock however the domain is typed', [
@@ -823,6 +1135,31 @@ try {
 check('OpenID Connect settings: put back as stored (not encrypted twice); an issuer ending in "/" kept and found; another issuer drops the old secret', [
     $restored, $slash, $slashStart, $asked],
     ['s3creto', ['https://idp.test/', null], true, ['https://idp.test/.well-known/openid-configuration']]);
+// the provider's endpoints with a query (one naming its policy, say): taken, the browser's parameters after it (before, such a
+// provider could not be used); one that is not valid (plain HTTP elsewhere, a fragment): refused, and that kept a moment, not
+// asked again for each sign-in (before, asked every time)
+$oidcEnds = static function (array $ends): array {
+    MuDesk\Store::delete('oidc');
+    $n = 0;
+    MuDesk\Oidc::$http = static function (string $url, ?array $post) use (&$n, $ends): array {
+        $n++;
+        return [200, json_encode(['issuer' => 'https://idp.test/'] + $ends)];
+    };
+    $got = [];
+    for ($i = 0; $i < 2; $i++) {
+        try {
+            $got[] = strtok(MuDesk\Oidc::start(), '&');
+        } catch (RuntimeException $e) {
+            $got[] = $e->getMessage();
+        }
+    }
+    return [$got, $n];
+};
+check('OpenID Connect: endpoints with a query taken; one not valid refused, and that kept a moment (not asked again)', [
+    $oidcEnds(['authorization_endpoint' => 'https://idp.test/a?p=signin', 'token_endpoint' => 'https://idp.test/t?p=signin', 'jwks_uri' => 'https://idp.test/k?p=signin']),
+    $oidcEnds(['authorization_endpoint' => 'http://otro.test/a', 'token_endpoint' => 'https://idp.test/t', 'jwks_uri' => 'https://idp.test/k']),
+    $oidcEnds(['authorization_endpoint' => 'https://idp.test/a?p=x#f', 'token_endpoint' => 'https://idp.test/t', 'jwks_uri' => 'https://idp.test/k'])],
+    [[['https://idp.test/a?p=signin', 'https://idp.test/a?p=signin'], 1], [['oidc_provider', 'oidc_provider'], 1], [['oidc_provider', 'oidc_provider'], 1]]);
 MuDesk\Oidc::$http = null;
 MuDesk\Settings::save(['oidc_issuer' => '']);
 MuDesk\Store::delete('oidc');
@@ -985,14 +1322,14 @@ MuDesk\Sessions::cleanup($wsid0);
 // page or the WebSocket service reading it then) is no session, quietly; one that is not an object, none either
 $isid   = bin2hex(random_bytes(16));
 $ifile  = "$tmp/data/run/$isid.json";
-$iproc  = proc_open([PHP_BINARY, '-r', '$t = microtime(true) + 4; while (microtime(true) < $t) { @file_put_contents($argv[1], "{\"uid\":\"u\"}"); @unlink($argv[1]); }', $ifile],
+$iproc  = proc_open([PHP_BINARY, '-r', '$t = microtime(true) + 20; while (microtime(true) < $t) { @file_put_contents($argv[1], "{\"uid\":\"u\"}"); @unlink($argv[1]); }', $ifile],
     [], $ipipes);
 $iWarn  = 0;
 $iSeen  = [];
 set_error_handler(static function (int $no) use (&$iWarn): bool { $iWarn += (error_reporting() & $no) ? 1 : 0; return true; });   // (not those silenced with @)
-// half a second at least, and on until both were seen (3 s at most): on a slower PHP the writer starts late, and in a fixed
-// half second only one of them was
-for ($t0 = microtime(true); microtime(true) < $t0 + 3 && (microtime(true) < $t0 + 0.5 || !isset($iSeen['null'], $iSeen['{"uid":"u"}']));) {
+// half a second at least, and on until both were seen (15 s at most): on a slower PHP, or a busy computer, the writer starts
+// late, and in a fixed half second only one of them was
+for ($t0 = microtime(true); microtime(true) < $t0 + 15 && (microtime(true) < $t0 + 0.5 || !isset($iSeen['null'], $iSeen['{"uid":"u"}']));) {
     $iSeen[json_encode(MuDesk\Sessions::info($isid))] = true;
 }
 restore_error_handler();
@@ -1041,12 +1378,153 @@ foreach (MuDesk\Sessions::active() as $s) {
         MuDesk\Sessions::cleanup($s['sid']);
     }
 }
+// a session id is never registered twice (before, one ended could be again: its recordings, traces and audit lines taken for
+// the new one's); its mark goes when the audit's lines of its days go, a day after (Sessions::forgetUsed, here 30 days)
+$usKeep = MuDesk\Settings::get('audit_retention_days');
+MuDesk\Settings::save(['audit_retention_days' => 30]);
+$usSid  = bin2hex(random_bytes(16));
+$usS    = MuDesk\Sessions::register($usSid, ['uid' => 'u-used', 'token' => 't']);
+$usS instanceof MuDesk\Sessions && $usS->close();
+$usSeen = [$usS instanceof MuDesk\Sessions, MuDesk\Sessions::register($usSid, ['uid' => 'u-used', 'token' => 't'])];
+$usAt   = (intdiv(time(), 3600) + (hexdec(substr($usSid, 0, 2)) - intdiv(time(), 3600) % 256 + 256) % 256) * 3600;   // (its folder's turn)
+$usMark = "$tmp/data/run/used/" . substr($usSid, 0, 2) . "/$usSid";
+touch($usMark, $usAt - 31 * 86400 + 60);
+MuDesk\Sessions::forgetUsed($usAt);
+$usSeen[] = is_file($usMark);
+touch($usMark, $usAt - 32 * 86400);
+MuDesk\Sessions::forgetUsed($usAt);
+$usSeen[] = is_file($usMark);
+$usS = MuDesk\Sessions::register($usSid, ['uid' => 'u-used', 'token' => 't']);
+$usSeen[] = $usS instanceof MuDesk\Sessions;
+$usS instanceof MuDesk\Sessions && $usS->close();
+MuDesk\Settings::save(['audit_retention_days' => $usKeep]);
+check('sessions: an id never registered twice; its mark kept as long as the audit\'s lines (and a day)', $usSeen, [true, 'register_failed', true, false, true]);
+// the sessions with a computer at once (the administrator's max_conn, of all users, counted by its target): the lowest of
+// the administrator's connections to it holds, also through a connection of a user's own (by its name, in any case);
+// another virtual machine of a host is another computer; refused past it ('conn_in_use'); its cards say who has it and
+// since when, the oldest first. Set by an administrator only (a user's save keeps it), 0 to 100
+$mcA   = MuDesk\Connections::saveManaged(['name' => 'Compartido', 'host' => 'PC-Compartido', 'max_conn' => 2], []);
+$mcB   = MuDesk\Connections::saveManaged(['name' => 'Compartido 1', 'host' => 'pc-compartido', 'max_conn' => 1], []);
+$mcOwn = ['id' => 'own', 'host' => 'PC-COMPARTIDO', 'port' => 3389, 'max_conn' => 0];
+$mcVm  = ['id' => 'vm', 'host' => 'pc-compartido', 'port' => 3389, 'vm' => '1234', 'max_conn' => 0];
+$mcReg = static function (string $uid, array $c): string {
+    $r = MuDesk\Sessions::register(bin2hex(random_bytes(16)), ['uid' => $uid, 'user' => $uid, 'token' => 't', 'target' => MuDesk\Connections::targetKey($c)],
+        0, 0, null, MuDesk\Connections::targetLimit($c));
+    return is_string($r) ? $r : 'ok';
+};
+$mc  = [[MuDesk\Connections::targetLimit($mcA), MuDesk\Connections::targetLimit($mcOwn), MuDesk\Connections::targetLimit($mcVm)],
+        [$mcReg('mc-ana', $mcOwn), $mcReg('mc-luis', $mcA), $mcReg('mc-eva', $mcVm)]];
+$mcU = MuDesk\Connections::inUse([$mcA, $mcVm, ['id' => 'none', 'host' => 'otro', 'port' => 3389]]);
+$mc[] = [array_keys($mcU), $mcU[$mcA['id']]['limit'] ?? null, array_column($mcU[$mcA['id']]['sessions'] ?? [], 0),
+         abs((int)strtotime((string)($mcU[$mcA['id']]['sessions'][0][1] ?? '')) - time()) < 30];
+$mcS = MuDesk\Connections::save('mc-user', ['host' => 'pcmc', 'max_conn' => 500], null, true, true);
+$mc[] = [$mcS['max_conn'], MuDesk\Connections::save('mc-user', ['id' => $mcS['id'], 'host' => 'pcmc', 'max_conn' => 0], null)['max_conn'],
+         MuDesk\Connections::save('mc-user', ['host' => 'pcmc2', 'max_conn' => 3], null)['max_conn'], MuDesk\Connections::save('mc-user', ['host' => 'pcmc3', 'max_conn' => [1]], null)];
+check('sessions with a computer at once: the administrator\'s lowest limit for it, through any connection to it; refused past it; who has it and since when', $mc,
+    [[1, 1, 0], ['ok', 'conn_in_use', 'ok'], [[$mcA['id']], 1, ['mc-ana'], true], [100, 100, 0, 'invalid_input']]);
+foreach (MuDesk\Sessions::active() as $s) {
+    if (str_starts_with($s['uid'], 'mc-')) {
+        MuDesk\Sessions::cleanup($s['sid']);
+    }
+}
+MuDesk\Connections::deleteManaged($mcA['id']);
+MuDesk\Connections::deleteManaged($mcB['id']);
+// ... a user's own connection (or an occasional one) to that computer by its address or another of its names is counted as
+// it (before: no limit at all, a way around it); an occasional connection brings no limit of its own (before, one of 1 on
+// any computer said who was using it and since when); a list reads the limits once (before, once for each connection: 500
+// took 15 s) and looks nothing up (a name not looked up yet: by its name only there)
+$mcL   = MuDesk\Connections::saveManaged(['name' => 'Local limitado', 'host' => '127.0.0.1', 'port' => 3391, 'max_conn' => 1], []);
+$mcIp  = ['id' => 'own-ip', 'host' => '::ffff:127.0.0.1', 'port' => 3391, 'max_conn' => 0];
+$mcOcc = MuDesk\Connections::occasional(['host' => 'cualquiera.example', 'port' => 3392, 'max_conn' => 1, 'clip_dir' => 'none'], 'mc-occ');
+$mcBy  = [MuDesk\Connections::targetKey($mcIp), MuDesk\Connections::targetLimit($mcIp), $mcReg('mc-ana', $mcL), $mcReg('mc-luis', $mcIp),
+    // (its card: in use, not by whom: a user's own connection may name a computer they may not reach)
+    [count(MuDesk\Connections::inUse([$mcIp])['own-ip']['sessions']), MuDesk\Connections::inUse([$mcIp])['own-ip']['sessions'][0][0] ?? null],
+    [$mcOcc['max_conn'], $mcOcc['clip_dir'], MuDesk\Connections::targetLimit($mcOcc)]];
+$luMc  = MuDesk\Access::$lookups;
+$mcBy[] = [MuDesk\Connections::inUse([['id' => 'own-new', 'host' => 'localhost', 'port' => 3391]]), MuDesk\Access::$lookups - $luMc];
+$mcSnap = MuDesk\Store::read('managed_connections');
+MuDesk\Store::update('managed_connections', static function (array &$d): void {
+    for ($i = 0; $i < 400; $i++) {
+        $d["mzz$i"] = ['id' => "mzz$i", 'name' => "Muchos $i", 'host' => "muchos$i.test", 'port' => 3389, 'max_conn' => $i % 2, 'users' => ['*']];
+    }
+});
+$mcT = microtime(true);
+$mcMany = MuDesk\Connections::inUse(array_values(array_diff_key(MuDesk\Connections::managed(), $mcSnap)));
+$mcBy[] = [count($mcMany), microtime(true) - $mcT < 2];
+MuDesk\Store::update('managed_connections', static function (array &$d) use ($mcSnap): void {
+    $d = array_intersect_key($d, $mcSnap);
+});
+foreach (MuDesk\Sessions::active() as $s) {
+    if (str_starts_with($s['uid'], 'mc-')) {
+        MuDesk\Sessions::cleanup($s['sid']);
+    }
+}
+MuDesk\Connections::deleteManaged($mcL['id']);
+check('sessions with a computer at once: also through a connection of a user\'s own by its address; none of an occasional connection\'s own; a list of 400 read at once, nothing looked up',
+    $mcBy, ['127.0.0.1:3391', 1, 'ok', 'conn_in_use', [1, ''], [0, 'both', 0], [[], 0], [200, true]]);
+// a balancing group: its other computers ("host" or "host:port", in one form, its own computer and repeated ones left out,
+// 20 at most, names or addresses only; not with a virtual machine's console, a broker or the native client's gateway); a
+// change of them is another target (the saved password forgotten). Each session to the computer its user had last (within
+// 8 hours), else the one with the fewest sessions (in the group's order when as many), past one that does not answer
+// ('failover'); through a gateway, no probing
+$plOpen = [stream_socket_server('tcp://127.0.0.1:0'), stream_socket_server('tcp://127.0.0.1:0')];
+$plPort = array_map(static fn($s): int => (int)substr((string)strrchr((string)stream_socket_get_name($s, false), ':'), 1), $plOpen);
+$plDead = stream_socket_server('tcp://127.0.0.1:0');
+$plPort[] = (int)substr((string)strrchr((string)stream_socket_get_name($plDead, false), ':'), 1);
+fclose($plDead);                                                    // (a computer that does not answer)
+$plTargets = MuDesk\Settings::get('targets');
+MuDesk\Settings::save(['targets' => ['mode' => 'list', 'list' => ['127.0.0.1']]]);
+$plUid = 'pool-user';
+$plC   = MuDesk\Connections::save($plUid, ['host' => '127.0.0.1', 'port' => $plPort[0], 'password' => 'Clave-1',
+    'pool' => "127.0.0.1:{$plPort[1]}\n127.0.0.1:{$plPort[2]}, 127.0.0.1:{$plPort[1]}"], str_repeat('k', 32));
+$plSeen = [$plC['pool'], MuDesk\Connections::save($plUid, ['host' => 'pc1', 'pool' => ['PC2', 'pc3:3390', '[::1]:3391', 'pc2', 'PC1']], null)['pool'],
+    MuDesk\Connections::save($plUid, ['host' => 'pc1', 'pool' => ['mal nombre']], null), MuDesk\Connections::save($plUid, ['host' => 'pc1', 'pool' => array_map(static fn($i) => "pc-$i", range(1, 21))], null),
+    MuDesk\Connections::save($plUid, ['host' => 'pc1', 'pool' => ['pc2'], 'vm' => '12345678-9ABC-DEF0-1234-56789ABCDEF0'], null),
+    MuDesk\Connections::save($plUid, ['host' => 'pc1', 'pool' => ['pc2'], 'lb' => 'tsv://MS Terminal Services Plugin.1.Coleccion'], null),
+    MuDesk\Connections::saveManaged(['host' => 'pc1', 'pool' => ['pc2'], 'rdg' => true], [])];
+$plReg = static function (int $port): void {
+    MuDesk\Sessions::register(bin2hex(random_bytes(16)), ['uid' => 'pool-other', 'token' => 't', 'target' => MuDesk\Connections::targetKey(['host' => '127.0.0.1', 'port' => $port])]);
+};
+$plPick = static fn(bool $probe = true): array => MuDesk\Connections::poolPick($plUid, MuDesk\Connections::get($plUid, $plC['id']), $probe);
+$plSeen[] = $plPick();                                              // no sessions: its own computer
+$plReg($plPort[0]);
+$plSeen[] = $plPick();                                              // one there: the next with fewer
+$plReg($plPort[1]);
+$plSeen[] = $plPick();                                              // the one with none does not answer: the next, by sessions and order
+MuDesk\Connections::poolRemember($plUid, $plC['id'], '127.0.0.1', $plPort[1]);
+$plSeen[] = $plPick();                                              // the one its user had last
+$plOrder  = MuDesk\Connections::poolOrder($plUid, MuDesk\Connections::get($plUid, $plC['id']));   // (all of them, best first: none probed)
+$plSeen[] = $plPick(false);                                         // (through a gateway: not probed)
+MuDesk\Store::update('connections/' . $plUid, static function (array &$d) use ($plC): void {
+    $d[$plC['id']]['pool_last']['at'] = time() - MuDesk\Connections::AFFINITY - 5;
+});
+$plSeen[] = $plPick();                                              // too long ago: as if never
+$plSeen[] = MuDesk\Connections::save($plUid, ['id' => $plC['id'], 'host' => '127.0.0.1', 'port' => $plPort[0], 'pool' => "127.0.0.1:{$plPort[1]}"], null)['pass'] ?? 'forgotten';
+$plSeen[] = MuDesk\Connections::poolPick($plUid, ['id' => 'x', 'host' => 'solo', 'port' => 3389, 'pool' => []]);
+foreach (MuDesk\Sessions::active() as $s) {
+    if ($s['uid'] === 'pool-other') {
+        MuDesk\Sessions::cleanup($s['sid']);
+    }
+}
+array_map('fclose', $plOpen);
+MuDesk\Settings::save(['targets' => $plTargets]);
+[$p0, $p1, $p2] = $plPort;
+check('a balancing group: its other computers checked; each session to the one its user had last, else the one with the fewest sessions, past one that does not answer', $plSeen, [
+    ["127.0.0.1:$p1", "127.0.0.1:$p2"], ['pc2', 'pc3:3390', '[::1]:3391'], 'pool', 'pool', 'pool_vm', 'pool_lb', 'rdg_incompatible',
+    ['127.0.0.1', $p0, 'least'], ['127.0.0.1', $p1, 'least'], ['127.0.0.1', $p0, 'failover'], ['127.0.0.1', $p1, 'affinity'], ['127.0.0.1', $p1, 'affinity'],
+    ['127.0.0.1', $p0, 'failover'], 'forgotten', ['solo', 3389, 'only']]);
+// ... the order rdp.php tries them in (it takes the first before the admission, probes only after it): the one its user had
+// last, then by sessions, the one that does not answer included
+check('a balancing group\'s order: the one its user had last, then the fewest sessions; nothing probed', [$plOrder,
+    MuDesk\Connections::poolOrder($plUid, ['id' => 'x', 'host' => 'solo', 'port' => 3389, 'pool' => []])],
+    [[['127.0.0.1', $p1, 'affinity'], ['127.0.0.1', $p2, 'least'], ['127.0.0.1', $p0, 'least']], [['solo', 3389, 'only']]]);
 // a session cut off (its process gone without saying so: the hosting killed it) gives its place back at once to the same
 // browser's next connection, with that session's input token, for the same user and web session: at the user's limit (1)
 // the new one is taken (before, refused until the old registration went stale, 60 s). Not with another token, another web
 // session or another user; the old one gone from the running ones, said as not running (its end audited by rdp.php)
 $tkOld = bin2hex(random_bytes(16));
 MuDesk\Sessions::register($tkOld, ['uid' => 'tk-u', 'user' => 't', 'conn' => 'PC', 'token' => hash('sha256', 'old-input-token'), 'wid' => 'tk-web']);
+touch("$tmp/data/run/$tkOld.json", time() - 40);   // (its process gone: with a queue file, its loop no longer touches it)
 $tkTry = static fn(array $info, ?array $rep): string|MuDesk\Sessions => MuDesk\Sessions::register(bin2hex(random_bytes(16)), $info + ['token' => 'x'], 1, 0, $rep);
 $tkSeen = [
     $tkTry(['uid' => 'tk-u', 'wid' => 'tk-web'], ['sid' => $tkOld, 'token' => 'wrong-token']),
@@ -1140,18 +1618,20 @@ $cutGone = static function (int $age): void {                         // a sessi
 @unlink("$tmp/data/run/cuts.json");
 $cutSeen = [MuDesk\Settings::get('rdp_renew'), MuDesk\Sessions::cutLimit()];
 $cutAges = static fn(): array => array_column(MuDesk\Store::read('run/cuts')['cuts'] ?? [], 1);
+// (a second or two may pass while a cut is noted, on a busy machine: an age up to two seconds longer taken as the one made)
+$cutNear = static fn(array $got, array $want): array => array_map(static fn($g, $w) => is_int($g) && is_int($w) && $g >= $w && $g <= $w + 2 ? $w : $g, $got, $want);
 $cutGone(20);                                                           // (under a minute: not a limit)
 $cutSeen[] = $cutAges();
 $cutGone(302);
 $cutGone(300);                                                          // (at the same moment: the same cut, PHP restarted)
-$cutSeen[] = $cutAges();
+$cutSeen[] = $cutNear($cutAges(), [302]);
 $cutAt = static function (array $cuts) use ($tmp, $cutAges): ?int {    // [seconds ago, age] each, noted before
     file_put_contents("$tmp/data/run/cuts.json", json_encode(['cuts' => array_map(static fn(array $c): array => [time() - $c[0], $c[1]], $cuts)]));
     return MuDesk\Sessions::cutLimit();
 };
 $cutSeen[] = $cutAt([[3000, 305], [1000, 302]]);                        // (two: no limit yet)
 $cutGone(300);                                                          // (a third, at another moment)
-$cutSeen[] = [$cutAges(), MuDesk\Sessions::cutLimit()];
+$cutSeen[] = [$cutNear($cutAges(), [305, 302, 300]), $cutNear([MuDesk\Sessions::cutLimit()], [300])[0]];
 $cutSeen[] = $cutAt([[8 * 86400, 305], [2000, 302], [1000, 300]]);      // (one of over a week ago: the hosting may have changed)
 $cutSeen[] = $cutAt([[3000, 305], [2000, 302], [1000, 120]]);           // (cuts at different times: none)
 @unlink("$tmp/data/run/cuts.json");
@@ -1215,7 +1695,10 @@ check('sessions: an id that is a path neither written nor removed', [MuDesk\Sess
 
 // input of a session through a socket: a Unix one, or on Windows a TCP port of this computer whose messages must start
 // with the session's secret (the queue file used there was read every 20 ms: each key waited up to 20 ms); a connection
-// without the secret is dropped
+// without the secret is dropped. On Windows that port is its own (PHP's sockets extension: SO_EXCLUSIVEADDRUSE), as PHP's
+// own binds let another socket bind it too, another account's as well, which got some of the connections and the session's
+// secret with them; without the extension, the queue file
+$sockIn = PHP_OS_FAMILY !== 'Windows' || extension_loaded('sockets');
 $ts     = bin2hex(random_bytes(16));
 $tsess  = MuDesk\Sessions::register($ts, ['uid' => 'u-tcp', 'token' => 't']);
 $tmode  = (string)file_get_contents("$tmp/data/run/$ts.mode");
@@ -1231,98 +1714,127 @@ for ($i = 0; $i < 25; $i++) {
     usleep(20000);
     $gotT = array_merge($gotT, $tsess->read());
 }
-check('sessions: input through a socket (on Windows a local TCP port with the session\'s secret; none without it)',
-    [PHP_OS_FAMILY === 'Windows' ? (bool)preg_match('/^tcp:\d+:[0-9a-f]{32}$/', $tmode) : $tmode === 'sock', $sentT, array_map('strlen', $gotT)],
-    [true, [true, true], [2, 2001]]);
+$tOwn = PHP_OS_FAMILY === 'Windows' && preg_match('/^tcp:(\d+):/', $tmode, $tPort) ? @stream_socket_server("tcp://127.0.0.1:$tPort[1]", $en, $es) === false : null;
+check('sessions: input through a socket (on Windows a local TCP port of its own with the session\'s secret, none without it; without PHP\'s sockets extension, the queue file)',
+    [PHP_OS_FAMILY === 'Windows' ? ($sockIn ? (bool)preg_match('/^tcp:\d+:[0-9a-f]{32}$/', $tmode) : $tmode === 'file') : $tmode === 'sock', $tOwn, $sentT, array_map('strlen', $gotT)],
+    [true, PHP_OS_FAMILY === 'Windows' && $sockIn ? true : null, [true, true], [2, 2001]]);
 $tsess->close();
-// a session's input channel: over TCP (Windows: any process of this computer can connect) a connection that does not start
-// with the session's secret is let go as soon as its 32 bytes are there; one never finished after 10 s too, a guest's start
-// as well (before, one with "\0WATCH" in it was kept for good, and those without the secret until their 10 s: 128 of them, with
-// up to 4 MB each, held the session's input and memory); the session's own messages still arrive
-$tcSid   = bin2hex(random_bytes(16));
-$tcSess  = MuDesk\Sessions::register($tcSid, ['uid' => 'u-tcp', 'user' => 't', 'token' => 't']);
-$tcMode  = (string)file_get_contents("$tmp/data/run/$tcSid.mode");
-$tcSec   = preg_match('/^tcp:\d+:([0-9a-f]{32})$/D', $tcMode, $tcM) ? $tcM[1] : '';
-$tcConns = new ReflectionProperty(MuDesk\Sessions::class, 'conns');
-$tcSince = new ReflectionProperty(MuDesk\Sessions::class, 'since');
-$tcOpen  = static function (string $bytes) use ($tcMode, $tcSid) {
-    $c = preg_match('/^tcp:(\d+):/', $tcMode, $m) ? stream_socket_client("tcp://127.0.0.1:$m[1]", $en, $es, 2)
-        : stream_socket_client('unix://' . (new ReflectionMethod(MuDesk\Sessions::class, 'sockPath'))->invoke(null, $tcSid), $en, $es, 2);
-    fwrite($c, $bytes);
-    return $c;
-};
-$tcTurns = static function () use ($tcSess, $tcConns): array {                // [connections kept, messages read] after a few turns
-    $got = [];
+if ($sockIn) {                                                     // (Windows without PHP's sockets extension: the queue file)
+    // a session's input channel: over TCP (Windows: any process of this computer can connect) a connection that does not start
+    // with the session's secret is let go as soon as its 32 bytes are there; one never finished after 10 s too, a guest's start
+    // as well (before, one with "\0WATCH" in it was kept for good, and those without the secret until their 10 s: 128 of them, with
+    // up to 4 MB each, held the session's input and memory); the session's own messages still arrive
+    $tcSid   = bin2hex(random_bytes(16));
+    $tcSess  = MuDesk\Sessions::register($tcSid, ['uid' => 'u-tcp', 'user' => 't', 'token' => 't']);
+    $tcMode  = (string)file_get_contents("$tmp/data/run/$tcSid.mode");
+    $tcSec   = preg_match('/^tcp:\d+:([0-9a-f]{32})$/D', $tcMode, $tcM) ? $tcM[1] : '';
+    $tcConns = new ReflectionProperty(MuDesk\Sessions::class, 'conns');
+    $tcSince = new ReflectionProperty(MuDesk\Sessions::class, 'since');
+    $tcOpen  = static function (string $bytes) use ($tcMode, $tcSid) {
+        $c = preg_match('/^tcp:(\d+):/', $tcMode, $m) ? stream_socket_client("tcp://127.0.0.1:$m[1]", $en, $es, 2)
+            : stream_socket_client('unix://' . (new ReflectionMethod(MuDesk\Sessions::class, 'sockPath'))->invoke(null, $tcSid), $en, $es, 2);
+        fwrite($c, $bytes);
+        return $c;
+    };
+    $tcTurns = static function () use ($tcSess, $tcConns): array {                // [connections kept, messages read] after a few turns
+        $got = [];
+        for ($i = 0; $i < 25; $i++) {
+            array_push($got, ...$tcSess->read());
+            usleep(10000);
+        }
+        return [count($tcConns->getValue($tcSess)), $got];
+    };
+    $tcA     = $tcOpen(str_repeat('z', 32) . 'and more');                         // not the session's secret
+    $tcSeen  = [$tcTurns()[0]];
+    fclose($tcA);
+    $tcTurns();
+    $tcB     = $tcOpen($tcSec . "\0WATCH0123");                                     // a guest's start, never finished
+    $tcSeen[] = $tcTurns()[0];
+    $tcSince->setValue($tcSess, array_map(static fn(): float => microtime(true) - 11, $tcSince->getValue($tcSess)));   // 11 s later
+    $tcSeen[] = $tcTurns()[0];
+    fclose($tcB);
+    MuDesk\Sessions::send($tcSid, pack('V', 0) . "\x06");
+    $tcSeen[] = $tcTurns();
+    $tcSess->close();
+    check('sessions: input over TCP without the session\'s secret let go at once; one never finished (a guest\'s start too) after 10 s; its own messages arrive',
+        $tcSeen, [$tcSec !== '' ? 0 : 1, 1, 0, [0, ["\x06"]]]);
+    // ... 128 connections that never show the secret (a local process opening them again as they go): the oldest makes room
+    // for the session's own message, and each is let go after 2 s (before, the new one was refused while they were kept 10 s)
+    $frSid  = bin2hex(random_bytes(16));
+    $frSess = MuDesk\Sessions::register($frSid, ['uid' => 'u-tcp', 'user' => 't', 'token' => 't']);
+    $frPort = preg_match('/^tcp:(\d+):/', (string)file_get_contents("$tmp/data/run/$frSid.mode"), $frM) ? (int)$frM[1] : 0;
+    $frIdle = [];
+    for ($i = 0; $i < 128 && $frPort > 0; $i++) {
+        $frIdle[] = stream_socket_client("tcp://127.0.0.1:$frPort", $en, $es, 2);
+        $i % 32 === 31 && $frSess->read();
+    }
+    $frSess->read();
+    $frSeen = [count($tcConns->getValue($frSess))];
+    $frSent = MuDesk\Sessions::send($frSid, pack('V', 0) . "\x07");
+    $frGot  = [];
     for ($i = 0; $i < 25; $i++) {
-        array_push($got, ...$tcSess->read());
+        array_push($frGot, ...$frSess->read());
         usleep(10000);
     }
-    return [count($tcConns->getValue($tcSess)), $got];
-};
-$tcA     = $tcOpen(str_repeat('z', 32) . 'and more');                         // not the session's secret
-$tcSeen  = [$tcTurns()[0]];
-fclose($tcA);
-$tcTurns();
-$tcB     = $tcOpen($tcSec . "\0WATCH0123");                                     // a guest's start, never finished
-$tcSeen[] = $tcTurns()[0];
-$tcSince->setValue($tcSess, array_map(static fn(): float => microtime(true) - 11, $tcSince->getValue($tcSess)));   // 11 s later
-$tcSeen[] = $tcTurns()[0];
-fclose($tcB);
-MuDesk\Sessions::send($tcSid, pack('V', 0) . "\x06");
-$tcSeen[] = $tcTurns();
-$tcSess->close();
-check('sessions: input over TCP without the session\'s secret let go at once; one never finished (a guest\'s start too) after 10 s; its own messages arrive',
-    $tcSeen, [$tcSec !== '' ? 0 : 1, 1, 0, [0, ["\x06"]]]);
-// a message come whole only after its 10 s (the loop held meanwhile: a reconnection, a redirect): taken, not dropped as one
-// never finished (before, the time was looked at first: the sender got an error, the browser a 410)
-$lmSid  = bin2hex(random_bytes(16));
-$lmSess = MuDesk\Sessions::register($lmSid, ['uid' => 'u-tcp', 'user' => 't', 'token' => 't']);
-$lmMode = (string)file_get_contents("$tmp/data/run/$lmSid.mode");
-$lmMsg  = pack('V', 0) . "\x04" . str_repeat('c', 3000);
-$lmAll  = (preg_match('/^tcp:\d+:([0-9a-f]{32})$/D', $lmMode, $lmM) ? $lmM[1] : '') . pack('V', strlen($lmMsg)) . $lmMsg;
-$lmC    = preg_match('/^tcp:(\d+):/', $lmMode, $lmM) ? stream_socket_client("tcp://127.0.0.1:$lmM[1]", $en, $es, 2)
-    : stream_socket_client('unix://' . (new ReflectionMethod(MuDesk\Sessions::class, 'sockPath'))->invoke(null, $lmSid), $en, $es, 2);
-fwrite($lmC, substr($lmAll, 0, 1000));
-$lmGot  = [];
-for ($i = 0; $i < 25 && count($tcConns->getValue($lmSess)) === 0; $i++) {
-    array_push($lmGot, ...$lmSess->read());
-    usleep(10000);
+    $frSeen[] = [$frSent, $frGot];
+    $tcSince->setValue($frSess, array_map(static fn(): float => microtime(true) - 3, $tcSince->getValue($frSess)));   // 3 s later
+    $frSess->read();
+    $frSeen[] = count($tcConns->getValue($frSess));
+    array_map('fclose', array_filter($frIdle));
+    $frSess->close();
+    check('sessions: 128 connections without the session\'s secret: the oldest makes room for its own message; each let go after 2 s',
+        $frSeen, [$frPort > 0 ? 128 : 0, [true, ["\x07"]], 0]);
+    // a message come whole only after its 10 s (the loop held meanwhile: a reconnection, a redirect): taken, not dropped as one
+    // never finished (before, the time was looked at first: the sender got an error, the browser a 410)
+    $lmSid  = bin2hex(random_bytes(16));
+    $lmSess = MuDesk\Sessions::register($lmSid, ['uid' => 'u-tcp', 'user' => 't', 'token' => 't']);
+    $lmMode = (string)file_get_contents("$tmp/data/run/$lmSid.mode");
+    $lmMsg  = pack('V', 0) . "\x04" . str_repeat('c', 3000);
+    $lmAll  = (preg_match('/^tcp:\d+:([0-9a-f]{32})$/D', $lmMode, $lmM) ? $lmM[1] : '') . pack('V', strlen($lmMsg)) . $lmMsg;
+    $lmC    = preg_match('/^tcp:(\d+):/', $lmMode, $lmM) ? stream_socket_client("tcp://127.0.0.1:$lmM[1]", $en, $es, 2)
+        : stream_socket_client('unix://' . (new ReflectionMethod(MuDesk\Sessions::class, 'sockPath'))->invoke(null, $lmSid), $en, $es, 2);
+    fwrite($lmC, substr($lmAll, 0, 1000));
+    $lmGot  = [];
+    for ($i = 0; $i < 25 && count($tcConns->getValue($lmSess)) === 0; $i++) {
+        array_push($lmGot, ...$lmSess->read());
+        usleep(10000);
+    }
+    $lmHeld = count($tcConns->getValue($lmSess));
+    $tcSince->setValue($lmSess, array_map(static fn(): float => microtime(true) - 11, $tcSince->getValue($lmSess)));   // 11 s later
+    fwrite($lmC, substr($lmAll, 1000));
+    fclose($lmC);
+    usleep(50000);
+    for ($i = 0; $i < 25 && $lmGot === []; $i++) {
+        array_push($lmGot, ...$lmSess->read());
+        usleep(10000);
+    }
+    $lmSess->close();
+    check('sessions: a message whole only after its 10 s (the loop held meanwhile) taken, not dropped', [$lmHeld, array_map('strlen', $lmGot)], [1, [3001]]);
+    // a turn of the stream loop takes new input connections when stream_select found the listening socket readable (trying in
+    // every turn cost 8-11 µs on Windows), and a message waiting is taken in the next turn that finds it; or 20 ms after the
+    // last look, whatever woke the loop (TLS data already decrypted: stream_select gives that stream alone; before, input waited)
+    $rdyS    = bin2hex(random_bytes(16));
+    $rdySess = MuDesk\Sessions::register($rdyS, ['uid' => 'u-ready', 'token' => 't']);
+    $rdySent = MuDesk\Sessions::send($rdyS, pack('V', 0) . "\x06");
+    usleep(50000);
+    $rdyLook = new ReflectionProperty(MuDesk\Sessions::class, 'lookedAt');
+    $rdyLook->setValue($rdySess, microtime(true));          // (looked for a moment ago)
+    $rdyNone = $rdySess->read([]);                          // (another stream woke the loop)
+    $rdyGot  = [];
+    for ($i = 0; $i < 25 && $rdyGot === []; $i++) {
+        $rdyR = $rdySess->streams();
+        $rdyW = $rdyE = null;
+        @stream_select($rdyR, $rdyW, $rdyE, 0, 20000);
+        $rdyGot = $rdySess->read($rdyR);
+    }
+    $rdySent2 = MuDesk\Sessions::send($rdyS, pack('V', 1) . "\x07");
+    usleep(50000);
+    $rdyLook->setValue($rdySess, microtime(true) - 0.05);   // (looked for 50 ms ago)
+    $rdyLate = $rdySess->read([]);
+    check('sessions: input connections taken in the turns where the listening socket is readable, or 20 ms after the last look',
+        [$rdySent, $rdyNone, $rdyGot, $rdySent2, $rdyLate], [true, [], ["\x06"], true, ["\x07"]]);
+    $rdySess->close();
 }
-$lmHeld = count($tcConns->getValue($lmSess));
-$tcSince->setValue($lmSess, array_map(static fn(): float => microtime(true) - 11, $tcSince->getValue($lmSess)));   // 11 s later
-fwrite($lmC, substr($lmAll, 1000));
-fclose($lmC);
-usleep(50000);
-for ($i = 0; $i < 25 && $lmGot === []; $i++) {
-    array_push($lmGot, ...$lmSess->read());
-    usleep(10000);
-}
-$lmSess->close();
-check('sessions: a message whole only after its 10 s (the loop held meanwhile) taken, not dropped', [$lmHeld, array_map('strlen', $lmGot)], [1, [3001]]);
-// a turn of the stream loop takes new input connections when stream_select found the listening socket readable (trying in
-// every turn cost 8-11 µs on Windows), and a message waiting is taken in the next turn that finds it; or 20 ms after the
-// last look, whatever woke the loop (TLS data already decrypted: stream_select gives that stream alone; before, input waited)
-$rdyS    = bin2hex(random_bytes(16));
-$rdySess = MuDesk\Sessions::register($rdyS, ['uid' => 'u-ready', 'token' => 't']);
-$rdySent = MuDesk\Sessions::send($rdyS, pack('V', 0) . "\x06");
-usleep(50000);
-$rdyLook = new ReflectionProperty(MuDesk\Sessions::class, 'lookedAt');
-$rdyLook->setValue($rdySess, microtime(true));          // (looked for a moment ago)
-$rdyNone = $rdySess->read([]);                          // (another stream woke the loop)
-$rdyGot  = [];
-for ($i = 0; $i < 25 && $rdyGot === []; $i++) {
-    $rdyR = $rdySess->streams();
-    $rdyW = $rdyE = null;
-    @stream_select($rdyR, $rdyW, $rdyE, 0, 20000);
-    $rdyGot = $rdySess->read($rdyR);
-}
-$rdySent2 = MuDesk\Sessions::send($rdyS, pack('V', 1) . "\x07");
-usleep(50000);
-$rdyLook->setValue($rdySess, microtime(true) - 0.05);   // (looked for 50 ms ago)
-$rdyLate = $rdySess->read([]);
-check('sessions: input connections taken in the turns where the listening socket is readable, or 20 ms after the last look',
-    [$rdySent, $rdyNone, $rdyGot, $rdySent2, $rdyLate], [true, [], ["\x06"], true, ["\x07"]]);
-$rdySess->close();
 // socket mode (Linux): each request of the browser is a connection with one message. A large one (a paste) arriving in
 // pieces while another request came whole was mixed with it, and the session's input stopped for good. Connections made
 // by hand here (socket pairs: Windows has no Unix sockets for PHP), a whole one between the two halves of a large one
@@ -1357,33 +1869,38 @@ check('sessions: messages arriving in pieces at the same time are not mixed (soc
 // input sent again by the page (refused by the hosting, or its answer lost: see session.js #send): a copy of one already
 // taken is left out; one waited for (those after it held, under 0.5 s) taken in its place and in order, once; one given up
 // (0.5 s with those after it waiting) left out when it comes late
-$dpS    = bin2hex(random_bytes(16));
-$dpSess = MuDesk\Sessions::register($dpS, ['uid' => 'u-again', 'token' => 't']);
-$dpRead = static function (int $turns) use ($dpSess): array {
-    $got = [];
-    for ($i = 0; $i < $turns; $i++) {
-        usleep(20000);
-        array_push($got, ...$dpSess->read());
-    }
-    return $got;
-};
-$dpSend = static fn(int $seq, string $m): bool => MuDesk\Sessions::send($dpS, pack('V', $seq) . "\x01$m");
-$dpSend(0, 'a');
-$dpGot = [$dpRead(5)];
-$dpSend(0, 'a');                                          // (its answer lost: sent again)
-$dpSend(2, 'c');                                          // (1 refused: sent again below)
-$dpGot[] = $dpRead(5);
-$dpSend(1, 'b');
-$dpSend(1, 'b');
-$dpGot[] = $dpRead(5);
-$dpSend(4, 'e');                                          // (3 given up)
-$dpGot[] = $dpRead(40);
-$dpSend(3, 'd');
-$dpGot[] = $dpRead(5);
+// (done again, five times at most, when the computer stopped this process so long that the one waited for was given up)
+for ($dpTry = 0, $dpHeld = 1.0; $dpTry < 5 && $dpHeld > 0.45; $dpTry++) {
+    $dpS    = bin2hex(random_bytes(16));
+    $dpSess = MuDesk\Sessions::register($dpS, ['uid' => 'u-again', 'token' => 't']);
+    $dpRead = static function (int $turns) use ($dpSess): array {
+        $got = [];
+        for ($i = 0; $i < $turns; $i++) {
+            usleep(20000);
+            array_push($got, ...$dpSess->read());
+        }
+        return $got;
+    };
+    $dpSend = static fn(int $seq, string $m): bool => MuDesk\Sessions::send($dpS, pack('V', $seq) . "\x01$m");
+    $dpSend(0, 'a');
+    $dpGot = [$dpRead(5)];
+    $dpSend(0, 'a');                                      // (its answer lost: sent again)
+    $dpHeld = microtime(true);
+    $dpSend(2, 'c');                                      // (1 refused: sent again below)
+    $dpGot[] = $dpRead(5);
+    $dpSend(1, 'b');
+    $dpSend(1, 'b');
+    $dpGot[] = $dpRead(5);
+    $dpHeld = microtime(true) - $dpHeld;
+    $dpSend(4, 'e');                                      // (3 given up)
+    $dpGot[] = $dpRead(40);
+    $dpSend(3, 'd');
+    $dpGot[] = $dpRead(5);
+    $dpSess->close();
+    unset($dpSess, $dpRead, $dpSend);
+}
 check('sessions: input sent again by the page taken once and in order; a copy of one taken, or one given up that comes late, left out',
     $dpGot, [["\x01a"], [], ["\x01b", "\x01c"], ["\x01e"], []]);
-$dpSess->close();
-unset($dpSess, $dpRead, $dpSend);
 
 // the WebSocket service's frames (RFC 6455, its own examples): the handshake's accept key; a masked "Hello" whole, cut
 // anywhere (kept until the rest comes) and in two fragments with a ping between them; the server's frames unmasked, with
@@ -1415,7 +1932,37 @@ check('WebSocket frames: the accept key, a masked message whole, cut and in frag
      ['WebSocket: unmasked client frame'], ['WebSocket: reserved bits set'], ['WebSocket: control frame fragmented or too long'],
      ['WebSocket: control frame fragmented or too long'], ['WebSocket: continuation with no message begun'], ['WebSocket: a new message before the last one ended'],
      ['WebSocket: message too large']]);
-unset($wsRead, $wsHello);
+// ... and none read past a text message when asked (a page's request: the bytes after it are its session's own to read)
+$wsTo   = [$wsHello . $wsHello, "\x89\x80\x01\x02\x03\x04" . $wsHello . $wsHello];
+$wsFrag = null;
+$wsToGot = [MuDesk\WebSocket::read($wsTo[0], $wsFrag, MuDesk\WebSocket::MAX_MESSAGE, 256, true), strlen($wsTo[0]),
+    MuDesk\WebSocket::read($wsTo[1], $wsFrag, MuDesk\WebSocket::MAX_MESSAGE, 256, true), strlen($wsTo[1])];
+check('WebSocket frames: none read past a text message when asked (the rest left for the next read)', $wsToGot, [[[1, 'Hello']], 11, [[9, ''], [1, 'Hello']], 11]);
+// a client's close answered with its code, none for none; a payload of one byte, a code no client sends (1005, 1006, 1015,
+// unassigned ones) with 1002; a reason that is no UTF-8 with 1007, never sent back (before, its first two bytes went back)
+check('WebSocket frames: a client\'s close answered with its code if it may send it (RFC 6455 7.4), 1002 if not, 1007 for a reason that is no UTF-8',
+    array_map(static fn(string $d): string => bin2hex(MuDesk\WebSocket::closeAnswer($d)), ['', pack('n', 1000) . 'adiós', pack('n', 1001), pack('n', 4000), pack('n', 1013), "\x03",
+        pack('n', 1005), pack('n', 1006), pack('n', 1015), pack('n', 999), pack('n', 2000), pack('n', 5000), pack('n', 1000) . "\xff\xfe"]),
+    ['8800', '880203e8', '880203e9', '88020fa0', '880203f5', '880203ea', '880203ea', '880203ea', '880203ea', '880203ea', '880203ea', '880203ea', '880203ef']);
+unset($wsRead, $wsHello, $wsTo, $wsFrag, $wsToGot);
+// a session holding its browser's connection itself (MuDesk\WsDirect; each case in a PHP of its own, its state static:
+// tests/fixtures/wsdirect.php): its frames out as binary messages, a refusal before them as one text message, then the
+// close; the browser's input taken only after its token, a wrong token closed with 1008, a larger text message with 1009,
+// what a browser never sends with 1002; a ping answered; its close answered, nothing written after it; what the service
+// had not sent yet first, the frames it had read taken; a browser that takes nothing let go after WRITE_STALL, one that
+// left seen (and writing to it neither waits nor warns)
+$wsdGot = [];
+foreach (['frames', 'refusal', 'input', 'token', 'ping', 'close', 'bigtext', 'unmasked', 'pending', 'stall', 'gone'] as $wsdCase) {
+    $wsdP = proc_open([PHP_BINARY, __DIR__ . '/fixtures/wsdirect.php', $wsdCase], [1 => ['file', PHP_OS_FAMILY === 'Windows' ? 'NUL' : '/dev/null', 'w'], 2 => ['pipe', 'w']], $wsdPipes);
+    $wsdGot[$wsdCase] = json_decode((string)stream_get_contents($wsdPipes[2]), true) ?? $wsdCase;
+    fclose($wsdPipes[2]);
+    proc_close($wsdP);
+}
+check('WebSocket, a session holding its browser\'s connection itself: its frames and refusal, the browser\'s input after its token only, its limits and close, what the service left it, a browser that takes nothing or left', $wsdGot, [
+    'frames' => [2, true, 2, 70000, [8, 1000], 1], 'refusal' => [[1, '{"error":"csrf"}'], [8, 1000]], 'input' => [true, 0], 'token' => [false, true, [8, 1008]],
+    'ping' => [true, [10, 'hi']], 'close' => [false, true, [8, 1001], null], 'bigtext' => [false, [8, 1009]], 'unmasked' => [false, [8, 1002]],
+    'pending' => ['HTTP-tail', true, [10, 'p1']], 'stall' => [true, false, true], 'gone' => [false, true]]);
+unset($wsdGot, $wsdCase, $wsdP, $wsdPipes);
 // the service's opening: the request as the web server would give it to rdp.php. Through the proxy on this machine
 // (127.0.0.1, or [::1]: its address read whole, it was cut to "::1]"), the client's address is the last X-Forwarded-For
 // hop and the scheme X-Forwarded-Proto's; from elsewhere both headers are the client's own word: its own address and plain
@@ -1442,14 +1989,61 @@ unset($wsOpenReq, $wsPick);
 // none (its default: a session through the service had no limit, against 256M through Apache)
 check('WebSocket service: its sessions\' memory limit, the service\'s own or 256M when it has none', array_map([MuDesk\WebSocket::class, 'sessionMemory'], ['-1', '', '512M', ' 1G ']),
     ['256M', '256M', '512M', '1G']);
-// a session's PHP started only for a cookie of a web session that exists (its file in data/sessions); a name that is not a
-// session id never looked for (before, any connection's first message started one)
-$wsHas = bin2hex(random_bytes(16));
-file_put_contents(MuDesk\Config::dir('sessions') . "/sess_$wsHas", '');
-check('WebSocket service: a session started only for a web session that exists', [MuDesk\WebSocket::hasSession("lang=es; MUDESKSID=$wsHas"),
-    MuDesk\WebSocket::hasSession('MUDESKSID=' . bin2hex(random_bytes(16))), MuDesk\WebSocket::hasSession('MUDESKSID=../../config'), MuDesk\WebSocket::hasSession('')],
-    [true, false, false, false]);
-@unlink(MuDesk\Config::dir('sessions') . "/sess_$wsHas");
+// the memory it counts on before taking a connection (WebSocket::memory, on copies of /proc and /sys): the computer's, or
+// its group's limit when it has one, cgroup v2 (a container) or v1 (a container, a systemd service; with v2 beside it for
+// systemd); no limit ("max", v1's largest number) is the computer's; a kernel without MemAvailable; nothing readable: null.
+// Before, v1 was not read: a container's limit on an older host was not seen
+$wmRoot = static function (string $name, array $files) use ($tmp): string {
+    foreach ($files as $f => $content) {
+        @mkdir(dirname("$tmp/wm-$name$f"), 0700, true);
+        file_put_contents("$tmp/wm-$name$f", $content);
+    }
+    return "$tmp/wm-$name";
+};
+$wmInfo = ['/proc/meminfo' => "MemTotal:        8388608 kB\nMemFree:         1048576 kB\nMemAvailable:    6291456 kB\n"];
+$wmV1   = '9223372036854771712';
+check('WebSocket service: the memory it counts on, the computer\'s or its group\'s limit (cgroup v2, and v1 on older hosts)', array_map([MuDesk\WebSocket::class, 'memory'], [
+    $wmRoot('v2', $wmInfo + ['/proc/self/cgroup' => "0::/\n", '/sys/fs/cgroup/memory.max' => "2147483648\n", '/sys/fs/cgroup/memory.current' => "1610612736\n",
+        '/sys/fs/cgroup/memory.stat' => "anon 1\ninactive_file 268435456\n"]),
+    $wmRoot('v2max', $wmInfo + ['/proc/self/cgroup' => "0::/\n", '/sys/fs/cgroup/memory.max' => "max\n", '/sys/fs/cgroup/memory.current' => "1610612736\n"]),
+    $wmRoot('v1', $wmInfo + ['/proc/self/cgroup' => "11:memory:/docker/abc\n4:cpu,cpuacct:/docker/abc\n", '/sys/fs/cgroup/memory/memory.limit_in_bytes' => "1073741824\n",
+        '/sys/fs/cgroup/memory/memory.usage_in_bytes' => "966367641\n", '/sys/fs/cgroup/memory/memory.stat' => "inactive_file 5\ntotal_inactive_file 104857600\n"]),
+    $wmRoot('v1svc', $wmInfo + ['/proc/self/cgroup' => "9:memory:/system.slice/mudesk-ws.service\n0::/system.slice/mudesk-ws.service\n",
+        '/sys/fs/cgroup/memory/memory.limit_in_bytes' => $wmV1, '/sys/fs/cgroup/memory/memory.usage_in_bytes' => '4294967296',
+        '/sys/fs/cgroup/memory/system.slice/mudesk-ws.service/memory.limit_in_bytes' => "536870912\n",
+        '/sys/fs/cgroup/memory/system.slice/mudesk-ws.service/memory.usage_in_bytes' => "268435456\n",
+        '/sys/fs/cgroup/memory/system.slice/mudesk-ws.service/memory.stat' => "total_inactive_file 0\n"]),
+    $wmRoot('v1none', $wmInfo + ['/proc/self/cgroup' => "11:memory:/docker/abc\n", '/sys/fs/cgroup/memory/memory.limit_in_bytes' => "$wmV1\n",
+        '/sys/fs/cgroup/memory/memory.usage_in_bytes' => "1073741824\n"]),
+    $wmRoot('old', ['/proc/meminfo' => "MemTotal:        8388608 kB\nMemFree:         1048576 kB\nBuffers:          102400 kB\nCached:           409600 kB\n"]),
+    "$tmp/wm-nothing"]),
+    [[2147483648, 805306368], [8589934592, 6442450944], [1073741824, 212231783], [536870912, 268435456], [8589934592, 6442450944], [8589934592, 1598029824], null]);
+unset($wmRoot, $wmInfo, $wmV1);
+// a session's PHP started only for a cookie of a web session with a user signed in (its file in data/sessions, its "uid"); a
+// name that is not a session id never looked for (before, any connection's first message started one, and then any web
+// session's: the page's first request makes one for anybody, so anybody could have PHPs started; on Windows each its own).
+// Its data read value by value: a "uid" inside another value (a name typed at the sign-in) is not one
+$wsHas  = bin2hex(random_bytes(16));
+$wsAnon = bin2hex(random_bytes(16));
+$wsFake = bin2hex(random_bytes(16));
+$wsSer  = static fn(string $k, mixed $v): string => $k . '|' . serialize($v);
+file_put_contents(MuDesk\Config::dir('sessions') . "/sess_$wsHas", $wsSer('csrf', 'c') . $wsSer('pending', ['n' => 1, 'f' => 1.5, 'b' => true, 'z' => null]) . $wsSer('uid', '6528d7c57c0e5813'));
+file_put_contents(MuDesk\Config::dir('sessions') . "/sess_$wsAnon", $wsSer('csrf', 'c'));
+file_put_contents(MuDesk\Config::dir('sessions') . "/sess_$wsFake", $wsSer('csrf', 'c') . $wsSer('pending', ['user' => 'a";uid|s:16:"6528d7c57c0e5813";']));
+check('WebSocket service: a session started only for a web session with a user signed in', [MuDesk\WebSocket::hasSession("lang=es; MUDESKSID=$wsHas"),
+    MuDesk\WebSocket::hasSession("MUDESKSID=$wsAnon"), MuDesk\WebSocket::hasSession("MUDESKSID=$wsFake"),
+    MuDesk\WebSocket::hasSession('MUDESKSID=' . bin2hex(random_bytes(16))), MuDesk\WebSocket::hasSession('MUDESKSID=../../config'), MuDesk\WebSocket::hasSession(''),
+    MuDesk\WebSocket::hasSession(MuDesk\Auth::cookie('MUDESKSID') . "=$wsHas"), MuDesk\WebSocket::hasSession(MuDesk\Auth::cookie('MUDESKSID') . "=$wsAnon; MUDESKSID=$wsHas")],
+    [true, false, false, false, false, false, true, false]);   // (this installation's name, and before one of the name before)
+// over HTTPS the "__Host-" cookie only, as the page's own requests (before, its name over HTTP: no session found over HTTPS)
+check('WebSocket service: over HTTPS, the web session of the "__Host-" cookie only', [
+    MuDesk\WebSocket::hasSession(MuDesk\Auth::cookie('MUDESKSID', true) . "=$wsHas", true), MuDesk\WebSocket::hasSession(MuDesk\Auth::cookie('MUDESKSID', false) . "=$wsHas", true),
+    MuDesk\WebSocket::hasSession("MUDESKSID=$wsHas", true), MuDesk\WebSocket::hasSession(MuDesk\Auth::cookie('MUDESKSID', true) . "=$wsAnon; MUDESKSID=$wsHas", true),
+    MuDesk\WebSocket::hasSession(MuDesk\Auth::cookie('MUDESKSID', true) . "=$wsHas", false)],
+    [true, false, false, false, false]);
+foreach ([$wsHas, $wsAnon, $wsFake] as $f) {
+    @unlink(MuDesk\Config::dir('sessions') . "/sess_$f");
+}
 
 // shared folder: Windows device names refused, with any extension or trailing dots (CON, NUL, COM1, LPT¹, CONIN$...): a file
 // named so could not be read back or removed, and writing "nul" lost the data
@@ -1474,6 +2068,22 @@ if ($was === null) {
 check('audit: at most 100 lines an hour about someone not signed in, per address, then one line saying so', [count(array_filter($anon)), $anon[99], $anon[100],
     $other, MuDesk\Audit::search(['event' => 'audit_limited'])['total']], [100, true, false, true, 1]);
 MuDesk\Store::update('auditlimit', static function (array &$a): void { $a = []; });
+// ... an IPv6 address counted by its /64 (Auth::addressKey): a network does not spread its lines over its many addresses
+$_SERVER['REMOTE_ADDR'] = '2001:db8:1:2::1';
+for ($i = 0; $i < 100; $i++) {
+    MuDesk\Audit::anonymous();
+}
+$anon6 = [];
+foreach (['2001:db8:1:2:ffff::9', '2001:db8:1:3::1'] as $a6) {
+    $_SERVER['REMOTE_ADDR'] = $a6;
+    $anon6[] = MuDesk\Audit::anonymous();
+}
+$_SERVER['REMOTE_ADDR'] = $was;
+if ($was === null) {
+    unset($_SERVER['REMOTE_ADDR']);
+}
+MuDesk\Store::update('auditlimit', static function (array &$a): void { $a = []; });
+check('audit: an IPv6 address counted by its /64 for the lines about someone not signed in', $anon6, [false, true]);
 
 // audit read a line at a time, from the end in blocks of 1 MB (a day of hundreds of MB went whole into memory and stopped
 // sign-ins): the same lines with their numbers, also those across blocks, and little memory for a day of 40 MB
@@ -1532,6 +2142,13 @@ MuDesk\Files::remove("$tmp/big");
 check('shared folder: configuration file names refused', array_map([MuDesk\Files::class, 'clean'],
     ['.htaccess', 'sub/.HTaccess', 'sub\\.htpasswd', 'web.config', 'a\\Web.Config', 'web.config.', 'a/.user.ini', 'a.htm', 'b/x.htaccess.txt']),
     [null, null, null, null, null, null, null, 'a.htm', 'b/x.htaccess.txt']);
+// a name with dots or spaces at its end: on a Windows server without them, as Windows makes it (nothing left: refused);
+// elsewhere as it is
+check('shared folder: the dots and spaces at the end of a name dropped on a Windows server, kept elsewhere',
+    array_map(static fn(string $n): array => [MuDesk\Files::clean($n, true), MuDesk\Files::clean($n, false)],
+        ['in /a.txt', 'in./b.txt. .', '.. /x', 'a/... /x', ' ', ' a b.c', '.x', '..', 'secret.php ', 'web.config .']),
+    [['in/a.txt', 'in /a.txt'], ['in/b.txt', 'in./b.txt. .'], [null, '.. /x'], [null, 'a/... /x'], [null, ' '], [' a b.c', ' a b.c'], ['.x', '.x'],
+     [null, null], ['secret.php', 'secret.php '], [null, null]]);
 check('shared folder: names over 255 bytes refused (file systems do not take them)', array_map([MuDesk\Files::class, 'clean'],
     [str_repeat('a', 255), 'd/' . str_repeat('b', 256), str_repeat('ñ', 128)]), [str_repeat('a', 255), null, null]);
 
@@ -1561,6 +2178,33 @@ $mk = [MuDesk\Files::mkdirs('fxtest', 'a', ['up', 'up/one/two', 'up/empty', 'b9'
 check('file manager: the folders of an uploaded folder created at once (parents too, existing kept); never a file in the way or a bad name',
     [$mk, is_dir("$fr/a/up/one/two"), is_dir("$fr/a/up/empty"), is_dir("$fr/ok"), file_exists(dirname($fr) . '/out')],
     [[null, 'invalid_name', 'invalid_name', 'not_found', 'invalid_name'], true, true, true, false]);
+// folders count in the quota (Files::ENTRY each, about what one takes on the disk): an uploaded tree past it refused, their
+// room given back when deleted. Before, they counted nothing: thousands a request, past any quota. A file deleted while
+// another stream holds it open (a session's drive) is emptied: its bytes go with its quota (before, they stayed on the disk)
+$fq0 = MuDesk\Settings::get('files_quota_mb');
+MuDesk\Settings::save(['files_quota_mb' => 1]);
+$fdr    = MuDesk\Files::root('fdtest');
+$fdSeen = [MuDesk\Files::mkdirs('fdtest', '', array_map(static fn(int $i): string => "t/d$i", range(1, 300)))];
+$fdSeen[] = [count(glob("$fdr/t/*") ?: []), MuDesk\Files::quotaLeft('fdtest'), MuDesk\Files::usage('fdtest', true)];
+MuDesk\Files::delete('fdtest', "$fdr/t");
+$fdSeen[] = [is_dir("$fdr/t"), MuDesk\Files::quotaLeft('fdtest')];
+file_put_contents("$fdr/held.bin", str_repeat('h', 5000));
+MuDesk\Files::usage('fdtest', true);
+$fdHeld = fopen("$fdr/held.bin", 'rb');
+MuDesk\Files::delete('fdtest', "$fdr/held.bin");
+$fdSeen[] = [fstat($fdHeld)['size'], MuDesk\Files::quotaLeft('fdtest')];
+fclose($fdHeld);
+clearstatcache();
+$fdSeen[] = file_exists("$fdr/held.bin");
+MuDesk\Files::removeAll('fdtest');
+MuDesk\Settings::save(['files_quota_mb' => $fq0]);
+check('file manager: folders count in the quota (past it refused, given back when deleted); a file deleted while held open elsewhere emptied',
+    $fdSeen, ['quota', [255, 0, 1048576], [false, 1048576], [0, 1048576], false]);
+// a Windows device name with spaces before its extension ("nul .txt": Windows drops them) made harmless in a ZIP too, as
+// Files::clean refuses it. Before, it was left as it was
+check('ZIP names: device names with spaces before the extension made harmless too',
+    array_map([MuDesk\Files::class, 'zipName'], ['nul .txt', 'CON  .log', 'com1 .txt', 'NUL.txt', 'a/aux .c/b', 'nula .txt', 'console.txt']),
+    ['_nul .txt', '_CON  .log', '_com1 .txt', '_NUL.txt', 'a/_aux .c/b', 'nula .txt', 'console.txt']);
 file_put_contents("$fr/a/up/one/two/ñ.bin", random_bytes(70000));
 file_put_contents("$fr/a/up/e.txt", '');
 $entries = MuDesk\Files::zipEntries('fxtest', 'a', ['up', 'b9']);
@@ -1596,6 +2240,20 @@ $dos = new ReflectionMethod(MuDesk\ZipStream::class, 'dosTime');
 check('file manager: a ZIP over its entry limit refused, dates before 1980 and after 2107 clamped', [MuDesk\Files::zipEntries('fxtest', 'a', ['up', 'b9'], 3),
     $dos->invoke(null, 0), $dos->invoke(null, mktime(12, 0, 0, 1, 1, 2200)), $dos->invoke(null, mktime(10, 30, 20, 6, 15, 2026))],
     [false, 0x00210000, 0xFF9FBF7D, (10 << 11 | 30 << 5 | 10) | ((46 << 9 | 6 << 5 | 15) << 16)]);
+check('file manager: a name asked for twice goes into the ZIP once (the folder walked once)', array_column(MuDesk\Files::zipEntries('fxtest', 'a', ['b9', 'b9', 'up', './b9', 'up']) ?: [], 0),
+    array_column(MuDesk\Files::zipEntries('fxtest', 'a', ['b9', 'up']) ?: [], 0));
+// the part of an upload that replaces a file is never moved away (the quota is let be passed by it until it takes the file's
+// place: before, twice the quota stayed for good), by the web or by the shared folder; those in a folder moved go
+$ptRoot = MuDesk\Files::root('fxtest');
+mkdir("$ptRoot/pt/in", 0777, true);
+$ptPart = MuDesk\Files::partOf("$ptRoot/pt/in/viejo.bin");
+file_put_contents("$ptRoot/pt/in/viejo.bin", 'viejo');
+file_put_contents($ptPart, 'a medias');
+MuDesk\Files::notePart('fxtest', 'pt/in/viejo.bin');
+$ptGot = [MuDesk\Files::move('fxtest', 'pt/in/' . basename($ptPart), 'robado.bin'), is_file($ptPart),
+    MuDesk\Files::move('fxtest', 'pt', 'pt2'), glob("$ptRoot/pt2/in/{,.}mudesk*", GLOB_BRACE), is_file("$ptRoot/pt2/in/viejo.bin")];
+check('file manager: the part of an upload half way not moved; those in a folder moved go, its files stay', $ptGot, ['move_failed', true, null, [], true]);
+@unlink("$tmp/data/tmp/upload-fxtest.parts");
 MuDesk\Files::removeAll('fxtest');
 
 // password reset by the administrator: the data key is new, so passkeys no longer sign in alone; an own change keeps them
@@ -1605,6 +2263,24 @@ MuDesk\Users::setPassword($up['id'], 'Own-change-' . bin2hex(random_bytes(6)), r
 $own = MuDesk\Users::get($up['id'])['passkeys'][0]['dek'];
 MuDesk\Users::setPassword($up['id'], 'Admin-reset-' . bin2hex(random_bytes(6)), null, true);
 check('password reset: passkeys stop wrapping the lost data key', [$own, MuDesk\Users::get($up['id'])['passkeys'][0]['dek']], ['wrapped', null]);
+// a password changed (by its user or reset) undoes the account's link to the provider's, its provider groups too: whoever had
+// the password could have linked their own, which went on signing them in after the owner changed it. Not the same password
+// written again (a damaged data key), nor an account the provider made (it has no other sign-in)
+$lnk   = static fn(string $id) => MuDesk\Users::update($id, static function (array &$x): void {
+    [$x['oidc'], $x['oidc_groups']] = [['iss' => 'https://idp.test', 'sub' => 'otro-1'], ['Ventas']];
+});
+$lnkOf = static fn(string $id): array => array_intersect_key(MuDesk\Users::get($id), ['oidc' => 1, 'oidc_groups' => 1]);
+$lnk($up['id']);
+$lnkSeen = [MuDesk\Users::setPassword($up['id'], 'Own-change-' . bin2hex(random_bytes(6)), random_bytes(32), false), $lnkOf($up['id'])];
+$lnk($up['id']);
+$lnkSeen[] = [MuDesk\Users::setPassword($up['id'], 'Admin-reset-' . bin2hex(random_bytes(6)), null, true), $lnkOf($up['id'])];
+$lnk($up['id']);
+$lnkSeen[] = [MuDesk\Users::setPassword($up['id'], 'Same-again-' . bin2hex(random_bytes(6)), null, false, false), array_keys($lnkOf($up['id']))];
+$lnkMade = MuDesk\Users::createExternal('made-by-idp@empresa.com', 'oidc', null, ['oidc' => ['iss' => 'https://idp.test', 'sub' => 'idp-9']]);
+$lnkSeen[] = [MuDesk\Users::setPassword($lnkMade['id'], 'Never-asked-' . bin2hex(random_bytes(6)), null, false), array_keys($lnkOf($lnkMade['id']))];
+MuDesk\Users::delete($lnkMade['id']);
+check('password changed or reset: the link to the provider\'s account undone with its groups; not the same password written again, nor one the provider made',
+    $lnkSeen, [true, [], [true, []], [false, ['oidc', 'oidc_groups']], [false, ['oidc']]]);
 
 // passkey signature counter: a clone goes backwards, back to 0 too
 $_SERVER['HTTP_HOST'] = 'localhost';
@@ -1666,8 +2342,17 @@ $pkGot[] = MuDesk\Auth::passkeyLogin(['id' => 'k-nodek', 'userHandle' => $pkB64(
 MuDesk\Store::update('ratelimit', static function (array &$rl): void {
     unset($rl['u:pk-sin-dek']);
 });
+// ... and the user's view (every "state" answer) shows it, without a warning either (before, "Undefined array key "dek"")
+MuDesk\Users::update($pkU['id'], static fn(array &$x) => $x['passkeys'][] = ['id' => 'k-bare', 'pem' => $pem, 'count' => 0]);
+set_error_handler(static function (int $no, string $msg) use (&$pkNotes): bool {
+    $pkNotes[] = $msg;
+    return true;
+});
+$pkGot[] = [array_column(MuDesk\Users::view(MuDesk\Users::get($pkU['id']))['passkeys'], 'passwordless', 'id'), $pkNotes];
+restore_error_handler();
 MuDesk\Users::delete($pkU['id']);
-check('passkeys: one without a data key field only a second step, no warning; the user\'s lock does not keep a passkey out', $pkGot, ['passkey_password', [], 'passkey_password']);
+check('passkeys: one without a data key field only a second step, no warning; the user\'s lock does not keep a passkey out', $pkGot,
+    ['passkey_password', [], 'passkey_password', [['k-nodek' => false, 'k-bare' => false], []]]);
 // lists where a passkey's data has text (authData, the challenge, a key coordinate): refused without a warning (they
 // were "Array", with an "Array to string conversion" warning; any signed-in user could send them)
 $wnotes = [];
@@ -1754,6 +2439,58 @@ $v    = MuDesk\Audit::verify();
 fclose($pipes[1]);
 proc_close($proc);
 check('audit: checked while a line is written, no false alarm', [$half, $v['ok'], $v['problems']], ["half\n", true, []]);
+// lines removed at the start of the audit noticed too (in a data folder of its own): .last names the line before the first
+// one kept, none where the chain started, the last one purged after a purge (before, any line could come first, and the
+// oldest lines could be taken away unnoticed); a purge cut off half way (that line still there) is no problem; taken out of
+// .last, that is noticed too
+@mkdir("$tmp/wsa/data", 0700, true);
+file_put_contents("$tmp/wsa/config.php", '<?php return ["data_dir" => ' . var_export("$tmp/wsa/data", true) . '];');
+MuDesk\Config::load("$tmp/wsa/config.php");
+MuDesk\Crypto::forgetAppKey();
+MuDesk\Settings::forget();
+MuDesk\Settings::save(['audit_retention_days' => 0]);
+$haD    = date('Y-m-d');
+$haDay  = MuDesk\Config::dir("audit/$haD.jsonl");
+$haOld  = MuDesk\Config::dir('audit/2020-02-01.jsonl');
+$haCut  = static function (string $f, int $n): string {          // the first $n lines of $f taken away; what it was, back
+    $all = (string)file_get_contents($f);
+    file_put_contents($f, implode('', array_slice(file($f) ?: [], $n)));
+    return $all;
+};
+for ($i = 0; $i < 4; $i++) {
+    MuDesk\Audit::log('head_check', ['n' => $i], 'ha', true);
+}
+$haSeen = [MuDesk\Audit::verify()['problems']];
+$haKeep = $haCut($haDay, 2);
+$haSeen[] = MuDesk\Audit::verify()['problems'];
+file_put_contents($haDay, $haKeep);
+// those days purged: the first line kept follows the last one purged; its own first lines taken away, noticed
+rename($haDay, $haOld);
+for ($i = 0; $i < 3; $i++) {
+    MuDesk\Audit::log('head_check', ['n' => $i + 4], 'ha', true);
+}
+$haOldKeep = (string)file_get_contents($haOld);
+MuDesk\Settings::save(['audit_retention_days' => 30]);
+MuDesk\Audit::purge();
+MuDesk\Settings::save(['audit_retention_days' => 0]);
+$haSeen[] = [is_file($haOld), MuDesk\Audit::verify()['problems']];
+$haKeep = $haCut($haDay, 1);
+$haSeen[] = MuDesk\Audit::verify()['problems'];
+file_put_contents($haDay, $haKeep);
+file_put_contents($haOld, $haOldKeep);                             // (a purge cut off half way: the days still there)
+$haSeen[] = MuDesk\Audit::verify()['problems'];
+unlink($haOld);
+$haLast = (string)file_get_contents(MuDesk\Config::dir('audit/.last'));
+file_put_contents(MuDesk\Config::dir('audit/.last'), implode(':', array_slice(explode(':', $haLast), 0, 2)));
+$haSeen[] = array_column(MuDesk\Audit::verify()['problems'], 2);
+file_put_contents(MuDesk\Config::dir('audit/.last'), $haLast);
+$haSeen[] = MuDesk\Audit::verify()['problems'];
+MuDesk\Config::load("$tmp/config.php");
+MuDesk\Crypto::forgetAppKey();
+MuDesk\Settings::forget();
+MuDesk\Files::remove("$tmp/wsa");
+check('audit: lines removed at the start noticed (where the chain started, after a purge), a purge cut off half way no problem, .last without it noticed',
+    $haSeen, [[], [[$haD, 1, 'missing_before']], [false, []], [[$haD, 1, 'missing_before']], [], ['missing_after'], []]);
 
 // audit export: the rows go out one by one (20,000 rows took about 45 MB kept together); peak memory of a separate process
 mkdir("$tmp/exp/data/audit", 0700, true);
@@ -1800,7 +2537,7 @@ for ($i = 0; $i < 5; $i++) {                                    // someone locks
     $_SERVER['REMOTE_ADDR'] = '10.31.' . $i . '.1';
     $try('owner', 'wrong-guess-' . $i);
 }
-$_COOKIE['MUDESKD'] = $dev('mine');
+$_COOKIE[MuDesk\Auth::cookie('MUDESKD')] = $dev('mine');
 $_SERVER['REMOTE_ADDR'] = '10.30.0.2';
 $owner = $try('owner', $po);                                    // the owner's browser goes on
 $prev1 = $_SESSION['previous'] ?? null;
@@ -1811,7 +2548,7 @@ for ($i = 0; $i < 5; $i++) {                                    // the same cook
 $_SERVER['REMOTE_ADDR'] = '10.30.0.3';
 check('known browser: exempt from the user lock until its own lock', [$owner, $try('owner', $po)], ['ok', 'invalid']);
 MuDesk\Users::update($uo['id'], static fn(array &$x) => $x['devices'] = ['old1', 'old2']);   // earlier versions: a list
-$_COOKIE['MUDESKD'] = $dev('old2');
+$_COOKIE[MuDesk\Auth::cookie('MUDESKD')] = $dev('old2');
 $_SERVER['REMOTE_ADDR'] = '10.30.0.4';
 $old   = $try('owner', $po);
 $prev2 = $_SESSION['previous'] ?? null;
@@ -1840,13 +2577,105 @@ check('known browser: over 20 the one used least recently is forgotten, each new
     [count($d), isset($d['k00']), isset($d['k01']), MuDesk\Audit::search(['event' => 'device_add', 'user' => 'owner'])['total'],
      array_intersect_key(current($new) ?: [], ['ua' => 1, 'ip' => 1])], [20, true, false, 1, ['ua' => 'Edge 140 · Windows', 'ip' => '10.30.0.5']]);
 // the owner's list: this browser marked; one forgotten, then all the others (their cookies stop working)
-$_COOKIE['MUDESKD'] = $dev('k00');
+$_COOKIE[MuDesk\Auth::cookie('MUDESKD')] = $dev('k00');
 $list = MuDesk\Auth::browsers(MuDesk\Users::get($uo['id']));
 $one  = MuDesk\Auth::forget(MuDesk\Users::get($uo['id']), 'k05');
 $rest = MuDesk\Auth::forget(MuDesk\Users::get($uo['id']), null);
 check('known browsers: listed for their owner, this one marked, forgotten one by one or all the others',
     [count($list), $list[0]['id'], $list[0]['current'], count(array_filter(array_column($list, 'current'))), array_keys($one), count($rest),
      array_keys(MuDesk\Users::get($uo['id'])['devices'])], [20, (string)key($new), false, 1, ['k05'], 18, ['k00']]);
+// the cookies' names: this installation's (its base and a mark of its key: two MuDeskClient on the same site, every cookie's
+// path '/', took each other's), the same each time; a cookie of the name before taken once (the browser known, the data
+// key's half read), then given the new name, the old one gone; a session's cookie of either name for the WebSocket service
+$ckName = MuDesk\Auth::cookie('MUDESKD');
+$_COOKIE = ['MUDESKD' => $dev('k00')];
+$ckList = MuDesk\Auth::browsers(MuDesk\Users::get($uo['id']));
+$ckMoved = [isset($_COOKIE[$ckName]), isset($_COOKIE['MUDESKD'])];
+$_COOKIE = [$ckName => $dev('k00'), 'MUDESKD' => $dev('nada')];         // (both: this installation's wins)
+$ckBoth = array_column(MuDesk\Auth::browsers(MuDesk\Users::get($uo['id'])), 'current', 'id');
+$_COOKIE = [$ckName => $dev('k00')];                           // (this browser again, as the checks below want it)
+check('cookies: names of this installation (a mark of its key), the same each time; one of the name before taken once and moved to the new name; this installation\'s first',
+    [(bool)preg_match('/^MUDESKSID_[0-9a-f]{8}$/D', MuDesk\Auth::cookie('MUDESKSID')), MuDesk\Auth::cookie('MUDESKSID') === MuDesk\Auth::cookie('MUDESKSID'),
+     substr(MuDesk\Auth::cookie('MUDESKK'), 7) === substr($ckName, 7), array_column($ckList, 'current', 'id'), $ckMoved, $ckBoth],
+    [true, true, true, ['k00' => true], [true, false], ['k00' => true]]);
+// ... over HTTPS with the prefix "__Host-" (the browser takes them only from this host: before, a page of a sibling subdomain
+// could set this installation's cookies, its own session say): a known browser's cookie of a name before taken once and
+// moved; a session's cookie without the prefix never taken there (anybody's under the domain), over plain HTTP still once
+$_SERVER['HTTPS'] = 'on';
+$ckHost  = MuDesk\Auth::cookie('MUDESKD');
+$_COOKIE = [$ckName => $dev('k00')];                                   // (its name without the prefix)
+$ckHostSeen = [$ckHost === '__Host-' . $ckName, array_column(MuDesk\Auth::browsers(MuDesk\Users::get($uo['id'])), 'current', 'id'),
+    [isset($_COOKIE[$ckHost]), isset($_COOKIE[$ckName])]];
+$ckSid   = bin2hex(random_bytes(16));
+$ckSidOf = static fn(array $c, ?bool $https = null): string => MuDesk\Auth::sessionId($c, $https);
+$ckHostSeen[] = [$ckSidOf([MuDesk\Auth::cookie('MUDESKSID') => $ckSid]), $ckSidOf([MuDesk\Auth::cookie('MUDESKSID', false) => $ckSid]), $ckSidOf(['MUDESKSID' => $ckSid]),
+    $ckSidOf([MuDesk\Auth::cookie('MUDESKSID', false) => $ckSid], false), $ckSidOf(['MUDESKSID' => $ckSid], false), $ckSidOf([MuDesk\Auth::cookie('MUDESKSID') => '../../x'])];
+$_COOKIE = [MuDesk\Auth::cookie('MUDESKSID', false) => $ckSid, 'MUDESKSID' => $ckSid];
+$ckHostSeen[] = MuDesk\Auth::hasCookie();
+unset($_SERVER['HTTPS']);
+$ckHostSeen[] = MuDesk\Auth::hasCookie();
+$_COOKIE = [$ckName => $dev('k00')];                                   // (this browser again, as the checks below want it)
+check('cookies: over HTTPS named "__Host-..."; a known browser\'s of the name before moved; a session\'s without the prefix never taken there',
+    $ckHostSeen, [true, ['k00' => true], [true, false], [$ckSid, '', '', $ckSid, $ckSid, ''], false, true]);
+// new web sessions: at most 1000 an hour from one address (an IPv6 one by its /64), refused then without writing; another
+// hour's do not count; this machine's never (a proxy on it not declared gives every client its address). Before, each request
+// without a session made a file, without limit: enough of them filled the disk or the hosting's file quota
+$nsAllowed = new ReflectionMethod(MuDesk\Auth::class, 'newSessionAllowed');
+$nsCookie  = $_COOKIE;
+$_COOKIE   = [];                                                        // (a browser not known: see below)
+$nsExists  = new ReflectionMethod(MuDesk\Auth::class, 'sessionExists');
+$nsHour    = intdiv(time(), 3600);
+MuDesk\Store::update('sessionlimit', static function (array &$s) use ($nsHour): void {
+    $s = ['hour' => $nsHour, 'ip' => ['203.0.113.50' => 999, '2001:db8:5:5::/64' => 1000, '127.0.0.1' => 5000]];
+});
+$nsSeen = [];
+foreach (['203.0.113.50', '203.0.113.50', '2001:db8:5:5::abcd', '2001:db8:5:6::1', '127.0.0.1', '::1'] as $a) {
+    $_SERVER['REMOTE_ADDR'] = $a;
+    $nsSeen[] = $nsAllowed->invoke(null);
+}
+$nsSeen[] = MuDesk\Store::read('sessionlimit')['ip'] ?? null;
+MuDesk\Store::update('sessionlimit', static function (array &$s) use ($nsHour): void {
+    $s = ['hour' => $nsHour - 1, 'ip' => ['203.0.113.50' => 1000]];
+});
+$_SERVER['REMOTE_ADDR'] = '203.0.113.50';
+$nsSeen[] = [$nsAllowed->invoke(null), MuDesk\Store::read('sessionlimit')];
+file_put_contents(MuDesk\Config::dir('sessions') . '/sess_' . ($nsSid = bin2hex(random_bytes(16))), '');
+$nsSeen[] = [$nsExists->invoke(null, $nsSid), $nsExists->invoke(null, bin2hex(random_bytes(16))), $nsExists->invoke(null, '../users'), $nsExists->invoke(null, '')];
+@unlink(MuDesk\Config::dir('sessions') . '/sess_' . $nsSid);
+MuDesk\Store::delete('sessionlimit');
+$_SERVER['REMOTE_ADDR'] = '127.0.0.1';
+check('new web sessions: at most 1000 an hour from one address (IPv6 by its /64), another hour\'s not counted, this machine\'s never', $nsSeen,
+    [true, false, false, true, true, true, ['203.0.113.50' => 1000, '2001:db8:5:5::/64' => 1000, '127.0.0.1' => 5000, '2001:db8:5:6::/64' => 1, '2001:db8:5::/48' => 1],
+     [true, ['hour' => $nsHour, 'ip' => ['203.0.113.50' => 1]]], [true, false, false, false]]);
+// ... and 4000 from one IPv6 /48 (before, each of its 65536 /64s had 1000: some 20 million sessions an hour, as many files)
+MuDesk\Store::update('sessionlimit', static function (array &$s) use ($nsHour): void {
+    $s = ['hour' => $nsHour, 'ip' => ['2001:db8:7::/48' => 3999]];
+});
+$ns48 = [];
+foreach (['2001:db8:7:1::1', '2001:db8:7:2::1', '2001:db8:8:1::1'] as $a) {
+    $_SERVER['REMOTE_ADDR'] = $a;
+    $ns48[] = $nsAllowed->invoke(null);
+}
+$ns48[] = MuDesk\Store::read('sessionlimit')['ip'] ?? null;
+MuDesk\Store::delete('sessionlimit');
+$_SERVER['REMOTE_ADDR'] = '127.0.0.1';
+check('new web sessions: at most 4000 an hour from one IPv6 /48 (its /64s together)', $ns48,
+    [true, false, true, ['2001:db8:7::/48' => 4000, '2001:db8:7:1::/64' => 1, '2001:db8:8:1::/64' => 1, '2001:db8:8::/48' => 1]]);
+// ... a browser that signed in here before (its cookie, signed with the server key) counted on its own, 100 an hour: before,
+// someone who used up its address's count (an office's) kept it out too. A cookie made up: as none
+MuDesk\Store::update('sessionlimit', static function (array &$s) use ($nsHour): void {
+    $s = ['hour' => $nsHour, 'ip' => ['203.0.113.51' => 1000], 'dev' => ['k00' => 98]];
+});
+$_SERVER['REMOTE_ADDR'] = '203.0.113.51';
+$nsDev = [];
+foreach ([[], [$ckName => 'x.k00.' . str_repeat('0', 64)], $nsCookie, $nsCookie, $nsCookie] as $_COOKIE) {
+    $nsDev[] = $nsAllowed->invoke(null);
+}
+MuDesk\Store::delete('sessionlimit');
+$_COOKIE = $nsCookie;
+$_SERVER['REMOTE_ADDR'] = '127.0.0.1';
+check('new web sessions: a browser known here not kept out by its address\'s count (100 an hour of its own); one with a cookie made up, as any other',
+    $nsDev, [false, false, true, true, false]);
 // two used in the same second: this browser first (they came in any order, and the sign-in test failed now and then)
 $now = time();
 MuDesk\Users::update($uo['id'], static function (array &$x) use ($now): void {
@@ -1911,11 +2740,57 @@ MuDesk\Sessions::cleanup($dmgSid);
 array_map(static fn(string $f): bool => @unlink($f), [...(glob("$tmp/data/run/*.json.damaged-*") ?: []), "$tmp/store-errors.log"]);
 is_file("$tmp/data/run/starts.json") && json_decode((string)file_get_contents("$tmp/data/run/starts.json")) === null && unlink("$tmp/data/run/starts.json");
 check('data files: the sessions\' starts and the cuts seen start again when damaged (before, every session refused with an error)', $dmgRun, ['[]', '[]', 2, true]);
+// ... and the count of the audit's lines about refused requests of someone not signed in: a damaged one starts again empty,
+// kept aside (before, every such refused request, a locked sign-in among them, stopped with an error until it was removed)
+$alAddr = $_SERVER['REMOTE_ADDR'] ?? null;
+$_SERVER['REMOTE_ADDR'] = '10.31.0.1';
+$alKeep = (string)@file_get_contents("$tmp/data/auditlimit.json");
+$alLog  = ini_set('error_log', "$tmp/auditlimit-errors.log");
+file_put_contents("$tmp/data/auditlimit.json", '{"hour":');
+try {
+    $alGot = [MuDesk\Audit::anonymous(), count(glob("$tmp/data/auditlimit.json.damaged-*") ?: []), MuDesk\Store::read('auditlimit')['all'] ?? null];
+} catch (RuntimeException $e) {
+    $alGot = $e->getMessage();
+}
+ini_set('error_log', (string)$alLog);
+array_map(static fn(string $f): bool => @unlink($f), [...(glob("$tmp/data/auditlimit.json.damaged-*") ?: []), "$tmp/auditlimit-errors.log"]);
+$alKeep === '' ? @unlink("$tmp/data/auditlimit.json") : file_put_contents("$tmp/data/auditlimit.json", $alKeep);
+if ($alAddr === null) {
+    unset($_SERVER['REMOTE_ADDR']);
+} else {
+    $_SERVER['REMOTE_ADDR'] = $alAddr;
+}
+check('data files: the count of the audit\'s lines about refused requests starts again when damaged (before, each such request stopped with an error)',
+    $alGot, [true, 1, 1]);
 check('data files: a damaged or empty one, or one that is no object or list, names itself, failed sign-ins start again; deleted under its lock',
     [array_map($jsonErr, $dmg), MuDesk\Store::read('storetest'), file_exists("$tmp/data/storetest.json"), file_exists("$tmp/data/storetest.json.lock")],
     [['Data file storetest.json damaged (Syntax error): restore it from a backup', 'Data file storetest.json damaged (empty file): restore it from a backup',
       'Data file storetest.json damaged (no object or list): restore it from a backup', 'Data file storetest.json damaged (no object or list): restore it from a backup', '[]', 1],
      [], false, true]);
+// ... one deeper than a store may be is never written (the store kept as it was), one as deep as it may be is read back:
+// before, it was written as it came (an identity provider's keys), and then could never be read again, nor put right
+$deep = static function (int $n) {
+    for ($v = 'x', $i = 0; $i < $n; $i++) {
+        $v = [$v];
+    }
+    return $v;
+};
+MuDesk\Store::update('storetest', static function (array &$d) use ($deep): void { $d = ['ok' => $deep(62)]; });
+try {
+    MuDesk\Store::update('storetest', static function (array &$d) use ($deep): void { $d = ['keys' => $deep(70)]; });
+    $deepSeen = ['written'];
+} catch (RuntimeException $e) {
+    $deepSeen = [$e->getMessage()];
+}
+try {
+    $deepSeen[] = array_keys(MuDesk\Store::read('storetest'));
+    $deepSeen[] = MuDesk\Store::update('storetest', static fn(array &$d): bool => isset($d['ok']));
+} catch (RuntimeException $e) {
+    $deepSeen[] = $e->getMessage();
+}
+MuDesk\Store::delete('storetest');
+check('data files: one too deep never written, the store kept and read again', $deepSeen,
+    ['Cannot encode store storetest: Maximum stack depth exceeded', ['ok'], true]);
 // a store replaced while another process has it open (on Windows: "Access denied"): tried again for half a second (before, the
 // update failed at once, an error 500 for whoever changed something while a backup or the monitor read it); the monitor's
 // check (health.php) reads the users and settings under their lock (held here by another process for 0.4 s)
@@ -1940,6 +2815,42 @@ proc_close($stp);
 check('data files: a store replaced while another process has it open (Windows: tried again); the monitor reads them under their lock',
     [$stR, MuDesk\Store::read('storetest'), $stProb, $stWait > 0.25], ['written', ['a' => 2], null, true]);
 MuDesk\Store::delete('storetest');
+
+// a file this process asked about, removed since by another process: PHP 8.1 and 8.2 answered is_file() from what they had
+// seen of it (8.3 and later look again). A store removed meanwhile was taken for there and unreadable, "damaged: restore it
+// from a backup", with a PHP warning; a recording removed was still there
+$scGone = static function (string ...$files): void {      // (removed by another process)
+    proc_close(proc_open([PHP_BINARY, '-n', '-r', 'foreach (array_slice($argv, 1) as $f) { unlink($f); }', ...$files], [], $scPipes));
+};
+MuDesk\Store::update('statgone', static function (array &$d): void { $d['a'] = 1; });
+$scSeen = MuDesk\Store::read('statgone');
+$scGone("$tmp/data/statgone.json");
+try {
+    $scStore = MuDesk\Store::read('statgone');
+} catch (Throwable $e) {
+    $scStore = $e->getMessage();
+}
+$scRec = MuDesk\Recording::newId();
+is_dir("$tmp/data/recordings") || mkdir("$tmp/data/recordings", 0700, true);
+file_put_contents("$tmp/data/recordings/$scRec.rec", 'x');
+file_put_contents("$tmp/data/recordings/$scRec.json", '{"sid":"' . $scRec . '"}');
+$scRecSeen = MuDesk\Recording::info($scRec) !== null;
+$scGone("$tmp/data/recordings/$scRec.rec", "$tmp/data/recordings/$scRec.json");
+check('data files: one another process removed, seen gone (PHP 8.1 and 8.2 kept what they had seen of it): a store read again, a recording',
+    [$scSeen, $scStore, $scRecSeen, MuDesk\Recording::info($scRec)], [['a' => 1], [], true, null]);
+@unlink("$tmp/data/statgone.json.lock");
+
+// a clipboard file copied again by an upload (another process): the session's files given back to the quota at its end by
+// their new size (PHP 8.1 and 8.2 kept the size this process had seen: the user's quota counter drifted)
+$scSid = bin2hex(random_bytes(16));
+$scDir = MuDesk\Config::dir('tmp/' . $scSid);
+mkdir($scDir, 0700, true);
+file_put_contents("$scDir/0", 'x');
+$scBefore = MuDesk\Sessions::quotaBytes($scSid);
+proc_close(proc_open([PHP_BINARY, '-n', '-r', 'file_put_contents($argv[1], "12345");', "$scDir/0"], [], $scPipes));
+check('a clipboard file copied again by another process: counted by its new size (PHP 8.1 and 8.2 kept the old one)',
+    [$scBefore, MuDesk\Sessions::quotaBytes($scSid)], [1, 5]);
+MuDesk\Files::remove($scDir);
 
 // the stores written on every failed sign-in or refused request compact; the others indented (read by a person)
 MuDesk\Store::update('ratelimit', static function (array &$d): void { $d['x'] = ['n' => 1, 'first' => time(), 'until' => 0]; });
@@ -1968,6 +2879,13 @@ check('TOTP: a used code answered apart from a wrong one, refused and not counte
     $try('totpuser', '', Totp::code($sec, $now + 9)), MuDesk\Store::read('ratelimit')['u:totpuser']['n'] ?? 0, $try('totpuser', '', Totp::code($sec, $now + 1)),
     array_column(MuDesk\Audit::search(['event' => 'login_fail', 'user' => 'totpuser'])['rows'], 'reason')],
     ['second', 'code_used', 'invalid', 1, 'ok', ['bad_code', 'code_used']]);
+// ... the password step's second one void once the password changed or was reset meanwhile (before, the old password's step
+// went on: a code signed in for 5 minutes after the account was given back)
+unset($_SESSION['uid']);
+$pvSeen = [$try('totpuser', $pt), MuDesk\Auth::pending() !== null];
+MuDesk\Users::update($ut['id'], static function (array &$x): void { $x['sv'] = ($x['sv'] ?? 1) + 1; });
+$pvSeen[] = [MuDesk\Auth::pending(), isset($_SESSION['pending']), $try('totpuser', '', Totp::code($sec, $now + 2)), $_SESSION['uid'] ?? null];
+check('TOTP: the password step\'s second one void once the password changed meanwhile', $pvSeen, ['second', true, [null, false, 'invalid', null]]);
 $_SERVER['REMOTE_ADDR'] = '127.0.0.1';
 
 // RDP targets: with all allowed, never the gateway itself, link-local (cloud metadata) or unspecified addresses, also
@@ -1977,6 +2895,9 @@ $targets = static function (string $mode, array $list, array $hosts): array {
     MuDesk\Settings::save(['targets' => ['mode' => $mode, 'list' => $list]]);
     return array_map([Access::class, 'resolveTarget'], $hosts);
 };
+// (this computer's own addresses apart until they are checked below: a machine running these whose own address is one of
+// those used here, 10.0.0.5 say, would see it refused)
+Access::$ownAddresses = [];
 check('targets, all allowed: loopback, link-local and unspecified refused', $targets('all', [], ['127.0.0.1', 'localhost', '[::1]', '::ffff:127.0.0.1',
     '::ffff:7f00:1', '169.254.169.254', '::ffff:169.254.169.254', 'fe80::1', '0.0.0.0', '0.1.2.3', '::']), array_fill(0, 11, null));
 check('targets, all allowed: private and public addresses', $targets('all', [], ['10.0.0.5', '172.16.0.1', '192.168.1.10', '8.8.8.8', 'fd00::1', '2001:db8::1']),
@@ -1984,6 +2905,18 @@ check('targets, all allowed: private and public addresses', $targets('all', [], 
 check('targets, all allowed: IPv4 inside IPv6 (NAT64, compatible) and cloud metadata addresses refused', $targets('all', [], ['64:ff9b::7f00:1',
     '64:ff9b::a9fe:a9fe', '::7f00:1', '::a9fe:a9fe', '::0.0.0.5', 'fd00:ec2::254', '100.100.100.200', '64:ff9b::808:808', '100.100.100.201']),
     [null, null, null, null, null, null, null, '64:ff9b::808:808', '100.100.100.201']);
+// ... nor this computer's own addresses (its network interfaces', the request's): a connection to one stays here as one to
+// 127.0.0.1 does, its own firewall not filtering it (before, only loopback was refused: its LAN address reached what it
+// serves to itself alone); listed, reached. Read from the system once in a while, the file kept whole
+Access::$ownAddresses = ['192.0.2.77', '2001:db8::77'];
+$ownSeen = [$targets('all', [], ['192.0.2.77', '::ffff:192.0.2.77', '2001:db8::77', '192.0.2.78']), $targets('list', ['192.0.2.0/24'], ['192.0.2.77'])];
+Access::$ownAddresses = null;
+@unlink(MuDesk\Config::dir('run/own-addresses.json'));
+$ownSys = Access::own('192.0.2.1');
+$ownFile = json_decode((string)@file_get_contents(MuDesk\Config::dir('run/own-addresses.json')), true);
+check('targets, all allowed: this computer\'s own addresses refused unless listed; read from its interfaces and kept for a while',
+    [...$ownSeen, $ownSys, is_int($ownFile['at'] ?? null) && is_array($ownFile['ips'] ?? null), glob(MuDesk\Config::dir('run/own-addresses.json.*.tmp')) ?: []],
+    [[null, null, null, '192.0.2.78'], ['192.0.2.77'], false, true, []]);
 // a name rule (the name itself or *.domain) trusts its DNS: one resolving to this computer (or link-local, cloud metadata)
 // is refused, as with "Allow all", unless that address is listed too (before, the name itself listed reached whatever its
 // DNS said). (Linux and this Windows resolve any *.localhost name to 127.0.0.1, which proves it; a system that resolves
@@ -1998,15 +2931,50 @@ check('targets, list: what is listed, loopback too; names before the IP check; a
 check('settings: a list where a number or a rule goes refused, nothing stored', [MuDesk\Settings::save(['login_max_attempts' => [1]]),
     MuDesk\Settings::save(['targets' => ['mode' => 'all', 'list' => [['x']]]]), MuDesk\Settings::save(['clients' => 'all']), MuDesk\Settings::get('targets')['mode']],
     ['invalid_input', 'invalid_input', 'invalid_input', 'list']);
+// a domain controller or a provider's domain pasted with a line break after it: taken off; one left inside refused (before,
+// "$" let one through at the end, and the name was kept with it: never found, never matched)
+$nlSet = MuDesk\Settings::all();
+$nlSeen = [MuDesk\Settings::save(['ad_host' => "dc1.corp.example\n", 'ad_domain' => 'CORP', 'oidc_domains' => ["empresa.com\n", "otra\n.com"]]),
+    MuDesk\Settings::save(['ad_host' => "dc1\n.corp.example"])];
+MuDesk\Settings::save(['ad_host' => $nlSet['ad_host'], 'ad_domain' => $nlSet['ad_domain'], 'oidc_domains' => $nlSet['oidc_domains']]);
+check('settings: a line break pasted after a domain controller or a provider\'s domain taken off, none left inside',
+    [[$nlSeen[0]['ad_host'] ?? null, $nlSeen[0]['oidc_domains'] ?? null], $nlSeen[1]], [['dc1.corp.example', ['empresa.com']], 'ad_host']);
 MuDesk\Settings::save(['targets' => ['mode' => 'all', 'list' => []]]);
 check('connections: a list where text or a number goes, or no computer, refused', [MuDesk\Connections::save('u-types', ['host' => ['pc']], null),
     MuDesk\Connections::save('u-types', ['host' => 'pc', 'port' => [3389]], null), MuDesk\Connections::save('u-types', ['host' => ' [] '], null),
     MuDesk\Store::read('connections/u-types')], ['invalid_input', 'invalid_input', 'host', []]);
+check('connections and settings: a NUL in a host, a pool, a gateway or a list of addresses refused as any other wrong one (before, inet_pton() threw: 500)',
+    [MuDesk\Connections::save('u-types', ['host' => "192.0.2.10\0x"], null), MuDesk\Connections::save('u-types', ['host' => "a\0b"], null),
+     is_string(MuDesk\Connections::save('u-types', ['host' => 'pc', 'pool' => ["192.0.2.10\0x"]], null)),
+     is_string(MuDesk\Connections::save('u-types', ['host' => 'pc', 'gw' => "[2001:db8::1\0]"], null)),
+     MuDesk\Settings::save(['ad_host' => "192.0.2.10\0x"]), MuDesk\Access::ipMatches('192.0.2.10', "192.0.2.10\0x"), MuDesk\Access::ipMatches("192.0.2.10\0x", '192.0.2.0/24'),
+     MuDesk\Access::addresses("192.0.2.10\0x"), MuDesk\Store::read('connections/u-types')], ['host', 'host', true, true, 'ad_host', false, false, [], []]);
 // a new connection without its security chosen: NLA only (before, Automatic: on a first connection someone in between could
 // answer that the computer has only TLS or the old security, and be given the password); chosen, as chosen
 $secNew = MuDesk\Connections::save('u-sec', ['name' => 'Nueva', 'host' => 'pc'], null);
 $secAuto = MuDesk\Connections::save('u-sec', ['name' => 'Vieja', 'host' => 'xp', 'security' => 'auto'], null);
 check('connections: a new one is NLA only unless chosen', [$secNew['security'] ?? null, $secAuto['security'] ?? null], ['nla', 'auto']);
+// a user's own connections: OWN_MAX at most, a new one past them refused (before, any number); one changed still saved
+$omD = array_fill_keys(array_map(static fn(int $i): string => 'c' . $i, range(1, MuDesk\Connections::OWN_MAX)), ['name' => 'x', 'host' => 'h', 'port' => 3389]);
+MuDesk\Store::update('connections/u-own-max', static function (array &$d) use ($omD): void {
+    $d = $omD;
+});
+$omSeen = [MuDesk\Connections::save('u-own-max', ['host' => '10.0.0.9', 'port' => 3389, 'name' => 'Otra'], null)];
+MuDesk\Store::update('connections/u-own-max', static function (array &$d): void {
+    unset($d['c1']);
+});
+$omNew = MuDesk\Connections::save('u-own-max', ['host' => '10.0.0.9', 'port' => 3389, 'name' => 'Otra'], null);
+$omSeen[] = is_array($omNew);
+$omSeen[] = MuDesk\Connections::save('u-own-max', ['host' => '10.0.0.9', 'port' => 3389, 'name' => 'Otra 2'], null);
+$omSeen[] = is_array(MuDesk\Connections::save('u-own-max', ['id' => $omNew['id'] ?? '', 'host' => '10.0.0.8', 'port' => 3389, 'name' => 'Otra'], null));
+check('connections: a user\'s own ones, OWN_MAX at most (a new one past them refused; one changed, saved)', $omSeen, ['too_many_conns', true, 'too_many_conns', true]);
+// what is checked whole is whole: a new line at its end no longer passes ($ before it, without /D: a session id, a user's
+// name, a two-step code, a gateway's address or a file's identifier taken with it)
+$dSid = str_repeat('a', 32);
+check('checks of whole values: a new line at the end refused (session id, user name, address rule)',
+    [MuDesk\Sessions::validSid($dSid), MuDesk\Sessions::validSid("$dSid\n"), MuDesk\Users::validName('ana'), MuDesk\Users::validName("ana\n"),
+     MuDesk\Access::validRule('10.0.0.0/8', false), MuDesk\Access::validRule("10.0.0.0/8\n", false), MuDesk\Access::validRule("pc.example\n", true)],
+    [true, false, true, false, true, false, false]);
 MuDesk\Store::update('connections/u-sec', static function (array &$d): void { $d = []; });
 // connections of the administrator: given to some users or to all (also users created later); their users connect with
 // them but cannot change or delete them, and keep their own password, certificate and options for them; a new target
@@ -2128,6 +3096,18 @@ check('manual connections: the certificates of their computers the user\'s (by n
     [[], 'F1', ['G1', 'B1'], 257, 'G1', false, 'X299', [64, 'gw:rdg6', 'gw:rdg69'], ['S1', []], false, [true, true, false]]);
 MuDesk\Connections::delete($ua, $occSaved['id']);
 MuDesk\Store::delete('hosts/' . $ua);
+// ... a broker's computer named as another key is kept apart: a redirection to "rdp:victima:3389" or "gw:rdg.uno" (its name the
+// broker's to choose) pins nothing for a manual connection to victima, nor for the gateway (before, the certificate the broker
+// vouched for was trusted for them)
+MuDesk\Connections::trust($ua, $occ, 'G1', 'rdg.uno', true);
+MuDesk\Connections::trust($ua, $occ, 'MAL1', 'rdp:victima:3389');
+MuDesk\Connections::trust($ua, $occ, 'MAL2', 'GW:rdg.uno');
+$occApart = MuDesk\Connections::pins($ua, $occ)[1];
+check('manual connections: a broker\'s computer named as another certificate\'s key kept apart (not the computer\'s, nor the gateway\'s)',
+    [MuDesk\Connections::pins($ua, ['id' => 'o1', 'host' => 'victima', 'port' => 3389])[0], $occApart['gw:rdg.uno'] ?? null,
+     $occApart[MuDesk\Connections::certKey('rdp:victima:3389')] ?? null, MuDesk\Connections::certKey('GW:rdg.uno'), MuDesk\Connections::certKey('pc.uno')],
+    ['', 'G1', 'MAL1', 'name:gw:rdg.uno', 'pc.uno']);
+MuDesk\Store::delete('hosts/' . $ua);
 // ... a manual connection is the web session's and its user's (another user signed in on that browser does not find it), never
 // among the saved ones; the 20 latest kept
 $_SESSION  = [];
@@ -2150,11 +3130,11 @@ foreach (array_merge(glob(__DIR__ . '/../src/*.php'), glob(__DIR__ . '/../src/Rd
 check('requirements: no function of a PHP extension the gateway does not require', $extCalls, []);
 // every file of code names the project and its address in a comment (the header line of each one)
 $noUrl = [];
-$codeDirs = ['src', 'src/Rdp', 'public', 'public/assets', 'tests', 'tests/fixtures', 'docker', '.github/workflows', 'tools', 'deploy/lxc',
-    'deploy/proxmox', 'deploy/helm/mudeskclient', 'deploy/helm/mudeskclient/templates'];
+$codeDirs = ['src', 'src/Rdp', 'public', 'public/assets', 'tests', 'tests/fixtures', 'docker', '.github/workflows', 'tools', 'tools/windows', 'deploy/lxc',
+    'deploy/macos', 'deploy/proxmox', 'deploy/helm/mudeskclient', 'deploy/helm/mudeskclient/templates'];
 foreach ($codeDirs as $d) {
     foreach (glob(__DIR__ . "/../$d/*") ?: [] as $f) {
-        if (is_file($f) && preg_match('~(\.(php|js|mjs|css|html|sh|ini|conf|ya?ml|tpl)|/NOTES\.txt)$~', $f) && !str_contains((string)file_get_contents($f), 'miguelenred.es/mudeskclient')) {
+        if (is_file($f) && preg_match('~(\.(php|js|mjs|css|html|sh|ini|conf|ya?ml|tpl|ps1|cmd|cs)|/NOTES\.txt)$~', $f) && !str_contains((string)file_get_contents($f), 'miguelenred.es/mudeskclient')) {
             $noUrl[] = "$d/" . basename($f);
         }
     }
@@ -2204,6 +3184,9 @@ check('Hyper-V: the Preconnection PDU as in MS-RDPEPS; the machine id checked, k
     $wsave(['vm' => 'BA1B6DBD-89AC-4630-A737-C4BCC3BB99FB', 'lb' => 'tsv://MS Terminal Services Plugin.1.Granja'])],
     ['200000000000000002000000000000000700540065007300740056004d000000', true, '12000000000000000200000000000000' . '0000',
      ['port' => 2179, 'vm' => 'BA1B6DBD-89AC-4630-A737-C4BCC3BB99FB', 'vm_enhanced' => true], 22179, 'vm_id', 'vm_app', 'invalid_input', 'vm_lb']);
+// ... pasted with a line break after it: taken off; one left inside refused (before, "$" let one through at the end, kept)
+check('Hyper-V: the machine id without a line break pasted after it, none left inside', [$wsave(['vm' => "BA1B6DBD-89AC-4630-A737-C4BCC3BB99FB\n"])['vm'] ?? null,
+    $wsave(['vm' => "{BA1B6DBD-89AC-4630-A737-C4BCC3BB99FB\n}"])], ['BA1B6DBD-89AC-4630-A737-C4BCC3BB99FB', 'vm_id']);
 MuDesk\Store::delete('connections/u-wol');
 // CSV import of connections of the administrator: the separator a spreadsheet used (semicolon here, with its BOM; tab;
 // comma with a quoted cell holding a comma and a line break), rows numbered as the spreadsheet shows them, every valid
@@ -2292,6 +3275,35 @@ MuDesk\Connections::save($ua, ['id' => $num['id'], 'password' => 'pw-de-0123'], 
 MuDesk\Connections::saveManaged(['id' => $num['id'], 'host' => 'srv1.corp.local', 'user' => '123'], [$ua]);
 $ownN = MuDesk\Connections::save($ua, ['host' => 'srv2', 'user' => '007', 'password' => 'pw-de-007'], $dek);
 MuDesk\Connections::adminUpdate($ua, ['id' => $ownN['id'], 'host' => 'srv2', 'user' => '7'], false);
+// the gateway's own account (gw_user, gw_domain) and its password, saved apart from the computer's: read back, never shown
+// (has_gw_pass), gone when the gateway or its account changes (also each user's of an administrator's connection), and
+// with the others when the passwords are forgotten; none kept without its own account; the typed one taken sealed
+$gwA = MuDesk\Connections::save($ua, ['host' => 'srv9', 'user' => 'local', 'gw' => 'rdg.corp', 'gw_user' => 'CORP\\ana', 'password' => 'pc-pw', 'gw_password' => 'gw-pw'], $dek);
+$gwSeen = [$gwA['gw_user'], MuDesk\Connections::gwPassword(MuDesk\Connections::get($ua, $gwA['id']), $dek), MuDesk\Connections::view(MuDesk\Connections::get($ua, $gwA['id']))['has_gw_pass'],
+    array_key_exists('gwpass', MuDesk\Connections::view(MuDesk\Connections::get($ua, $gwA['id'])))];
+MuDesk\Connections::save($ua, ['id' => $gwA['id'], 'host' => 'srv9', 'user' => 'local', 'gw' => 'rdg.corp', 'gw_user' => 'CORP\\otra'], $dek);
+$gwSeen[] = [MuDesk\Connections::gwPassword(MuDesk\Connections::get($ua, $gwA['id']), $dek), MuDesk\Connections::password(MuDesk\Connections::get($ua, $gwA['id']), $dek)];
+$gwNone = MuDesk\Connections::save($ua, ['host' => 'srv8', 'gw' => 'rdg.corp', 'gw_password' => 'sin-cuenta'], $dek);
+$gwSeen[] = MuDesk\Connections::gwPassword(MuDesk\Connections::get($ua, $gwNone['id']), $dek);
+$gwM = MuDesk\Connections::saveManaged(['host' => 'srv7.corp.local', 'gw' => 'rdg.corp', 'gw_user' => 'CORP\\gw'], [$ua]);
+MuDesk\Connections::save($ua, ['id' => $gwM['id'], 'gw_password' => 'mine'], $dek);
+$gwSeen[] = MuDesk\Connections::gwPassword(MuDesk\Connections::get($ua, $gwM['id']), $dek);
+MuDesk\Connections::saveManaged(['id' => $gwM['id'], 'host' => 'srv7.corp.local', 'gw' => 'rdg.corp', 'gw_user' => 'CORP\\gw2'], [$ua]);
+$gwSeen[] = MuDesk\Connections::gwPassword(MuDesk\Connections::get($ua, $gwM['id']), $dek);
+MuDesk\Connections::save($ua, ['id' => $gwA['id'], 'gw_password' => 'otra-vez', 'host' => 'srv9', 'user' => 'local', 'gw' => 'rdg.corp', 'gw_user' => 'CORP\\otra'], $dek);
+$gwSeen[] = MuDesk\Connections::forgetPasswords($ua) >= 2 && MuDesk\Connections::gwPassword(MuDesk\Connections::get($ua, $gwA['id']), $dek) === null;
+$gwCsrf = bin2hex(random_bytes(16));
+$gwNonce = random_bytes(12);
+$gwSealed = base64_encode($gwNonce . openssl_encrypt('gw-typed', 'aes-256-gcm', hash('sha256', 'MuDeskClient RDP password|' . $gwCsrf, true), OPENSSL_RAW_DATA, $gwNonce, $gwTag) . $gwTag);
+(new ReflectionProperty(MuDesk\Http::class, 'in'))->setValue(null, ['password_sealed' => 'x', 'gw_password_sealed' => $gwSealed]);
+MuDesk\Http::takePassword($gwCsrf);
+$gwSeen[] = [MuDesk\Http::takePassword($gwCsrf, 'gw_password')->reveal(), array_key_exists('gw_password_sealed', (new ReflectionProperty(MuDesk\Http::class, 'in'))->getValue())];
+(new ReflectionProperty(MuDesk\Http::class, 'in'))->setValue(null, null);
+MuDesk\Connections::delete($ua, $gwA['id']);
+MuDesk\Connections::delete($ua, $gwNone['id']);
+MuDesk\Connections::deleteManaged($gwM['id']);
+check('connections: the gateway\'s own account and password, apart from the computer\'s; gone when its gateway or account changes, also each user\'s of a managed one; forgotten with the others; the typed one taken sealed',
+    $gwSeen, ['CORP\\ana', 'gw-pw', true, false, [null, 'pc-pw'], null, 'mine', null, true, ['gw-typed', false]]);
 check('connections: a remote user changed from "0123" to "123" (or "007" to "7") forgets the saved password',
     [MuDesk\Connections::password(MuDesk\Connections::get($ua, $num['id']), $dek), MuDesk\Connections::password(MuDesk\Connections::get($ua, $ownN['id']), $dek)],
     [null, null]);
@@ -2347,6 +3359,157 @@ $left    = array_filter(MuDesk\Connections::all($pu1['id']) + MuDesk\Connections
 MuDesk\Settings::save(['save_passwords' => true]);
 check('saving RDP passwords turned off: none saved, one can be forgotten, the saved ones of every user erased',
     [$byDefault, $refused, is_array($forgot) && $forgot['pass'] === null, $erased, count($left)], [true, 'save_passwords_off', true, 2, 0]);
+
+// which way a connection's clipboard and files go: both ways as it comes (connections saved before too), a value of none of
+// the three taken as both, a list refused; set by an administrator (their own connections and their managed ones), kept
+// by a user's own save (also when it sends them)
+$wc1  = MuDesk\Connections::save('wayuser', ['host' => 'pcway', 'clip_dir' => 'to_remote', 'files_dir' => 'nada'], null, true, true);
+$wc2  = MuDesk\Connections::save('wayuser', ['id' => $wc1['id'], 'host' => 'pcway', 'clip_dir' => 'both', 'files_dir' => 'from_remote'], null);
+$wc3  = MuDesk\Connections::save('wayuser', ['id' => $wc1['id'], 'host' => 'pcway', 'files_dir' => 'from_remote'], null, true, true);
+$wc4  = MuDesk\Connections::save('wayuser', ['host' => 'pcway2'], null);
+$wcM  = MuDesk\Connections::saveManaged(['host' => 'pcwaym', 'files_dir' => 'to_remote'], []);
+$wcOld = MuDesk\Store::update('connections/wayuser', static function (array &$d) use ($wc4): array {
+    unset($d[$wc4['id']]['clip_dir'], $d[$wc4['id']]['files_dir']);                  // (one saved before this version)
+    return $d[$wc4['id']];
+});
+$wcBad = MuDesk\Connections::save('wayuser', ['host' => 'pcway3', 'clip_dir' => ['to_remote']], null, true, true);
+$wd = static fn(array $c): array => [$c['clip_dir'] ?? null, $c['files_dir'] ?? null];
+check('a connection\'s clipboard and files one way only: both ways as it comes; set by an administrator, kept by a user\'s own save', [
+    $wd($wc1), $wd($wc2), $wd($wc3), $wd($wc4), $wd($wcM), $wd(MuDesk\Connections::all('wayuser')[$wc4['id']]), $wcBad, isset($wcOld['clip_dir'])],
+    [['to_remote', 'both'], ['to_remote', 'both'], ['to_remote', 'from_remote'], ['both', 'both'], ['both', 'to_remote'], ['both', 'both'], 'invalid_input', false]);
+// ... the strictest of the user's connections to the same computer and port holds (one of their own would be a way around
+// the administrator's): by its name in any case; another port, or another computer, not
+$wt = static fn(array $c): array => MuDesk\Connections::targetWays('wayuser', $c + ['port' => 3389, 'clip_dir' => 'both', 'files_dir' => 'both']);
+check('a connection\'s clipboard and files one way only: the strictest of the user\'s connections to that computer holds', [
+    $wt(['host' => 'PCWAY']), $wt(['host' => 'pcway', 'clip_dir' => 'from_remote']), $wt(['host' => 'pcway', 'port' => 3390]), $wt(['host' => 'pcway2'])],
+    [[true, false, false, true], [false, false, false, true], [true, true, true, true], [true, true, true, true]]);
+MuDesk\Connections::deleteManaged($wcM['id']);
+// ... every computer of a balancing group of the administrator's has its rules: recorded, one way only, its limit, reached
+// through a connection of the user's own (before, its first computer only); its card counts the sessions of all of them
+$poolM = MuDesk\Connections::saveManaged(['name' => 'Grupo', 'host' => 'granja1', 'pool' => "granja2\ngranja3:3390\n10.9.8.7", 'record' => true, 'clip_dir' => 'to_remote', 'max_conn' => 1], ['*']);
+$poolAs = static fn(string $h, int $p = 3389): array => ['id' => "own-$h", 'host' => $h, 'port' => $p, 'clip_dir' => 'both', 'files_dir' => 'both', 'max_conn' => 0];
+$poolGot = array_map(static fn(array $c): array => [MuDesk\Connections::recordedTarget('wayuser', $c), MuDesk\Connections::targetWays('wayuser', $c)[1], MuDesk\Connections::targetLimit($c)],
+    [$poolAs('granja1'), $poolAs('GRANJA2'), $poolAs('granja3', 3390), $poolAs('::ffff:10.9.8.7'), $poolAs('64:ff9b::10.9.8.7'), $poolAs('granja3'), $poolAs('granja4')]);
+$poolSid = bin2hex(random_bytes(16));
+MuDesk\Sessions::register($poolSid, ['uid' => 'pool-x', 'user' => 'x', 'token' => 't', 'target' => MuDesk\Connections::targetKey($poolAs('granja2'))]);
+$poolCard = MuDesk\Connections::inUse([$poolM])[$poolM['id']];
+$poolOne  = MuDesk\Connections::inUse([['host' => 'granja2'] + $poolM], true)[$poolM['id']];
+MuDesk\Sessions::cleanup($poolSid);
+check('a balancing group of the administrator\'s: each of its computers recorded, one way only and limited for a connection of the user\'s own (by name, address, NAT64; its port); its card counts them all',
+    [$poolGot, [$poolCard['limit'], count($poolCard['sessions'])], [$poolOne['limit'], count($poolOne['sessions'])]],
+    [[[true, false, 1], [true, false, 1], [true, false, 1], [true, false, 1], [true, false, 1], [false, true, 0], [false, true, 0]], [4, 1], [1, 1]]);
+// ... and the native client through MuDeskClient's gateway: the strictest of the user's connections to the computer, as in
+// the browser (before, its own connection's only)
+$rdgBoth = MuDesk\RdGateway::strictest('wayuser', ['host' => 'granja2', 'port' => 3389, 'clipboard' => true, 'drive' => true, 'printer' => true]);
+check('a connection for the native client to a computer another connection keeps one way only: no clipboard', [$rdgBoth['clip_dir'], MuDesk\RdGateway::denyFor($rdgBoth)], ['to_remote', 0x08]);
+// the computer of a group its user had, noted as a session starts: not for a connection deleted meanwhile (before, it came
+// back as a card without a computer)
+$prOwn = MuDesk\Connections::save('wayuser', ['host' => 'pr1', 'pool' => ['pr2']], null);
+MuDesk\Connections::delete('wayuser', $prOwn['id']);
+MuDesk\Connections::deleteManaged($poolM['id']);
+MuDesk\Connections::poolRemember('wayuser', $prOwn['id'], 'pr2', 3389);
+MuDesk\Connections::poolRemember('wayuser', $poolM['id'], 'granja2', 3389);
+check('a balancing group deleted while its session starts does not come back', array_intersect_key(MuDesk\Store::read('connections/wayuser'), [$prOwn['id'] => 1, $poolM['id'] => 1]), []);
+// the addresses a computer's rules were checked against are the ones connected to (before, its name was looked up again: an
+// answer changed in between took the session to a recorded computer unrecorded)
+$dnsN = 0;
+$dnsT = MuDesk\Settings::get('targets');
+MuDesk\Settings::save(['targets' => ['mode' => 'all', 'list' => []]]);
+MuDesk\Access::$a = static function (string $n) use (&$dnsN): array { return $n === 'cambia.test' ? ['198.51.100.' . ++$dnsN] : []; };
+$dnsGot = [MuDesk\Access::addresses('cambia.test'), MuDesk\Access::resolveTarget('cambia.test'), $dnsN];
+MuDesk\Access::$a = null;
+MuDesk\Settings::save(['targets' => $dnsT]);
+check('a name looked up for the rules of its computer is connected to at that same address', $dnsGot, [['198.51.100.1'], '198.51.100.1', 1]);
+
+// groups of users: a connection of the administrator given to a group ("g:<id>") reaches its members and the users whose
+// provider groups (their last sign-in's) it lists; a name needed and once only (in any case); members that are no users left
+// out; provider groups trimmed, once each. A group's member taken out, or the group deleted: what those no longer given the
+// connection kept of it goes (not one who has it otherwise), and the group leaves the connection's list. A deleted user
+// leaves the groups. The provider's groups claim: a list or one text, each kept as it is (up to 256 characters, 200)
+$gA = MuDesk\Users::create('grp-ana', 'Gr-ana-' . bin2hex(random_bytes(6)), 'user', false);
+$gB = MuDesk\Users::create('grp-ben', 'Gr-ben-' . bin2hex(random_bytes(6)), 'user', false);
+$gC = MuDesk\Users::create('grp-cai', 'Gr-cai-' . bin2hex(random_bytes(6)), 'user', false);
+MuDesk\Settings::save(['oidc_issuer' => 'https://idp.test', 'oidc_client_id' => 'cliente', 'oidc_secret' => 's3creto']);   // (provider groups: with the provider on)
+MuDesk\Users::update($gC['id'], static function (array &$x): void {
+    [$x['oidc'], $x['oidc_groups'], $x['oidc_groups_at']] = [['iss' => 'https://idp.test', 'sub' => 'cai-1'], ['Contabilidad', '7c1d-guid'], time()];   // (linked: see oidc.php)
+});
+$gSeen = [MuDesk\Groups::save(['name' => '  ']), MuDesk\Groups::save(['name' => ['x']]), MuDesk\Groups::save(['name' => 'X', 'members' => 'ana'])];
+$g1    = MuDesk\Groups::save(['name' => 'Oficina', 'members' => [$gA['id'], 'nobody', $gA['id']], 'oidc' => " Contabilidad \nContabilidad\n\n"]);
+$gSeen[] = MuDesk\Groups::save(['name' => 'OFICINA']);
+$g2    = MuDesk\Groups::save(['name' => 'Soporte', 'members' => [$gB['id']]]);
+$gm    = MuDesk\Connections::saveManaged(['name' => 'Equipo de oficina', 'host' => 'pc-oficina'], ['g:' . $g1['id'], 'g:nope', $gB['id']]);
+$has   = static fn(array $u): bool => isset(MuDesk\Connections::all($u['id'])[$gm['id']]);
+$gSeen[] = [$g1['members'], $g1['oidc'], $gm['users'], MuDesk\Groups::of(MuDesk\Users::get($gA['id'])), MuDesk\Groups::of(MuDesk\Users::get($gC['id'])),
+    $has($gA), $has($gB), $has($gC), MuDesk\Connections::all($gA['id'])[$gm['id']]['managed'] ?? null];
+// what each kept of it (their password): ana taken out of the group loses it; cai (through the provider) and ben (by name) keep it
+foreach ([$gA, $gB, $gC] as $u) {
+    MuDesk\Store::update('connections/' . $u['id'], static function (array &$d) use ($gm): void {
+        $d[$gm['id']] = ['pass' => 'sealed'];
+    });
+}
+$kept = static fn(array $u): bool => isset(MuDesk\Store::read('connections/' . $u['id'])[$gm['id']]);
+$g1b  = MuDesk\Groups::save(['id' => $g1['id'], 'name' => 'Oficina', 'members' => [], 'oidc' => ['Contabilidad']]);
+MuDesk\Connections::groupChanged($g1, array_diff_key($g1b, ['before' => 0]));
+$gSeen[] = [$has($gA), $kept($gA), $has($gC), $kept($gC), $kept($gB), $g1b['before']['members'] ?? null];
+$del = MuDesk\Groups::delete($g1['id']);
+MuDesk\Connections::groupChanged($del, null);
+$gSeen[] = [$has($gC), $kept($gC), $has($gB), $kept($gB), MuDesk\Connections::managed()[$gm['id']]['users'], MuDesk\Groups::delete('nope')];
+MuDesk\Groups::forgetUser($gB['id']);
+$gSeen[] = [MuDesk\Groups::all()[$g2['id']]['members'], $has($gB)];
+$gSeen[] = [MuDesk\Groups::fromClaims(['groups' => ['a', ' b ', 'a', 7, ['x'], str_repeat('z', 257), '']], 'groups'), MuDesk\Groups::fromClaims(['roles' => 'Admins'], 'roles'),
+    MuDesk\Groups::fromClaims(['groups' => ['k' => 'v']], 'groups'), MuDesk\Groups::fromClaims(['groups' => ['a']], ''),
+    count(MuDesk\Groups::fromClaims(['groups' => array_map('strval', range(1, 300))], 'groups')),
+    MuDesk\Settings::get('oidc_groups_claim'), MuDesk\Settings::save(['oidc_groups_claim' => 'a b']), MuDesk\Settings::save(['oidc_groups_claim' => 'roles']) === null ? null : MuDesk\Settings::get('oidc_groups_claim')];
+MuDesk\Settings::save(['oidc_groups_claim' => 'groups']);
+check('groups of users: connections given to a group reach its members and the provider\'s groups it lists; changed or deleted, what leavers kept goes', $gSeen, [
+    'group_name', 'invalid_input', 'invalid_input', 'group_name_taken',
+    [[$gA['id']], ['Contabilidad'], ['g:' . $g1['id'], $gB['id']], [$g1['id']], [$g1['id']], true, true, true, true],
+    [false, false, true, true, true, [$gA['id']]],
+    [false, false, true, true, [$gB['id']], null],
+    [[], true],
+    [['a', 'b', '7'], ['Admins'], [], [], 200, 'groups', 'invalid_input', 'roles']]);
+// ... the account's link to the provider's undone (by an administrator, or a password reset): the provider groups of its last
+// sign-in no longer count. Before, they did: the user kept the connections of an account no longer theirs
+$g3     = MuDesk\Groups::save(['name' => 'Contables', 'oidc' => ['Contabilidad']]);
+$gLinks = [[MuDesk\Groups::of(MuDesk\Users::get($gC['id'])), MuDesk\Groups::users($g3, MuDesk\Users::all())]];
+MuDesk\Users::update($gC['id'], static function (array &$x): void {
+    unset($x['oidc']);
+});
+$gLinks[] = [MuDesk\Groups::of(MuDesk\Users::get($gC['id'])), MuDesk\Groups::users($g3, MuDesk\Users::all())];
+MuDesk\Groups::delete($g3['id']);
+check('groups of users: the provider\'s groups count only while the account is linked to the provider\'s', $gLinks, [[[$g3['id']], [$gC['id']]], [[], []]]);
+// ... and only 12 hours after the provider's sign-in that gave them, while the provider is on and the same (before, for good:
+// groups the provider took the user out of long ago, or another provider's, still gave connections)
+$g4    = MuDesk\Groups::save(['name' => 'Contables 2', 'oidc' => ['Contabilidad']]);
+$gAt   = static fn(int $at, string $iss = 'https://idp.test') => MuDesk\Users::update($gC['id'], static function (array &$x) use ($at, $iss): void {
+    [$x['oidc'], $x['oidc_groups'], $x['oidc_groups_at']] = [['iss' => $iss, 'sub' => 'cai-1'], ['Contabilidad'], $at];
+});
+$gOf   = static fn(): array => MuDesk\Groups::of(MuDesk\Users::get($gC['id']));
+$gTm   = MuDesk\Connections::saveManaged(['name' => 'Del grupo', 'host' => '10.9.8.7'], ['g:' . $g4['id']]);
+$gAt(time() - 43190);
+$gExp  = [$gOf()];
+$gAt(time() - 43210);
+$gExp[] = $gOf();
+// (a remote session started while they counted goes on with them: before, work was cut half way; not one of before them all)
+$gExp[] = [MuDesk\Groups::of(MuDesk\Users::get($gC['id']), null, time() - 60), MuDesk\Groups::of(MuDesk\Users::get($gC['id']), null, time() - 5),
+    isset(MuDesk\Connections::all($gC['id'])[$gTm['id']]), MuDesk\Connections::get($gC['id'], $gTm['id'], time() - 60)['name'] ?? null];
+$gAt(0);
+$gExp[] = $gOf();
+$gAt(time(), 'https://otro.test');
+$gExp[] = $gOf();
+$gAt(time());
+$gExp[] = $gOf();
+MuDesk\Settings::save(['oidc_issuer' => '']);
+$gExp[] = $gOf();
+MuDesk\Connections::deleteManaged($gTm['id']);
+MuDesk\Groups::delete($g4['id']);
+check('groups of users: the provider\'s groups count 12 hours after its sign-in that gave them, the provider on and the same; a session started before goes on', $gExp,
+    [[$g4['id']], [], [[$g4['id']], [], false, 'Del grupo'], [], [], [$g4['id']], []]);
+MuDesk\Connections::deleteManaged($gm['id']);
+MuDesk\Groups::delete($g2['id']);
+foreach ([$gA, $gB, $gC] as $u) {
+    MuDesk\Users::delete($u['id']);
+}
 
 // virtual printer (after the data folder tests: it writes to the audit of the test copy)
 $frames = [];
@@ -2411,6 +3574,51 @@ MuDesk\Files::charge($pq, -600 * 1024);
 MuDesk\Settings::save(['files_quota_mb' => $q0]);
 MuDesk\Files::remove($dir);
 MuDesk\Files::removeAll($pq);
+
+// a write through a handle whose file is gone does not make it again (before it did, uncounted: past the files a session may
+// make); two that empty the same file give its room back once (measured and done under the counter's lock); a folder is not
+// moved where what it holds would be past the longest path PHP opens (before, its files were there no more, for the quota or
+// to be deleted)
+$goU = 'gonetest';
+MuDesk\Settings::save(['files_quota_mb' => 50]);
+@mkdir($dir, 0700, true);
+$goD  = new Rdpdr($client, $goU, true, false, $dir);
+$goIo = static fn(int $fid, int $major, string $body): string => pack('vv', 0x4472, 0x4952) . pack('VVVVV', 1, $fid, 1, $major, 0) . $body;
+$goP  = Text::toUtf16('\\x') . "\0\0";
+$goD->onData($goIo(0, 0, pack('VPVVVVV', 0x40000000, 0, 0x80, 7, 2, 0, strlen($goP)) . $goP));
+$goF  = MuDesk\Files::root($goU) . '/x';
+$goSeen = [is_file($goF)];
+@unlink($goF);
+$goD->onData($goIo(1, 4, pack('VP', 3, 0) . str_repeat("\0", 20) . 'abc'));
+clearstatcache();
+$goSeen[] = is_file($goF);
+$goD->release();
+MuDesk\Files::charge($goU, 1000);
+$goLeft = MuDesk\Files::quotaLeft($goU);
+file_put_contents($goF, str_repeat('y', 600));
+$goEmpty = static function () use ($goF): int {
+    clearstatcache();
+    $n = (int)filesize($goF);
+    file_put_contents($goF, '');
+    return $n;
+};
+$goSeen[] = [MuDesk\Files::freed($goU, $goEmpty), MuDesk\Files::freed($goU, $goEmpty), MuDesk\Files::quotaLeft($goU) - $goLeft];
+$goDeep = static function (string $top): string {                          // folders of 200 letters, past half the longest path
+    for ($p = $top; strlen($p) < intdiv(PHP_MAXPATHLEN, 2) + 100; $p .= '/' . str_repeat('d', 200)) {
+        @mkdir($p, 0700);
+    }
+    return dirname($p);
+};
+$goRoot = MuDesk\Files::root($goU);
+$goA    = $goDeep("$goRoot/a");
+$goB    = $goDeep("$goRoot/b");
+$goSeen[] = [is_dir($goA), MuDesk\Files::rename($goU, "$goRoot/a", "$goB/a"), MuDesk\Files::rename($goU, "$goRoot/a", "$goRoot/c"), is_dir("$goRoot/c")];
+MuDesk\Files::removeAll($goU);
+clearstatcache();
+$goSeen[] = is_dir($goRoot);
+MuDesk\Settings::save(['files_quota_mb' => $q0]);
+check('shared folder: a file gone not made again by a write; room given back once by two that empty the same file; a folder not moved past the longest path',
+    $goSeen, [true, false, [600, 0, 600], [true, false, true, true], false]);
 
 // shared drive announce: Windows reads the drive name (DeviceData) as 8-bit text (in UTF-16 it showed "M") and shows it as
 // "<drive> on <client name>": "Carpeta compartida en MuDesk", in the language of the page (before: "MuDesk en MUDESK")
@@ -2605,6 +3813,71 @@ check('a folder of this computer: shared with the shared folder only, announced,
      [['local_folder_shared', 'Fotos', '>', null, null, null, false], ['local_file', 'Fotos', '/a.txt', 3, 5, true, null],
       ['local_delete', 'Fotos', '/b.txt', null, null, null, null], ['local_rename', 'Fotos', '/c.txt>/d.txt', null, null, null, null],
       ['local_folder_unshared', 'Fotos', '>', null, null, null, null], ['local_folder_shared', 'Otra', '>', null, null, null, true]]]);
+// which way the connection's files may go (the administrator's: Connections::DIRECTIONS), held to here, not by the browser:
+// only to the remote computer, the shared folder is read only for it (a file made, opened to change, overwritten, written,
+// deleted or deleted when closed refused; opened as it may be and read as ever; the volume says read only), and so is the
+// browser's folder (such requests refused before they reach it; shared read only); only from it, nothing read (a file
+// made and written as ever, also in the browser's folder, whose reads are refused here); each refusal audited
+$wayRoot = MuDesk\Files::root('waytest');
+$wayId   = 0;
+$wayOne  = static function (Rdpdr $d, string $m, bool $create = false) use ($rdOut, &$wayId): ?int {   // its answer's status (null: none, to the browser)
+    $d->onData($m);
+    $r = array_values(array_filter($rdOut(), static fn(array $p): bool => $p[0] === 0x4943));
+    if ($r === []) {
+        return null;
+    }
+    $wayId = $create ? unpack('V', $r[0][1], 12)[1] : $wayId;   // (a create's answer: its FileId)
+    return unpack('V', $r[0][1], 8)[1];
+};
+$wayDrive = static function (string $way) use ($client, $dir, $rdOut, $dirp, $open, $wayOne, &$wayId, $wayRoot): array {
+    file_put_contents("$wayRoot/a.txt", 'hello');
+    @unlink("$wayRoot/nuevo.txt");
+    $d = new Rdpdr($client, 'waytest', true, false, $dir, 'waysid', 'wayconn', 'Carpeta compartida', $way);
+    $d->onData(pack('vvvvV', 0x4472, 0x4343, 1, 12, 7));
+    $rdOut();
+    $s   = [$wayOne($d, $dirp(0, 1, 0x00, $open('\a.txt', 0x1, 1, 0x40)), true)];           // opened to read
+    $s[] = $wayOne($d, $dirp($wayId, 2, 0x03, pack('VP', 100, 0)));                        // read
+    $s[] = $wayOne($d, $dirp(0, 3, 0x00, $open('\a.txt', 0x2, 1, 0x40)), true);            // opened to write
+    $s[] = $wayOne($d, $dirp(0, 4, 0x00, $open('\nuevo.txt', 0x1, 2, 0x40)), true);        // made
+    $s[] = $wayOne($d, $dirp(0, 5, 0x00, $open('\a.txt', 0x1, 5, 0x40)), true);            // overwritten
+    $s[] = $wayOne($d, $dirp(0, 6, 0x00, $open('\a.txt', 0x02000000, 1, 0x40)), true);     // as it may be (MAXIMUM_ALLOWED)
+    $s[] = $wayOne($d, $dirp($wayId, 7, 0x04, pack('VP', 3, 0) . str_repeat("\0", 20) . 'bye'));   // written
+    $s[] = $wayOne($d, $dirp($wayId, 8, 0x06, pack('VV', 13, 1) . str_repeat("\0", 24) . "\1"));  // deleted
+    $s[] = $wayOne($d, $dirp(0, 9, 0x00, $open('\a.txt', 0x1, 1, 0x1040)), true);          // deleted when closed
+    $d->onData($dirp(0, 10, 0x0A, pack('V', 5)));                                          // the volume's attributes
+    $vol = array_values(array_filter($rdOut(), static fn(array $p): bool => $p[0] === 0x4943))[0][1] ?? '';
+    return [$s, strlen($vol) >= 20 && (unpack('V', $vol, 16)[1] & 0x80000) !== 0];
+};
+$wayD    = [$wayDrive('to_remote')];
+$wayFile = [(string)file_get_contents("$wayRoot/a.txt"), file_exists("$wayRoot/nuevo.txt")];   // (read only: as it was)
+$wayD[]  = $wayDrive('from_remote');
+$wayD[]  = $wayDrive('both');
+@unlink("$wayRoot/nuevo.txt");
+$wayLocal = static function (string $way) use ($client, $dir, $rdOut, $ldp, $open, $wayOne, &$frames): array {
+    $d = new Rdpdr($client, 'waytest', true, false, $dir, 'waylsid', 'waylconn', 'Carpeta compartida', $way);
+    $d->addLocal('W', false);
+    $d->onData(pack('vvvvV', 0x4472, 0x4343, 1, 12, 7));
+    $rdOut();
+    $s = [];
+    foreach ([$ldp(0, 51, 0x00, $open('\a.txt', 0x2, 2, 0x40)), $ldp(0, 52, 0x00, $open('\a.txt', 0x1, 1, 0x40)), $ldp(0, 53, 0x00, $open('\a.txt', 0x1, 3, 0x40)),
+              $ldp(9, 54, 0x04, pack('VP', 3, 0) . str_repeat("\0", 20) . 'bye'), $ldp(9, 55, 0x03, pack('VP', 100, 0) . str_repeat("\0", 20))] as $m) {
+        $frames = [];
+        $st     = $wayOne($d, $m);
+        $s[]    = $st ?? (count($frames) === 1 ? 'browser' : 'none');
+    }
+    return $s;
+};
+$wayL     = [$wayLocal('to_remote'), $wayLocal('from_remote')];
+$wayAudit = array_map(static fn(array $r): array => [$r['request'] ?? null, $r['way'] ?? null], array_reverse(MuDesk\Audit::search(['event' => 'drive_refused'])['rows']));
+$wayRo    = array_map(static fn(array $r) => $r['read_only'] ?? null, array_slice(array_reverse(MuDesk\Audit::search(['event' => 'local_folder_shared'])['rows']), -2));
+$no = 0xC0000022;
+check('files one way only, held to by the gateway: to the remote computer, its folders read only for it (the browser\'s too, refused before reaching it); from it, nothing read; audited', [
+    $wayD, $wayFile, $wayL, count($wayAudit), array_count_values(array_map(static fn(array $a): string => implode(':', $a), $wayAudit)), $wayRo], [
+    [[[0, 0, $no, $no, $no, 0, $no, $no, $no], true], [[0, $no, 0, 0, 0, 0, 0, 0, 0], false], [[0, 0, 0, 0, 0, 0, 0, 0, 0], false]],
+    ['hello', false],
+    [[$no, 'browser', $no, $no, 'browser'], ['browser', 'browser', 'browser', 'browser', $no]],
+    11, ['create:to_remote' => 6, 'write:to_remote' => 2, 'change:to_remote' => 1, 'read:from_remote' => 2],
+    [true, false]]);
 // ... change notifications: not counted with the requests the browser owes (4,096 of them, then a request still passed on:
 // a program watching thousands of folders stopped the drive), forgotten when their file closes (only the others answered
 // when the folder goes)
@@ -2774,6 +4047,8 @@ $mbOf = static function () use ($memSink): array {
 };
 [[$mb1, $mbDvc1], [$mb2, $mbDvc2]] = [$mbOf(), $mbOf()];
 $mbSkip = new ReflectionProperty(Client::class, 'chanSkip');
+$mbLog0 = (string)ini_get('error_log');
+ini_set('error_log', "$tmp/leftout.log");
 $limit0 = ini_get('memory_limit');
 ini_set('memory_limit', (string)(memory_get_usage() + (48 << 20)));
 $mbPart = intdiv(Client::memoryRoom() * 6, 10);                                       // 60 % of what is left: one fits, not two
@@ -2782,10 +4057,16 @@ $cpm8->invoke($mb1, 1005, pack('VV', $mbPart, 1) . str_repeat("\0", 1600));     
 $mbGot = [array_keys($mbSkip->getValue($mb1)), $dvcRefused(static fn() => $mbDvc1->onData(chr(0x28) . chr(1) . pack('V', $mbPart) . 'x'))];
 $mbGot[] = $dvcRefused(static fn() => $mbDvc2->onData(chr(0x28) . chr(1) . pack('V', $mbPart) . 'x'));   // a dynamic channel's first
 $cpm8->invoke($mb2, 1004, pack('VV', $mbPart, 1) . str_repeat("\0", 1600));
+for ($i = 0; $i < 20; $i++) {
+    $cpm8->invoke($mb2, 1004, pack('VV', $mbPart, 1));                                  // (the same again and again: said once a session)
+}
 ini_set('memory_limit', $limit0);
+ini_set('error_log', $mbLog0);
+$mbLog = substr_count((string)@file_get_contents("$tmp/leftout.log"), 'was left out');
 $mbGot[] = array_keys($mbSkip->getValue($mb2));
 unset($mb1, $mb2, $mbDvc1, $mbDvc2);
 check('channels: one budget of memory for the messages being joined, static and dynamic', $mbGot, [[1005], 'protocol', 'taken', [1004]]);
+check('channels: a message left out for its size written in the log once a session (before, each: a hostile computer filled the disk)', $mbLog, 2);
 // drive off (printer only): the server's drive requests are refused, the user's folder stays out of reach
 $prn = new Rdpdr($client, 'audtest', false, true, $dir);
 check('drive off: its requests refused', [$st($prn, $dirp(0, 18, 0x00, $open('\docs', 0x1, 1, 0x21))),
@@ -2834,8 +4115,8 @@ check('drive quota unlimited: an existing file is overwritten', [$over, filesize
 MuDesk\Settings::save(['files_quota_mb' => 500]);
 MuDesk\Files::removeAll('quotatest');
 // drive: a rename to the same file under another case gives no quota back (it made the quota endless: the "replaced" file was
-// itself); a session opens at most 1024 handles and creates at most 20,000 entries; a mask with more than 4 '*' matches
-// nothing (its regular expression backtracked for every name); at most 2,000 audit lines a session, then one line saying so
+// itself); a session opens at most 1024 handles and creates at most 20,000 entries; a mask with more than 4 '*' matches as
+// Windows does (it matched nothing while a regular expression matched it); at most 2,000 audit lines a session, then one line saying so
 MuDesk\Settings::save(['files_quota_mb' => 1]);
 $q  = new Rdpdr($client, 'aliastest', true, false, $dir);
 $put($q, '\Big.bin', 600000);
@@ -2874,7 +4155,7 @@ $query = static function (string $mask) use ($m, $st, $dirp, $open, $fid): int {
     $st($m, $dirp($d, 57, 0x02, ''));
     return $s;
 };
-check('drive: a mask with more than 4 "*" matches nothing', [$query('*.*.*.*e'), $query('*.*.*.*.*')], [0, 0x80000006]);
+check('drive: a mask with more than 4 "*" matches as Windows does', [$query('*.*.*.*e'), $query('*.*.*.*.*'), $query('*.*.*.*.*.*')], [0, 0, 0x80000006]);
 // from the code audit (after 1.3.0): the devices announced again when the server starts the channel again (Windows does so
 // from its sign-in screen to a session left open) or answered one with an error; its old files gone (before, any Device Reply
 // kept them all from being announced again: no shared folder in the session)
@@ -2923,6 +4204,22 @@ $chNames = static function (string $mask) use ($c1, $chOut, $st, $dirp, $open, $
 };
 check('drive: a listing\'s DOS wildcards (from cmd: <.txt, file>.doc), names in any case', [$chNames('<.txt'), $chNames('file>.doc'),
     array_values(array_intersect(['noext', 'a.txt.bak'], $chNames('<"*'))), $chNames('été.TXT')], [['B.TXT', 'a.txt', 'ÉTÉ.txt'], ['file.doc', 'file1.doc'], ['noext', 'a.txt.bak'], ['ÉTÉ.txt']]);
+// ... a pattern of several * matched going back only to the last one (before, a regular expression: a hostile server's four
+// * took 150 ms for each long name, nearly an hour for a folder of its 20,000 files), letters out of ASCII in any case
+foreach (range(0, 29) as $chI) {
+    touch(MuDesk\Files::root('chantest') . '/' . str_repeat('a', 250) . sprintf('%03d', $chI) . 'bc');
+}
+$chT = hrtime(true);
+$chMany = [$chNames('*a*a*a*b'), $chNames('<a<a<a<b'), $chNames('*' . str_repeat('a', 120) . 'b')];
+$chMany[] = (hrtime(true) - $chT) / 1e9 < 1;
+$chMany[] = $chNames('f*1*.doc');
+$chMany[] = $chNames('*é*.T*');
+$chMany[] = $chNames('<.*t');
+check('drive: a listing\'s pattern of several * quick on long names; matched as one regular expression would', $chMany,
+    [[], [], [], true, ['file1.doc', 'file12.doc'], ['ÉTÉ.txt'], ['B.TXT', 'a.txt', 'ÉTÉ.txt']]);
+foreach (range(0, 29) as $chI) {
+    unlink(MuDesk\Files::root('chantest') . '/' . str_repeat('a', 250) . sprintf('%03d', $chI) . 'bc');
+}
 // ... with no quota, no file past the disk's free space less a reserve (before, any size: a file's end set at 500 GB filled the
 // gateway's disk at once); a size or a write not made said so, its quota given back (before, as done)
 $st($c1, $dirp(0, 74, 0x00, $open('\grande.bin', 0x2, 2, 0x40)));
@@ -2959,6 +4256,33 @@ $st($c6, $irp(0, 80, 0x00, str_repeat("\0", 32)));                         // a 
 $c5Seen[] = [$chCreated->getValue($c6), (new ReflectionProperty(Rdpdr::class, 'audited'))->getValue($c6), (new ReflectionProperty(Rdpdr::class, 'printed'))->getValue($c6)];
 check('drive: an entry made and deleted no longer counted; the session\'s limits carried to its next connection', $c5Seen,
     [$c5Seen[0], $c5Seen[0] + 1, [$c5Seen[0], false], [$c5Seen[0], 123, 100]]);
+// ... what a session's shared folder counted kept in its registration, and the session that replaces it after a cut (the page
+// connects again by itself) goes on from there (before, counted again from 0 at each connection: a server that cut it again
+// and again made entries and audit lines without end)
+$rcA    = bin2hex(random_bytes(16));
+$rcB    = bin2hex(random_bytes(16));
+$rcInfo = ['uid' => 'chantest', 'user' => 'chantest', 'conn' => 'C', 'host' => '127.0.0.1', 'wid' => 'rc-wid', 'token' => hash('sha256', 'rc-token')];
+$rcSA   = MuDesk\Sessions::register($rcA, $rcInfo);
+$rcD    = new Rdpdr($client, 'chantest', true, false, $dir, $rcA);
+(new ReflectionProperty(Rdpdr::class, 'created'))->setValue($rcD, 19998);
+(new ReflectionProperty(Rdpdr::class, 'audited'))->setValue($rcD, 1);
+$rcSeen = [$st($rcD, $dirp(0, 90, 0x00, $open('\rc-a.txt', 0x2, 2, 0x40)))];
+$st($rcD, $dirp($fid(), 91, 0x02, ''));
+$rcSeen[] = array_intersect_key((array)MuDesk\Sessions::info($rcA), ['drive_made' => 0, 'drive_lines' => 0]);
+$rcSB   = MuDesk\Sessions::register($rcB, $rcInfo, 0, 0, ['sid' => $rcA, 'token' => 'rc-token']);
+$rcE    = new Rdpdr($client, 'chantest', true, false, $dir, $rcB);
+$rcE->carry($rcSB->replaced);
+$rcSeen[] = (int)(MuDesk\Sessions::info($rcB)['drive_made'] ?? 0);         // (kept at once: cut again before 32 more)
+$rcSeen[] = $st($rcE, $dirp(0, 92, 0x00, $open('\rc-b.txt', 0x2, 2, 0x40)));
+$st($rcE, $dirp($fid(), 93, 0x02, ''));
+$rcSeen[] = $st($rcE, $dirp(0, 94, 0x00, $open('\rc-c.txt', 0x2, 2, 0x40)));
+$rcSeen[] = is_file(MuDesk\Files::root('chantest') . '/rc-c.txt');
+$rcE->release();
+$rcD->release();
+$rcSB->close();
+$rcSA->close();
+check('drive: what a session counted kept in its registration, and the session that replaces it after a cut goes on from there', $rcSeen,
+    [0, ['drive_made' => 19999, 'drive_lines' => 1], 19999, 0, 0xC0000022, false]);
 // ... a quota the administrator sets during a session taken up by it (before, never while it lasted: sessions last days)
 $c7 = new Rdpdr($client, 'chantest', true, false, $dir);
 $st($c7, $dirp(0, 81, 0x00, $open('\cuota.bin', 0x2, 2, 0x40)));
@@ -2977,6 +4301,11 @@ check('drive: the volume\'s label right after SupportsObjects, no Reserved byte'
     [17 + strlen(Text::toUtf16('Carpeta compartida')), 'Carpeta compartida']);
 foreach ([$c1, $c6] as $chD) {
     $chD->release();
+    // (the files the test left open let go, without the audit lines closeAll() writes: on Windows a file still open kept
+    // its folder from being removed, and each run left an empty folder behind in the system's temporary folder)
+    foreach ((new ReflectionProperty(Rdpdr::class, 'handles'))->getValue($chD) as $chHd) {
+        is_resource($chHd['fh']) && fclose($chHd['fh']);
+    }
 }
 MuDesk\Files::removeAll('chantest');
 MuDesk\Files::remove($dir);
@@ -3105,7 +4434,7 @@ $lks  = [$st($lk, $dirp(0, 50, 0x00, $open('\lnk\secret.txt', 0x1, 1, 0x40))), $
 $lgot = !$made ? 'no link could be made here' : [MuDesk\Files::path('linktest', 'lnk/secret.txt'), MuDesk\Files::path('linktest', 'lnk'),
     MuDesk\Files::list('linktest', 'lnk'), MuDesk\Files::move('linktest', 'own.txt', 'lnk/own.txt'), MuDesk\Files::mkdirs('linktest', '', ['lnk/sub']),
     $lks, file_exists("$lout/new.txt") || file_exists("$lout/sub") || file_exists("$lout/own.txt"),
-    array_column(MuDesk\Files::zipEntries('linktest', '', ['box']) ?: [], 0), MuDesk\Files::size($lroot) === 3,
+    array_column(MuDesk\Files::zipEntries('linktest', '', ['box']) ?: [], 0), MuDesk\Files::size($lroot) === 3 + MuDesk\Files::ENTRY,   // (own.txt, and box: a folder counts)
     MuDesk\Files::path('linktest', 'own.txt') === "$lroot/own.txt"];
 if ($made) {
     MuDesk\Files::remove("$lroot/box");
@@ -3157,29 +4486,36 @@ check('audio formats the page cannot play not taken', [str_contains($out, $pcm .
 // Server 2003 sends two blocks ahead and takes a confirm as the block played: all confirmed on arrival, its program
 // believed the sound over after 0.74 s and the device stayed held). Two blocks of 0.1 s (PCM 8 kHz mono 16 bits, 1600
 // bytes) at once: nothing confirmed yet, the first after 0.1 s, the second after 0.2 s
-ftruncate($mem, 0);
-rewind($mem);
-$snd  = new MuDesk\Rdp\Rdpsnd($client);
-$pcm8 = pack('vvVVvvv', 1, 1, 8000, 16000, 2, 16, 0);
-$body = pack('VVVvvCvC', 0, 0, 0, 0, 1, 0xff, 5, 0) . $pcm8;                      // a server of version 5, one format
-$snd->onData(pack('CCv', 7, 0, strlen($body)) . $body);
 $sent = static function () use ($mem): array {                                      // the Wave Confirms out so far: [timestamp, block]
     rewind($mem);
     preg_match_all('/\x05\x00\x04\x00(..)(.)\x00/s', (string)stream_get_contents($mem), $m, PREG_SET_ORDER);
     fseek($mem, 0, SEEK_END);
     return array_map(static fn($x) => [unpack('v', $x[1])[1], ord($x[2])], $m);
 };
-foreach ([[1000, 7], [1100, 8]] as [$wts, $wblk]) {                                 // Wave Info, then its Wave
-    $snd->onData(pack('CCv', 2, 0, 1600 + 8) . pack('vvC', $wts, 0, $wblk) . "\0\0\0" . "\x11\x11\x11\x11");
-    $snd->onData("\0\0\0\0" . str_repeat("\x22", 1596));
+for ($try = 0; $try < 3; $try++) {                                                  // (again if this computer was too busy to wake in time)
+    ftruncate($mem, 0);
+    rewind($mem);
+    $snd  = new MuDesk\Rdp\Rdpsnd($client);
+    $pcm8 = pack('vvVVvvv', 1, 1, 8000, 16000, 2, 16, 0);
+    $body = pack('VVVvvCvC', 0, 0, 0, 0, 1, 0xff, 5, 0) . $pcm8;                  // a server of version 5, one format
+    $snd->onData(pack('CCv', 7, 0, strlen($body)) . $body);
+    $sndAt = microtime(true);
+    foreach ([[1000, 7], [1100, 8]] as [$wts, $wblk]) {                             // Wave Info, then its Wave
+        $snd->onData(pack('CCv', 2, 0, 1600 + 8) . pack('vvC', $wts, 0, $wblk) . "\0\0\0" . "\x11\x11\x11\x11");
+        $snd->onData("\0\0\0\0" . str_repeat("\x22", 1596));
+    }
+    $sndNow = [$sent(), round((float)$snd->tick(), 2)];
+    usleep(130000);
+    $snd->tick();
+    $sndThen = $sent();
+    $sndLate = microtime(true) - $sndAt > 0.185;
+    usleep(110000);
+    $snd->tick();
+    $sndLast = $sent();
+    if (!$sndLate) {
+        break;
+    }
 }
-$sndNow = [$sent(), round((float)$snd->tick(), 2)];
-usleep(130000);
-$snd->tick();
-$sndThen = $sent();
-usleep(110000);
-$snd->tick();
-$sndLast = $sent();
 check('audio: each block confirmed as it has played, its timestamp the server\'s plus that time (Windows Server 2003 kept the device held)',
     [$sndNow, count($sndThen), $sndThen[0][1] ?? null, abs(($sndThen[0][0] ?? 0) - 1100) <= 5, count($sndLast), $sndLast[1][1] ?? null, abs(($sndLast[1][0] ?? 0) - 1300) <= 5],
     [[[], 0.1], 1, 7, true, 2, 8, true]);
@@ -3229,10 +4565,38 @@ check('client core data: the sharpest picture\'s scale (150 %), nothing of it at
     [[212, null], [230, [339, 212, 0, 150, 140]], 100, 140, 180]);
 // ... and only while the server has room for it: under three quarters of the sessions allowed in use, and of its processors
 // busy where PHP can tell (the load against how many there are); nothing known, room
-check('the sharpest picture only while the server has room: three quarters of the sessions allowed, or of the processors',
-    [MuDesk\Sessions::roomFor(2, 4, null, 0), MuDesk\Sessions::roomFor(3, 4, null, 0), MuDesk\Sessions::roomFor(30, 0, null, 0),
-     MuDesk\Sessions::roomFor(1, 4, 2.9, 4), MuDesk\Sessions::roomFor(1, 4, 3.0, 4), MuDesk\Sessions::roomFor(1, 0, 9.0, 0), is_bool(MuDesk\Sessions::roomForMore())],
-    [true, false, true, true, false, true, true]);
+check('the sharpest picture only while the server has room: under 85 % (by default) of the sessions allowed, and of the processors; another share given, from 50 to 100',
+    [MuDesk\Sessions::roomFor(3, 4, null, 0), MuDesk\Sessions::roomFor(4, 4, null, 0), MuDesk\Sessions::roomFor(16, 20, null, 0), MuDesk\Sessions::roomFor(17, 20, null, 0),
+     MuDesk\Sessions::roomFor(30, 0, null, 0), MuDesk\Sessions::roomFor(1, 4, 3.3, 4), MuDesk\Sessions::roomFor(1, 4, 3.4, 4), MuDesk\Sessions::roomFor(1, 0, 9.0, 0),
+     MuDesk\Sessions::roomFor(3, 4, null, 0, 75), MuDesk\Sessions::roomFor(1, 4, 3.0, 4, 75), MuDesk\Sessions::roomFor(4, 4, null, 0, 100), MuDesk\Sessions::roomFor(2, 4, null, 0, 10),
+     is_bool(MuDesk\Sessions::roomForMore())],
+    [true, false, true, false, true, true, false, true, false, false, false, false, true]);
+// ... the administrator's share (sharp_limit) is the one applied: 8 of 10 sessions in use have room at 85 %, none at 75 %
+// (what the load of this computer allows, where PHP can tell it, as roomFor() sees it); a share past its range taken to it
+$shTotal = MuDesk\Settings::get('max_sessions_total');
+$shSids  = [];
+MuDesk\Settings::save(['max_sessions_total' => 10]);
+for ($i = 0; $i < 8; $i++) {
+    MuDesk\Sessions::register($shSids[] = bin2hex(random_bytes(16)), ['uid' => 'sh-other', 'token' => 't']);
+}
+$shLoad = function_exists('sys_getloadavg') ? @sys_getloadavg() : false;
+$shCpus = @is_readable('/proc/cpuinfo') ? (int)preg_match_all('/^processor\s*:/m', (string)@file_get_contents('/proc/cpuinfo')) : 0;
+$shWant = static fn(int $pct): bool => MuDesk\Sessions::roomFor(8, 10, is_array($shLoad) ? (float)$shLoad[0] : null, $shCpus, $pct);
+$shSeen = [];
+foreach ([85, 75] as $pct) {
+    MuDesk\Settings::save(['sharp_limit' => $pct]);
+    $shSeen[] = [MuDesk\Sessions::roomForMore(), $shWant($pct)];
+}
+MuDesk\Settings::save(['sharp_limit' => 120]);
+$shHigh = MuDesk\Settings::get('sharp_limit');
+MuDesk\Settings::save(['sharp_limit' => 10]);
+$shLow = MuDesk\Settings::get('sharp_limit');
+foreach ($shSids as $sid) {
+    MuDesk\Sessions::cleanup($sid);
+}
+MuDesk\Settings::save(['max_sessions_total' => $shTotal, 'sharp_limit' => 85]);
+check('the sharpest picture: the administrator\'s share applied (8 of 10 sessions: room at 85 %, none at 75 %); 120 taken as 100, 10 as 50',
+    [$shSeen[0][0] === $shSeen[0][1], $shSeen[1][0], $shHigh, $shLow], [true, false, 100, 50]);
 // the server core data's clientRequestedProtocols: another than the negotiation request asked for refused (someone in
 // between changed the request before TLS, to take NLA away); 0, or a block too short to hold it, is not echoed; none checked
 // without a negotiation request (before, never compared)
@@ -3255,6 +4619,66 @@ $echoed = static function (?int $asked, string $core): string {
 check('server core data: the protocols it was asked for compared with those requested', [$echoed(3, pack('vvVV', 0x0C01, 12, 0x00080004, 3)),
     $echoed(3, pack('vvVV', 0x0C01, 12, 0x00080004, 1)), $echoed(3, pack('vvVV', 0x0C01, 12, 0x00080004, 0)), $echoed(3, pack('vvV', 0x0C01, 8, 0x00080004)),
     $echoed(null, pack('vvVV', 0x0C01, 12, 0x00080004, 1))], ['taken', 'protocol', 'taken', 'taken', 'taken']);
+
+// a PER length past 15 bits refused (before, 0x8000 | n wrapped: a broker's cookie near 64 KB sent the rest to the server as
+// PDUs of its own); a static channel's chunks counted, not only their bytes (empty or 1-byte ones held 16 bytes each up to
+// the memory limit: now refused past the size announced / 64 + 2); the input a guest given control sends checked as whole
+// events of the kinds the page sends, as many as it says (before, an unknown code ended the owner's session with Standard
+// RDP Security, and went to the server as it was with TLS)
+$perLen = static function (int $n): string {
+    try {
+        return bin2hex((new ReflectionMethod(Client::class, 'perLen'))->invoke(null, $n));
+    } catch (MuDesk\Rdp\ProtocolException $e) {
+        return $e->key;
+    }
+};
+$chChunks = static function (string $mid, int $n): string {
+    $c = new Client(['width' => 800, 'height' => 600, 'password' => ''], static fn() => null);
+    $h = new class implements MuDesk\Rdp\Channel {
+        public int $got = 0;
+        public function name(): string { return 'cliprdr'; }
+        public function onData(string $data): void { $this->got++; }
+    };
+    (new ReflectionProperty(Client::class, 'handlers'))->setValue($c, [1004 => $h]);
+    (new ReflectionProperty(Client::class, 'ioChannel'))->setValue($c, 1003);
+    $handle = (new ReflectionMethod(Client::class, 'handle'))->getClosure($c);
+    $pdu = static function (int $total, int $flags, string $chunk): string {
+        $d = pack('VV', $total, $flags) . $chunk;
+        $x = "\x02\xf0\x80\x68\x00\x01" . pack('n', 1004) . "\x70" . (strlen($d) < 0x80 ? chr(strlen($d)) : pack('n', 0x8000 | strlen($d))) . $d;
+        return "\x03\x00" . pack('n', strlen($x) + 4) . $x;
+    };
+    try {
+        $handle($pdu(4096, 1, 'x'));
+        for ($i = 0; $i < $n; $i++) {
+            $handle($pdu(4096, 0, $mid));
+        }
+        $handle($pdu(4096, 2, str_repeat('z', 4095 - $n * strlen($mid))));
+        return "whole $h->got";
+    } catch (MuDesk\Rdp\ProtocolException $e) {
+        return "$e->key after $i";
+    }
+};
+$guestIn = static function (bool $sec, string $events, int $count): string {
+    $c = new Client(['width' => 800, 'height' => 600, 'password' => ''], static fn() => null);
+    $t = (new ReflectionClass(Transport::class))->newInstanceWithoutConstructor();
+    $t->sock = fopen('php://memory', 'w+');
+    $c->t = $t;
+    $c->active = true;
+    $sec && (new ReflectionProperty(Client::class, 'sec'))->setValue($c, new MuDesk\Rdp\RdpSecurity(2, random_bytes(32), random_bytes(32)));
+    try {
+        $c->input($events, $count);
+    } catch (MuDesk\Rdp\ProtocolException $e) {
+        return $e->key;
+    }
+    rewind($t->sock);
+    return (string)strlen((string)stream_get_contents($t->sock));
+};
+check('PER length past 15 bits refused; a channel\'s chunks counted; guest input of unknown events or a wrong count dropped, whole events sent',
+    [$perLen(0x7F), $perLen(0x7FFF), $perLen(0x8000), $chChunks('', 100), $chChunks('y', 70), $chChunks('y', 63),
+     $guestIn(true, "\xE0\x00", 1), $guestIn(false, "\x00\x1e" . str_repeat("\xff", 200), 1), $guestIn(false, "\x00\x1e\x01\x1e", 1),
+     $guestIn(false, "\x00\x1e\x20\x00\x08\x10\x00\x20\x00\x60\x80\x41\x00", 4), $guestIn(true, "\x00\x1e\x01\x1e", 2)],
+    ['7f', 'ffff', 'protocol', 'protocol after 65', 'protocol after 65', 'whole 1',
+     '0', '0', '0', '15', '14']);
 
 // connection broker: the cluster block says redirection is supported (version 5), and after a redirection the session to join
 // (only when the broker gave one: 0 is none); the Server Redirection PDU (enhanced security) read field by field, as
@@ -3282,6 +4706,13 @@ $clusterRedirected = $coreOf($rc);
 $rz = $rcOf(['redirectSession' => 0]);
 $rz->t = $cl->t;
 $clusterZero = $coreOf($rz);
+// ... the connection's administration session (as mstsc /admin): session 0 asked for (its field valid); a broker's own wins
+$rk = $rcOf(['console' => true]);
+$rk->t = $cl->t;
+$rk2 = $rcOf(['console' => true, 'redirectSession' => 7]);
+$rk2->t = $cl->t;
+check('administration session (console, as mstsc /admin): the cluster block asks for session 0; after a broker\'s redirection, its session',
+    [bin2hex($coreOf($rk)), bin2hex($coreOf($rk2))], ['04c00c001300000000000000', '04c00c001300000007000000']);
 $u16 = static fn(string $s): string => Text::toUtf16($s) . "\0\0";
 $redirBody = static function (int $flags, array $fields, int $session = 5) : string {
     $b = '';
@@ -3390,7 +4821,7 @@ check('typed text: next input waits the pause, in order', [bin2hex($first), $due
 ftruncate($mem, 0);
 rewind($mem);
 $cl->trace = new MuDesk\Rdp\Trace($inSid = bin2hex(random_bytes(16)), []);
-$cl->input(str_repeat("\x00\x1e", 0x4010), 1);
+$cl->input(str_repeat("\x00\x1e", 0x4010), 0x4010);
 $cl->trace->close([]);
 $cl->trace = null;
 rewind($mem);
@@ -3412,6 +4843,30 @@ $cl->active = true;                                                             
 $cl->sendInput();
 rewind($mem);
 check('input kept across a reactivation', [bin2hex($inactive), bin2hex((string)stream_get_contents($mem))], ['0404002a', '0404002a0404012a']);
+// connected again after a cut: what was typed waits until Windows says the user is in (Save Session Info) and 0.75 s more, in
+// order, 8 s at most (before, it went to the sign-in screen Windows shows first, and was lost)
+$hiUntil = new ReflectionProperty(Client::class, 'holdUntil');
+$hiSent  = static function () use ($mem): string {
+    rewind($mem);
+    $s = bin2hex((string)stream_get_contents($mem));
+    ftruncate($mem, 0);
+    rewind($mem);
+    return $s;
+};
+$hiSent();
+$hiUntil->setValue($cl, microtime(true) + 8);
+(new ReflectionProperty(Client::class, 'holdSince'))->setValue($cl, microtime(true));
+$cl->input("\x00\x1e", 1);
+$cl->input("\x01\x1e", 1);
+$hiSeen = [$hiSent(), $cl->sendInput() > 0];
+(new ReflectionMethod(Client::class, 'dataPdu'))->invoke($cl, new MuDesk\Rdp\Reader(str_repeat("\x00", 8) . "\x26\x00\x00\x00" . pack('V', 2) . str_repeat("\x00", 576)));
+$cl->input("\x00\x30", 1);
+$hiSeen[] = $hiSent();
+$hiSeen[] = round($hiUntil->getValue($cl) - microtime(true), 1) <= 0.8;
+$hiUntil->setValue($cl, microtime(true) - 1);                                       // (nothing said in that time)
+$cl->input("\x01\x30", 1);
+$hiSeen[] = $hiSent();
+check('input after a reconnection waits for the user to be in, in order, a few seconds at most', $hiSeen, ['', true, '', true, '0404001e0404011e0404003004040130']);
 
 // text that cannot be pasted is typed at 100 ms per character with all input waiting behind it: limited (1 MB took hours and
 // exhausted the memory)
@@ -3717,10 +5172,13 @@ $capsOf = static function (array $o) use ($rmem, $rtr): array {
     rewind($rmem);
     $o2 = (string)stream_get_contents($rmem);
     $i  = strpos($o2, pack('vvV', 0x40, 0, 0));
-    return [unpack('V', $o2, $i + 8)[1] & 0x8000, str_contains($o2, pack('vvV', 23, 8, 1)), str_contains($o2, pack('vvVCv', 24, 11, 2, 3, 12))];
+    return [unpack('V', $o2, $i + 8)[1] & 0x8000, str_contains($o2, pack('vvV', 23, 8, 1)), str_contains($o2, pack('vvVCv', 24, 11, 2, 3, 12)),
+        unpack('V', $o2, $i + 8)[1] & 0x02000000];
 };
-check('RemoteApp: INFO_RAIL and the RemoteApp capabilities only with a program', [$capsOf(['app' => '||Notepad']), $capsOf([])],
-    [[0x8000, true, true], [0, false, false]]);
+// ... and INFO_HIDEF_RAIL_SUPPORTED (its windows on surfaces of the graphics pipeline) only with the pipeline not turned off
+check('RemoteApp: INFO_RAIL and the RemoteApp capabilities only with a program; HiDef RemoteApp only with the graphics pipeline',
+    [$capsOf(['app' => '||Notepad', 'gfx' => 'auto']), $capsOf(['app' => '||Notepad', 'gfx' => 'off']), $capsOf([])],
+    [[0x8000, true, true, 0x02000000], [0x8000, true, true, 0], [0, false, false, 0]]);
 // a server that does not offer RemoteApp (no Remote Programs or Window List capability set, or not supported there) ends the
 // connection with its reason; the icon caches never above the server's
 $demand = static function (array $caps): string {
@@ -3820,6 +5278,26 @@ check('clipboard: formatted text both ways', [
 $out();
 $clip->onData(pack('vvV', 2, 0, 36) . pack('V', 0xC1A1) . $name('HTML Format'));   // HTML only (PowerShell Set-Clipboard -AsHtml)
 check('clipboard: HTML without plain text is requested too', str_contains($out(), pack('vvV', 4, 0, 4) . pack('V', 0xC1A1)), true);
+// an image pasted read as it goes out, whole and in order (before, held three times in memory: one of 25 MB ended the session)
+$dbSid = str_repeat('b', 32);
+@mkdir(MuDesk\Rdp\Cliprdr::tmpDir($dbSid), 0700, true);
+$dbImg = random_bytes(200000);
+file_put_contents(MuDesk\Rdp\Cliprdr::tmpDir($dbSid) . '/image.dib', $dbImg);
+$dbClip = new MuDesk\Rdp\Cliprdr($cc, $dbSid);
+(new ReflectionProperty(MuDesk\Rdp\Cliprdr::class, 'ready'))->setValue($dbClip, true);
+$dbClip->fromBrowser('B');
+$out();
+$dbClip->onData(pack('vvVV', 4, 0, 4, 8));                                    // Windows asks for it (CF_DIB)
+$dbRaw = $out();
+[$dbGot, $dbFlags, $dbTotal] = ['', [], strlen($dbImg) + 8];
+for ($dbAt = 0; ($dbAt = strpos($dbRaw, pack('V', $dbTotal), $dbAt)) !== false; $dbAt += 8 + $dbN) {
+    $dbFlags[] = unpack('V', $dbRaw, $dbAt + 4)[1];
+    $dbN       = min(1600, $dbTotal - strlen($dbGot));
+    $dbGot    .= substr($dbRaw, $dbAt + 8, $dbN);
+}
+MuDesk\Files::remove(MuDesk\Rdp\Cliprdr::tmpDir($dbSid));
+check('clipboard: an image pasted sent whole, read from its file as it goes out',
+    [$dbGot === pack('vvV', 5, 1, strlen($dbImg)) . $dbImg, $dbFlags[0] ?? null, end($dbFlags), array_sum($dbFlags)], [true, 1, 2, 3]);
 // ... short format names in 8-bit text (CB_ASCII_NAMES, MS-RDPECLIP 2.2.3.1.1.1) read so, up to their first null (before, read
 // as UTF-16: "HTML Format" was not recognized, nor requested)
 $aclip = new MuDesk\Rdp\Cliprdr($cc, 'cliptest');
@@ -3827,6 +5305,52 @@ $aclip = new MuDesk\Rdp\Cliprdr($cc, 'cliptest');
 $aclip->onData(pack('vvV', 2, 0x4, 36) . pack('V', 0xC1A2) . str_pad('HTML Format', 32, "\0"));
 check('clipboard: short format names in 8-bit text (CB_ASCII_NAMES) read', [(new ReflectionProperty(MuDesk\Rdp\Cliprdr::class, 'remote'))->getValue($aclip),
     str_contains($out(), pack('vvV', 4, 0, 4) . pack('V', 0xC1A2))], [[0xC1A2 => 'HTML Format'], true]);
+// which way the clipboard and its files may go (the administrator's, for each connection), held to here whatever the page
+// sends: only to the remote computer, a remote copy is not read (the page not even told of it), nor its files; only from
+// it, the page's text, image and files refused ('R' clip_way, audited), the clipboard history's texts not pasted; files
+// only one way: the remote files' list not read (only to it) or the page's files refused (only from it), text as ever
+$longList = static fn(array $f): string => implode('', array_map(static fn(int $id, string $n): string => pack('V', $id) . Text::toUtf16($n) . "\0\0", array_keys($f), $f));
+$wayClip  = static function (string $clipDir, string $filesDir) use ($cc, $out, $longList, &$clipFrames): array {
+    $w = new MuDesk\Rdp\Cliprdr($cc, 'waytest', 'PC', $clipDir, $filesDir);
+    (new ReflectionProperty(MuDesk\Rdp\Cliprdr::class, 'ready'))->setValue($w, true);
+    (new ReflectionProperty(MuDesk\Rdp\Cliprdr::class, 'long'))->setValue($w, true);
+    $refused = static function () use (&$clipFrames): bool {        // (an arrow function would see the frames as they were)
+        return in_array('R{"error":"clip_way"}', $clipFrames, true);
+    };
+    $out();
+    $clipFrames = [];
+    $w->fromBrowser('Xhola');
+    $r = [str_contains($out(), pack('vvV', 2, 0, 6) . pack('V', 13) . "\0\0"), $refused()];   // announced; refused
+    $clipFrames = [];
+    $w->fromBrowser('F[]');
+    $r[] = $refused();
+    $clipFrames = [];
+    $l = $longList([13 => '']);
+    $w->onData(pack('vvV', 2, 0, strlen($l)) . $l);                                        // copied there: text
+    $r[] = [str_contains($out(), pack('vvV', 4, 0, 4) . pack('V', 13)), in_array('L', $clipFrames, true)];
+    $w->onData(pack('vvV', 5, 1, 4) . "h\0\0\0");
+    $l = $longList([0xC0B0 => 'FileGroupDescriptorW', 0xC0B1 => 'FileContents']);
+    $w->onData(pack('vvV', 2, 0, strlen($l)) . $l);                                        // copied there: files
+    $r[] = str_contains($out(), pack('vvV', 4, 0, 4) . pack('V', 0xC0B0));
+    $clipFrames = [];
+    $w->fromBrowser('D');
+    $r[] = $refused();
+    $r[] = $w->takesIn();
+    return $r;
+};
+$wayC = [$wayClip('both', 'both'), $wayClip('to_remote', 'both'), $wayClip('from_remote', 'both'), $wayClip('both', 'to_remote'), $wayClip('both', 'from_remote')];
+check('clipboard one way only, held to by the gateway: what may not come out of the remote computer never read; what may not go into it refused', $wayC, [
+    [true, false, false, [true, true], true, false, true],
+    [true, false, false, [false, false], false, true, true],
+    [false, true, true, [true, true], true, false, false],
+    [true, false, false, [true, true], false, true, true],
+    [true, false, true, [true, true], true, false, true]]);
+// ... and the gateway for the native client, which can only be told yes or no: a clipboard or drives one way only are none
+// there (the clipboard carries files: none either when files go one way only), in its .rdp file too
+$rdgOn = ['clipboard' => true, 'drive' => true, 'printer' => true];
+check('the native client through the gateway: a clipboard or files one way only are turned off there', [
+    MuDesk\RdGateway::denyFor($rdgOn), MuDesk\RdGateway::denyFor($rdgOn + ['clip_dir' => 'to_remote']), MuDesk\RdGateway::denyFor($rdgOn + ['files_dir' => 'from_remote']),
+    MuDesk\RdGateway::denyFor($rdgOn + ['clip_dir' => 'both', 'files_dir' => 'both'])], [0, 0x08, 0x01 | 0x04 | 0x10 | 0x08, 0]);
 
 // a diagnostic trace keeps no content: what is copied either way, files through the clipboard and what is printed are only
 // counted (the trace's channel statistics), never written down, not even in hexadecimal
@@ -4067,6 +5591,9 @@ $k->fromBrowser('D');
 $n = count($kf);
 $k->onData($flist(pack('V', 13) . "\0\0"));                                     // copied on the remote side during the download
 check('clipboard: a download stopped by a remote copy is reported', array_map(static fn($p) => $p[0], array_slice((array)$kf, $n)), ['R', 'L']);
+$n = count($kf);
+$k->onData($flist(''));
+check('clipboard: the remote clipboard emptied is told apart from a copy', array_slice((array)$kf, $n), ['L0']);
 // ... also the look-alikes of / \ : . that unzippers using Windows' older text functions turn into real ones, a stream (":"),
 // what Windows refuses (a device name, < > | ? *, control characters, trailing dots), each made "_" (CVE-2019-0887 and
 // CVE-2020-0655 were such names in another client's clipboard); a copy of more files than a ZIP holds cut there (before,
@@ -4135,17 +5662,19 @@ ini_set('memory_limit', $limit);
 check('phone keyboard by pasting: the remote clipboard read up to 16 MB', $asked, 2);
 // no format list before Monitor Ready (the browser's clipboard while Windows logs on): Windows did not answer it, and every
 // later paste waited for that answer
-[$kc, $k] = $mkClip();
+[$kc, $k, $kf] = $mkClip();
 (new ReflectionProperty(MuDesk\Rdp\Cliprdr::class, 'ready'))->setValue($k, false);
 $out();
 $k->fromBrowser('Xhola');
 $early = $out();
 $k->onData(pack('vvV', 1, 0, 0));                                               // Monitor Ready: capabilities and our list
-$k->onData($answer);
+$n = count($kf);
+$k->onData($answer);                                                            // (the browser's answer with it: a Ctrl+V waits for it)
+$earlyA = array_slice((array)$kf, $n);
 $kc->pasteText('ab');
 $k->onData($answer);                                                            // answer to the paste's list
-check('clipboard: no format list before Monitor Ready', [$early, (new ReflectionProperty(MuDesk\Rdp\Cliprdr::class, 'typing'))->getValue($k)['step'] ?? null],
-    ['', 'ready']);
+check('clipboard: no format list before Monitor Ready; what came before it answered with its list', [$early, $earlyA, (new ReflectionProperty(MuDesk\Rdp\Cliprdr::class, 'typing'))->getValue($k)['step'] ?? null],
+    ['', ['A'], 'ready']);
 // a browser file list entry that is not an object is skipped (a warning, or a TypeError that ended the session); a remote file
 // of 2^63 bytes or more keeps integer positions and an empty answer ends it (it was asked for again, with float positions)
 // [tests/fuzz.php]
@@ -4416,6 +5945,44 @@ check('microphone: taken only with the option, the negotiation answered, packets
     [bin2hex(pack('CV', 4, 0x80070057))], [[], []], [[[4, 7, '']], [[Client::F_MIC, "\0"]]], [],
     [0, 0x00200000],
 ]);
+// ... IMA ADPCM, when the server offers it (Windows does): taken alone, mono ones when there are (Windows chooses by its
+// own order: it took stereo PCM when accepted too), with its block size and
+// samples per block as offered (one of another size, or whose samples per block are not its size's, left out); the browser
+// told (F_MIC with u8 1, u16 block bytes, u16 samples per block); its audio sent in whole blocks (as many as the frames asked
+// for need); what was sent given back, and as 16-bit PCM for a recording decoded as the browser's decoder (audio.js) does:
+// a block made by the browser's encoder (mic.js), here the second of a 400 Hz tone at 8 kHz, and what audio.js decodes of it
+$imaFmt = static fn(int $ch, int $rate, int $align, int $spb) => pack('vvVVvvvv', 0x11, $ch, $rate, intdiv($rate * $align, $spb), $align, 4, 2, $spb);
+$ima    = new MuDesk\Rdp\Drdynvc($mc, false, true);
+$ima->onData($mi_create);
+$ima->onData("\x30\x07" . pack('CV', 1, 1));
+$dvcOut();
+$imaOffer = [$imaFmt(1, 44100, 1024, 2041), $imaFmt(2, 44100, 2048, 2041), $imaFmt(1, 8000, 36, 65), $imaFmt(1, 44100, 1030, 2053), $imaFmt(1, 44100, 1024, 2040),
+    $mi_fmt(1, 2, 44100, 16)];
+$ima->onData("\x30\x07" . pack('CVV', 2, count($imaOffer), 0) . implode('', $imaOffer));
+$imaFormats = array_map(static fn($mi_m) => bin2hex($mi_m[2]), $dvcOut());
+$mframes = [];
+$ima->onData("\x30\x07" . pack('CVV', 3, 441, 0));                             // Open: 441 frames, IMA ADPCM mono 44.1 kHz
+$imaOpened = [array_map(static fn($mi_m) => bin2hex($mi_m[2]), $dvcOut()), $mframes];
+$imaHeard  = $ima->micData(str_repeat("\x07", 2560));                           // 2.5 blocks: 2 sent (1 block a packet)
+$imaSent   = $mi_pkt($dvcOut());
+$mframes = [];
+$ima->onData("\x30\x07" . pack('CV', 7, 1));                                   // Format Change: IMA ADPCM mono 8 kHz, 36-byte blocks
+$imaChanged = $mframes;
+$imaBlock   = (string)hex2bin('e02e3f00a8ccacbb992154332411a9ebcbaa8a2044343211a9ccbcac892053343211a9cc');
+$imaHeard2  = $ima->micData(str_repeat($imaBlock, 7));                          // 441 frames: 7 blocks of 65 samples a packet
+$dvcOut();
+$imaPcm  = array_values(unpack('s*', $ima->micPcm($imaHeard2)));
+$imaWant = [12000, 11622, 9905, 7094, 3692, -425, -3192, -6714, -9916, -11162, -12296, -11266, -9705, -7149, -3370, 152, 3354, 7096, 9612, 10984, 12230, 11096,
+    9379, 7194, 3502, -20, -4137, -6904, -9420, -11707, -12122, -11744, -10027, -7216, -3814, 303, 4177, 6693, 9895, 11141, 12275, 11245, 9684, 7128, 4036, 294,
+    -3228, -7345, -10112, -11621, -12078, -11663, -9773, -7369, -3934, 183, 4057, 6573, 9775, 11021, 12155, 11125, 9564, 7008, 3916];
+check('microphone: IMA ADPCM alone (mono) when offered (its sizes checked), the browser told, sent in whole blocks; given back as PCM decoded as the browser does', [
+    $imaFormats[1] ?? null, $imaOpened, $imaSent, strlen($imaHeard), $imaChanged, strlen($imaHeard2), count($imaPcm), array_slice($imaPcm, 0, 65) === $imaWant,
+    array_slice($imaPcm, 65 * 6) === $imaWant, $ima->micPcm(''),
+], [
+    bin2hex(pack('CVV', 2, 2, 9 + 2 * 20) . $imaFmt(1, 44100, 1024, 2041) . $imaFmt(1, 8000, 36, 65)),
+    [[bin2hex(pack('CV', 7, 0)), bin2hex(pack('CV', 4, 0))], [[Client::F_MIC, pack('CVC', 1, 44100, 1) . pack('Cvv', 1, 1024, 2041)]]],
+    [[3, 5, 1], [3, 6, 1025], [3, 5, 1], [3, 6, 1025]], 2048, [[Client::F_MIC, pack('CVC', 1, 8000, 1) . pack('Cvv', 1, 36, 65)]], 252, 7 * 65, true, true, '',
+]);
 // camera (MS-RDPECAM), with the microphone when the browser has one: its enumeration channel taken only so; the client's
 // version (2) first, then its camera by name and channel; the camera's channel only after that; activated; one stream; the
 // formats (Motion JPEG, four sizes) and the current one; started at a size offered (the browser told: 640 x 480 at 30), else
@@ -4468,11 +6035,49 @@ check('camera: with the microphone and a camera; version, the camera announced, 
     [$camHex(pack('CC', 2, 5) . Text::toUtf16('Cámara de MuDesk') . "\0\0RDCamera_Device_0\0")], [bin2hex(pack('V', 0))],
     [['0201'], ['020a0100010100'], ['020c' . $camMt(640, 480) . $camMt(1280, 720) . $camMt(640, 360) . $camMt(320, 240)], [$camHex(pack('CCV', 2, 2, 5))],
      ['020e' . $camMt(640, 480)], [$camHex(pack('CCV', 2, 2, 6))], [$camHex(pack('CCV', 2, 2, 6))], [$camHex(pack('CCCV', 2, 0x13, 0, 4))]],
-    [['0201'], [[Client::F_CAM, pack('CvvCC', 1, 640, 480, 30, $camRun)]]],
+    [['0201'], [[Client::F_CAM, pack('CvvCCC', 1, 640, 480, 30, $camRun, 2)]]],
     [[], ['021200' . bin2hex('JPEG1')], ['021200' . bin2hex('JPEG3')], [], [$camHex(pack('CCCV', 2, 0x13, 0, 1)), $camHex(pack('CCCV', 2, 0x13, 0, 1))],
      [$camHex(pack('CCCV', 2, 0x13, 0, 1))]],
     [['0215'], [$camHex(pack('CCV', 2, 2, 8))], [$camHex(pack('CCV', 2, 2, 2))], [$camHex(pack('CCV', 2, 2, 2))]],
     [['0201'], [[Client::F_CAM, "\0"]]], [[[4, 9, '']], []]]);
+// ... in H.264 when the browser encodes it: offered first (the four sizes), then Motion JPEG; started in H.264 (the browser
+// told its format, 1); its pictures (u8 flags: 1 a key one) in order, each to a request (the oldest picture first), a delta
+// one before the first key picture left out; more than a second of them waiting (30 at 30 a second): dropped, the browser
+// asked for a key picture (F_CAM 2 and the start's number) and the delta ones until it left out; Motion JPEG still taken
+$hc = new MuDesk\Rdp\Drdynvc($mc, false, true, false, 'Cámara de MuDesk', true);
+$hc->onData("\x10\x08" . MuDesk\Rdp\Rdpecam::ENUMERATOR . "\0");
+$hc->onData("\x30\x08" . pack('CC', 2, 0x04));
+$hc->onData("\x10\x09" . MuDesk\Rdp\Rdpecam::DEVICE . "\0");
+$dvcOut();
+$hcMt   = static fn(int $f, int $w, int $h) => bin2hex(pack('CVVVVVVC', $f, $w, $h, 30, 1, 1, 1, 1));
+$hcList = [$camReq($hc, 9, pack('CC', 2, 0x07)), $camReq($hc, 9, pack('CCC', 2, 0x0B, 0)), $camReq($hc, 9, pack('CCC', 2, 0x0D, 0))];
+$mframes = [];
+$hcGo  = [$camReq($hc, 9, $camStart(1280, 720, 1)), $mframes];
+$hcRun = ord($mframes[0][1][6] ?? "\0");
+$hc->camData(chr($hcRun) . "\0" . 'DELTA0');                                         // before any key picture: left out
+$hc->camData(chr($hcRun) . "\1" . 'KEY1');
+$hc->camData(chr($hcRun) . "\0" . 'DELTA2');
+$hcSeen = [$dvcOut(), $camReq($hc, 9, pack('CCC', 2, 0x11, 0)), $camReq($hc, 9, pack('CCC', 2, 0x11, 0)), $camReq($hc, 9, pack('CCC', 2, 0x11, 0))];
+$hc->camData(chr($hcRun) . "\0" . 'DELTA3');                                         // a request waiting: at once
+$hcSeen[] = array_map(static fn($x) => bin2hex($x[2]), $dvcOut());
+$mframes = [];
+for ($i = 0; $i < 31; $i++) {
+    $hc->camData(chr($hcRun) . "\0" . 'D' . $i);                                     // more than a second waiting
+}
+$hcBehind = $mframes;
+$hc->camData(chr($hcRun) . "\0" . 'LATE');                                           // dropped until a key picture
+$hc->camData(chr($hcRun) . "\1" . 'KEY9');
+$hcAfter = [$camReq($hc, 9, pack('CCC', 2, 0x11, 0)), $camReq($hc, 9, pack('CCC', 2, 0x11, 0))];
+$mframes = [];
+$hcJpeg = [$camReq($hc, 9, $camStart(640, 480, 2)), $mframes];
+check('camera in H.264: offered first, started so (the format told), in order, a key picture first; a second behind: dropped up to a key picture asked for; Motion JPEG still taken', [
+    $hcList, $hcGo, $hcSeen, $hcBehind, $hcAfter, $hcJpeg[0], $hcJpeg[1][0][1] ?? null], [
+    [['0201'], ['020c' . $hcMt(1, 640, 480) . $hcMt(1, 1280, 720) . $hcMt(1, 640, 360) . $hcMt(1, 320, 240) . $hcMt(2, 640, 480) . $hcMt(2, 1280, 720)
+        . $hcMt(2, 640, 360) . $hcMt(2, 320, 240)], ['020e' . $hcMt(1, 640, 480)]],
+    [['0201'], [[Client::F_CAM, pack('CvvCCC', 1, 1280, 720, 30, $hcRun, 1)]]],
+    [[], ['021200' . bin2hex('KEY1')], ['021200' . bin2hex('DELTA2')], [], ['021200' . bin2hex('DELTA3')]],
+    [[Client::F_CAM, pack('CC', 2, $hcRun)]], [['021200' . bin2hex('KEY9')], []], ['0201'], pack('CvvCCC', 1, 640, 480, 30, ($hcRun + 1) & 0xFF, 2),
+]);
 // ... the camera's channel opened twice, as Windows 11 does (it spreads its requests across them): one camera, its state
 // shared, each request answered on the channel it came on (before, only the last one opened was answered: Windows waited on
 // the first); a picture to the oldest request waiting, on whichever channel; the camera on while a channel has it active
@@ -4516,7 +6121,7 @@ check('camera: 8 of its channels at most, one closed makes room', $c8Seen, [[bin
 check('camera: its channel opened twice, one camera: each request answered on its own channel, a picture to the oldest request, off when no channel has it active', [
     $two, $twoStart, $twoDeact9, $twoClose9, $twoClose10], [
     [[[9, '0201']], [[10, '0201']], [[9, '020a0100010100']], [[10, '0201']], [], [], [[10, '021200' . bin2hex('PIC')]]],
-    [[Client::F_CAM, pack('CvvC', 1, 320, 240, 30) . ($twoStart[0][1][6] ?? '')]], [[[9, '0201']], []], [[[4, 9, '']], []], [[[4, 10, '']], [[Client::F_CAM, "\0"]]]]);
+    [[Client::F_CAM, pack('CvvC', 1, 320, 240, 30) . ($twoStart[0][1][6] ?? '') . chr(2)]], [[[9, '0201']], []], [[[4, 9, '']], []], [[[4, 10, '']], [[Client::F_CAM, "\0"]]]]);
 // ... a start after the browser could not open its camera asks it again (the user may allow it now), at the same size too;
 // each start numbered: a picture of one before (another size, still on its way) left out; the connection given up (another
 // made for a guest, a broker's redirection): the browser lets go of its camera; a gateway's policy without Plug and Play
@@ -4673,6 +6278,21 @@ if (PHP_OS_FAMILY !== 'Windows') {
     proc_close($pwP);
     @unlink("$tmp/data/permcheck.json");
     check('stores: the new file never readable by others, not even before its permissions are set (the umask put back)', $pwOut, '[["600"],"22"]');
+}
+// ... and a key file's (secret.php) before it takes its name, not only once its permissions are set (seen by a chmod of the
+// application's own namespace that looks at it first; the umask put back): before, made with the umask (0644), another
+// account of a shared server could read the server key in the moment between
+if (PHP_OS_FAMILY !== 'Windows') {
+    @mkdir("$tmp/kw/data", 0700, true);
+    file_put_contents("$tmp/kw/config.php", '<?php return ["data_dir" => ' . var_export("$tmp/kw/data", true) . '];');
+    file_put_contents("$tmp/keywatch.php", '<?php namespace MuDesk { function chmod(string $f, int $m): bool { if (str_contains($f, "secret.php.")) { $GLOBALS["seen"][] = decoct(fileperms($f) & 0777); } return \chmod($f, $m); } }'
+        . ' namespace { require $argv[1]; umask(0022); MuDesk\Config::load($argv[2]); MuDesk\Crypto::appKey(); echo json_encode([$GLOBALS["seen"] ?? [], decoct(umask())]); }');
+    $kwP = proc_open([PHP_BINARY, "$tmp/keywatch.php", __DIR__ . '/../src/bootstrap.php', "$tmp/kw/config.php"], [1 => ['pipe', 'w'], 2 => ['pipe', 'w']], $kwPipes);
+    $kwOut = stream_get_contents($kwPipes[1]) . stream_get_contents($kwPipes[2]);
+    proc_close($kwP);
+    MuDesk\Files::remove("$tmp/kw");
+    @unlink("$tmp/keywatch.php");
+    check('key files: the new one never readable by others, not even before its permissions are set (the umask put back)', $kwOut, '[["600"],"22"]');
 }
 touch("$tmp/data/trace/fedcba9876543210fedcba9876543210.log", time() - 8 * 86400);
 // (one gone between its listing and its date, removed by another request's cleanup: here a link that leads nowhere, where
@@ -4889,16 +6509,16 @@ $legacy = static function (string $mode, int $method, int $level, string $cert, 
     proc_close($p);
     return [$r, $pin !== '' ? 'pinned' : 'none', $got, $said, $c->rdpSecurity];
 };
-check('Standard RDP Security: XP (no negotiation), 2003 refusing TLS or sharing no TLS (TLS 1.2, then 1.0, then without), PROTOCOL_RDP chosen; proprietary and X.509 keys; each method; licensing asked encrypted; redirection; TLS-only connection refused', [
-    $legacy('xp', 2, 2, 'proprietary'), $legacy('refuse', 16, 3, 'x509'), $legacy('select0', 1, 1, 'proprietary'), $legacy('licreq', 8, 2, 'x509'),
+check('Standard RDP Security: XP (no negotiation), 2003 refusing TLS or sharing no TLS (TLS 1.2, then 1.0, then without), PROTOCOL_RDP chosen; proprietary and X.509 keys; 128-bit and FIPS; licensing asked encrypted; redirection; TLS-only connection refused', [
+    $legacy('xp', 2, 2, 'proprietary'), $legacy('refuse', 16, 3, 'x509'), $legacy('select0', 2, 1, 'proprietary'), $legacy('licreq', 16, 2, 'x509'),
     $legacy('redirect', 2, 3, 'proprietary'), $legacy('xp', 2, 2, 'proprietary', 'tls'), $legacy('tlsfail', 2, 2, 'proprietary')],
-    [['connected', 'pinned', ['05'], ['x224 3', 'methods 0x1b', 'info ana Clave-XP-1', 'confirm ok', 'input 001e011e events 2'], '128-bit'],
-     ['connected', 'pinned', ['05'], ['x224 3', 'x224 none', 'methods 0x1b', 'info ana Clave-XP-1', 'confirm ok', 'input 001e011e events 2'], 'FIPS'],
-     ['connected', 'pinned', ['05'], ['x224 3', 'methods 0x1b', 'info ana Clave-XP-1', 'confirm ok', 'input 001e011e events 2'], '40-bit'],
-     ['connected', 'pinned', ['05'], ['x224 3', 'methods 0x1b', 'info ana Clave-XP-1', 'license reply encrypted', 'confirm ok', 'input 001e011e events 2'], '56-bit'],
-     ['redirected to 10.9.8.7', 'pinned', [], ['x224 3', 'methods 0x1b', 'info ana Clave-XP-1'], '128-bit'],
+    [['connected', 'pinned', ['05'], ['x224 3', 'methods 0x12', 'info ana Clave-XP-1', 'confirm ok', 'input 001e011e events 2'], '128-bit'],
+     ['connected', 'pinned', ['05'], ['x224 3', 'x224 none', 'methods 0x12', 'info ana Clave-XP-1', 'confirm ok', 'input 001e011e events 2'], 'FIPS'],
+     ['connected', 'pinned', ['05'], ['x224 3', 'methods 0x12', 'info ana Clave-XP-1', 'confirm ok', 'input 001e011e events 2'], '128-bit'],
+     ['connected', 'pinned', ['05'], ['x224 3', 'methods 0x12', 'info ana Clave-XP-1', 'license reply encrypted', 'confirm ok', 'input 001e011e events 2'], 'FIPS'],
+     ['redirected to 10.9.8.7', 'pinned', [], ['x224 3', 'methods 0x12', 'info ana Clave-XP-1'], '128-bit'],
      ['rdp_security', 'none', [], ['x224 1', 'methods none', 'error closed'], null],
-     ['connected', 'pinned', ['05'], ['x224 3', 'x224 3', 'x224 none', 'methods 0x1b', 'info ana Clave-XP-1', 'confirm ok', 'input 001e011e events 2'], '128-bit']]);
+     ['connected', 'pinned', ['05'], ['x224 3', 'x224 3', 'x224 none', 'methods 0x12', 'info ana Clave-XP-1', 'confirm ok', 'input 001e011e events 2'], '128-bit']]);
 // a computer seen with TLS (1.2 or 1.0) that then refuses it, answers without negotiation, picks PROTOCOL_RDP or shares no
 // TLS: refused (someone in between answering for it), the password never sent; seen only without TLS, as before; how TLS
 // went forgotten (its certificate forgotten on purpose in the connection): taken again. Before, taken, its key asked about
@@ -4913,33 +6533,38 @@ $dgForgot[] = Transport::hadTls('dg.test:1');
 check('Standard RDP Security: refused from a computer seen with TLS (no negotiation, TLS refused, PROTOCOL_RDP, no TLS shared), the password not sent; forgotten on purpose: taken',
     [array_column($dgRuns, 0), array_map(static fn(array $r): bool => preg_grep('/^info /', $r[3]) !== [], $dgRuns), $dgForgot],
     [['rdp_downgrade', 'rdp_downgrade', 'rdp_downgrade', 'rdp_downgrade', 'connected'], [false, false, false, false, true], [true, false]]);
+// only 128-bit and FIPS offered (methods 0x12), and a server choosing 40 or 56 bits refused before anything is sent: those
+// keys are found offline, and the server's choice comes in data nothing authenticates (someone in between lowering it).
+// Before, all four offered (0x1B) and taken
+check('Standard RDP Security: a server choosing 40 or 56-bit keys refused before the password', [$legacy('xp', 1, 2, 'proprietary'), $legacy('xp', 8, 2, 'x509')],
+    [['rdp_weak_encryption', 'none', [], ['x224 3', 'methods 0x12', 'error closed'], null], ['rdp_weak_encryption', 'none', [], ['x224 3', 'methods 0x12', 'error closed'], null]]);
 // ... and a License Request that does not ask for the client's licensing PDUs encrypted: answered in the clear, as the
 // specification has it (an encrypted one is not read as a licensing PDU there)
 check('Standard RDP Security: a License Request not asking for encryption answered in the clear', $legacy('licplain', 2, 2, 'x509'),
-    ['connected', 'pinned', ['05'], ['x224 3', 'methods 0x1b', 'info ana Clave-XP-1', 'license reply plain', 'confirm ok', 'input 001e011e events 2'], '128-bit']);
+    ['connected', 'pinned', ['05'], ['x224 3', 'methods 0x12', 'info ana Clave-XP-1', 'license reply plain', 'confirm ok', 'input 001e011e events 2'], '128-bit']);
 // a server refusing TLS as it has no certificate (SSL_CERT_NOT_ON_SERVER): asked again without TLS, as for one that does
 // not allow it (before, the session ended)
 check('Standard RDP Security: a server without a TLS certificate asked again without TLS', $legacy('nocert', 2, 2, 'proprietary'),
-    ['connected', 'pinned', ['05'], ['x224 3', 'x224 none', 'methods 0x1b', 'info ana Clave-XP-1', 'confirm ok', 'input 001e011e events 2'], '128-bit']);
+    ['connected', 'pinned', ['05'], ['x224 3', 'x224 none', 'methods 0x12', 'info ana Clave-XP-1', 'confirm ok', 'input 001e011e events 2'], '128-bit']);
 // ... and one without the server's certificate: answered with the key of Standard RDP Security's server data (before, a
 // truncated PDU: the session ended at licensing)
 check('Standard RDP Security: a License Request without the server\'s certificate answered with its key', $legacy('licnocert', 2, 2, 'proprietary'),
-    ['connected', 'pinned', ['05'], ['x224 3', 'methods 0x1b', 'info ana Clave-XP-1', 'license reply plain', 'confirm ok', 'input 001e011e events 2'], '128-bit']);
+    ['connected', 'pinned', ['05'], ['x224 3', 'methods 0x12', 'info ana Clave-XP-1', 'license reply plain', 'confirm ok', 'input 001e011e events 2'], '128-bit']);
 // a server (or a man in the middle posing as an old one) that encrypts nothing: refused before anything is sent (before, the
 // password went in the clear and no key was checked); a redirection sent as 0x0C00 (encrypted, without SEC_ENCRYPT) read
 // (before: refused as a bad one); a PDU or a fast-path update in the clear at a level that encrypts everything the server
 // sends: refused (before, taken: text in the clipboard, files in the shared folder from someone who cannot break the key)
 check('Standard RDP Security: a server that encrypts nothing refused before the password; a redirection as 0x0C00 read; a PDU in the clear refused where all is encrypted', [
     $legacy('none', 2, 2, 'proprietary'), $legacy('noblock', 2, 2, 'proprietary'), $legacy('redir0c00', 2, 2, 'proprietary'),
-    $legacy('plain', 2, 2, 'proprietary'), $legacy('plainfast', 8, 3, 'x509')],
-    [['rdp_unencrypted', 'none', [], ['x224 3', 'methods 0x1b', 'error closed'], null],
-     ['rdp_unencrypted', 'none', [], ['x224 3', 'methods 0x1b', 'error closed'], null],
-     ['redirected to 10.9.8.7', 'pinned', [], ['x224 3', 'methods 0x1b', 'info ana Clave-XP-1'], '128-bit'],
-     ['protocol', 'pinned', [], ['x224 3', 'methods 0x1b', 'info ana Clave-XP-1', 'error not a Send Data Request: 0300000902f0802180'], '128-bit'],   // (its disconnection)
-     ['protocol', 'pinned', [], ['x224 3', 'methods 0x1b', 'info ana Clave-XP-1', 'confirm ok', 'input clear 000902f0802180 events 0'], '56-bit']]);
+    $legacy('plain', 2, 2, 'proprietary'), $legacy('plainfast', 16, 3, 'x509')],
+    [['rdp_unencrypted', 'none', [], ['x224 3', 'methods 0x12', 'error closed'], null],
+     ['rdp_unencrypted', 'none', [], ['x224 3', 'methods 0x12', 'error closed'], null],
+     ['redirected to 10.9.8.7', 'pinned', [], ['x224 3', 'methods 0x12', 'info ana Clave-XP-1'], '128-bit'],
+     ['protocol', 'pinned', [], ['x224 3', 'methods 0x12', 'info ana Clave-XP-1', 'error not a Send Data Request: 0300000902f0802180'], '128-bit'],   // (its disconnection)
+     ['protocol', 'pinned', [], ['x224 3', 'methods 0x12', 'info ana Clave-XP-1', 'confirm ok', 'input clear 000902f0802180 events 0'], 'FIPS']]);
 // a Channel Join Confirm for another channel than the one asked for: refused (before, the confirm of any channel was taken)
 check('MCS: a channel join confirmed for another channel refused', $legacy('joinother', 2, 2, 'proprietary'),
-    ['protocol', 'pinned', [], ['x224 3', 'methods 0x1b', 'error not a join: 0300000902f0802180'], '128-bit']);   // (its disconnection)
+    ['protocol', 'pinned', [], ['x224 3', 'methods 0x12', 'error not a join: 0300000902f0802180'], '128-bit']);   // (its disconnection)
 // the server's key: its pin not the same for two keys whose modulus and exponent run together the same way (before,
 // "n \0 e": a modulus with 00 01 more and an exponent of 1 gave the pin of the real key); a key with an exponent of 1 or
 // even, an even modulus, or one under 512 bits refused (an exponent of 1 sent the client random as it was)
@@ -5258,6 +6883,19 @@ check('NLA: oversized TSRequest refused at once', [$e instanceof MuDesk\Rdp\Prot
 $dt->close();
 fclose($dconn);
 fclose($dsrv);
+// NLA: the errorCode of a server's TSRequest said as what it is: the logon hours and the workstations, the account's
+// restrictions; a server that could not check the password (no domain controller, a broken trust, NTLM blocked, its
+// clock), not the user's failure (before, each was a wrong password, counted against a Windows account's sign-in)
+$nlaErr = new ReflectionMethod(MuDesk\Rdp\CredSsp::class, 'response');
+check('NLA: the server\'s error codes said as what they are, not all as a wrong password', array_map(static function (int $code) use ($nlaErr): ?string {
+    try {
+        $nlaErr->invoke(null, Der::seq(Der::ctx(0, Der::int(6)), Der::ctx(4, Der::int($code))));
+    } catch (MuDesk\Rdp\ProtocolException $e) {
+        return $e->key;
+    }
+    return null;
+}, [0xC000006D, 0xC000006F, 0xC0000070, 0xC000005E, 0xC000018D, 0xC0000418, 0xC0000133, 0xC0000001]),
+    ['auth_failed', 'account_restricted', 'account_restricted', 'protocol', 'protocol', 'protocol', 'protocol', 'auth_failed']);
 
 // connection phase: a host that goes silent (before X.224, or in the TLS handshake) holds the PHP worker Transport::WAIT
 // seconds, not 20 (each such session is a worker the web pages lack); both cases at once in two processes
@@ -5322,7 +6960,19 @@ $probe = stream_socket_server('tcp://127.0.0.1:0');
 $wport = (int)substr((string)strrchr((string)stream_socket_get_name($probe, false), ':'), 1);
 fclose($probe);
 $nul = PHP_OS_FAMILY === 'Windows' ? 'NUL' : '/dev/null';
-$web = proc_open([PHP_BINARY, '-S', "127.0.0.1:$wport", '-t', "$app/public"], [1 => ['file', $nul, 'w'], 2 => ['file', $nul, 'w']], $wpipes);
+$web = proc_open([PHP_BINARY, '-S', "127.0.0.1:$wport", '-t', "$app/public"], [1 => ['file', $nul, 'w'], 2 => ['file', "$tmp/web.log", 'w']], $wpipes);
+// all a request to it gets; none at all said on the standard error, with how long it took and what the server said last (seen
+// twice in some twenty runs of the suite: the check after it then fails with nothing to tell why)
+$webSaid = static function ($s) use ($web, $tmp): string {
+    $t = microtime(true);
+    $r = (string)stream_get_contents($s);
+    if ($r === '') {
+        $st = proc_get_status($web);
+        fwrite(STDERR, sprintf("no answer from the test's web server at %s, after %.1f s (timed out: %s; running: %s, exit code %d); its last lines:\n%s\n", date('H:i:s'), microtime(true) - $t,
+            json_encode(stream_get_meta_data($s)['timed_out']), json_encode($st['running']), $st['exitcode'], implode("\n", array_slice(explode("\n", trim((string)@file_get_contents("$tmp/web.log"))), -12))));
+    }
+    return $r;
+};
 for ($i = 0; $i < 100 && !($ws = @fsockopen('127.0.0.1', $wport)); $i++) {
     usleep(50000);
 }
@@ -5399,13 +7049,14 @@ check('the RDP password sealed in memory: not in the clear in the client, NTLM o
     [$pwSeen, $pwSecret->reveal(), $pwSecret->isEmpty(), MuDesk\Secret::from('')->isEmpty(), $pwShown($pwSecret), $pwSer, $pwOpened, $pwLeft, $pwOther, $pwClear],
     [[false, false, false], $pwPlain, false, true, false, 'refused', $pwPlain, [['c', 'w'], ''], '', [$pwPlain, ['c'], '']]);
 // ... and the same NTLMv2 answer from it sealed as from it in the clear (MS-NLMP's test vector, as above)
-// a browser signed in on the test copy (its session file); RDP hosts on this computer allowed
+// a browser signed in on the test copy (its session file, with the sign-in's wid that each sign-in sets: without it a remote
+// session is refused, see Auth::stillSignedIn); RDP hosts on this computer allowed
 $wu    = MuDesk\Users::create('webuser', 'Web-user-' . bin2hex(random_bytes(6)), 'user', false);
 $wsid  = bin2hex(random_bytes(16));
 $wcsrf = bin2hex(random_bytes(16));
 $ser   = static fn(string $v): string => 's:' . strlen($v) . ':"' . $v . '";';
 file_put_contents("$tmp/data/sessions/sess_$wsid", 'uid|' . $ser($wu['id']) . 'username|' . $ser('webuser') . 'sv|i:1;since|i:' . time()
-    . ';seen|i:' . time() . ';csrf|' . $ser($wcsrf) . 'bind|' . $ser(hash('sha256', 'test')));
+    . ';seen|i:' . time() . ';csrf|' . $ser($wcsrf) . 'bind|' . $ser(hash('sha256', 'test')) . 'wid|' . $ser(bin2hex(random_bytes(16))));
 MuDesk\Settings::save(['targets' => ['mode' => 'list', 'list' => ['127.0.0.1']]]);
 $wreq   = static function (string $query, string $body = '') use ($wport, $wsid, $wcsrf) {   // the request sent: its socket
     $s = fsockopen('127.0.0.1', $wport, $en, $es, 5);
@@ -5413,8 +7064,8 @@ $wreq   = static function (string $query, string $body = '') use ($wport, $wsid,
         . "Content-Type: application/octet-stream\r\nContent-Length: " . strlen($body) . "\r\n\r\n$body");
     return $s;
 };
-$wres   = static function ($s): array {                                    // [status, body]
-    $r = (string)stream_get_contents($s);
+$wres   = static function ($s) use ($webSaid): array {                     // [status, body]
+    $r = $webSaid($s);
     fclose($s);
     return [(int)substr($r, 9, 3), substr($r, (int)strpos($r, "\r\n\r\n") + 4)];
 };
@@ -5556,6 +7207,18 @@ MuDesk\Connections::delete($wu['id'], $vc['id']);
 // it could not wait on proc_open's pipes there)
 {
     $wsWin = PHP_OS_FAMILY === 'Windows';
+    $wsMac = PHP_OS_FAMILY === 'Darwin';                                  // (macOS: no /proc, its processes and sockets from ps and lsof)
+    // a page's session holds its browser's connection itself (MuDesk\WsDirect): on Linux a copy of the service (pcntl_fork),
+    // on Windows with PHP's sockets extension (the connection duplicated for its PHP); else its frames go through the service
+    // (as the PHPs the tests start have them: their php.ini's, never this run's own -d options, which they are not given)
+    $wsChild = static function (string $fn): bool {
+        $p = proc_open([PHP_BINARY, '-r', 'echo (int)function_exists(' . var_export($fn, true) . ');'], [1 => ['pipe', 'w'], 2 => ['pipe', 'w']], $pp);
+        $out = trim((string)stream_get_contents($pp[1]));
+        proc_close($p);
+        return $out === '1';
+    };
+    $wsDirect = !$wsMac && $wsChild($wsWin ? 'socket_wsaprotocol_info_export' : 'pcntl_fork');
+    $wsChildSockets = $wsChild('socket_create');
     // (Windows) the PHPs of the service's sessions (started by its spawner): the memory_limit each was given
     $wsBacks = static function () use ($app): array {
         $ps = "Get-CimInstance Win32_Process -Filter \"Name='php.exe'\" | ForEach-Object { [string]\$_.ProcessId + [char]9 + \$_.CommandLine }";
@@ -5597,6 +7260,14 @@ MuDesk\Connections::delete($wu['id'], $vc['id']);
     };
     $wsKids = static function (int $pid): array {                         // the processes whose parent is $pid: [pid => state]
         $k = [];
+        if (PHP_OS_FAMILY === 'Darwin') {
+            foreach (explode("\n", (string)shell_exec('ps -axo pid=,ppid=,state=')) as $l) {
+                if (preg_match('/^\s*(\d+)\s+(\d+)\s+(\S)/', $l, $m) && (int)$m[2] === $pid) {
+                    $k[(int)$m[1]] = $m[3];
+                }
+            }
+            return $k;
+        }
         foreach (glob('/proc/[0-9]*/stat') ?: [] as $f) {
             if (preg_match('/^(\d+) \(.*\) (\S) (\d+) /s', (string)@file_get_contents($f), $m) && (int)$m[3] === $pid) {
                 $k[(int)$m[1]] = $m[2];
@@ -5604,13 +7275,15 @@ MuDesk\Connections::delete($wu['id'], $vc['id']);
         }
         return $k;
     };
-    $wsRun = static function (array $phpArgs, string $mode = 'browser') use ($app, $tmp, $nul, $cnf, $wu, $wsid, $wcsrf, $wsSend, $wsNext, $wsKids, $wsWin, $wsBacks): array {
+    $wsRun = static function (array $phpArgs, string $mode = 'browser') use ($app, $tmp, $nul, $cnf, $wu, $wsid, $wcsrf, $wsSend, $wsNext, $wsKids, $wsWin, $wsMac, $wsBacks, $wsDirect): array {
         $free = stream_socket_server('tcp://127.0.0.1:0');
         $port = (int)substr((string)strrchr((string)stream_socket_get_name($free, false), ':'), 1);
         fclose($free);
         $cfg0 = (string)file_get_contents("$app/config.php");
         file_put_contents("$app/config.php", '<?php return ["data_dir" => ' . var_export("$tmp/data", true) . ', "confirm_new_certificates" => false, "websocket_listen" => "127.0.0.1:' . $port . '"];');
-        $srv  = proc_open([PHP_BINARY, '-d', 'memory_limit=-1', ...$phpArgs, "$app/tools/ws-server.php"], [1 => ['file', $nul, 'w'], 2 => ['pipe', 'w']], $srvPipes,
+        $mode === 'held' && file_put_contents("$app/tools/ws-server-held.php",                   // (its sessions told 2 s after their browser left)
+            (string)preg_replace('/^const STOP_AFTER = [^;]+;/m', 'const STOP_AFTER = 2;', (string)file_get_contents("$app/tools/ws-server.php")));
+        $srv  = proc_open([PHP_BINARY, '-d', 'memory_limit=-1', ...$phpArgs, $mode === 'held' ? "$app/tools/ws-server-held.php" : "$app/tools/ws-server.php"], [1 => ['file', $nul, 'w'], 2 => ['pipe', 'w']], $srvPipes,
             null, null, $wsWin ? ['bypass_shell' => true, 'create_process_group' => true] : []);   // (no limit: its sessions get 256M; Windows: Ctrl+Break its own)
         $listening = trim((string)fgets($srvPipes[2]));
         file_put_contents("$app/config.php", $cfg0);
@@ -5623,7 +7296,7 @@ MuDesk\Connections::delete($wu['id'], $vc['id']);
             stream_set_timeout($s, 30);
             $key = base64_encode(random_bytes(16));
             fwrite($s, "GET /public/ws HTTP/1.1\r\nHost: mudesk.test\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Key: $key\r\nSec-WebSocket-Version: 13\r\n"
-                . "Origin: $origin\r\nUser-Agent: test\r\nCookie: MUDESKSID=" . ($cookieSid ?? $wsid) . "\r\nX-Forwarded-For: 203.0.113.9\r\nX-Forwarded-Proto: https\r\n\r\n");
+                . "Origin: $origin\r\nUser-Agent: test\r\nCookie: " . MuDesk\Auth::cookie(MuDesk\Auth::SESSION_COOKIE, true) . '=' . ($cookieSid ?? $wsid) . "\r\nX-Forwarded-For: 203.0.113.9\r\nX-Forwarded-Proto: https\r\n\r\n");
             $head = '';
             while (!str_contains($head, "\r\n\r\n") && ($c = fread($s, 1)) !== false && $c !== '') {
                 $head .= $c;
@@ -5665,8 +7338,10 @@ MuDesk\Connections::delete($wu['id'], $vc['id']);
         }
         // a whole session
         // (Windows: what the RDP host says goes through a file, a pipe there cannot be read without waiting for it)
+        // ('twice': as 'xp', each read waiting 60 s, not 10: on Windows the test lists the session's PHPs with PowerShell, 10 s
+        // and more on a busy computer, before it sends the key, and the host hung up first: the session ended as disconnected)
         $lpOut = "$tmp/legacy-" . bin2hex(random_bytes(4)) . '.out';
-        $lp    = proc_open([PHP_BINARY, __DIR__ . '/fixtures/legacy_server.php', 'xp', '2', '2', 'proprietary', $cnf],
+        $lp    = proc_open([PHP_BINARY, __DIR__ . '/fixtures/legacy_server.php', 'twice', '2', '2', 'proprietary', $cnf],
             [1 => $wsWin ? ['file', $lpOut, 'w'] : ['pipe', 'w'], 2 => ['file', $nul, 'w']], $lpPipes);
         $lpLines = static function () use (&$lpPipes, $lpOut, $wsWin): array {   // what it said so far, whole lines only
             if ($wsWin) {
@@ -5703,10 +7378,16 @@ MuDesk\Connections::delete($wu['id'], $vc['id']);
                 $started[] = $cl[array_search('-d', $cl, true) + 1] ?? '';
             }
         }
+        foreach ($wsMac ? explode("\n", (string)shell_exec('ps -axwwo command=')) : [] as $l) {
+            if (str_contains($l, "$app/tools/ws-session.php") && preg_match('/-d (memory_limit=\S+)/', $l, $m)) {
+                $started[] = $m[1];
+            }
+        }
         $kids = count($wsKids($srvPid));
         // the service's sockets (its port, the browsers; not those it got from this test, which started it) held by its sessions
-        $sockets = static fn(int|string $pid): array => array_filter(array_map(static fn($f) => (string)@readlink($f), glob("/proc/$pid/fd/*") ?: []),
-            static fn($l) => str_starts_with($l, 'socket:'));
+        $sockets = static fn(int|string $pid): array => $wsMac
+            ? array_values(preg_grep('/^n/', explode("\n", (string)shell_exec('lsof -nP -a -i -F n -p ' . ($pid === 'self' ? getmypid() : (int)$pid) . ' 2> /dev/null'))))
+            : array_filter(array_map(static fn($f) => (string)@readlink($f), glob("/proc/$pid/fd/*") ?: []), static fn($l) => str_starts_with($l, 'socket:'));
         $theirs  = array_diff($sockets($srvPid), $sockets('self'));
         $held    = 0;
         foreach (array_keys($wsKids($srvPid)) as $kid) {
@@ -5728,6 +7409,10 @@ MuDesk\Connections::delete($wu['id'], $vc['id']);
         array_map('fclose', $idle);
         $wsSend($ws, 2, pack('V', 0) . "\x01\x02\x00\x30\x01\x30");          // 'b' before the session's token: never taken
         $wsSend($ws, 1, json_encode(['token' => (string)($state['token'] ?? '')]));
+        // the key reaches the session on the connection it already has with the service: the session's own way in (its mode
+        // file, which HTTP's sends read) gone changes nothing. Before, each message went on a connection of its own to that
+        // way in (on Windows each left a port taken for minutes: a few sessions moving the mouse took them all)
+        @unlink(MuDesk\Config::dir("run/$sid.mode"));
         $wsSend($ws, 2, pack('V', 0) . "\x01\x02\x00\x1e\x01\x1e");          // 'a' down and up, as the page sends it
         $heard = [];
         $wsWin || stream_set_blocking($lpPipes[1], false);
@@ -5747,7 +7432,14 @@ MuDesk\Connections::delete($wu['id'], $vc['id']);
             }
             $stopped = [$last[0] ?? null];                                    // (its browser let go: the socket ends)
         }
+        $hold = $mode === 'held' ? (int)array_key_first($wsKids($srvPid)) : 0;   // (a session that does not end: held, SIGSTOP)
+        $hold > 0 && posix_kill($hold, SIGSTOP);
         fclose($ws);                                                          // the browser leaves
+        if ($hold > 0) {                                                      // (told to end 3-5 s later: SIGTERM, which waits until it goes on)
+            usleep(8000000);                                                  // (a session holding its browser itself: the service sees it left within a second)
+            $stopped = [posix_kill($hold, 0)];                                // (still there: told, not ended, STOP_KILL not past)
+            posix_kill($hold, SIGCONT);
+        }
         $gone = false;
         for ($end = microtime(true) + 20; microtime(true) < $end && !($gone = MuDesk\Sessions::info($sid) === null); usleep(100000)) {
         }
@@ -5761,19 +7453,24 @@ MuDesk\Connections::delete($wu['id'], $vc['id']);
         $said = (string)stream_get_contents($srvPipes[2]);                    // (its sessions' messages too: none a PHP warning)
         $code = proc_close($srv);
         $mode === 'stale' && touch("$app/src/bootstrap.php", time());
+        $mode === 'held' && @unlink("$app/tools/ws-server-held.php");
         MuDesk\Connections::delete($wu['id'], $conn['id']);
         $warned = array_values(preg_grep('/(Warning|Notice|Deprecated|Fatal error)/', explode("\n", $said)));
         $mode === 'service' && $stopped[] = $code;
+        // (a session holding its browser's connection itself, WsDirect: on Linux a copy of the service, on Windows with PHP's
+        // sockets extension; the service stopping tells it to end, and it closes that connection itself, its end audited as
+        // stopped)
+        $direct = $mode !== 'stale' && ($wsWin || $wsMac ? $wsDirect : function_exists('pcntl_fork') && !in_array('disable_functions=pcntl_fork', $phpArgs, true));
         $mode === 'stale' && $stopped = [str_contains($said, 'the code changed since it started')];
         return [str_starts_with($listening, 'MuDeskClient WebSocket: listening'), $evilStatus, [$badStatus, $badKey], $badSaid, $bigSaid, $warned, $stopped, [$status, $key],
             isset($state['token']), $state['connected'] ?? null, $info['ip'] ?? null, $info['mem_limit'] ?? null, $started, $kids, $held,
             preg_grep('/^input /', $heard) ? array_values(preg_grep('/^input /', $heard))[0] : $heard, $gone,
-            count($ended) === 1 && ($ended[0]['reason'] ?? '') === 'browser_closed', $left, $nosSaid, $hugeSaid];
+            count($ended) === 1 && ($ended[0]['reason'] ?? '') === ($mode === 'held' || ($mode === 'service' && $direct) ? 'stopped' : 'browser_closed'), $left, $nosSaid, $hugeSaid];
     };
-    $wsCopy = function_exists('pcntl_fork') && function_exists('posix_kill');   // (PHP's command line on Linux has them)
+    $wsCopy = PHP_OS_FAMILY === 'Linux' && function_exists('pcntl_fork') && function_exists('posix_kill');   // (PHP's command line on Linux has them)
     $wsSame = [true, 403, [101, true], [[1, '{"error":"csrf"}'], 8], [8, 1002], [], null, [101, true], true, true, '203.0.113.9', '256M'];
-    check('WebSocket service, a session a copy of it: another site refused; a refusal before the frames said as text, a message too large before it let go; no PHP warning of it or its sessions; a whole session as over HTTP (its frames, the client\'s address, its memory limit, none of the service\'s sockets held by it, a key reaching the computer and none sent before its token, its end when the browser leaves, its process reaped)',
-        $wsCopy ? $wsRun([]) : 'no pcntl here', $wsCopy ? [...$wsSame, [], 1, 0, 'input 001e011e events 2', true, true, [], [8, 1008], [8, 1002]] : 'no pcntl here');
+    check('WebSocket service, a session a copy of it: another site refused; a refusal before the frames said as text, a message too large before it let go; no PHP warning of it or its sessions; a whole session as over HTTP (its frames, the client\'s address, its memory limit, of the service\'s sockets only its own browser\'s held by it, as it holds that connection itself, a key reaching the computer and none sent before its token, its end when the browser leaves, its process reaped)',
+        $wsCopy ? $wsRun([]) : 'no pcntl here', $wsCopy ? [...$wsSame, [], 1, 1, 'input 001e011e events 2', true, true, [], [8, 1008], [8, 1002]] : 'no pcntl here');
     check('WebSocket service, a session in a PHP started for it (no pcntl_fork; on Windows by its spawner, connected back): the same, that PHP given 256M (it started with more than nine of the service\'s descriptors open, none of its sockets held)',
         $wsRun(['-d', 'disable_functions=pcntl_fork']), [...$wsSame, ['memory_limit=256M'], 1, 0, 'input 001e011e events 2', true, true, [], [8, 1008], [8, 1002]]);
     // stopped (SIGTERM: systemd, a new install), the service closes its sessions' input: they end as when their browser goes
@@ -5781,14 +7478,311 @@ MuDesk\Connections::delete($wu['id'], $vc['id']);
     // without a restart): the next session in a PHP started for it, which reads the code anew, and said so in its log
     $wsStop = $wsSame;
     $wsStop[6] = [null, 143];
+    $wsStopDirect = $wsSame;                                                  // (a session holding its browser itself closes it: a close frame)
+    $wsStopDirect[6] = [8, 143];
     $wsStale = $wsSame;
     $wsStale[6] = [true];
     check('WebSocket service stopped with sessions open: each ends as when its browser goes, the service out with 143; its code changed since it started: a PHP started for the next session',
         $wsCopy ? [$wsRun([], 'service'), $wsRun([], 'stale')] : 'no pcntl here',
-        $wsCopy ? [[...$wsStop, [], 1, 0, 'input 001e011e events 2', true, true, [], [8, 1008], [8, 1002]], [...$wsStale, ['memory_limit=256M'], 1, 0, 'input 001e011e events 2', true, true, [], [8, 1008], [8, 1002]]] : 'no pcntl here');
+        $wsCopy ? [[...$wsStopDirect, [], 1, 1, 'input 001e011e events 2', true, true, [], [8, 1008], [8, 1002]], [...$wsStale, ['memory_limit=256M'], 1, 0, 'input 001e011e events 2', true, true, [], [8, 1008], [8, 1002]]] : 'no pcntl here');
     // (Windows) stopped by its Windows service (Ctrl+Break, as tools/windows sends it): the same, out with 143
     check('WebSocket service on Windows stopped with sessions open (Ctrl+Break): each ends as when its browser goes, the service out with 143',
-        $wsWin ? $wsRun([], 'service') : 'not Windows', $wsWin ? [...$wsStop, ['memory_limit=256M'], 1, 0, 'input 001e011e events 2', true, true, [], [8, 1008], [8, 1002]] : 'not Windows');
+        $wsWin ? $wsRun([], 'service') : 'not Windows', $wsWin ? [...($wsDirect ? $wsStopDirect : $wsStop), ['memory_limit=256M'], 1, 0, 'input 001e011e events 2', true, true, [], [8, 1008], [8, 1002]] : 'not Windows');
+    // (macOS) stopped by launchd (SIGTERM): the same
+    $wsMac && check('WebSocket service on macOS stopped with sessions open (SIGTERM): each ends as when its browser goes, the service out with 143',
+        $wsRun([], 'service'), [...$wsStop, ['memory_limit=256M'], 1, 0, 'input 001e011e events 2', true, true, [], [8, 1008], [8, 1002]]);
+    // a session that does not end when its browser leaves (held here), told to end STOP_AFTER later (SIGTERM): it ends through
+    // rdp.php's own end, audited as stopped, its registration gone, its process reaped. Before, SIGTERM ended it at once: no
+    // end audited, its files left until taken for stale
+    $wsHeld = $wsSame;
+    $wsHeld[6] = [true];
+    check('WebSocket service: a session that does not end when its browser leaves, told to end (SIGTERM): it ends through rdp.php\'s own end, audited as stopped, its registration gone, its process reaped',
+        $wsCopy ? $wsRun([], 'held') : 'no pcntl here', $wsCopy ? [...$wsHeld, [], 1, 1, 'input 001e011e events 2', true, true, [], [8, 1008], [8, 1002]] : 'no pcntl here');
+
+    // the service on a port of its own, $args given ($patch: constants of a copy of it changed, to reach a limit at once;
+    // $stdin: what it reads first): [its process, its pipes, the port of config.php, its first line]
+    $wsStart = static function (array $args = [], array $patch = [], ?string $stdin = null, array $php = ['-d', 'memory_limit=-1']) use ($app, $nul, $tmp, $wsWin): array {
+        $script = "$app/tools/ws-server.php";
+        if ($patch !== []) {
+            $src = (string)file_get_contents($script);
+            foreach ($patch as $const => $value) {
+                $src = (string)preg_replace('/^const ' . $const . ' = [^;]+;/m', "const $const = $value;", $src, 1, $n);
+                $n === 1 || throw new RuntimeException("no constant $const to change");
+            }
+            file_put_contents($script = "$app/tools/ws-server-test.php", $src);
+        }
+        $free = stream_socket_server('tcp://127.0.0.1:0');
+        $port = (int)substr((string)strrchr((string)stream_socket_get_name($free, false), ':'), 1);
+        fclose($free);
+        $cfg0 = (string)file_get_contents("$app/config.php");
+        file_put_contents("$app/config.php", '<?php return ["data_dir" => ' . var_export("$tmp/data", true) . ', "confirm_new_certificates" => false, "websocket_listen" => "127.0.0.1:' . $port . '"];');
+        $p = proc_open([PHP_BINARY, ...$php, $script, ...$args], [0 => ['pipe', 'r'], 1 => ['file', $nul, 'w'], 2 => ['pipe', 'w']], $pp,
+            null, null, $wsWin ? ['bypass_shell' => true, 'create_process_group' => true] : []);
+        $stdin !== null && fwrite($pp[0], $stdin);
+        $line = trim((string)fgets($pp[2]));
+        file_put_contents("$app/config.php", $cfg0);
+        return [$p, $pp, $port, $line];
+    };
+    $wsEnd = static function ($p, array $pp) use ($app): void {
+        proc_terminate($p);
+        foreach ($pp as $h) {
+            is_resource($h) && fclose($h);
+        }
+        proc_close($p);
+        @unlink("$app/tools/ws-server-test.php");
+    };
+    // an opening to port $port as a page's ($skip: bytes that come first, read and given back, after $say is sent): [socket,
+    // status, those bytes]
+    $wsOpen = static function (int $port, string $origin = 'https://mudesk.test', ?string $cookieSid = null, int $skip = 0, string $say = '') use ($wsid, $wsExact): array {
+        $s = stream_socket_client("tcp://127.0.0.1:$port", $en, $es, 5);
+        stream_set_timeout($s, 10);
+        $say !== '' && fwrite($s, $say);
+        $first = $skip > 0 ? $wsExact($s, $skip) : '';
+        fwrite($s, "GET /public/ws HTTP/1.1\r\nHost: mudesk.test\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Key: " . base64_encode(random_bytes(16))
+            . "\r\nSec-WebSocket-Version: 13\r\nOrigin: $origin\r\nUser-Agent: test\r\nCookie: " . MuDesk\Auth::cookie(MuDesk\Auth::SESSION_COOKIE, true) . '=' . ($cookieSid ?? $wsid) . "\r\nX-Forwarded-Proto: https\r\n\r\n");
+        $head = '';
+        while (!str_contains($head, "\r\n\r\n") && ($c = fread($s, 1)) !== false && $c !== '') {
+            $head .= $c;
+        }
+        return [$s, (int)substr($head, 9, 3), $first];
+    };
+
+    // --shard (Windows: one of its service's PHPs, tools/windows): its secret read first on its standard input (without it,
+    // it does not start), a port of its own said with the address it stands for and how many connections it takes, and each
+    // connection it takes answering the service's 32 random bytes with their HMAC-SHA256 under the secret (so its service
+    // knows it is its own PHP; before, the secret itself was sent to whatever connected), then the same opening as ever; a
+    // connection that brings no challenge in time is let go
+    $secret = bin2hex(random_bytes(32));
+    [$shP, $shPipes, $shCfg, $shLine] = $wsStart(['--shard'], ['HANDSHAKE_TIME' => '2'], "$secret\n");
+    preg_match('/^MuDeskClient WebSocket: listening on 127\.0\.0\.1:(\d+) for its service at 127\.0\.0\.1:(\d+), (\d+) connections at most$/', $shLine, $shm);
+    $shNonce = random_bytes(32);
+    [$shS, $shStatus, $shHello] = isset($shm[1]) ? $wsOpen((int)$shm[1], 'https://mudesk.test', null, 32, $shNonce) : [null, 0, ''];
+    $shS && fclose($shS);
+    $shMute = isset($shm[1]) ? stream_socket_client('tcp://127.0.0.1:' . $shm[1], $en, $es, 5) : false;   // (no challenge: let go, nothing said)
+    $shMuteGot = false;
+    if ($shMute) {
+        stream_set_timeout($shMute, 6);
+        $shMuteGot = fread($shMute, 64);
+        fclose($shMute);
+    }
+    $wsEnd($shP, $shPipes);
+    [$nsP, $nsPipes, , $nsLine] = $wsStart(['--shard'], [], "not a secret\n");
+    fclose($nsPipes[0]);
+    $nsCode = proc_close($nsP);
+    check('WebSocket service --shard: its secret first on its standard input (none: not started), its own port said with the address it stands for and how many it takes, each connection answering its service\'s challenge with its HMAC (never the secret), then opened as ever; none in time: let go',
+        [($shm[2] ?? '') === (string)$shCfg, $shm[3] ?? null, $shHello === hash_hmac('sha256', $shNonce, (string)hex2bin($secret), true), str_contains(bin2hex($shHello), $secret), $shStatus, $shMuteGot,
+         $nsLine, $nsCode],
+        [true, $wsWin ? '110' : '240', true, false, 101, '', "MuDeskClient WebSocket: --shard without its service's secret", 1]);
+
+    // (Windows, with PHP's sockets extension) its port of this computer bound exclusively: another process cannot bind it
+    // too (PHP binds every listening socket with SO_REUSEADDR: a process of another account could, and be given some of its
+    // connections)
+    $extDir = (string)ini_get('extension_dir');
+    $extDir = preg_match('~^([A-Za-z]:)?[\\\\/]~', $extDir) ? $extDir : dirname(PHP_BINARY) . '/' . $extDir;   // (relative: to PHP's folder)
+    if ($wsWin && (extension_loaded('sockets') || is_file("$extDir/php_sockets.dll"))) {
+        [$exP, $exPipes, , $exLine] = $wsStart(['--shard'], [], "$secret\n", ['-d', 'memory_limit=-1', ...($wsChildSockets ? [] : ['-d', 'extension=sockets'])]);
+        preg_match('/listening on 127\.0\.0\.1:(\d+) /', $exLine, $exm);
+        $exOther = isset($exm[1]) ? @stream_socket_server('tcp://127.0.0.1:' . $exm[1], $en, $es) : null;
+        [$exS, $exStatus] = isset($exm[1]) ? $wsOpen((int)$exm[1], 'https://mudesk.test', null, 32, random_bytes(32)) : [null, 0];
+        $exS && fclose($exS);
+        $exOther && fclose($exOther);
+        $wsEnd($exP, $exPipes);
+        check('WebSocket service --shard on Windows with PHP\'s sockets extension: its port its own (another process refused it), and taking connections as ever',
+            [isset($exm[1]), $exOther, $exStatus], [true, false, 101]);
+    }
+
+    // pings without reading what comes back: answered once there is room, the last one only (RFC 6455, 5.5.3). Before, each
+    // added its pong to what waited for the browser: one that pinged and never read took up to 8 MB of the service's memory,
+    // and a few such connections, all of it (PRE_FRAMES raised here: a page sends a few frames at most before its request; all
+    // of them within the 128 KB it may send before it)
+    [$pgP, $pgPipes, $pgPort] = $wsStart([], ['PRE_FRAMES' => '100000']);
+    [$pg] = $wsOpen($pgPort);
+    $pings = '';
+    for ($i = 0; $i < 950; $i++) {
+        $p    = str_pad(sprintf('%05d', $i), 125, '.');
+        $mask = random_bytes(4);
+        $pings .= "\x89\xFD" . $mask . ($p ^ substr(str_repeat($mask, 32), 0, 125));
+    }
+    fwrite($pg, $pings);
+    usleep(500000);
+    stream_set_timeout($pg, 1);
+    $pongs = [];
+    while (($f = $wsNext($pg)) !== null && $f[1] !== '') {
+        $f[0] === 10 && $pongs[] = substr($f[1], 0, 5);
+    }
+    fclose($pg);
+    $wsEnd($pgP, $pgPipes);
+    check('WebSocket service: 950 pings in a row, nothing read meanwhile: a few pongs, the last one for the last ping (one each before)',
+        [count($pongs) >= 1 && count($pongs) <= 50, end($pongs)], [true, '00949']);
+
+    // one client address starting more sessions in a minute than SPAWN_PER_IP (each one a process): the next closed as
+    // "try again later" (1013) before any process starts, and its page goes over HTTP, which has its own limits
+    [$spP, $spPipes, $spPort] = $wsStart([], ['SPAWN_PER_IP' => '1']);
+    $spSaid = [];
+    foreach ([1, 2] as $k) {
+        [$sp] = $wsOpen($spPort);
+        $wsSend($sp, 1, json_encode(['csrf' => 'wrong', 'body' => ['c' => 'x', 'sid' => bin2hex(random_bytes(16))]]));
+        $f = $wsNext($sp);
+        $spSaid[] = $f[0] === 8 ? [8, unpack('n', $f[1])[1]] : [$f[0], $f[1]];
+        fclose($sp);
+    }
+    $wsEnd($spP, $spPipes);
+    check('WebSocket service: a second session from one address past its starts in a minute: closed with 1013 before a process starts (the first one started, refused by rdp.php)',
+        $spSaid, [[1, '{"error":"csrf"}'], [8, 1013]]);
+
+    // (Windows) its spawner gone: no connection taken any more (the page goes over HTTP: before, each was taken and refused
+    // at once), and the service ends once its sessions did (exit 1: its Windows service starts it again)
+    if ($wsWin) {
+        [$sdP, $sdPipes, $sdPort] = $wsStart();
+        $sdPid = (int)proc_get_status($sdP)['pid'];
+        $sdPs  = "Get-CimInstance Win32_Process -Filter \"ParentProcessId=$sdPid\" | Where-Object { \$_.CommandLine -like '*--spawner*' } | ForEach-Object { Stop-Process -Id \$_.ProcessId -Force; 'killed' }";
+        $sdK   = proc_open(['powershell', '-NoProfile', '-NonInteractive', '-Command', $sdPs], [1 => ['pipe', 'w'], 2 => ['file', 'NUL', 'w']], $sdKp);
+        $sdKilled = trim((string)stream_get_contents($sdKp[1]));
+        proc_close($sdK);
+        for ($end = microtime(true) + 5, $sdCode = null; microtime(true) < $end && ($st = proc_get_status($sdP))['running']; usleep(100000)) {
+        }
+        $sdCode = $st['running'] ? 'running' : $st['exitcode'];
+        $sdRefused = @stream_socket_client("tcp://127.0.0.1:$sdPort", $en, $es, 2) === false;
+        $wsEnd($sdP, $sdPipes);
+        check('WebSocket service on Windows, its spawner gone: no connection taken any more, and the service ends (1, to be started again)',
+            [$sdKilled, $sdCode, $sdRefused], ['killed', 1, true]);
+    }
+
+    // (Windows) its Windows service's program (tools/windows), compiled here as its installer compiles it: it takes the
+    // connections itself and gives them to its PHPs (--shard), another started as they fill up. 250 browsers at once, more
+    // than PHP for Windows can wait on in one process (256 sockets: before, those past it were never answered), each
+    // answered by one of three PHPs or more; the program ended, its PHPs end with it (its job)
+    $csc = getenv('WINDIR') . '\Microsoft.NET\Framework64\v4.0.30319';
+    if ($wsWin && is_file("$csc\\csc.exe")) {
+        $hostExe = "$tmp\\ws-host.exe";
+        exec('"' . "$csc\\csc.exe" . '" /noconfig /nologo /target:exe /optimize+ "/out:' . $hostExe . '" "/reference:' . "$csc\\System.dll" . '" "/reference:'
+            . "$csc\\System.ServiceProcess.dll" . '" "' . realpath(__DIR__ . '/../tools/windows/MuDeskClientWebSocket.cs') . '" 2>&1', $cscOut, $cscCode);
+        $free = stream_socket_server('tcp://127.0.0.1:0');
+        $hPort = (int)substr((string)strrchr((string)stream_socket_get_name($free, false), ':'), 1);
+        fclose($free);
+        $cfg0 = (string)file_get_contents("$app/config.php");
+        file_put_contents("$app/config.php", '<?php return ["data_dir" => ' . var_export("$tmp/data", true) . ', "confirm_new_certificates" => false, "websocket_listen" => "127.0.0.1:'
+            . $hPort . '", "trusted_proxies" => ["127.0.0.1"]];');
+        $hLog = "$tmp/ws-host.log";
+        // (its PHPs taking these idle pages as pages that sent their request: PRE_MAX and FIRST_TIME keep only some of
+        // them, for a few seconds, as they should; here they are all held on purpose)
+        file_put_contents("$app/tools/ws-server-many.php", (string)preg_replace(['/^const PRE_MAX = [^;]+;/m', '/^const FIRST_TIME = [^;]+;/m'],
+            ['const PRE_MAX = 1.0;', 'const FIRST_TIME = 120;'], (string)file_get_contents("$app/tools/ws-server.php")));
+        $whProc = proc_open([$hostExe, '--console', PHP_BINARY, "$app/tools/ws-server-many.php", '-d', 'memory_limit=-1'], [1 => ['file', $hLog, 'w'], 2 => ['file', $hLog, 'a']], $hPipes,
+            null, null, ['bypass_shell' => true, 'create_process_group' => true]);
+        for ($end = microtime(true) + 20; microtime(true) < $end && !str_contains((string)@file_get_contents($hLog), 'Taking connections on'); usleep(100000)) {
+        }
+        $hOpen = static function (int $i) use ($hPort, $wsid): array {    // a page's opening from client address 198.51.100.$i (or .1.$i)
+            $s = @stream_socket_client("tcp://127.0.0.1:$hPort", $en, $es, 10);
+            if ($s === false) {
+                return [null, 0];
+            }
+            stream_set_timeout($s, 15);
+            fwrite($s, "GET /public/ws HTTP/1.1\r\nHost: mudesk.test\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Key: " . base64_encode(random_bytes(16))
+                . "\r\nSec-WebSocket-Version: 13\r\nOrigin: https://mudesk.test\r\nUser-Agent: test\r\nCookie: MUDESKSID=$wsid\r\nX-Forwarded-For: 198.51." . intdiv($i, 250) . '.' . ($i % 250 + 1)
+                . "\r\nX-Forwarded-Proto: https\r\n\r\n");
+            $head = '';
+            while (!str_contains($head, "\r\n\r\n") && ($c = fread($s, 1)) !== false && $c !== '') {
+                $head .= $c;
+            }
+            return [$s, (int)substr($head, 9, 3)];
+        };
+        $hConns = $hStatus = [];
+        for ($i = 0; $i < 250; $i++) {
+            [$hConns[], $hStatus[]] = $hOpen($i);
+        }
+        $hSaid   = (string)@file_get_contents($hLog);
+        $hShards = preg_match_all('/^PHP \d+ started/m', $hSaid);
+        // the handles of its PHPs, in the order they started: one started later holds about as many as the first (before,
+        // each took every socket of the program open when it started: the listening one and the other browsers' connections)
+        $hPs = "Get-CimInstance Win32_Process -Filter \"Name='php.exe'\" | Where-Object { \$_.CommandLine -like '*" . basename(dirname($app)) . "*--shard*' }"
+            . ' | Sort-Object CreationDate | ForEach-Object { $_.HandleCount }';
+        $hP  = proc_open(['powershell', '-NoProfile', '-NonInteractive', '-Command', $hPs], [1 => ['pipe', 'w'], 2 => ['file', 'NUL', 'w']], $hPp);
+        $hHandles = array_map('intval', array_filter(explode("\n", trim((string)stream_get_contents($hPp[1]))), 'strlen'));
+        proc_close($hP);
+        // the last one still there, through its PHP: a ping answered
+        $last = end($hConns);
+        if ($last) {
+            $wsSend($last, 9, 'still');
+        }
+        $hPong = $last ? $wsNext($last) : null;
+        array_map(static fn($s) => $s && fclose($s), $hConns);
+        $hPid  = (int)proc_get_status($whProc)['pid'];
+        proc_terminate($whProc);                                                // (the program ended however it ends: its job ends its PHPs)
+        proc_close($whProc);
+        file_put_contents("$app/config.php", $cfg0);
+        @unlink("$app/tools/ws-server-many.php");
+        $hLeft = static function () use ($app): int {
+            $ps = "(Get-CimInstance Win32_Process -Filter \"Name='php.exe'\" | Where-Object { \$_.CommandLine -like '*" . basename(dirname($app)) . "*--shard*' }).Count";
+            $p  = proc_open(['powershell', '-NoProfile', '-NonInteractive', '-Command', $ps], [1 => ['pipe', 'w'], 2 => ['file', 'NUL', 'w']], $pp);
+            $n  = (int)trim((string)stream_get_contents($pp[1]));
+            proc_close($p);
+            return $n;
+        };
+        for ($end = microtime(true) + 5; microtime(true) < $end && $hLeft() > 0; usleep(200000)) {
+        }
+        check('Windows service program: 250 browsers at once, past the 256 sockets one PHP for Windows can wait on, each opened through one of three PHPs or more, none holding the others\' sockets; one still there answers; the program ended, its PHPs end with it',
+            [$cscCode, count(array_filter($hStatus, static fn($s) => $s === 101)), $hShards >= 3, count($hHandles) >= 3 && max($hHandles) - min($hHandles) < 120 ?: $hHandles, $hPong, $hLeft()],
+            [0, 250, true, true, [10, 'still'], 0]);
+
+        // websocket_listen not this computer's only: refused, not started, nothing listening there (before, only warned of:
+        // its PHPs see every client come from 127.0.0.1, so any client reaching it said any address of its own)
+        $free   = stream_socket_server('tcp://127.0.0.1:0');
+        $nlPort = (int)substr((string)strrchr((string)stream_socket_get_name($free, false), ':'), 1);
+        fclose($free);
+        $cfg0   = (string)file_get_contents("$app/config.php");
+        file_put_contents("$app/config.php", '<?php return ["data_dir" => ' . var_export("$tmp/data", true) . ', "confirm_new_certificates" => false, "websocket_listen" => "0.0.0.0:'
+            . $nlPort . '"];');
+        $nlLog  = "$tmp/ws-host-any.log";
+        $nlProc = proc_open([$hostExe, '--console', PHP_BINARY, "$app/tools/ws-server.php"], [1 => ['file', $nlLog, 'w'], 2 => ['file', $nlLog, 'a']], $nlPipes,
+            null, null, ['bypass_shell' => true, 'create_process_group' => true]);
+        // (its exit code: from the first status that says it ended; before PHP 8.3 a later one says -1)
+        for ($end = microtime(true) + 20; ($nlSt = proc_get_status($nlProc))['running'] && microtime(true) < $end; usleep(100000)) {
+        }
+        $nlSt['running'] && proc_terminate($nlProc);
+        proc_close($nlProc);
+        file_put_contents("$app/config.php", $cfg0);
+        $nlTry = @stream_socket_client("tcp://127.0.0.1:$nlPort", $en, $es, 2);
+        $nlTry && fclose($nlTry);
+        check('Windows service program: websocket_listen on an address not of this computer only refused, not started (1), nothing listening there',
+            [$nlSt['running'] ? 'running' : $nlSt['exitcode'], str_contains((string)@file_get_contents($nlLog), 'must be an address of this computer only'), $nlTry !== false],
+            [1, true, false]);
+
+        // connections that say nothing, let go by their PHP (HANDSHAKE_TIME) but never closed by their client: closed by the
+        // program too after a grace, their places given back (before, it kept each for ever, counted its PHPs full, and
+        // started more PHPs for them). Four places a PHP here: eight such connections, then four pages, through the PHPs there
+        $capSrc = (string)file_get_contents("$app/tools/ws-server.php");
+        $capSrc = (string)preg_replace(['/^const MAX_CONNS = [^;]+;/m', '/^const HANDSHAKE_TIME = [^;]+;/m'], ['const MAX_CONNS = 4;', 'const HANDSHAKE_TIME = 2;'], $capSrc);
+        file_put_contents("$app/tools/ws-server-cap.php", $capSrc);
+        file_put_contents("$app/config.php", '<?php return ["data_dir" => ' . var_export("$tmp/data", true) . ', "confirm_new_certificates" => false, "websocket_listen" => "127.0.0.1:'
+            . $hPort . '", "trusted_proxies" => ["127.0.0.1"]];');
+        $whProc = proc_open([$hostExe, '--console', PHP_BINARY, "$app/tools/ws-server-cap.php", '-d', 'memory_limit=-1'], [1 => ['file', $hLog, 'w'], 2 => ['file', $hLog, 'a']], $hPipes,
+            null, null, ['bypass_shell' => true, 'create_process_group' => true]);
+        for ($end = microtime(true) + 20; microtime(true) < $end && !str_contains((string)@file_get_contents($hLog), 'Taking connections on'); usleep(100000)) {
+        }
+        $hMute = [];
+        for ($i = 0; $i < 8; $i++) {
+            $hMute[] = @stream_socket_client("tcp://127.0.0.1:$hPort", $en, $es, 10);
+            usleep(150000);
+        }
+        sleep(11);                                                              // (2 s for their PHPs, 5 s of grace, the rest to spare)
+        $hCapBefore = preg_match_all('/^PHP \d+ started/m', (string)@file_get_contents($hLog));
+        $hCap = [];
+        for ($i = 0; $i < 4; $i++) {
+            [$hCapS, $hCap[]] = $hOpen($i);
+            $hCapS && fclose($hCapS);
+        }
+        $hCapStarted = preg_match_all('/^PHP \d+ started/m', (string)@file_get_contents($hLog));
+        array_map(static fn($s) => $s && fclose($s), $hMute);
+        proc_terminate($whProc);
+        proc_close($whProc);
+        file_put_contents("$app/config.php", $cfg0);
+        @unlink("$app/tools/ws-server-cap.php");
+        check('Windows service program: connections their PHP let go but their client never closed, closed after a grace and their places given back (no more PHPs started for them)',
+            [$hCap, $hCapStarted === $hCapBefore ?: [$hCapBefore, $hCapStarted]], [[101, 101, 101, 101], true]);
+        @unlink($hostExe);
+        @unlink($hLog);
+    }
 }
 // the page is told the WebSocket service's path ("ws"), or null with 'websocket' => false in config.php, which also ends
 // the service at once, as done (exit code 0: what starts it again when it fails does not)
@@ -5812,6 +7806,1486 @@ $wsOffCode  = proc_close($wsOff);
 file_put_contents("$app/config.php", $wsCfgKeep);
 check('WebSocket service: its path given to the page; turned off in config.php, none given and the service ended at once, as done',
     [$wsOnState, $wsOffState, $wsOffSaid, $wsOffCode, $wsStateOf()], ['ws', null, 'MuDeskClient WebSocket: off (config.php: websocket => false)', 0, 'ws']);
+// and turned off while it runs (config.php looked at once a second): it ends once its sessions did, as done (exit code 0);
+// config.php changed but still on, or for one with something wrong in it (a range as a proxy, a data folder that is not
+// there), with which it could not start: it goes on as it was. Before, it ran on until it was stopped
+[$toP, $toPipes] = $wsStart();
+usleep(1500000);                                  // (config.php given back by $wsStart, still on: looked at again)
+$toOn = proc_get_status($toP)['running'];
+$wsCfgKeep = (string)file_get_contents("$app/config.php");
+foreach ([['trusted_proxies' => ['10.0.0.0/8']], ['data_dir' => "$app/config.php/data"], ['data_dir' => null]] as $toBad) {
+    file_put_contents("$app/config.php", '<?php return ' . var_export(array_merge(include "$app/config.php", $toBad), true) . ';');
+    usleep(1500000);
+    $toOn = $toOn && proc_get_status($toP)['running'];
+    file_put_contents("$app/config.php", $wsCfgKeep);
+    usleep(1500000);
+}
+file_put_contents("$app/config.php", '<?php return ' . var_export(array_merge(include "$app/config.php", ['websocket' => false]), true) . ';');
+for ($end = microtime(true) + 6; microtime(true) < $end && ($toSt = proc_get_status($toP))['running']; usleep(100000)) {
+}
+$toSt['running'] && proc_terminate($toP);
+$toSaid = array_slice(explode("\n", trim((string)stream_get_contents($toPipes[2]))), -1)[0];   // (before it, what was wrong)
+fclose($toPipes[0]);
+proc_close($toP);
+file_put_contents("$app/config.php", $wsCfgKeep);
+check('WebSocket service: turned off in config.php while it runs, it ends once its sessions did, as done (exit code 0); config.php changed but on, or for a wrong one: it goes on',
+    [$toOn, $toSt['running'] ? 'still running' : $toSt['exitcode'], $toSaid], [true, 0, 'MuDeskClient WebSocket: turned off in config.php (websocket => false): it ends once its sessions did']);
+
+// MuDeskClient as a Remote Desktop Gateway for native clients (RdGateway): its address for the .rdp file (public_url only:
+// a local network's name or address, or a domain; HTTPS only; never the Host the page was asked with), its opening request (the page's check from
+// any Origin; the older transport told 501), the client's first packets read strictly, and its identifiers (one use, one
+// tunnel at a time, back within REJOIN of a close, gone with a sign-out, a password change or an administrator's end)
+$gAddr = static function (?string $pub, string $host, bool $https) use ($tmp): array {
+    $s0 = $_SERVER;
+    $_SERVER['HTTP_HOST']   = $host;
+    $_SERVER['HTTPS']       = $https ? 'on' : '';
+    $_SERVER['REMOTE_ADDR'] = '203.0.113.5';
+    file_put_contents("$tmp/pub.php", '<?php return ["data_dir" => ' . var_export("$tmp/data", true) . ($pub !== null ? ', "public_url" => ' . var_export($pub, true) : '') . '];');
+    MuDesk\Config::load("$tmp/pub.php");
+    $a = MuDesk\RdGateway::address();
+    MuDesk\Config::load("$tmp/config.php");
+    $_SERVER = $s0;
+    return $a;
+};
+// (before, without public_url the page's own Host was taken: the browser's to say, so a file asked for with another one,
+// signed with the organisation's certificate, sent whoever opened it to that one's gateway)
+check('gateway address for the .rdp file: public_url only (its port when not 443; a local network\'s name or address, IPv6 too, or a domain); HTTPS only; never the Host the page was asked with',
+    [$gAddr('https://MuDesk.Example.com', 'otro', false), $gAddr('https://mudesk.example.com:8443/app', 'otro', false), $gAddr('http://mudesk.example.com', 'otro', true),
+     $gAddr('https://192.168.1.10', 'otro', true), $gAddr('https://mudesk.empresa.local:443', 'otro', true), $gAddr('https://[fd00::10]:8443', 'otro', true),
+     $gAddr(null, '192.168.1.10', true), $gAddr(null, 'evil.test', true), $gAddr(null, 'mudesk.example.com', true), $gAddr(null, '', true)],
+    [['mudesk.example.com', ''], ['mudesk.example.com:8443', ''], [null, 'https'], ['192.168.1.10', ''], ['mudesk.empresa.local', ''], ['[fd00::10]:8443', ''],
+     [null, 'host'], [null, 'host'], [null, 'host'], [null, 'host']]);
+// the pages' policy lets them check the gateway's path at that address (app.js probeRdg) while the gateway is on: 'self' is
+// the page's own host and port only (before, a page opened by another name was refused that check by its own policy)
+$gCsp = static function (?string $pub, bool $on) use ($tmp): string {
+    $was = MuDesk\Settings::get('rdg_enabled');
+    MuDesk\Settings::save(['rdg_enabled' => $on]);
+    file_put_contents("$tmp/pub.php", '<?php return ["data_dir" => ' . var_export("$tmp/data", true) . ($pub !== null ? ', "public_url" => ' . var_export($pub, true) : '') . '];');
+    MuDesk\Config::load("$tmp/pub.php");
+    $csp = MuDesk\Http::csp();
+    MuDesk\Config::load("$tmp/config.php");
+    MuDesk\Settings::save(['rdg_enabled' => $was]);
+    return preg_match('/connect-src ([^;]*);/', $csp, $m) ? $m[1] : '';
+};
+check('pages\' policy: with the gateway on, the address of its .rdp files (with its port) allowed for the page\'s check of its path; off, without HTTPS, without public_url or IPv6: its own only',
+    [$gCsp('https://MuDesk.Example.com', true), $gCsp('https://mudesk.example.com:8443/app', true), $gCsp('https://192.168.1.10', true), $gCsp('https://mudesk.example.com', false),
+     $gCsp('http://mudesk.example.com', true), $gCsp(null, true), $gCsp('https://[fd00::10]:8443', true)],
+    ["'self' wss://mudesk.example.com", "'self' wss://mudesk.example.com:8443", "'self' wss://192.168.1.10", "'self'", "'self'", "'self'", "'self'"]);
+
+$gHs = static function (string $verb, array $extra = [], bool $on = true): array {   // [kind, status of the answer]
+    $h = "$verb /remoteDesktopGateway/ HTTP/1.1\r\nHost: gw.test\r\nConnection: Upgrade\r\nUpgrade: websocket\r\nSec-WebSocket-Version: 13\r\nSec-WebSocket-Key: "
+        . base64_encode(random_bytes(16));
+    foreach ($extra as $k => $v) {
+        $h .= "\r\n$k: $v";
+    }
+    $g = MuDesk\RdGateway::handshake($h, '127.0.0.1', $on);
+    return $g === null ? [null, 0] : [$g[0], (int)substr($g[2], 9, 3)];
+};
+check('gateway opening: a native client\'s (RDG_OUT_DATA upgraded, no body) when on; the page\'s check from any Origin (none: refused); the older transport without its connection id refused; a body, two Hosts, another method refused; off: 404',
+    [$gHs('RDG_OUT_DATA'), $gHs('GET', ['Origin' => 'https://192.168.1.10']), $gHs('GET'), $gHs('RDG_IN_DATA'),
+     MuDesk\RdGateway::handshake("RDG_OUT_DATA /remoteDesktopGateway/ HTTP/1.1\r\nHost: gw.test", '127.0.0.1', true)[2] ?? '',
+     $gHs('RDG_OUT_DATA', ['Content-Length' => '5']), $gHs('RDG_OUT_DATA', ['host' => 'b.test']), $gHs('POST'), $gHs('RDG_OUT_DATA', [], false),
+     MuDesk\RdGateway::handshake("GET /ws HTTP/1.1\r\nHost: gw.test", '127.0.0.1', true)],
+    [['rdg', 101], ['probe', 101], [false, 403], [false, 405], "HTTP/1.1 400 Bad Request\r\nConnection: close\r\nContent-Length: 0\r\n\r\n",
+     [false, 400], [false, 400], [false, 405], [false, 404], null]);
+
+// the older transport of two connections (Windows 7 with RDP 8, 8, 8.1, Server 2012 and 2012 R2), as a client with an
+// identifier sends it: RDG_OUT_DATA answered 200 and Windows' own few bytes; RDG_IN_DATA without a body (its sign-in)
+// answered 200, empty; with one (chunked, or of a length past a byte) its packets, never answered; each with its
+// RDG-Connection-Id (the two of one client told by it). A body said two ways, one on the OUT, no id or not a GUID: refused
+// (the OUT's body, in chunks: what complete chunks there are taken off $raw, $done at the last one, $bad on what is none)
+$gUnchunk = static function (string &$raw, bool &$done, bool &$bad): string {
+    $data = '';
+    while (!$done && !$bad && ($nl = strpos($raw, "\r\n")) !== false) {
+        $size = substr($raw, 0, $nl);
+        if ($size === '' || !ctype_xdigit($size) || strlen($size) > 8) {
+            $bad = true;
+            break;
+        }
+        $n = (int)hexdec($size);
+        if (strlen($raw) < $nl + 2 + $n + 2) {
+            break;
+        }
+        if (substr($raw, $nl + 2 + $n, 2) !== "\r\n") {
+            $bad = true;
+            break;
+        }
+        $data .= substr($raw, $nl + 2, $n);
+        $raw   = substr($raw, $nl + 4 + $n);
+        $done  = $n === 0;
+    }
+    return $data;
+};
+$gLs = static function (string $verb, array $extra = [], bool $on = true) use ($gUnchunk): array {   // [kind, status, details]
+    $h = "$verb /remoteDesktopGateway/ HTTP/1.1\r\nHost: gw.test\r\nConnection: Keep-Alive\r\nUser-Agent: MS-RDGateway/1.0\r\nRDG-Auth-Scheme: PAA";
+    foreach ($extra as $k => $v) {
+        $h .= "\r\n$k: $v";
+    }
+    $g = MuDesk\RdGateway::handshake($h, '127.0.0.1', $on);
+    $first = null;                                                           // (the OUT: its body's first bytes, in chunks)
+    if ($g !== null && $g[0] === 'rdg-out') {
+        [$head, $raw] = explode("\r\n\r\n", $g[2], 2) + [1 => ''];
+        $done  = $bad = false;
+        $first = stripos($head, "\r\nTransfer-Encoding: chunked") === false ? 'not chunked' : bin2hex($gUnchunk($raw, $done, $bad)) . ($bad || $raw !== '' ? ' +' . bin2hex($raw) : '');
+    }
+    return $g === null ? [null] : [$g[0], $g[2] === '' ? 'none' : (int)substr($g[2], 9, 3), $first, $g[3] ?? null];
+};
+$gLid = ['RDG-Connection-Id' => '{0A1B2C3D-4E5F-6071-8293-A4B5C6D7E8F9}'];
+$gLcid = '0a1b2c3d4e5f60718293a4b5c6d7e8f9';
+check('gateway opening, the older transport: its OUT answered 200 and its first bytes; its IN\'s sign-in answered 200; its IN with packets (chunked, or a length) not answered; a body said two ways, one on the OUT, no id, an id that is no GUID, off: refused',
+    [$gLs('RDG_OUT_DATA', $gLid), $gLs('RDG_IN_DATA', $gLid), $gLs('RDG_IN_DATA', $gLid + ['Content-Length' => '0']), $gLs('RDG_IN_DATA', $gLid + ['Content-Length' => '1']),
+     $gLs('RDG_IN_DATA', $gLid + ['Transfer-Encoding' => 'chunked']), $gLs('RDG_IN_DATA', $gLid + ['Content-Length' => '1073741824']),
+     $gLs('RDG_IN_DATA', $gLid + ['Transfer-Encoding' => 'chunked', 'Content-Length' => '5'])[1], $gLs('RDG_IN_DATA', $gLid + ['Transfer-Encoding' => 'gzip'])[1],
+     $gLs('RDG_OUT_DATA', $gLid + ['Content-Length' => '5'])[1], $gLs('RDG_OUT_DATA')[1], $gLs('RDG_IN_DATA', ['RDG-Connection-Id' => 'abc'])[1],
+     $gLs('RDG_IN_DATA', $gLid + ['Content-Length' => '-1'])[1], $gLs('RDG_OUT_DATA', $gLid, false)[1]],
+    [['rdg-out', 200, 'abcdabcdabcdabcdabcd', ['cid' => $gLcid, 'chunked' => false, 'length' => 0]], ['rdg-in-auth', 200, null, ['cid' => $gLcid, 'chunked' => false, 'length' => 0]],
+     ['rdg-in-auth', 200, null, ['cid' => $gLcid, 'chunked' => false, 'length' => 0]], ['rdg-in-auth', 200, null, ['cid' => $gLcid, 'chunked' => false, 'length' => 1]],
+     ['rdg-in', 'none', null, ['cid' => $gLcid, 'chunked' => true, 'length' => 0]], ['rdg-in', 'none', null, ['cid' => $gLcid, 'chunked' => false, 'length' => 1073741824]],
+     400, 400, 400, 400, 400, 400, 404]);
+
+$gPkt = static fn(int $t, string $b = ''): string => pack('vvV', $t, 0, 8 + strlen($b)) . $b;
+$gU16 = static fn(string $s): string => MuDesk\Text::toUtf16($s) . "\0\0";
+$gHello  = $gPkt(1, "\x01\x00\x00\x00\x02\x00");
+$gTunnel = static fn(string $cookie, int $fields = 1): string => $gPkt(4, pack('Vvv', 0x3F, $fields, 0) . pack('v', strlen($gU16($cookie))) . $gU16($cookie));
+$gTok = rtrim(strtr(base64_encode(random_bytes(32)), '+/', '-_'), '=');
+$gOp  = static function (string $in): array {
+    $o = MuDesk\RdGateway::opening($in);
+    return [$o[0], $o[0] === 'refuse' && strlen($o[1]) >= 12 ? sprintf('%08X', unpack('V', $o[1], 8)[1] ?: unpack('V', $o[1], 28)[1]) : ($o[1] ?? null)];
+};
+check('gateway, the client\'s first packets: a handshake (1.0, cookie offered) and a tunnel request with a cookie of the shape issued; anything else refused (no cookie offered, another version, another field, a bad cookie, too long, not yet whole); the handshake whole and alone: answered at once ("shake"; before, nothing until the tunnel request came, and the clients that wait for it waited), not again once answered, its refusals then only the tunnel\'s answer',
+    [$gOp($gHello . $gTunnel($gTok)), $gOp($gPkt(1, "\x01\x00\x00\x00\x00\x00")), $gOp($gPkt(1, "\x02\x00\x00\x00\x02\x00")), $gOp($gHello . $gTunnel($gTok, 3)),
+     $gOp($gHello . $gTunnel('short')), $gOp($gHello . $gTunnel(str_repeat('é', 43))), $gOp(str_repeat("\x01", 5000)), $gOp(substr($gHello . $gTunnel($gTok), 0, 30)),
+     $gOp($gPkt(4, 'x') . $gHello), $gOp($gHello), $gOp(substr($gHello, 0, 10)), MuDesk\RdGateway::opening($gHello, true)[0],
+     unpack('v', MuDesk\RdGateway::opening($gHello . $gTunnel('short'), true)[1])[1], unpack('v', MuDesk\RdGateway::handshakeOk())[1]],
+    [['ok', $gTok], ['refuse', '800759F9'], ['refuse', '800759D8'], ['refuse', '800759F7'], ['refuse', '800759F8'], ['refuse', '800759F7'], ['refuse', ''], ['shake', null],
+     ['refuse', ''], ['shake', null], ['more', null], 'more', 5, 2]);
+
+// the tunnel through the WebSocket service, as a native client opens it (every way a session is made: a copy of the
+// service, a PHP started for it, on Windows its spawner's): its whole exchange, the bytes both ways to that computer only,
+// one tunnel at a time, back within REJOIN of its close, an unknown identifier refused, another computer refused, an
+// administrator's end and a sign-out closing it (and its identifier gone), the audit
+MuDesk\Settings::save(['rdg_enabled' => true]);
+$gUser  = MuDesk\Users::get($wu['id']);
+$gEcho  = stream_socket_server('tcp://127.0.0.1:0');
+$gEPort = (int)substr((string)strrchr((string)stream_socket_get_name($gEcho, false), ':'), 1);
+$gM     = MuDesk\Connections::saveManaged(['name' => 'Puesto', 'host' => '127.0.0.1', 'port' => $gEPort, 'rdg' => true, 'clipboard' => false, 'drive' => true, 'printer' => false], [$wu['id']]);
+$gConn  = MuDesk\Connections::get($wu['id'], $gM['id']);
+// a client: [its socket, what came and is not a whole frame yet, packets' bytes not whole yet]
+$gOpen = static function (int $port, string $token, string $xff = '203.0.113.50', bool $apart = false) use ($gHello, $gTunnel, $wsSend): object {
+    $c = (object)['s' => stream_socket_client("tcp://127.0.0.1:$port", $en, $es, 5), 'raw' => '', 'got' => '', 'status' => 0];
+    fwrite($c->s, "RDG_OUT_DATA /remoteDesktopGateway/ HTTP/1.1\r\nHost: gw.test\r\nConnection: Upgrade\r\nUpgrade: websocket\r\nSec-WebSocket-Version: 13\r\nSec-WebSocket-Key: "
+        . base64_encode(random_bytes(16)) . "\r\nUser-Agent: MS-RDGateway/1.0\r\nRDG-Auth-Scheme: PAA\r\nContent-Length: 0\r\nX-Forwarded-For: $xff\r\n\r\n");
+    $head = '';
+    while (!str_contains($head, "\r\n\r\n") && ($ch = fread($c->s, 1)) !== false && $ch !== '') {
+        $head .= $ch;
+    }
+    $c->status = (int)substr($head, 9, 3);
+    $c->status === 101 && $wsSend($c->s, 2, $apart ? $gHello : $gHello . $gTunnel($token));   // ($apart: the tunnel's request later)
+    return $c;
+};
+// its next $want packets [type, body] within $wait seconds (a frame not binary: ['ws', opcode, payload]; the end: ['end'])
+$gRead = static function (object $c, int $want = 1, float $wait = 10.0): array {
+    $out = [];
+    for ($end = microtime(true) + $wait; count($out) < $want && microtime(true) < $end;) {
+        while (strlen($c->got) >= 8 && strlen($c->got) >= ($l = unpack('V', $c->got, 4)[1]) && count($out) < $want) {
+            $out[] = [unpack('v', $c->got)[1], substr($c->got, 8, $l - 8)];
+            $c->got = substr($c->got, $l);
+        }
+        if (count($out) >= $want) {
+            break;
+        }
+        if (strlen($c->raw) >= 2) {
+            $n = ord($c->raw[1]) & 0x7F;
+            $p = $n === 126 ? 4 : ($n === 127 ? 10 : 2);
+            $n = $n === 126 && strlen($c->raw) >= 4 ? unpack('n', $c->raw, 2)[1] : ($n === 127 && strlen($c->raw) >= 10 ? unpack('J', $c->raw, 2)[1] : $n);
+            if (strlen($c->raw) >= $p + $n) {
+                [$op, $pl] = [ord($c->raw[0]) & 0x0F, substr($c->raw, $p, $n)];
+                $c->raw = substr($c->raw, $p + $n);
+                $op === 2 ? $c->got .= $pl : $out[] = ['ws', $op, strlen($pl) >= 2 ? unpack('n', $pl)[1] : null];
+                continue;
+            }
+        }
+        $r = [$c->s];
+        $w = $e = null;
+        if (@stream_select($r, $w, $e, 0, 200000) > 0) {
+            $d = fread($c->s, 65536);
+            if ($d === '' || $d === false) {
+                $out[] = ['end'];
+                break;
+            }
+            $c->raw .= $d;
+        }
+    }
+    return $out;
+};
+$gHr  = static fn(array $p): string => isset($p[1]) && is_string($p[1]) && strlen($p[1]) >= 4 ? sprintf('%08X', unpack('V', $p[1], $p[0] === 5 ? 2 : 0)[1]) : json_encode($p);
+$gRun = static function (array $php = []) use ($wsStart, $wsEnd, $wsSend, $gOpen, $gRead, $gHr, $gPkt, $gU16, $gUser, $gConn, $gEcho, $gEPort, $gTunnel): array {
+    [$p, $pp, $port] = $wsStart([], [], null, ['-d', 'memory_limit=-1', ...$php]);
+    $from = time();
+    $t   = MuDesk\RdGateway::issue($gUser, $gConn, 'wid-gw', '198.51.100.7');
+    $hash = hash('sha256', $t['token']);
+    $res = [];
+    // the whole exchange
+    $c = $gOpen($port, $t['token']);
+    $a = $gRead($c, 2);
+    $res['open'] = [$c->status, array_column($a, 0), array_map($gHr, $a)];
+    $wsSend($c->s, 2, $gPkt(6, pack('vv', 0, strlen($gU16('MI-PC'))) . $gU16('MI-PC')));
+    $a = $gRead($c);
+    $res['auth'] = [$a[0][0] ?? null, isset($a[0][1]) && strlen($a[0][1]) >= 12 ? unpack('V', $a[0][1], 8)[1] : null];   // the redirections refused: printer and clipboard
+    // another one with the same identifier meanwhile: refused (one tunnel at a time)
+    $wsSend($c->s, 2, $gPkt(8, pack('CCvv', 1, 0, $gEPort, 3) . pack('v', strlen($gU16('127.0.0.1'))) . $gU16('127.0.0.1')));
+    $peer = stream_socket_accept($gEcho, 10);
+    $a = $gRead($c);
+    $res['channel'] = [$a[0][0] ?? null, $gHr($a[0] ?? [])];
+    $twin = $gOpen($port, $t['token']);
+    $res['twin'] = array_map($gHr, $gRead($twin, 2));
+    fclose($twin->s);
+    $wsSend($c->s, 2, $gPkt(10, pack('v', 11) . 'hello world'));
+    stream_set_timeout($peer, 5);
+    $res['computer'] = fread($peer, 100);
+    fwrite($peer, 'from the computer');
+    $a = $gRead($c);
+    $res['client'] = [$a[0][0] ?? null, substr($a[0][1] ?? '', 2)];
+    // its last bytes and its close in one message: those bytes still the computer's (before, dropped with the close)
+    $wsSend($c->s, 2, $gPkt(10, pack('v', 3) . 'bye') . $gPkt(0x10, pack('V', 0)));
+    $res['close'] = array_column($gRead($c), 0);
+    $res['last']  = $peer ? fread($peer, 100) : null;
+    $peer && fclose($peer);
+    // its next channels in the same tunnel (Windows 8.1's client without CredSSP closes its first as soon as it has the
+    // computer's certificate, and asks for the next one at once): each one to that computer, relayed both ways; the eighth
+    // closed, the tunnel ends (before, it ended with its first channel, and that client never connected)
+    $res['next'] = [];
+    for ($i = 2; $i <= 8; $i++) {
+        // (the tunnel gone, as before the fix: said once, the rest not tried, nothing written to a connection closed)
+        @$wsSend($c->s, 2, $gPkt(8, pack('CCvv', 1, 0, $gEPort, 3) . pack('v', strlen($gU16('127.0.0.1'))) . $gU16('127.0.0.1')));
+        $peer = @stream_socket_accept($gEcho, 10);
+        if (!$peer) {
+            $res['next'][] = "channel $i: none";
+            break;
+        }
+        $a    = $gRead($c);
+        $wsSend($c->s, 2, $gPkt(10, pack('v', 2) . "c$i"));
+        $got  = '';
+        if ($peer) {
+            stream_set_timeout($peer, 5);
+            $got = fread($peer, 100);
+            fwrite($peer, "p$i");
+        }
+        $b = $gRead($c);
+        $wsSend($c->s, 2, $gPkt(0x10, pack('V', 0)));
+        $cl = $gRead($c);
+        $peer && fclose($peer);
+        $res['next'][] = [$gHr($a[0] ?? []), $got, substr($b[0][1] ?? '', 2), $cl[0][0] ?? null];
+    }
+    $e = $gRead($c, 1, 5.0)[0] ?? [];
+    $res['ended'] = $e === ['end'] || (($e[0] ?? '') === 'ws' && ($e[1] ?? 0) === 8);
+    $peer = null;
+    fclose($c->s);
+    for ($end = microtime(true) + 10; microtime(true) < $end && (MuDesk\RdGateway::find($t['token'])['a'] ?? 'x') !== ''; usleep(100000)) {
+    }
+    $rec = MuDesk\RdGateway::find($t['token']) ?? [];
+    $res['after'] = [$rec['f'] > 0, $rec['a'], $rec['z'] > 0];
+    // back with it within REJOIN (the client's own reconnection); then ended by an administrator: closed, its identifier gone
+    $c = $gOpen($port, $t['token']);
+    $res['rejoin'] = array_map($gHr, $gRead($c, 2));
+    $wsSend($c->s, 2, $gPkt(6, pack('vv', 0, 0)));
+    $gRead($c);
+    $wsSend($c->s, 2, $gPkt(8, pack('CCvv', 1, 0, $gEPort, 3) . pack('v', strlen($gU16('127.0.0.1'))) . $gU16('127.0.0.1')));
+    $peer = stream_socket_accept($gEcho, 10);
+    $gRead($c);
+    $sid = '';
+    foreach (MuDesk\Sessions::active() as $s) {
+        ($s['via'] ?? '') === 'rdg' && ($s['conn'] ?? '') === 'Puesto' && $sid = (string)($s['sid'] ?? '');
+    }
+    MuDesk\Sessions::kill($sid);
+    $a = $gRead($c);
+    $res['killed'] = [$a[0][0] ?? null, isset($a[0][1]) ? sprintf('%08X', unpack('V', $a[0][1])[1]) : null];
+    fclose($c->s);
+    $peer && fclose($peer);
+    for ($end = microtime(true) + 5; microtime(true) < $end && MuDesk\RdGateway::find($t['token']) !== null; usleep(100000)) {
+    }
+    $res['revoked'] = MuDesk\RdGateway::find($t['token']) === null;
+    // a sign-out (its web session ended) closes the tunnels of the files it downloaded, and their identifiers go
+    $t2 = MuDesk\RdGateway::issue($gUser, $gConn, 'wid-out', '198.51.100.7');
+    $c  = $gOpen($port, $t2['token']);
+    $gRead($c, 2);
+    $wsSend($c->s, 2, $gPkt(6, pack('vv', 0, 0)));
+    $gRead($c);
+    $wsSend($c->s, 2, $gPkt(8, pack('CCvv', 1, 0, $gEPort, 3) . pack('v', strlen($gU16('127.0.0.1'))) . $gU16('127.0.0.1')));
+    $peer = stream_socket_accept($gEcho, 10);
+    $gRead($c);
+    MuDesk\RdGateway::revokeWeb('wid-out');
+    MuDesk\Sessions::killWeb('wid-out');
+    $a = $gRead($c);
+    $res['signed_out'] = [$a[0][0] ?? null, MuDesk\RdGateway::find($t2['token']) === null];
+    fclose($c->s);
+    $peer && fclose($peer);
+    // the handshake alone, then (once it was answered) the tunnel's request, as Remote Desktop Connection and FreeRDP send
+    // them: the handshake answered at once, the tunnel then (before, nothing was answered until the tunnel's request came,
+    // and those clients waited for the handshake's answer: no tunnel); its handshake not answered twice
+    $t4 = MuDesk\RdGateway::issue($gUser, $gConn, 'wid-gw', '198.51.100.7');
+    $c  = $gOpen($port, $t4['token'], '203.0.113.50', true);
+    $a  = $gRead($c, 1, 5.0);
+    $res['apart'] = [array_column($a, 0)];
+    $wsSend($c->s, 2, $gTunnel($t4['token']));
+    $a  = $gRead($c, 1, 5.0);
+    $res['apart'][] = array_column($a, 0);
+    $res['apart'][] = array_map($gHr, $a);
+    fclose($c->s);                                    // (it leaves then: audited as such, client_left)
+    usleep(300000);
+    // an identifier never issued: refused, counted for its address; another computer than the connection's: refused
+    $c = $gOpen($port, rtrim(strtr(base64_encode(random_bytes(32)), '+/', '-_'), '='), '203.0.113.77');
+    $res['unknown'] = array_map($gHr, $gRead($c, 2));
+    fclose($c->s);
+    $t3 = MuDesk\RdGateway::issue($gUser, $gConn, 'wid-gw', '198.51.100.7');
+    $c  = $gOpen($port, $t3['token']);
+    $gRead($c, 2);
+    $wsSend($c->s, 2, $gPkt(6, pack('vv', 0, 0)));
+    $gRead($c);
+    $wsSend($c->s, 2, $gPkt(8, pack('CCvv', 1, 0, $gEPort, 3) . pack('v', strlen($gU16('10.0.0.9'))) . $gU16('10.0.0.9')));
+    $a = $gRead($c);
+    $res['other'] = [$a[0][0] ?? null, $gHr($a[0] ?? [])];
+    fclose($c->s);
+    usleep(500000);
+    $wsEnd($p, $pp);
+    $rows = array_merge(MuDesk\Audit::search(['event' => 'rdg_', 'user' => 'webuser'], 0, 1000)['rows'], MuDesk\Audit::search(['event' => 'rdg_denied'], 0, 1000)['rows']);
+    $rows = array_filter($rows, static fn($r) => strtotime((string)($r['t'] ?? 'now')) >= $from);
+    $res['channels'] = max([0, ...array_map(static fn($r) => (int)($r['channel'] ?? 1), array_filter($rows, static fn($r) => $r['event'] === 'rdg_start'))]);
+    $res['audit'] = array_values(array_unique(array_map(static fn($r) => $r['event'] . ':' . ($r['reason'] ?? ''), $rows)));
+    sort($res['audit']);
+    return $res;
+};
+$gWant = ['open' => [101, [2, 5], ['00000000', '00000000']], 'auth' => [7, 0x0A], 'channel' => [9, '00000000'], 'twin' => ['00000000', '800759F8'],
+    'computer' => 'hello world', 'client' => [10, 'from the computer'], 'close' => [0x11], 'last' => 'bye',
+    'next' => array_map(static fn($i) => ['00000000', "c$i", "p$i", 0x11], range(2, 8)), 'ended' => true, 'after' => [true, '', true], 'rejoin' => ['00000000', '00000000'],
+    'killed' => [0x10, '000004D4'], 'revoked' => true, 'signed_out' => [0x10, true], 'apart' => [[2], [5], ['00000000']], 'unknown' => ['00000000', '800759F8'], 'other' => [9, '800759DA'],
+    'channels' => 8, 'audit' => ['rdg_denied:identifier_in_use', 'rdg_denied:identifier_unknown', 'rdg_end:client_closed', 'rdg_end:client_left', 'rdg_end:killed', 'rdg_end:resource_not_allowed',
+                'rdg_end:signed_out', 'rdg_start:']];
+check('gateway through the WebSocket service, a tunnel a copy of it (or a PHP started for it where there is no pcntl_fork; on Windows its spawner\'s): opened, the redirections refused told, the bytes both ways to that computer only, its next channels in the same tunnel (eight at most), one tunnel at a time, back within REJOIN of its close, an administrator\'s end and a sign-out closing it (its identifier gone), an unknown identifier and another computer refused, audited',
+    $gRun(), $gWant);
+$wsCopy && check('gateway through the WebSocket service, a tunnel in a PHP started for it: the same', $gRun(['-d', 'disable_functions=pcntl_fork']), $gWant);
+
+// a tunnel stopped by the service (Linux: SIGUSR1, its client gone unseen; SIGTERM, the service stopping; Windows: Ctrl+Break
+// to its process group): it ends as one does, audited with that reason, its registration removed, its identifier released
+// (before, Windows' was TerminateProcess: no end audited, its registration left; Linux said 'service_stopped' for both)
+file_put_contents("$tmp/rdg-serve.php", '<?php require $argv[1]; $s = stream_socket_client("tcp://127.0.0.1:" . $argv[2], $en, $es, 5);'
+    . ' ob_start(static function (string $o) use ($s): string { stream_set_blocking($s, true); fwrite($s, $o); stream_set_blocking($s, false); return ""; }, 1);'
+    . ' stream_set_blocking($s, false); MuDesk\RdGateway::serve($s, ["ip" => $argv[3] ?? "203.0.113.70", "agent" => "test"]);');
+$gsRead = static function ($s, string &$got, int $want): array {
+    $out = [];
+    for ($end = microtime(true) + 10; microtime(true) < $end;) {
+        while (strlen($got) >= 8 && ($l = unpack('V', $got, 4)[1]) >= 8 && strlen($got) >= $l) {
+            $out[] = [unpack('v', $got)[1], substr($got, 8, $l - 8)];
+            $got   = substr($got, $l);
+        }
+        $r = [$s];
+        $w = $e = null;
+        if (count($out) >= $want || @stream_select($r, $w, $e, 0, 200000) === false) {
+            break;
+        }
+        if ($r !== [] && (($d = fread($s, 65536)) === '' || $d === false)) {
+            $out[] = ['end'];
+            break;
+        }
+        $r !== [] && $got .= $d;
+    }
+    return $out;
+};
+$gsRun = static function (int $sig) use ($gsRead, $gHello, $gTunnel, $gPkt, $gU16, $gUser, $gConn, $gEcho, $gEPort, $app, $tmp, $nul, $wsWin): array {
+    $from = time();
+    $name = "STOP-$sig";
+    $t    = MuDesk\RdGateway::issue($gUser, $gConn, 'wid-stop', '198.51.100.7');
+    $srv  = stream_socket_server('tcp://127.0.0.1:0');
+    $p    = proc_open([PHP_BINARY, '-d', 'display_errors=stderr', "$tmp/rdg-serve.php", "$app/src/bootstrap.php", substr((string)strrchr((string)stream_socket_get_name($srv, false), ':'), 1)],
+        [0 => ['pipe', 'r'], 1 => ['file', $nul, 'w'], 2 => ['file', "$tmp/rdg-serve.err", 'w']], $pp, null, null, $wsWin ? ['bypass_shell' => true, 'create_process_group' => true] : []);
+    $s    = stream_socket_accept($srv, 10);
+    fclose($srv);
+    $got  = '';
+    fwrite($s, $gHello . $gTunnel($t['token']));
+    $res  = [array_column($gsRead($s, $got, 2), 0)];
+    fwrite($s, $gPkt(6, pack('vv', 0, strlen($gU16($name))) . $gU16($name)));
+    $res[] = array_column($gsRead($s, $got, 1), 0);
+    fwrite($s, $gPkt(8, pack('CCvv', 1, 0, $gEPort, 3) . pack('v', strlen($gU16('127.0.0.1'))) . $gU16('127.0.0.1')));
+    $peer  = stream_socket_accept($gEcho, 10);
+    $res[] = array_column($gsRead($s, $got, 1), 0);
+    $pid   = (int)(proc_get_status($p)['pid'] ?? 0);
+    $wsWin ? sapi_windows_generate_ctrl_event(PHP_WINDOWS_EVENT_CTRL_BREAK, $pid) : posix_kill($pid, $sig);
+    $a     = $gsRead($s, $got, 2);
+    $res[] = [$a[0][0] ?? null, isset($a[0][1]) && strlen($a[0][1]) >= 4 ? sprintf('%08X', unpack('V', $a[0][1])[1]) : null, $a[1][0] ?? null];
+    for ($end = microtime(true) + 10; microtime(true) < $end && (proc_get_status($p)['running'] ?? false); usleep(50000)) {
+    }
+    fclose($s);
+    $peer && fclose($peer);
+    proc_close($p);
+    $row = array_values(array_filter(MuDesk\Audit::search(['event' => 'rdg_end', 'user' => 'webuser'], 0, 1000)['rows'],
+        static fn($r) => ($r['client'] ?? '') === $name && strtotime((string)($r['t'] ?? 'now')) >= $from))[0] ?? [];
+    return [...$res, $row['reason'] ?? null, isset($row['sid']) && MuDesk\Sessions::info((string)$row['sid']) === null,
+        (MuDesk\RdGateway::find($t['token'])['a'] ?? 'x') === '', preg_grep('/(Warning|Notice|Deprecated|Fatal error)/', (array)@file("$tmp/rdg-serve.err"))];
+};
+$gsWant = static fn(string $why): array => [[2, 5], [7], [9], [0x10, '000004D4', 'end'], $why, true, true, []];
+check('gateway: a tunnel the service stops ends as one does, audited with why (its client gone unseen: Linux SIGUSR1, Windows Ctrl+Break; the service stopping: Linux SIGTERM), its registration removed, its identifier released',
+    $wsWin ? [$gsRun(0)] : ($wsCopy ? [$gsRun(SIGUSR1), $gsRun(SIGTERM)] : 'no pcntl here'),
+    $wsWin ? [$gsWant('client_left')] : ($wsCopy ? [$gsWant('client_left'), $gsWant('service_stopped')] : 'no pcntl here'));
+// a reconnection from another address than its first tunnel's: refused by the tunnel itself, audited, not counted against
+// that address (no guess: its client's own reconnections after moving to another network would keep it out, a new file too)
+$geTok = MuDesk\RdGateway::issue($gUser, $gConn, 'wid-stop', '198.51.100.7')['token'];
+$geSid = bin2hex(random_bytes(16));
+MuDesk\RdGateway::claim($geTok, $geSid, '203.0.113.80');
+MuDesk\RdGateway::release(hash('sha256', $geTok), $geSid);
+$geFrom = time();
+$geSrv  = stream_socket_server('tcp://127.0.0.1:0');
+$geP    = proc_open([PHP_BINARY, '-d', 'display_errors=stderr', "$tmp/rdg-serve.php", "$app/src/bootstrap.php", substr((string)strrchr((string)stream_socket_get_name($geSrv, false), ':'), 1),
+    '203.0.113.81'], [0 => ['pipe', 'r'], 1 => ['file', $nul, 'w'], 2 => ['file', "$tmp/rdg-serve.err", 'w']], $gePp);
+$geS    = stream_socket_accept($geSrv, 10);
+fclose($geSrv);
+$geGot  = '';
+fwrite($geS, $gHello . $gTunnel($geTok));
+$geA    = $gsRead($geS, $geGot, 3);
+fclose($geS);
+proc_close($geP);
+check('gateway: a reconnection from another address refused (the cookie denied), audited as identifier_elsewhere, not counted against that address; its identifier kept for its own client',
+    [array_map($gHr, array_slice($geA, 0, 2)), $geA[2][0] ?? null, isset(MuDesk\Store::read('run/rdg-fails')['203.0.113.81']),
+     count(array_filter(MuDesk\Audit::search(['event' => 'rdg_denied'], 0, 1000)['rows'], static fn($r) => ($r['reason'] ?? '') === 'identifier_elsewhere'
+         && strtotime((string)($r['t'] ?? 'now')) >= $geFrom)), MuDesk\RdGateway::find($geTok) !== null],
+    [['00000000', '800759F8'], 'end', false, 1, true]);
+// an address refused for its guesses (20 made-up identifiers): refused those still, never a good identifier, and only guesses
+// counted (before, refused before its identifier was looked at: anyone sharing the address, an office's or a carrier's, or
+// an IPv6 /64, kept its users out, renewed at will; and the identifiers are 256-bit, no number of guesses finds one)
+MuDesk\Store::update('run/rdg-fails', static function (array &$all): void {
+    $all['203.0.113.82'] = ['n' => 20, 'first' => time(), 'until' => time() + 600];
+});
+$gbRun = static function (string $token) use ($gsRead, $gHr, $gHello, $gTunnel, $tmp, $app, $nul): array {
+    $srv = stream_socket_server('tcp://127.0.0.1:0');
+    $p   = proc_open([PHP_BINARY, '-d', 'display_errors=stderr', "$tmp/rdg-serve.php", "$app/src/bootstrap.php", substr((string)strrchr((string)stream_socket_get_name($srv, false), ':'), 1),
+        '203.0.113.82'], [0 => ['pipe', 'r'], 1 => ['file', $nul, 'w'], 2 => ['file', "$tmp/rdg-serve.err", 'w']], $pp);
+    $s   = stream_socket_accept($srv, 10);
+    fclose($srv);
+    $got = '';
+    fwrite($s, $gHello . $gTunnel($token));
+    $a = $gsRead($s, $got, 2);
+    fclose($s);
+    proc_close($p);
+    return array_map($gHr, $a);
+};
+$gbFrom = time();
+$gbTok  = MuDesk\RdGateway::issue($gUser, $gConn, 'wid-blocked', '198.51.100.7')['token'];
+$gbRes  = [$gbRun(str_repeat('A', 43)), $gbRun($gbTok), MuDesk\Store::read('run/rdg-fails')['203.0.113.82']['n'] ?? null];
+check('gateway: an address refused for its guesses refused a made-up identifier, not a good one; only guesses counted',
+    [...$gbRes, array_column(array_filter(MuDesk\Audit::search(['event' => 'rdg_denied'], 0, 1000)['rows'],
+        static fn($r) => strtotime((string)($r['t'] ?? 'now')) >= $gbFrom && in_array($r['reason'] ?? '', ['too_many_refused', 'identifier_unknown'], true)), 'reason')],
+    [['00000000', '800759F8'], ['00000000', '00000000'], 20, ['too_many_refused']]);
+// before its tunnel, a client's frames through the WebSocket service: RDG_PRE_FRAMES at most (a megabyte of empty frames and
+// pings, closed with 1008), its socket not read past twice PRE_MAX meanwhile. Before, without end: each read and answered,
+// none counted toward PRE_MAX, and the service's loop held for them
+[$gfP, $gfPipes, $gfPort] = $wsStart();
+$gf = $gOpen($gfPort, '', '203.0.113.90', true);                     // (its handshake alone)
+stream_set_blocking($gf->s, false);
+$gfFlood = str_repeat("\x82\x80\x01\x02\x03\x04\x89\x80\x01\x02\x03\x04", 87381);
+for ($gfEnd = microtime(true) + 5; $gfFlood !== '' && microtime(true) < $gfEnd && ($n = @fwrite($gf->s, $gfFlood)) !== false;) {
+    $gfFlood = (string)substr($gfFlood, $n);
+    $n === 0 && usleep(10000);
+}
+stream_set_blocking($gf->s, true);
+$gfSaid = array_values(array_filter($gRead($gf, 100, 5), static fn(array $p): bool => $p[0] === 'ws' && $p[1] === 8));
+fclose($gf->s);
+$gfT = microtime(true);
+$gf2 = $gOpen($gfPort, '', '203.0.113.91', true);
+$gfT = microtime(true) - $gfT;
+fclose($gf2->s);
+$wsEnd($gfP, $gfPipes);
+check('gateway through the WebSocket service: before its tunnel, RDG_PRE_FRAMES frames at most (a megabyte of empty frames and pings: closed with 1008); another client answered at once',
+    [$gf->status, $gfSaid[0] ?? null, $gf2->status, $gfT < 1], [101, ['ws', 8, 1008], 101, true]);
+// ... and the frames of a message never ended (no FIN), which make no message to count: all it sends before its tunnel, twice
+// PRE_MAX at most (before, an endless stream of them held the service's loop for the 10 s it waits; 60 such connections made
+// every other session's answers 100 times slower)
+[$gcP, $gcPipes, $gcPort] = $wsStart();
+$gcf = $gOpen($gcPort, '', '203.0.113.92', true);
+stream_set_blocking($gcf->s, false);
+$gcFlood = "\x02\x80\x01\x02\x03\x04" . str_repeat("\x00\x80\x01\x02\x03\x04", 200000);
+$gcT = microtime(true);
+for ($gcEnd = $gcT + 5; $gcFlood !== '' && microtime(true) < $gcEnd && ($n = @fwrite($gcf->s, $gcFlood)) !== false;) {
+    $gcFlood = (string)substr($gcFlood, $n);
+    $n === 0 && usleep(10000);
+}
+stream_set_blocking($gcf->s, true);
+$gcSaid = array_values(array_filter($gRead($gcf, 100, 9), static fn(array $p): bool => $p[0] === 'ws' && $p[1] === 8));
+$gcT = microtime(true) - $gcT;
+fclose($gcf->s);
+$wsEnd($gcP, $gcPipes);
+check('gateway through the WebSocket service: before its tunnel, twice PRE_MAX at most (the frames of a message never ended: closed with 1008 at once, not after its 10 s)',
+    [$gcf->status, $gcSaid[0] ?? null, $gcT < 5], [101, ['ws', 8, 1008], true]);
+
+// the older transport of two connections through the WebSocket service, as Remote Desktop Connection of Windows 7 with RDP 8,
+// 8 and 8.1 opens it with an identifier: its OUT (200 and Windows' own few bytes, then the gateway's packets as they are),
+// its IN's sign-in (200) and its IN with the packets (chunked, or of a large length, as each client sends them); the whole
+// exchange to that computer; its IN relayed from another process of the service (here a second service on the same data,
+// as the Windows service's PHPs and Linux's workers are: before, it could not be told whose it was); an IN whose OUT is
+// nowhere, a second OUT with the same id, an IN with no body that is one: refused
+$gLOpen = static function (int $outPort, string $token, bool $chunked = true, ?int $inPort = null, string $xff = '203.0.113.60', ?string $cid = null,
+                           float $late = 0.0) use ($gUnchunk): object {
+    $cid ??= sprintf('{%s-%s-%s-%s-%s}', bin2hex(random_bytes(4)), bin2hex(random_bytes(2)), bin2hex(random_bytes(2)), bin2hex(random_bytes(2)), bin2hex(random_bytes(6)));
+    $h = static fn(string $verb, string $more): string => "$verb /remoteDesktopGateway/ HTTP/1.1\r\nHost: gw.test\r\nAccept: */*\r\nCache-Control: no-cache\r\n"
+        . "Pragma: no-cache\r\nConnection: Keep-Alive\r\nRDG-Connection-Id: $cid\r\nUser-Agent: MS-RDGateway/1.0\r\nRDG-Auth-Scheme: PAA\r\nX-Forwarded-For: $xff\r\n$more\r\n";
+    $head = static function ($s): string {
+        $r = '';
+        while ($s && !str_contains($r, "\r\n\r\n") && ($ch = fread($s, 1)) !== false && $ch !== '') {
+            $r .= $ch;
+        }
+        return $r;
+    };
+    $c = (object)['o' => stream_socket_client("tcp://127.0.0.1:$outPort", $en, $es, 5), 'i' => null, 'chunked' => $chunked, 'raw' => '', 'got' => '', 'done' => false,
+        'bad' => false, 'status' => [], 'cid' => $cid];
+    stream_set_timeout($c->o, 10);
+    fwrite($c->o, $h('RDG_OUT_DATA', "Content-Length: 0\r\n"));
+    $oh = $head($c->o);
+    $c->status[] = (int)substr($oh, 9, 3);
+    if ($c->status[0] === 200 && stripos($oh, "\r\nTransfer-Encoding: chunked") !== false) {      // (its first bytes, in a chunk)
+        // (read without waiting: they came with its head, already in PHP's buffer, and a blocking fread() took them, then
+        // waited for more until its 10 s timeout, which only come once its IN is there. Its IN then came 10 s late, at the
+        // end of the time the service gives an OUT to get one: now and then it had ended it)
+        stream_set_blocking($c->o, false);
+        for ($end = microtime(true) + 5; strlen($c->got) < 10 && !$c->done && !$c->bad && microtime(true) < $end && ($d = fread($c->o, 64)) !== false;) {
+            if ($d === '') {
+                if (feof($c->o)) {
+                    break;
+                }
+                $r = [$c->o];
+                $w = $e = null;
+                @stream_select($r, $w, $e, 0, 100000);
+                continue;
+            }
+            $c->raw .= $d;
+            $c->got .= $gUnchunk($c->raw, $c->done, $c->bad);
+        }
+        stream_set_blocking($c->o, true);
+        $c->status[] = bin2hex(substr($c->got, 0, 10));
+        $c->got      = substr($c->got, 10);
+    } else {
+        $c->status[] = $c->status[0] === 200 ? 'not chunked' : '';
+    }
+    $late > 0 && usleep((int)($late * 1e6));                                // (its IN this much later: see below)
+    $c->i = stream_socket_client('tcp://127.0.0.1:' . ($inPort ?? $outPort), $en, $es, 5);
+    stream_set_timeout($c->i, 10);
+    fwrite($c->i, $h('RDG_IN_DATA', "Content-Length: 0\r\n"));
+    $c->status[] = (int)substr($head($c->i), 9, 3);
+    fwrite($c->i, $h('RDG_IN_DATA', $chunked ? "Transfer-Encoding: chunked\r\n" : "Content-Length: 1073741824\r\n"));
+    return $c;
+};
+$gLSend = static function (object $c, string $bytes): void {               // (in two chunks when chunked: a client's are its own)
+    if (!$c->chunked) {
+        fwrite($c->i, $bytes);
+        return;
+    }
+    foreach (str_split($bytes, max(1, intdiv(strlen($bytes) + 1, 2))) as $part) {
+        fwrite($c->i, sprintf("%x;x=1\r\n", strlen($part)) . $part . "\r\n");
+    }
+};
+// (the next packets on its OUT: [type, body]; ['end'] at its last chunk with nothing after it; ['eof'] closed without it)
+$gLRead = static function (object $c, int $want = 1, float $wait = 10.0) use ($gUnchunk): array {
+    $out = [];
+    stream_set_blocking($c->o, false);
+    for ($end = microtime(true) + $wait; count($out) < $want && microtime(true) < $end;) {
+        while (strlen($c->got) >= 8 && strlen($c->got) >= ($l = unpack('V', $c->got, 4)[1]) && count($out) < $want) {
+            $out[]  = [unpack('v', $c->got)[1], substr($c->got, 8, $l - 8)];
+            $c->got = substr($c->got, $l);
+        }
+        if (count($out) >= $want) {
+            break;
+        }
+        if ($c->bad) {
+            $out[] = ['bad chunks'];
+            break;
+        }
+        if ($c->done) {                                                      // (its last chunk: then nothing, and closed)
+            stream_set_blocking($c->o, true);
+            $more  = (string)stream_get_contents($c->o, 64);
+            $out[] = [$more === '' && $c->raw === '' && $c->got === '' ? 'end' : 'end, then ' . bin2hex($c->raw . $more)];
+            break;
+        }
+        $r = [$c->o];
+        $w = $e = null;
+        if (@stream_select($r, $w, $e, 0, 200000) > 0) {
+            $d = fread($c->o, 65536);
+            if ($d === '' || $d === false) {
+                $out[] = ['eof'];
+                break;
+            }
+            $c->raw .= $d;
+            $c->got .= $gUnchunk($c->raw, $c->done, $c->bad);
+        }
+    }
+    return $out;
+};
+// its IN's chunks, CHUNKS_TURN a turn (here 7, each of one byte): none lost; and a megabyte of them before its tunnel: ended
+// at once, another client answered meanwhile (before, read in one turn each time, every session waiting)
+[$gkP, $gkPipes, $gkPort] = $wsStart([], ['CHUNKS_TURN' => '7']);
+$gkTok = MuDesk\RdGateway::issue($gUser, $gConn, 'wid-chunks', '198.51.100.7')['token'];
+$gk    = $gLOpen($gkPort, $gkTok);
+fwrite($gk->i, implode('', array_map(static fn(string $b): string => "1\r\n$b\r\n", str_split($gHello . $gTunnel($gkTok)))));
+$gkGot = array_map($gHr, $gLRead($gk, 2));
+fclose($gk->i);
+fclose($gk->o);
+$gk = $gLOpen($gkPort, $gkTok, true, null, '203.0.113.61');
+stream_set_blocking($gk->i, false);
+$gkT = microtime(true);
+for ($gkLeft = str_repeat("1\r\nx\r\n", 174762); $gkLeft !== '' && microtime(true) < $gkT + 5 && ($n = @fwrite($gk->i, $gkLeft)) !== false;) {
+    $gkLeft = (string)substr($gkLeft, $n);
+    $n === 0 && usleep(10000);
+    if (microtime(true) > $gkT + 1) {
+        break;
+    }
+}
+$gkA = microtime(true);
+$gk2 = $gOpen($gkPort, '', '203.0.113.62', true);
+$gkA = microtime(true) - $gkA;
+fclose($gk2->s);
+$gkEnd = array_column($gLRead($gk, 1, 9), 0);
+$gkT   = microtime(true) - $gkT;
+fclose($gk->i);
+fclose($gk->o);
+$wsEnd($gkP, $gkPipes);
+check('gateway, older transport: its IN\'s chunks read a few a turn, none lost; a megabyte of one-byte chunks before its tunnel ended at once, another client answered meanwhile',
+    [$gkGot, $gk2->status, $gkA < 1, in_array($gkEnd[0] ?? null, ['end', 'eof'], true), $gkT < 9], [['00000000', '00000000'], 101, true, true, true]);
+$gLRun = static function (array $c1, bool $chunked, bool $relayed) use ($wsStart, $wsEnd, $gLOpen, $gLSend, $gLRead, $gHr, $gPkt, $gU16, $gHello, $gTunnel, $gUser, $gConn,
+                                                                     $gEcho, $gEPort): array {
+    [$p, $pp, $port] = $c1;
+    [$p2, $pp2, $port2] = $relayed ? $wsStart() : [null, null, null];
+    $t   = MuDesk\RdGateway::issue($gUser, $gConn, 'wid-legacy', '198.51.100.7');
+    $at  = microtime(true);
+    $c   = $gLOpen($port, $t['token'], $chunked, $port2);
+    // (its IN at once, as a client sends it: before, the service gave an OUT PRE_TIME to get one, and an IN that came 10 s late
+    // because of this test ended it now and then)
+    $res = ['http' => $c->status, 'in at once' => microtime(true) - $at < 5];
+    $gLSend($c, $gHello . $gTunnel($t['token']));
+    $res['open'] = array_map($gHr, $gLRead($c, 2));
+    $gLSend($c, $gPkt(6, pack('vv', 0, strlen($gU16('PC-81'))) . $gU16('PC-81')));
+    $a = $gLRead($c);
+    $res['auth'] = [$a[0][0] ?? null, isset($a[0][1]) && strlen($a[0][1]) >= 12 ? unpack('V', $a[0][1], 8)[1] : null];
+    $gLSend($c, $gPkt(8, pack('CCvv', 1, 0, $gEPort, 3) . pack('v', strlen($gU16('127.0.0.1'))) . $gU16('127.0.0.1')));
+    $peer = stream_socket_accept($gEcho, 10);
+    $a = $gLRead($c);
+    $res['channel'] = [$a[0][0] ?? null, $gHr($a[0] ?? [])];
+    $gLSend($c, $gPkt(10, pack('v', 12) . 'hello legacy'));
+    $peer && stream_set_timeout($peer, 5);
+    $res['computer'] = $peer ? fread($peer, 100) : null;
+    $peer && fwrite($peer, str_repeat('C', 40000));                       // (more than one data packet of the gateway's)
+    $got = '';
+    while (strlen($got) < 40000 && ($a = $gLRead($c)) !== [] && ($a[0][0] ?? null) === 10) {
+        $got .= substr($a[0][1], 2);
+    }
+    $res['client'] = [strlen($got), $got === str_repeat('C', 40000)];
+    $gLSend($c, $gPkt(0x10, pack('V', 0)));
+    $res['close'] = array_column($gLRead($c), 0);
+    // (its IN ended, as a client's once it is done: until then the tunnel waits for its next channel)
+    $chunked ? fwrite($c->i, "0\r\n\r\n") : stream_socket_shutdown($c->i, STREAM_SHUT_WR);
+    $res['end'] = array_column($gLRead($c, 1, 10), 0);
+    fclose($c->i);
+    fclose($c->o);
+    $peer && fclose($peer);
+    // (the same id again, while one waits: refused; an IN whose OUT is nowhere: refused)
+    $d1 = $gLOpen($port, $t['token'], true);
+    $d2 = stream_socket_client("tcp://127.0.0.1:$port", $en, $es, 5);
+    stream_set_timeout($d2, 5);
+    fwrite($d2, "RDG_OUT_DATA /remoteDesktopGateway/ HTTP/1.1\r\nHost: gw.test\r\nRDG-Connection-Id: {$d1->cid}\r\nRDG-Auth-Scheme: PAA\r\n\r\n");
+    $res['twin'] = (int)substr((string)fread($d2, 12), 9, 3);
+    fclose($d2);
+    fclose($d1->i);
+    fclose($d1->o);
+    $d3 = stream_socket_client("tcp://127.0.0.1:$port", $en, $es, 5);
+    stream_set_timeout($d3, 5);
+    fwrite($d3, "RDG_IN_DATA /remoteDesktopGateway/ HTTP/1.1\r\nHost: gw.test\r\nRDG-Connection-Id: {12345678-1234-1234-1234-123456789012}\r\nTransfer-Encoding: chunked\r\n\r\n");
+    $res['orphan'] = (int)substr((string)fread($d3, 12), 9, 3);
+    fclose($d3);
+    $p2 && $wsEnd($p2, $pp2);
+    $res['revoked'] = MuDesk\RdGateway::find($t['token']) !== null;          // (closed by its client: back within REJOIN)
+    return $res;
+};
+$gLWant = ['http' => [200, 'abcdabcdabcdabcdabcd', 200], 'in at once' => true, 'open' => ['00000000', '00000000'], 'auth' => [7, 0x0A], 'channel' => [9, '00000000'],
+    'computer' => 'hello legacy', 'client' => [40000, true], 'close' => [0x11], 'end' => ['end'], 'twin' => 400, 'orphan' => 400, 'revoked' => true];
+$gLSvc = $wsStart();
+check('gateway, the older transport of two connections through the WebSocket service: OUT and IN (its sign-in, then its packets chunked) answered as Windows does, the whole exchange to that computer only, its end; a second OUT with the same id, an IN whose OUT is nowhere: refused',
+    $gLRun($gLSvc, true, false), $gLWant);
+check('gateway, the older transport: its IN of a length (as Remote Desktop Connection sends it), the same', $gLRun($gLSvc, false, false), $gLWant);
+check('gateway, the older transport: its IN relayed from another process of the service to the one that has its OUT (as the Windows service\'s PHPs and Linux\'s workers each take their own connections), the same',
+    $gLRun($gLSvc, true, true), $gLWant);
+// its IN 12 s after its OUT (Windows 8.1's client behind IIS sent it 21 to 36 s after: IIS holds the OUT's answer some 10 s):
+// still taken, its tunnel opened (before, the OUT was closed PRE_TIME after its answer, and that client never connected)
+$gLt   = MuDesk\RdGateway::issue($gUser, $gConn, 'wid-legacy', '198.51.100.7');
+$gLl   = $gLOpen($gLSvc[2], $gLt['token'], true, null, '203.0.113.61', null, 12.0);
+$gLSend($gLl, $gHello . $gTunnel($gLt['token']));
+$gLlRes = [$gLl->status, array_map($gHr, $gLRead($gLl, 2))];
+fclose($gLl->i);
+fclose($gLl->o);
+check('gateway, the older transport: its IN 12 s after its OUT (as Windows 8.1\'s client sends it behind IIS) still taken, its tunnel opened',
+    $gLlRes, [[200, 'abcdabcdabcdabcdabcd', 200], ['00000000', '00000000']]);
+unset($gLt, $gLl, $gLlRes);
+$wsEnd($gLSvc[0], $gLSvc[1]);
+
+// the gateway's identifiers, bounded and revoked: a user's files not yet opened, UNUSED_MAX at most (a new one takes the
+// oldest one's place: before, one downloading in a loop grew the store read on everybody's opening); one taken by a tunnel
+// that is still registering is in use, never swept by somebody else's download meanwhile (before: swept, and a second
+// tunnel opened with it); one first used past LIFE opens nothing, its reconnections either (before, they kept it for
+// ever); a connection's identifiers gone when it changes computer or is deleted, every one when the gateway is turned off;
+// a damaged store neither stops issuing nor throws
+$guTok = [];
+for ($i = 0; $i < 7; $i++) {
+    $guTok[] = MuDesk\RdGateway::issue($gUser, $gConn, 'wid-unused', '198.51.100.7')['token'];
+}
+$guKept = array_map(static fn(string $t): bool => MuDesk\RdGateway::find($t) !== null, $guTok);
+$gcTok  = MuDesk\RdGateway::issue($gUser, $gConn, 'wid-claim', '198.51.100.7')['token'];
+$gcSid  = bin2hex(random_bytes(16));
+$gcRes  = [is_array(MuDesk\RdGateway::claim($gcTok, $gcSid)), MuDesk\RdGateway::claim($gcTok, bin2hex(random_bytes(16)))];
+MuDesk\RdGateway::issue($gUser, $gConn, 'wid-claim', '198.51.100.7');          // (a download sweeps the store)
+$gcRes[] = MuDesk\RdGateway::find($gcTok) !== null;
+MuDesk\RdGateway::release(hash('sha256', $gcTok), $gcSid);
+$gcRes[] = is_array(MuDesk\RdGateway::claim($gcTok, $gcSid));                    // (back within REJOIN)
+MuDesk\RdGateway::release(hash('sha256', $gcTok), $gcSid);
+MuDesk\Store::update('rdg', static function (array &$all) use ($gcTok): void {
+    $all[hash('sha256', $gcTok)]['f'] = time() - 86401;                          // (first used a day ago)
+});
+$gcRes[] = MuDesk\RdGateway::claim($gcTok, $gcSid);
+$gcRes[] = MuDesk\RdGateway::find($gcTok);
+$gvM    = MuDesk\Connections::saveManaged(['name' => 'Puesto V', 'host' => '127.0.0.1', 'port' => 3389, 'rdg' => true], [$wu['id']]);
+$gvConn = MuDesk\Connections::get($wu['id'], $gvM['id']);
+$gvTok  = MuDesk\RdGateway::issue($gUser, $gvConn, 'wid-v', '198.51.100.7')['token'];
+$gvKeep = MuDesk\RdGateway::issue($gUser, $gConn, 'wid-v', '198.51.100.7')['token'];
+MuDesk\Connections::saveManaged(['id' => $gvM['id'], 'name' => 'Puesto V', 'host' => '127.0.0.2', 'port' => 3389, 'rdg' => true], [$wu['id']]);
+$gvRes  = [MuDesk\RdGateway::find($gvTok), MuDesk\RdGateway::find($gvKeep) !== null];
+$gvTok  = MuDesk\RdGateway::issue($gUser, MuDesk\Connections::get($wu['id'], $gvM['id']), 'wid-v', '198.51.100.7')['token'];
+MuDesk\Connections::deleteManaged($gvM['id']);
+$gvRes[] = MuDesk\RdGateway::find($gvTok);
+MuDesk\RdGateway::revokeAll();
+$gvRes[] = MuDesk\RdGateway::find($gvKeep);
+$gvRes[] = MuDesk\Connections::saveManaged(['name' => 'Puesto A', 'host' => '127.0.0.1', 'rdg' => true, 'app' => '||notepad'], [$wu['id']]);
+$gvRes[] = MuDesk\Connections::saveManaged(['name' => 'Puesto G', 'host' => '127.0.0.1', 'rdg' => true, 'gw' => 'gw.example.com'], [$wu['id']]);
+file_put_contents(MuDesk\Config::dir('rdg.json'), '{"roto":');
+try {
+    $gvRes[] = is_string(MuDesk\RdGateway::issue($gUser, $gConn, 'wid-v', '198.51.100.7')['token']);
+} catch (Throwable $e) {
+    $gvRes[] = get_class($e) . ': ' . $e->getMessage();
+}
+check('gateway identifiers: a user\'s unopened files 5 at most (the oldest go); one taken by a registering tunnel in use, not swept by another download; back within REJOIN, never past a day from its first use; a connection\'s gone when it changes computer or is deleted, all when the gateway is turned off; for RemoteApp or another gateway: refused; a damaged store: still issued',
+    [$guKept, $gcRes, $gvRes],
+    [[false, false, true, true, true, true, true], [true, 'in_use', true, true, 'unknown', null],
+     [null, true, null, null, 'rdg_incompatible', 'rdg_incompatible', true]]);
+
+// a reconnection only from its first tunnel's address (IPv6: its /64; IPv4 also written as IPv6), told to the service's
+// first look too when it gives the address (before, a copy of the file opened tunnels from anywhere after each close of its
+// owner's, for a day); a first tunnel a limit refused fixes no address; an administrator's or its user's end from the
+// active sessions revokes its identifier itself (before, only the tunnel's own end did: one whose process had died was
+// ended in name only, and the client's automatic reconnection opened a new tunnel with it)
+$gaClaim = static fn(string $tok, string $sid, string $ip): bool|string => is_array($c = MuDesk\RdGateway::claim($tok, $sid, $ip)) ?: $c;
+$gaSid   = bin2hex(random_bytes(16));
+$gaTok   = MuDesk\RdGateway::issue($gUser, $gConn, 'wid-addr', '198.51.100.7')['token'];
+$gaRes   = [$gaClaim($gaTok, $gaSid, '203.0.113.20')];
+MuDesk\RdGateway::release(hash('sha256', $gaTok), $gaSid);
+array_push($gaRes, $gaClaim($gaTok, $gaSid, '203.0.113.21'), MuDesk\RdGateway::refusedBecause(MuDesk\RdGateway::find($gaTok), time(), '203.0.113.21'),
+    MuDesk\RdGateway::refusedBecause(MuDesk\RdGateway::find($gaTok), time()), $gaClaim($gaTok, $gaSid, '::ffff:203.0.113.20'));
+MuDesk\RdGateway::release(hash('sha256', $gaTok), $gaSid);
+$ga6Tok = MuDesk\RdGateway::issue($gUser, $gConn, 'wid-addr', '198.51.100.7')['token'];
+$gaRes[] = $gaClaim($ga6Tok, $gaSid, '2001:db8:5:5::1');
+MuDesk\RdGateway::release(hash('sha256', $ga6Tok), $gaSid);
+$gaRes[] = $gaClaim($ga6Tok, $gaSid, '2001:db8:5:5:ffff::9');
+MuDesk\RdGateway::release(hash('sha256', $ga6Tok), $gaSid);
+$gaRes[] = $gaClaim($ga6Tok, $gaSid, '2001:db8:5:6::1');
+$gaLim = MuDesk\RdGateway::issue($gUser, $gConn, 'wid-addr', '198.51.100.7')['token'];
+$gaRes[] = $gaClaim($gaLim, $gaSid, '203.0.113.30');
+MuDesk\RdGateway::release(hash('sha256', $gaLim), $gaSid, true);
+$gaRes[] = $gaClaim($gaLim, $gaSid, '203.0.113.31');
+$gkSid  = bin2hex(random_bytes(16));
+$gkTok  = MuDesk\RdGateway::issue($gUser, $gConn, 'wid-addr', '198.51.100.7')['token'];
+MuDesk\RdGateway::claim($gkTok, $gkSid, '203.0.113.40');
+MuDesk\RdGateway::revokeSession('');
+MuDesk\RdGateway::revokeSession('../x');
+$gaRes[] = MuDesk\RdGateway::find($gkTok) !== null;
+MuDesk\RdGateway::revokeSession($gkSid);
+array_push($gaRes, MuDesk\RdGateway::find($gkTok), MuDesk\RdGateway::find($gaLim) !== null);
+check('gateway identifiers: a reconnection only from its first tunnel\'s address (IPv6 its /64), the service told so when it gives the address; a first tunnel refused by a limit fixes none; an end from the active sessions revokes its identifier, only that one',
+    $gaRes, [true, 'elsewhere', 'elsewhere', null, true, true, true, 'elsewhere', true, true, true, null, true]);
+// the WebSocket service's lookup ($here), from the store as it last read it while its file is the same one: a new identifier
+// and one revoked seen at once (made-up identifiers sent again and again read and decoded the store whole on its loop)
+$gcTok = MuDesk\RdGateway::issue($gUser, $gConn, 'wid-cache', '198.51.100.7')['token'];
+$gcRes = [MuDesk\RdGateway::find(str_repeat('B', 43), true), MuDesk\RdGateway::find($gcTok, true) !== null];
+$gcSid = bin2hex(random_bytes(16));
+MuDesk\RdGateway::claim($gcTok, $gcSid, '203.0.113.45');
+$gcRes[] = MuDesk\RdGateway::find($gcTok, true)['ka'] ?? null;
+MuDesk\RdGateway::revokeSession($gcSid);
+$gcRes[] = MuDesk\RdGateway::find($gcTok, true);
+check('gateway: the service\'s lookup kept while the store\'s file is the same one: an identifier issued, taken and revoked seen at once',
+    $gcRes, [null, true, '203.0.113.45', null]);
+
+// refusals counted for an address: an IPv6 one with its /64 (a host may have it whole: before, each of its addresses was
+// counted apart); in the service's memory ($here: before, a file rewritten for each refusal, grown by any number of
+// addresses, stalled every session), apart from the store of the tunnels' own processes
+$gfKeys = [MuDesk\RdGateway::addrKey('2001:db8:1:2:3:4:5:6'), MuDesk\RdGateway::addrKey('2001:db8:1:2:ffff::1'), MuDesk\RdGateway::addrKey('2001:db8:1:3::1'),
+           MuDesk\RdGateway::addrKey('203.0.113.9'), MuDesk\RdGateway::addrKey('::ffff:203.0.113.9'), MuDesk\RdGateway::addrKey('::ffff:198.51.100.7')];
+for ($i = 1; $i <= 20; $i++) {
+    MuDesk\RdGateway::failed("2001:db8:7:7::$i", true);
+}
+// (an IPv4 address written as IPv6, as a dual-stack proxy may: counted as that IPv4 address; before, all of them were one
+// same /64, and one client refused too often refused every IPv4 client)
+check('gateway refusals: an IPv6 address counted with its /64, IPv4 as it is (also written as IPv6); 20 from one /64 block a new address of it, in the service\'s memory only',
+    [$gfKeys[0] === $gfKeys[1], $gfKeys[0] === $gfKeys[2], $gfKeys[3], $gfKeys[4], $gfKeys[5], MuDesk\RdGateway::blocked('2001:db8:7:7::99', true),
+     MuDesk\RdGateway::blocked('2001:db8:7:8::1', true), MuDesk\RdGateway::blocked('2001:db8:7:7::99')],
+    [true, false, '203.0.113.9', '203.0.113.9', '198.51.100.7', true, false, false]);
+
+// a user who changes their own password: every file of theirs for native clients voided, the sign-in's that changed it too
+// (a file that leaked is what makes one change it); the client's packets taken with an offset (a megabyte of keep-alives:
+// before, the rest was copied after each one, and it took seconds)
+$pwTok = MuDesk\RdGateway::issue($gUser, $gConn, 'wid-pwchange', '198.51.100.7')['token'];
+MuDesk\RdGateway::passwordChanged($gUser['id']);
+$tkBuf = str_repeat(MuDesk\RdGateway::packet(MuDesk\RdGateway::KEEPALIVE), 131072) . substr(MuDesk\RdGateway::packet(MuDesk\RdGateway::DATA, "\x02\x00ab"), 0, 5);
+$tkT   = microtime(true);
+for ($tkAt = 0, $tkN = 0; ($tkP = MuDesk\RdGateway::take($tkBuf, $tkAt)) !== null && $tkP !== false; $tkN++) {
+}
+$tkT = microtime(true) - $tkT;
+check('gateway: a password changed voids every file of its user, its own sign-in\'s too; 131,072 packets of a megabyte taken at once, the one still coming left',
+    [MuDesk\RdGateway::find($pwTok), $tkN, strlen($tkBuf) - $tkAt, $tkT < 1.5], [null, 131072, 5, true]);
+
+// the client's address of the WebSocket service and of the gateway through config.php's trusted_proxies, as over HTTP
+// (before, only the proxy on this machine was believed: behind another one, every client was that proxy's address, and one
+// refused too often refused everybody)
+$tpCfg = (string)file_get_contents("$tmp/config.php");
+file_put_contents("$tmp/tp.php", '<?php return ["data_dir" => ' . var_export("$tmp/data", true) . ', "trusted_proxies" => ["10.0.0.1", "10.0.0.2"]];');
+MuDesk\Config::load("$tmp/tp.php");
+$tpSeen = [MuDesk\Http::clientOf('10.0.0.1', '198.51.100.9'), MuDesk\Http::clientOf('10.0.0.1', '203.0.113.5, 198.51.100.9, 10.0.0.2'),
+           MuDesk\Http::clientOf('192.0.2.1', '198.51.100.9'), MuDesk\Http::clientOf('10.0.0.1', 'basura'), MuDesk\Http::clientOf('10.0.0.1', ''),
+           MuDesk\WebSocket::handshake("GET /ws HTTP/1.1\r\nHost: rdp.example.com\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\n"
+               . "Sec-WebSocket-Version: 13\r\nOrigin: https://rdp.example.com\r\nX-Forwarded-For: 198.51.100.9, 10.0.0.2\r\nX-Forwarded-Proto: https\r\n", '127.0.0.1:50000')[0]['REMOTE_ADDR'] ?? null];
+// (as IIS's proxy writes them: an IPv6 address in brackets with its zone, a port after the address)
+$tpArr = static fn(string $xff, string $peer = '127.0.0.1:50000'): ?string => MuDesk\WebSocket::server(['x-forwarded-for' => $xff, 'host' => 'rdp.example.com'], '/remoteDesktopGateway/', $peer)['REMOTE_ADDR'] ?? null;
+$tpSeen = [...$tpSeen, $tpArr('[fe80::89cc:4045:f251:9baf%8]'), $tpArr('[2001:db8::5]:51000'), $tpArr('192.0.2.7:51000'), $tpArr('fe80::1%eth0'),
+           $tpArr('198.51.100.9:51000, 10.0.0.2:51001'), MuDesk\Http::clientOf('10.0.0.1', '[2001:db8::9]:443'), $tpArr('[2001:db8::5]:51000', '198.51.100.4:50000'),
+           MuDesk\Http::bareAddr('[not:an:address]x'), MuDesk\Http::bareAddr('192.0.2.1:99999999'), MuDesk\Http::bareAddr('[::1]%x]')];
+// ... with config.php's proxy_secret, X-Forwarded-For and X-Forwarded-Proto believed only from a proxy that says it (before,
+// any program of a trusted proxy's computer could pass any address, past the allowed clients and the sign-in locks)
+file_put_contents("$tmp/tp2.php", '<?php return ["data_dir" => ' . var_export("$tmp/data", true) . ', "trusted_proxies" => ["10.0.0.1", "127.0.0.1"], "proxy_secret" => "proxy-secret-0123456789"];');
+MuDesk\Config::load("$tmp/tp2.php");
+$tpKeep = $_SERVER;
+$tpSec  = static function (string $remote, ?string $said) {
+    $_SERVER = ['REMOTE_ADDR' => $remote, 'HTTP_X_FORWARDED_FOR' => '198.51.100.9', 'HTTP_X_FORWARDED_PROTO' => 'https'] + ($said === null ? [] : ['HTTP_X_MUDESK_PROXY' => $said]);
+    return [MuDesk\Http::clientIp(), MuDesk\Http::isHttps()];
+};
+$tpWs = static function (?string $said): array {
+    $s = MuDesk\WebSocket::server(['x-forwarded-for' => '198.51.100.9', 'x-forwarded-proto' => 'https', 'host' => 'rdp.example.com']
+        + ($said === null ? [] : ['x-mudesk-proxy' => $said]), '/ws', '127.0.0.1:50000');
+    return [$s['REMOTE_ADDR'] ?? null, $s['HTTPS'] ?? ''];
+};
+$tpSecSeen = [$tpSec('10.0.0.1', null), $tpSec('10.0.0.1', 'otro'), $tpSec('10.0.0.1', 'proxy-secret-0123456789'), $tpSec('127.0.0.1', null),
+              $tpWs(null), $tpWs('otro'), $tpWs('proxy-secret-0123456789')];
+$_SERVER = $tpKeep;
+MuDesk\Config::load("$tmp/config.php");
+check('client address: with proxy_secret, X-Forwarded-For and -Proto believed only from a proxy that says it (the WebSocket service\'s too)', $tpSecSeen,
+    [['10.0.0.1', false], ['10.0.0.1', false], ['198.51.100.9', true], ['127.0.0.1', false], ['127.0.0.1', ''], ['127.0.0.1', ''], ['198.51.100.9', 'on']]);
+check('client address behind trusted proxies: the right-most hop that is not one of them; from another address, or nothing usable said, the connection\'s own; the WebSocket service\'s too; as IIS\'s proxy writes them, IPv6 in brackets with its zone and a port after the address',
+    $tpSeen, ['198.51.100.9', '198.51.100.9', '192.0.2.1', '10.0.0.1', '10.0.0.1', '198.51.100.9',
+              'fe80::89cc:4045:f251:9baf', '2001:db8::5', '192.0.2.7', 'fe80::1', '198.51.100.9', '2001:db8::9', '198.51.100.4',
+              '[not:an:address]x', '192.0.2.1:99999999', '[::1]%x]']);
+unset($tpArr);
+// the WebSocket service's request: a cookie named twice taken as PHP takes it for the web server's requests, the first one
+// (before, the last: a cookie a sibling site planted after the page's own was taken there and not here)
+$wlP = proc_open([PHP_BINARY, '-r', 'require $argv[1]; $in = fopen("php://memory", "r"); MuDesk\WebSocket::asRequest(["HTTP_COOKIE" => "a=first; b=x; a=second"], "", $in); echo $_COOKIE["a"], "|", $_COOKIE["b"];',
+    __DIR__ . '/../src/bootstrap.php'], [1 => ['pipe', 'w'], 2 => ['pipe', 'w']], $wlPipes);
+$wlOut = (string)stream_get_contents($wlPipes[1]);
+fclose($wlPipes[1]);
+fclose($wlPipes[2]);
+proc_close($wlP);
+check('WebSocket service: a cookie named twice taken as the web server takes it (the first)', $wlOut, 'first|x');
+
+// a backup never carries the gateway's identifiers (each opens a tunnel: restored elsewhere, or later, they would open again)
+check('backup: the gateway\'s identifiers never in it', [MuDesk\Backup::allowed('rdg.json'), MuDesk\Backup::allowed('connections.json')], [false, true]);
+
+// a PKCS#12 file asking for more rounds of its password check than any tool makes: refused before OpenSSL makes them
+// (before, 2^31 of them held the PHP for minutes)
+$p12It = static function (string $der, int $rounds): string {
+    $tlv = static function (string $s, int $at): array {
+        [$len, $p] = [ord($s[$at + 1]), $at + 2];
+        if ($len & 0x80) {
+            [$len, $p] = [(int)hexdec(bin2hex(substr($s, $p, $len & 0x7F))), $p + ($len & 0x7F)];
+        }
+        return [$p, $len];
+    };
+    $len = static fn(int $n): string => $n < 128 ? chr($n) : ($n < 256 ? "\x81" . chr($n) : "\x82" . pack('n', $n));
+    [$p, $l] = $tlv($der, 0);
+    $at = $p;
+    for ($i = 0; $i < 2; $i++) {
+        [$q, $m] = $tlv($der, $at);
+        $at = $q + $m;
+    }
+    $head = substr($der, $p, $at - $p);                                    // version, authSafe
+    [$mp] = $tlv($der, $at);
+    $in = $mp;
+    for ($i = 0; $i < 2; $i++) {
+        [$q, $m] = $tlv($der, $in);
+        $in = $q + $m;
+    }
+    $int = ltrim(pack('N', $rounds), "\0");                               // (DER: the fewest bytes, as OpenSSL 3 wants)
+    $int = (ord($int[0] ?? "\0") & 0x80) || $int === '' ? "\0" . $int : $int;
+    $mac = substr($der, $mp, $in - $mp) . "\x02" . chr(strlen($int)) . $int;   // mac, macSalt, iterations
+    $mac = "\x30" . $len(strlen($mac)) . $mac;
+    return "\x30" . $len(strlen($head . $mac)) . $head . $mac;
+};
+$p12Key  = openssl_pkey_new(['private_key_bits' => 2048, 'private_key_type' => OPENSSL_KEYTYPE_RSA, 'config' => $cnf]);
+$p12Cert = openssl_csr_sign(openssl_csr_new(['commonName' => 'p12.test'], $p12Key, ['config' => $cnf]), null, $p12Key, 30, ['config' => $cnf]);
+openssl_pkcs12_export($p12Cert, $p12, $p12Key, 'Clave-p12', ['config' => $cnf]);
+$p12Big = $p12It($p12, 0x7FFFFFFF);
+$p12T   = microtime(true);
+$p12Res = [MuDesk\RdpSign::macIterations($p12), MuDesk\RdpSign::macIterations($p12It($p12, 4096)), MuDesk\RdpSign::macIterations($p12Big),
+           is_array(MuDesk\RdpSign::load($p12It($p12, MuDesk\RdpSign::macIterations($p12) ?? 2048), 'Clave-p12')), MuDesk\RdpSign::load($p12Big, 'Clave-p12')];
+$p12Res[] = microtime(true) - $p12T < 5;
+check('.rdp signing: a PKCS#12 file\'s rounds read (2,048 or as written); 2^31 of them refused at once, the same file with its own opened',
+    $p12Res, [MuDesk\RdpSign::macIterations($p12), 4096, 0x7FFFFFFF, true, 'sign_cert_unreadable', true]);
+
+// ... and the rounds of an encrypted key (PEM, and a PKCS#12 file's own) counted too: 2^31 refused at once, in a process of
+// its own given 10 seconds (before, only the file's integrity check was counted, and such a key held a PHP for good)
+$derParse = static function (string $s) use (&$derParse): array {          // [[tag, bytes or the elements inside], ...]
+    $out = [];
+    for ($at = 0; $at < strlen($s);) {
+        [$tag, $len, $p] = [ord($s[$at]), ord($s[$at + 1]), $at + 2];
+        if ($len & 0x80) {
+            [$len, $p] = [(int)hexdec(bin2hex(substr($s, $p, $len & 0x7F))), $p + ($len & 0x7F)];
+        }
+        $out[] = [$tag, $tag & 0x20 ? $derParse(substr($s, $p, $len)) : substr($s, $p, $len)];
+        $at = $p + $len;
+    }
+    return $out;
+};
+$derMake = static function (array $nodes) use (&$derMake): string {
+    $s = '';
+    foreach ($nodes as [$tag, $v]) {
+        $v = is_array($v) ? $derMake($v) : $v;
+        $n = strlen($v);
+        $s .= chr($tag) . ($n < 128 ? chr($n) : ($n < 256 ? "\x81" . chr($n) : "\x82" . pack('n', $n))) . $v;
+    }
+    return $s;
+};
+$derRounds = static function (array $nodes, string $count) use (&$derRounds): array {   // each salt's count set to $count
+    foreach ($nodes as $i => [$tag, $v]) {
+        if (is_array($v) && $tag === 0x30 && ($v[0][0] ?? 0) === 0x04 && ($v[1][0] ?? 0) === 0x02) {
+            $nodes[$i][1][1][1] = $count;
+        } elseif (is_array($v)) {
+            $nodes[$i][1] = $derRounds($v, $count);
+        }
+    }
+    return $nodes;
+};
+openssl_pkey_export($p12Key, $rkPem, 'Clave-p12', ['config' => $cnf, 'encrypt_key_cipher' => OPENSSL_CIPHER_AES_256_CBC]);
+openssl_x509_export($p12Cert, $rkCert);
+$rkDer = (string)base64_decode((string)preg_replace('/-----[^-]+-----|\s+/', '', $rkPem));
+$rkAs  = static fn(string $count): string => "-----BEGIN ENCRYPTED PRIVATE KEY-----\n" . chunk_split(base64_encode($derMake($derRounds($derParse($rkDer), $count))), 64, "\n")
+    . "-----END ENCRYPTED PRIVATE KEY-----\n";
+$rkLoad = static function (string $file) use ($nul): string {             // RdpSign::load in a process given 10 seconds
+    $p = proc_open([PHP_BINARY, '-r', 'require $argv[1]; $r = MuDesk\RdpSign::load(base64_decode($argv[2]), "Clave-p12"); echo is_array($r) ? "loaded" : $r;',
+        __DIR__ . '/../src/bootstrap.php', base64_encode($file)], [1 => ['pipe', 'w'], 2 => ['file', $nul, 'w']], $pp);
+    for ($end = microtime(true) + 10; proc_get_status($p)['running'] && microtime(true) < $end;) {
+        usleep(20000);
+    }
+    if (proc_get_status($p)['running']) {
+        proc_terminate($p);
+        proc_close($p);
+        return 'held';
+    }
+    $out = (string)stream_get_contents($pp[1]);
+    proc_close($p);
+    return $out;
+};
+// (a PKCS#12 file's own too: its contents and bags, inside OCTET STRINGs, read)
+check('.rdp signing: an encrypted key\'s rounds counted (PEM, a PKCS#12 file\'s contents): as written, opened; 2^31, refused at once',
+    [MuDesk\RdpSign::roundsMax($rkDer), $rkLoad($rkCert . $rkAs("\x08\x00")), $rkLoad($rkCert . $rkAs("\x7F\xFF\xFF\xFF")), MuDesk\RdpSign::roundsMax($p12)],
+    [2048, 'loaded', 'sign_cert_key', 2048]);
+
+// a burst of the browser's messages read with an offset, what is left cut once (WebSocket frames, a session's input):
+// before, the rest was copied after every one, and a megabyte of small ones took seconds
+// (each timed the best of three: the pauses of a busy computer are not the reading's; read as before, each took seconds)
+$fbT = $fbT2 = INF;
+for ($try = 0; $try < 3 && $fbT >= 1.5; $try++) {
+    $fbBuf  = str_repeat("\x89\x80\x01\x02\x03\x04", 174762);
+    $fbFrag = null;
+    $t      = microtime(true);
+    $fbOut  = MuDesk\WebSocket::read($fbBuf, $fbFrag, 1 << 20);
+    $fbT    = min($fbT, microtime(true) - $t);
+}
+$fbSid  = bin2hex(random_bytes(16));
+$fbSess = MuDesk\Sessions::register($fbSid, ['uid' => 'u-burst', 'user' => 'b', 'token' => 't']);
+$fbIn   = '';
+for ($i = 0; $i < 80000; $i++) {
+    $fbIn .= pack('VV', 8, $i) . 'abcd';
+}
+for ($try = 0; $try < 3 && $fbT2 >= 1.5; $try++) {
+    (new ReflectionProperty(MuDesk\Sessions::class, 'pending'))->setValue($fbSess, $fbIn . pack('V', 8) . 'ab');   // (and the start of one more)
+    $t     = microtime(true);
+    $fbGot = $fbSess->read();
+    $fbT2  = min($fbT2, microtime(true) - $t);
+}
+$fbLeft = (new ReflectionProperty(MuDesk\Sessions::class, 'pending'))->getValue($fbSess);
+$fbSess->close();
+MuDesk\Sessions::cleanup($fbSid);
+check('a burst of small messages read at once: 174,762 pings of a megabyte, 80,000 inputs of a session, in order, the one still coming kept',
+    [count($fbOut), $fbBuf, $fbT < 1.5, count($fbGot), $fbGot[79999] ?? null, bin2hex($fbLeft), $fbT2 < 1.5], [174762, '', true, 80000, 'abcd', '08000000' . bin2hex('ab'), true]);
+unset($fbBuf, $fbOut, $fbIn, $fbGot);
+
+// the WebSocket service: a text message past TEXT_MAX once its session started closes the connection (1009: before, one of
+// 4 MB of nested arrays took hundreds of megabytes to decode, past the service's memory_limit, and every session ended); a
+// wrong input token ends it (1008: before, it was checked again, the session's file read, for every message after it);
+// pages not past their request yet, PRE_MAX of the connections at most (one more: the oldest let go; before, a few addresses'
+// idle ones could hold them all)
+[$tmP, $tmPipes, $tmPort] = $wsStart([], ['MAX_CONNS' => '4']);
+$tmSaid = [];
+foreach ([str_repeat('x', 2000), json_encode(['token' => 'no-es-el-token'])] as $tmMsg) {
+    [$tm] = $wsOpen($tmPort);
+    $wsSend($tm, 1, json_encode(['csrf' => 'wrong', 'body' => ['c' => 'x', 'sid' => bin2hex(random_bytes(16))]]));
+    $wsSend($tm, 1, $tmMsg);
+    $f = $wsNext($tm);
+    $tmSaid[] = ($f[0] ?? null) === 8 ? [8, unpack('n', $f[1])[1]] : $f;
+    fclose($tm);
+}
+usleep(300000);
+[$tw1, $tw1s] = $wsOpen($tmPort);
+[$tw2, $tw2s] = $wsOpen($tmPort);
+[$tw3, $tw3s] = $wsOpen($tmPort);
+$tmGone = static function ($s): bool {                                  // let go by the service within 5 s
+    stream_set_timeout($s, 5);
+    while (($d = fread($s, 4096)) !== false && $d !== '') {
+    }
+    return feof($s);
+};
+$tmSaid[] = [$tw1s, $tw2s, $tw3s, $tmGone($tw1)];
+fclose($tw3);
+fclose($tw2);
+usleep(300000);
+[$tw4, $tw4s] = $wsOpen($tmPort);
+$tmSaid[] = $tw4s;
+fclose($tw4);
+fclose($tw1);
+// native clients not past their identifier (the older transport's OUT channels, each waiting PAIR_TIME for its IN): half of
+// the connections at most too, apart from the pages (before, only ten an address: those of many addresses held them all)
+$tmOut = static function () use ($tmPort): array {
+    $s = stream_socket_client("tcp://127.0.0.1:$tmPort", $en, $es, 5);
+    stream_set_timeout($s, 10);
+    fwrite($s, "RDG_OUT_DATA /remoteDesktopGateway/ HTTP/1.1\r\nHost: gw.test\r\nConnection: Keep-Alive\r\nUser-Agent: MS-RDGateway/1.0\r\nRDG-Auth-Scheme: PAA\r\n"
+        . 'RDG-Connection-Id: {' . strtoupper(vsprintf('%s%s-%s-%s-%s-%s%s%s', str_split(bin2hex(random_bytes(16)), 4))) . "}\r\n\r\n");
+    for ($head = ''; strlen($head) < 12 && ($d = fread($s, 12 - strlen($head))) !== false && $d !== '';) {
+        $head .= $d;
+    }
+    return [$s, (int)substr($head, 9, 3)];
+};
+[$to1, $to1s] = $tmOut();
+[$to2, $to2s] = $tmOut();
+[$to3, $to3s] = $tmOut();
+[$tw5, $tw5s] = $wsOpen($tmPort);
+$tmSaid[] = [$to1s, $to2s, $to3s, $tmGone($to1), $tw5s];
+foreach ([$to1, $to2, $to3, $tw5] as $tmS) {
+    fclose($tmS);
+}
+$wsEnd($tmP, $tmPipes);
+// (a session holding its browser's connection itself reads those messages itself, once it runs: here, refused before it
+// does, it says why; the same limits of its own are checked with MuDesk\WsDirect below)
+check('WebSocket service: a text message too large once its session started, closed with 1009; a wrong input token, with 1008; pages without their request: half of the connections at most, the oldest let go for one more; native clients without their identifier (the older transport\'s OUT channels): half too, apart from the pages',
+    $tmSaid, [...($wsDirect ? [[1, '{"error":"csrf"}'], [1, '{"error":"csrf"}']] : [[8, 1009], [8, 1008]]), [101, 101, 101, true], 101, [200, 200, 200, true, 101]]);
+
+// the WebSocket service: the time for a page's session request (FIRST_TIME) counted from its answer, not from the accept
+// (a turn of its loop that started many sessions, each a process, could last seconds: a page accepted early but answered
+// late got its 101, then 1008 at once, and no session; found by a load test of 100 sessions); one that then sends nothing
+// in that time still closed
+[$ftP, $ftPipes, $ftPort] = $wsStart([], ['FIRST_TIME' => '2']);
+$ftS = stream_socket_client("tcp://127.0.0.1:$ftPort", $en, $es, 5);
+usleep(3200000);                                  // (as a turn of the loop that took that long before it answered)
+fwrite($ftS, "GET /public/ws HTTP/1.1\r\nHost: mudesk.test\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Key: " . base64_encode(random_bytes(16))
+    . "\r\nSec-WebSocket-Version: 13\r\nOrigin: https://mudesk.test\r\nUser-Agent: test\r\nCookie: MUDESKSID=$wsid\r\nX-Forwarded-Proto: https\r\n\r\n");
+$ftHead = '';
+stream_set_timeout($ftS, 5);
+while (!str_contains($ftHead, "\r\n\r\n") && ($c = fread($ftS, 1)) !== false && $c !== '') {
+    $ftHead .= $c;
+}
+stream_set_timeout($ftS, 1);
+$ftFirst = $wsNext($ftS);
+$ftQuiet = $ftFirst === null && stream_get_meta_data($ftS)['timed_out'];   // (nothing within a second: still open)
+stream_set_timeout($ftS, 6);
+$ftLater = $ftQuiet ? $wsNext($ftS) : $ftFirst;
+fclose($ftS);
+$wsEnd($ftP, $ftPipes);
+check('WebSocket service: a page answered late still has FIRST_TIME for its session\'s request, from the answer (before: 101, then 1008 at once); then, with none, 1008',
+    [(int)substr($ftHead, 9, 3), $ftQuiet, ($ftLater[0] ?? null) === 8 ? [8, unpack('n', $ftLater[1])[1]] : $ftLater], [101, true, [8, 1008]]);
+
+// frames before the session's request: PRE_FRAMES at most (a megabyte of empty pings, sent by anyone before signing in,
+// held the loop for hundreds of milliseconds each time: now the connection is closed, and another one is answered at once);
+// an opening request larger than HANDSHAKE_MAX that came whole in one read: let go (before, only one still coming was)
+[$ffP, $ffPipes, $ffPort] = $wsStart();
+[$ff] = $wsOpen($ffPort);
+stream_set_blocking($ff, false);
+$ffPing = "\x89\x80\x00\x00\x00\x00";
+for ($ffLeft = str_repeat($ffPing, 174762), $ffEnd = microtime(true) + 5; $ffLeft !== '' && microtime(true) < $ffEnd;) {
+    $n = @fwrite($ff, $ffLeft);
+    if ($n === false) {
+        break;
+    }
+    $ffLeft = (string)substr($ffLeft, (int)$n);
+    $n === 0 && usleep(10000);
+}
+stream_set_blocking($ff, true);
+stream_set_timeout($ff, 5);
+$ffSaid = null;
+while (($f = $wsNext($ff)) !== null) {
+    if ($f[0] === 8) {
+        $ffSaid = [8, strlen($f[1]) >= 2 ? unpack('n', $f[1])[1] : null];
+        break;
+    }
+}
+fclose($ff);
+$ffT = microtime(true);
+[$ff2, $ff2Status] = $wsOpen($ffPort);
+$ffT = microtime(true) - $ffT;
+fclose($ff2);
+$fh = stream_socket_client("tcp://127.0.0.1:$ffPort", $en, $es, 5);
+stream_set_timeout($fh, 5);
+fwrite($fh, "GET /public/ws HTTP/1.1\r\nHost: mudesk.test\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Key: " . base64_encode(random_bytes(16))
+    . "\r\nSec-WebSocket-Version: 13\r\nOrigin: https://mudesk.test\r\n" . str_repeat("X-Relleno: " . str_repeat('r', 100) . "\r\n", 200) . "\r\n");
+$fhGot = (string)fread($fh, 64);
+fclose($fh);
+$wsEnd($ffP, $ffPipes);
+check('WebSocket service: a megabyte of pings before the session\'s request: closed (1008), another page answered at once; an opening request past HANDSHAKE_MAX, whole: let go unanswered',
+    [$ffSaid, $ff2Status, $ffT < 1, $fhGot], [[8, 1008], 101, true, '']);
+// ... and the frames of a message never ended (no FIN), which make no message to count: twice FIRST_MAX in all before the
+// session's request (before, without end for the 10 s it waits)
+[$fcP, $fcPipes, $fcPort] = $wsStart();
+[$fc] = $wsOpen($fcPort);
+stream_set_blocking($fc, false);
+$fcT = microtime(true);
+for ($fcLeft = "\x01\x80\x00\x00\x00\x00" . str_repeat("\x00\x80\x00\x00\x00\x00", 200000), $fcEnd = $fcT + 5; $fcLeft !== '' && microtime(true) < $fcEnd;) {
+    $n = @fwrite($fc, $fcLeft);
+    if ($n === false) {
+        break;
+    }
+    $fcLeft = (string)substr($fcLeft, (int)$n);
+    $n === 0 && usleep(10000);
+}
+stream_set_blocking($fc, true);
+stream_set_timeout($fc, 9);
+$fcSaid = $wsNext($fc);
+$fcT = microtime(true) - $fcT;
+fclose($fc);
+$wsEnd($fcP, $fcPipes);
+check('WebSocket service: the frames of a message never ended, before the session\'s request: closed with 1008 at once, not after its 10 s',
+    [($fcSaid[0] ?? null) === 8 ? unpack('n', $fcSaid[1])[1] : $fcSaid, $fcT < 5], [1008, true]);
+
+// connections opened and left without their request, at half of all it takes: the oldest of the address that has the most
+// let go for the new one (an IPv6 address by its /48; as many each, the oldest). Before, the new one was refused: a couple
+// of addresses' idle connections kept everybody else out
+[$crP, $crPipes, $crPort] = $wsStart([], ['MAX_CONNS' => '8', 'FIRST_TIME' => '60']);
+$cr = [];
+foreach (['a' => '203.0.113.9', 'b' => '2001:db8:1:1::1', 'c' => '2001:db8:1:2::1', 'd' => '203.0.113.10', 'e' => '203.0.113.11', 'f' => '203.0.113.12'] as $k => $ip) {
+    $cr[$k] = $wsOpen($crPort, "https://mudesk.test\r\nX-Forwarded-For: $ip");
+    usleep(100000);
+}
+$crGone = array_keys(array_filter($cr, static function (array $c): bool {
+    stream_set_blocking($c[0], false);
+    return fread($c[0], 10) === '' && feof($c[0]);
+}));
+$crStatus = array_column($cr, 1);
+array_map(static fn(array $c) => fclose($c[0]), $cr);
+$wsEnd($crP, $crPipes);
+check('WebSocket service: full of connections without a request, the oldest of the address with the most let go for a new one (not the new one refused)',
+    [$crStatus, $crGone], [[101, 101, 101, 101, 101, 101], ['a', 'b']]);
+
+// a backup restored while it runs: its new server key taken within a second or two (the name of a page's cookie comes from
+// it). Before, the service found no page's session until it was started again (SPAWN_PER_IP 0: 1013 for one that has its
+// session, before any process starts; 1008 for one that has none)
+[$rkP, $rkPipes, $rkPort] = $wsStart([], ['SPAWN_PER_IP' => '0']);
+$rkSay = static function () use ($wsOpen, $wsSend, $wsNext, $rkPort): ?int {
+    [$s] = $wsOpen($rkPort);
+    $wsSend($s, 1, json_encode(['csrf' => 'wrong', 'body' => ['c' => 'x', 'sid' => bin2hex(random_bytes(16))]]));
+    $f = $wsNext($s);
+    fclose($s);
+    return ($f[0] ?? null) === 8 ? unpack('n', $f[1])[1] : null;
+};
+$rkSeen = [$rkSay()];
+$rkName = MuDesk\Auth::cookie('x', false);
+$rkFile = MuDesk\Config::dir('secret.php');
+rename($rkFile, "$rkFile.kept");
+file_put_contents("$rkFile.new", "<?php exit; ?>\n" . base64_encode(random_bytes(32)) . "\n");
+rename("$rkFile.new", $rkFile);
+MuDesk\Crypto::forgetAppKey();
+$rkSeen[] = MuDesk\Auth::cookie('x', false) !== $rkName;
+for ($rkEnd = microtime(true) + 8, $rkGot = null; microtime(true) < $rkEnd && $rkGot !== 1013; usleep(300000)) {
+    $rkGot = $rkSay();
+}
+$rkSeen[] = $rkGot;
+rename("$rkFile.kept", $rkFile);
+MuDesk\Crypto::forgetAppKey();
+$rkSeen[] = MuDesk\Auth::cookie('x', false) === $rkName;
+$wsEnd($rkP, $rkPipes);
+check('WebSocket service: a server key replaced while it runs (a backup restored) taken without starting it again', $rkSeen, [1013, true, 1013, true]);
+
+// (Linux) less memory available than MEM_RESERVE (here more than any computer has): new connections busy (503), their pages
+// over HTTP, as the Windows service does (before, sessions were started until the kernel ended processes to make room)
+if (PHP_OS_FAMILY === 'Linux') {
+    [$mrP, $mrPipes, $mrPort] = $wsStart([], ['MEM_RESERVE' => '1 << 60']);
+    [$mr, $mrStatus] = $wsOpen($mrPort);
+    fclose($mr);
+    $wsEnd($mrP, $mrPipes);
+    [$mrP, $mrPipes, $mrPort] = $wsStart();
+    [$mr, $mrStatus2] = $wsOpen($mrPort);
+    fclose($mr);
+    $wsEnd($mrP, $mrPipes);
+    check('WebSocket service on Linux: with less memory available than its reserve, a new connection busy (503); with enough, opened', [$mrStatus, $mrStatus2], [503, 101]);
+}
+
+// a tunnel waiting for the client's requests (before its channel) ends within CHECK seconds of its connection being
+// changed: its identifier revoked, its tunnel killed (before, one parked there outlived its revocation)
+[$gpP, $gpPipes, $gpPort] = $wsStart();
+$gpM    = MuDesk\Connections::saveManaged(['name' => 'Puesto P', 'host' => '127.0.0.1', 'port' => $gEPort, 'rdg' => true], [$wu['id']]);
+$gpConn = MuDesk\Connections::get($wu['id'], $gpM['id']);
+$gpTok  = MuDesk\RdGateway::issue($gUser, $gpConn, 'wid-p', '198.51.100.7')['token'];
+$gpC    = $gOpen($gpPort, $gpTok);
+$gpOpen = array_map($gHr, $gRead($gpC, 2));
+usleep(500000);
+$gpT = microtime(true);
+MuDesk\Connections::saveManaged(['id' => $gpM['id'], 'name' => 'Puesto P', 'host' => '127.0.0.9', 'port' => $gEPort, 'rdg' => true], [$wu['id']]);
+$gpEnd = $gRead($gpC, 1, 12);
+$gpT   = microtime(true) - $gpT;
+fclose($gpC->s);
+usleep(300000);
+$wsEnd($gpP, $gpPipes);
+MuDesk\Connections::deleteManaged($gpM['id']);
+$gpWhy = '';
+foreach (MuDesk\Audit::search(['event' => 'rdg_end'], 0, 1000)['rows'] as $gpRow) {
+    ($gpRow['conn'] ?? '') === 'Puesto P' && $gpWhy = (string)($gpRow['reason'] ?? '');
+}
+check('gateway: a tunnel waiting for its client\'s requests ended within seconds of its connection changing computer, its identifier gone, audited as that',
+    [$gpOpen, in_array($gpEnd[0][0] ?? null, ['end', 'ws'], true), $gpT < 9, MuDesk\RdGateway::find($gpTok), $gpWhy],
+    [['00000000', '00000000'], true, true, null, 'connection_changed']);
+// a quiet tunnel (nothing to draw): keep-alives to its client, none before its channel, and the bytes go on as before (the web
+// server in front ended it after a minute or a few: none were sent). Here every 1.5 s, not 25
+$gkBoot = (string)file_get_contents("$app/src/bootstrap.php");
+file_put_contents("$app/src/bootstrap.php", $gkBoot . "\nRdGateway::\$keep = 1.5;\n");
+[$gkP, $gkPipes, $gkPort] = $wsStart();
+$gkM = MuDesk\Connections::saveManaged(['name' => 'Puesto K', 'host' => '127.0.0.1', 'port' => $gEPort, 'rdg' => true], [$wu['id']]);
+$gkC = $gOpen($gkPort, MuDesk\RdGateway::issue(MuDesk\Users::get($wu['id']), MuDesk\Connections::get($wu['id'], $gkM['id']), 'wid-k', '198.51.100.7')['token']);
+$gkSeen = [array_map($gHr, $gRead($gkC, 2, 20)), $gRead($gkC, 1, 2.5)];       // (its tunnel made, its client's next request waited for: nothing)
+$wsSend($gkC->s, 2, $gPkt(6, pack('vv', 0, strlen($gU16('PC-K'))) . $gU16('PC-K')) . $gPkt(8, pack('CCvv', 1, 0, $gEPort, 3) . pack('v', strlen($gU16('127.0.0.1'))) . $gU16('127.0.0.1')));
+$gkPeer   = stream_socket_accept($gEcho, 20);
+$gkSeen[] = array_column($gRead($gkC, 4, 20), 0);                             // its authorization, its channel, then two keep-alives
+$wsSend($gkC->s, 2, $gPkt(0x0D) . $gPkt(0x0A, pack('v', 2) . 'hi'));          // (the client's own keep-alive: not the computer's)
+stream_set_timeout($gkPeer, 10);
+$gkSeen[] = fread($gkPeer, 10);
+fwrite($gkPeer, 'yo');
+$gkData = [];
+for ($i = 0; $i < 10 && $gkData === []; $i++) {                               // (a keep-alive or more may come before it)
+    $gkData = array_values(array_filter($gRead($gkC, 1, 5), static fn(array $p): bool => $p[0] === 0x0A));
+}
+$gkSeen[] = $gkData[0][1] ?? null;
+fclose($gkPeer);
+fclose($gkC->s);
+usleep(300000);
+$wsEnd($gkP, $gkPipes);
+file_put_contents("$app/src/bootstrap.php", $gkBoot);
+MuDesk\Connections::deleteManaged($gkM['id']);
+check('gateway: a quiet tunnel\'s client sent keep-alives once its channel is open, none before; the bytes both ways as before',
+    $gkSeen, [['00000000', '00000000'], [], [7, 9, 0x0D, 0x0D], 'hi', pack('v', 2) . 'yo']);
+// ... a file downloaded before its user's password changed (the account's version kept with its identifier) opens nothing
+// more, whichever way the password changed (before, only the user's own change here revoked them: a Windows password changed
+// in the domain, seen at the next sign-in, left them working for up to a day)
+[$svP, $svPipes, $svPort] = $wsStart();
+$svM   = MuDesk\Connections::saveManaged(['name' => 'Puesto SV', 'host' => '127.0.0.1', 'port' => $gEPort, 'rdg' => true], [$wu['id']]);
+$svTok = MuDesk\RdGateway::issue(MuDesk\Users::get($wu['id']), MuDesk\Connections::get($wu['id'], $svM['id']), 'wid-sv', '198.51.100.7')['token'];
+MuDesk\Users::update($wu['id'], static function (array &$x): void {
+    $x['sv'] = ($x['sv'] ?? 1) + 1;
+});
+$svC = $gOpen($svPort, $svTok);
+$gRead($svC, 2, 20);                              // (refused and closed: on a busy computer later than 5 s, when the folder was already said exposed)
+fclose($svC->s);
+MuDesk\Users::update($wu['id'], static function (array &$x): void {
+    $x['sv'] = ($x['sv'] ?? 2) - 1;                // (as it was: this test's web sessions go on)
+});
+// ... nor any while the data folder can be read from the web (a tunnel is no web request, which stops then)
+$svExp = @file_get_contents("$tmp/data/run/exposure.json");
+file_put_contents("$tmp/data/run/exposure.json", json_encode(['state' => 'exposed', 'at' => time(), 'by' => 'server']));
+$svC = $gOpen($svPort, MuDesk\RdGateway::issue(MuDesk\Users::get($wu['id']), MuDesk\Connections::get($wu['id'], $svM['id']), 'wid-sv', '198.51.100.7')['token']);
+$gRead($svC, 2, 20);
+fclose($svC->s);
+$svExp === false ? unlink("$tmp/data/run/exposure.json") : file_put_contents("$tmp/data/run/exposure.json", $svExp);
+usleep(300000);
+$wsEnd($svP, $svPipes);
+MuDesk\Connections::deleteManaged($svM['id']);
+check('gateway: a file downloaded before its user\'s password changed opens nothing more; none while the data folder can be read from the web (refused as such)',
+    (static function (array $r): array {
+        sort($r);
+        return $r;
+    })(array_column(array_filter(MuDesk\Audit::search(['event' => 'rdg_denied'], 0, 1000)['rows'], static fn($r) => ($r['conn'] ?? '') === 'Puesto SV'), 'reason')),
+    ['data_exposed', 'password_changed']);
+
+// (Windows) the sessions' spawner, its requests over a socket as the service now sends them: a burst of them past 64 KB
+// no longer ends it (before: "sent more than a request", and no session could start any more)
+if ($wsWin) {
+    $spw = proc_open([PHP_BINARY, "$app/tools/ws-session.php", '--spawner'], [0 => ['socket'], 1 => ['pipe', 'w'], 2 => ['pipe', 'w']], $spwPipes,
+        null, null, ['bypass_shell' => true]);
+    $spwProof = bin2hex(random_bytes(16)) . "\n";                        // (the service's proof that the socket is its own)
+    fwrite($spwPipes[0], $spwProof);
+    $spwBack  = [fgets($spwPipes[1], 64) === $spwProof, stream_get_contents($spwPipes[1])];
+    fclose($spwPipes[1]);
+    $spwLines = '';
+    for ($i = 0; $i < 6000; $i++) {
+        $spwLines .= json_encode(['stop' => bin2hex(random_bytes(16))]) . "\n";
+    }
+    fwrite($spwPipes[0], $spwLines);
+    usleep(800000);
+    $spwRunning = proc_get_status($spw)['running'] ?? false;
+    fclose($spwPipes[0]);
+    $spwSaid = trim((string)stream_get_contents($spwPipes[2]));
+    fclose($spwPipes[2]);
+    $spwCode = proc_close($spw);
+    check('WebSocket service on Windows, its spawner: the service\'s proof sent back first (its output closed then); 260 KB of requests at once taken (nothing said), it ends when the service does',
+        [$spwBack, strlen($spwLines) > 250000, $spwRunning, $spwSaid, $spwCode], [[true, ''], true, true, '', 0]);
+}
+
+// clients that read nothing of a computer sending without pause: the service's memory stays under its ceiling (BUFFERS,
+// from its memory_limit: here 40M, a ceiling of 8 MB) and it goes on answering. Before, each such connection held up to
+// 8 MB waiting for its client, and three of them took the service past its memory_limit: a fatal error that ended every
+// session at once. Then one that takes nothing for WRITE_STALL seconds (here 2) is let go, its tunnel ended
+$gFlood = proc_open([PHP_BINARY, '-r', '$s = stream_socket_server("tcp://127.0.0.1:0"); echo substr(strrchr(stream_socket_get_name($s, false), ":"), 1), "\n";'
+    . ' stream_set_blocking($s, false); $c = []; $chunk = str_repeat("z", 65536); $t = microtime(true) + 40;'
+    . ' while (microtime(true) < $t) { while (($n = @stream_socket_accept($s, 0)) !== false) { stream_set_blocking($n, false); $c[] = $n; }'
+    . ' $w = $c; $r = $e = null; if ($w && @stream_select($r, $w, $e, 0, 50000)) { foreach ($w as $x) { @fwrite($x, $chunk); } } else { usleep(20000); } }'],
+    [1 => ['pipe', 'w'], 2 => ['file', $nul, 'w']], $gfp);
+$gFPort = (int)trim((string)fgets($gfp[1]));
+$gFM    = MuDesk\Connections::saveManaged(['name' => 'Flood', 'host' => '127.0.0.1', 'port' => $gFPort, 'rdg' => true], [$wu['id']]);
+$gFConn = MuDesk\Connections::get($wu['id'], $gFM['id']);
+$gFill  = static function (int $port) use ($gOpen, $gRead, $gPkt, $gU16, $wsSend, $gUser, $gFConn, $gFPort): object {   // a tunnel to it, then nothing read
+    $t = MuDesk\RdGateway::issue($gUser, $gFConn, 'wid-flood', '198.51.100.8');
+    $c = $gOpen($port, $t['token'], '203.0.113.' . random_int(100, 200));
+    $gRead($c, 2);
+    $wsSend($c->s, 2, $gPkt(6, pack('vv', 0, 0)));
+    $gRead($c);
+    $wsSend($c->s, 2, $gPkt(8, pack('CCvv', 1, 0, $gFPort, 3) . pack('v', strlen($gU16('127.0.0.1'))) . $gU16('127.0.0.1')));
+    $gRead($c);
+    return $c;
+};
+[$gmP, $gmPipes, $gmPort] = $wsStart([], [], null, ['-d', 'memory_limit=40M']);
+$gm = [];
+for ($i = 0; $i < 4; $i++) {
+    $gm[] = $gFill($gmPort);
+}
+sleep(6);
+$gmAlive = proc_get_status($gmP)['running'];
+[$gmProbe, $gmProbeStatus] = (static function () use ($gmPort): array {
+    $s = @stream_socket_client("tcp://127.0.0.1:$gmPort", $en, $es, 5);
+    if ($s === false) {
+        return [null, 0];
+    }
+    fwrite($s, "GET /remoteDesktopGateway/ HTTP/1.1\r\nHost: gw.test\r\nConnection: Upgrade\r\nUpgrade: websocket\r\nSec-WebSocket-Version: 13\r\nSec-WebSocket-Key: "
+        . base64_encode(random_bytes(16)) . "\r\nOrigin: https://gw.test\r\n\r\n");
+    stream_set_timeout($s, 5);
+    $h = (string)fread($s, 200);
+    return [$s, (int)substr($h, 9, 3)];
+})();
+$gmProbe && fclose($gmProbe);
+foreach ($gm as $c) {
+    fclose($c->s);
+}
+// (what it said: not on Windows, where a pipe cannot be read without waiting, and its sessions hold it; a fatal error ends
+// it, which the first check sees there)
+$wsWin || stream_set_blocking($gmPipes[2], false);
+$gmSaid = $wsWin ? '' : (string)stream_get_contents($gmPipes[2]);
+$wsEnd($gmP, $gmPipes);
+check('WebSocket service with clients reading nothing of computers that send without pause (memory_limit 40M): still running and answering, no fatal error',
+    [$gmAlive, $gmProbeStatus, preg_grep('/Allowed memory size|Fatal error/', explode("\n", $gmSaid))], [true, 101, []]);
+
+[$gsP, $gsPipes, $gsPort] = $wsStart([], ['WRITE_STALL' => '2']);
+$gs  = $gFill($gsPort);
+$gsT = microtime(true);
+sleep(7);
+stream_set_timeout($gs->s, 3);
+while (($d = @fread($gs->s, 1 << 20)) !== false && $d !== '') {            // (what came before it was let go: then its end)
+}
+$gsEnded = $d === false || feof($gs->s);
+fclose($gs->s);
+$wsEnd($gsP, $gsPipes);
+proc_terminate($gFlood);
+proc_close($gFlood);
+check('WebSocket service: a client that takes nothing for WRITE_STALL seconds while its frames wait is let go (its connection closed)', [$gsEnded], [true]);
+MuDesk\Connections::deleteManaged($gM['id']);
+MuDesk\Connections::deleteManaged($gFM['id']);
+MuDesk\Settings::save(['rdg_enabled' => false]);
+
+// .rdp files signed as Windows' rdpsign signs them (RdpSign): a file rdpsign.exe signed on Windows Server 2022
+// (tests/fixtures/rdpsign-windows.rdp, its test certificate deleted after) has the same signscope as ours and its signature
+// checks against the message ours builds; our own signature checks, a signed line changed no longer does (an unsigned one
+// changed still does), the certificate given checked (a PKCS#12 file and its password, PEM; another key, not RSA, expired:
+// refused), kept with its key encrypted, never shown but its names and dates
+$sgVerify = static function (string $msg, string $der) use ($tmp): bool {
+    file_put_contents("$tmp/sg.msg", $msg);
+    file_put_contents("$tmp/sg.der", $der);
+    while (openssl_error_string()) {
+    }
+    $ok = openssl_cms_verify("$tmp/sg.msg", OPENSSL_CMS_BINARY | OPENSSL_CMS_DETACHED | OPENSSL_CMS_NOVERIFY, "$tmp/sg.signer", [], null, null, null, "$tmp/sg.der", OPENSSL_ENCODING_DER) === true;
+    foreach (['sg.msg', 'sg.der', 'sg.signer'] as $f) {
+        @unlink("$tmp/$f");
+    }
+    return $ok;
+};
+$sgSplit = static function (array $lines): array {                        // [the lines, signscope, the signature's DER, its header]
+    $rest = array_values(array_filter($lines, static fn($l) => !str_starts_with($l, 'signscope:s:') && !str_starts_with($l, 'signature:s:')));
+    $scope = array_values(preg_grep('/^signscope:s:/', $lines))[0] ?? '';
+    $blob  = base64_decode(substr((string)(array_values(preg_grep('/^signature:s:/', $lines))[0] ?? ''), 12));
+    return [$rest, $scope, substr($blob, 12), strlen($blob) >= 12 ? array_values(unpack('V3', $blob)) : []];
+};
+$sgWin = array_values(array_filter(array_map(static fn($l) => rtrim($l, "\r "), explode("\n", MuDesk\Text::fromUtf16(substr((string)file_get_contents(__DIR__ . '/fixtures/rdpsign-windows.rdp'), 2)))), 'strlen'));
+[$sgWinRest, $sgWinScope, $sgWinDer, $sgWinHead] = $sgSplit($sgWin);
+[$sgOurScope, $sgWinMsg] = MuDesk\RdpSign::message($sgWinRest);
+$sgKeyOpt = ['private_key_type' => OPENSSL_KEYTYPE_RSA, 'private_key_bits' => 2048, 'config' => $cnf];
+$sgCert   = static function (array $opt, int $days) use ($cnf): array {    // [certificate PEM, key PEM] of a new self-signed certificate
+    $k = openssl_pkey_new($opt);
+    $x = openssl_csr_sign(openssl_csr_new(['commonName' => 'Pruebas MuDesk', 'organizationName' => 'Pruebas'], $k, ['digest_alg' => 'sha256', 'config' => $cnf]),
+        null, $k, $days, ['digest_alg' => 'sha256', 'config' => $cnf]);
+    openssl_x509_export($x, $c);
+    openssl_pkey_export($k, $p, null, ['config' => $cnf]);
+    return [$c, $p];
+};
+[$sgC, $sgK] = $sgCert($sgKeyOpt, 30);
+[$sgC2, $sgK2] = $sgCert($sgKeyOpt, 30);
+[$sgEc, $sgEcK] = $sgCert(['private_key_type' => OPENSSL_KEYTYPE_EC, 'curve_name' => 'prime256v1', 'config' => $cnf], 30);
+openssl_pkcs12_export($sgC, $sgP12, $sgK, 'Clave-pfx-1');
+$sgLoaded = MuDesk\RdpSign::load($sgC . "\n" . $sgK);
+$sgLines  = MuDesk\RdGateway::rdpLines(['host' => 'pc.example.test', 'port' => 3389, 'user' => 'ana', 'domain' => 'EMPRESA', 'clipboard' => true, 'drive' => false],
+    'mudesk.example.com', rtrim(strtr(base64_encode(random_bytes(32)), '+/', '-_'), '='));
+$sgOut = MuDesk\RdpSign::sign($sgLines, $sgLoaded['cert'], $sgLoaded['key']);
+[$sgRest, $sgScope, $sgDer, $sgHead] = $sgSplit($sgOut);
+$sgChanged = static function (array $rest, string $prefix, string $to): array {   // the same signature, one line changed
+    return array_map(static fn($l) => str_starts_with($l, $prefix) ? $prefix . $to : $l, $rest);
+};
+check('.rdp signing as Windows\' rdpsign: a file it signed has our signscope and its signature checks against our message; ours checks, the same header, an alternate full address added; a signed line changed no longer checks, an unsigned one does',
+    [$sgWinScope === $sgOurScope, $sgWinHead[0] ?? null, $sgWinHead[1] ?? null, $sgVerify($sgWinMsg, $sgWinDer),
+     $sgVerify(MuDesk\RdpSign::message($sgRest)[1], $sgDer), [$sgHead[0] ?? null, $sgHead[1] ?? null, ($sgHead[2] ?? 0) === strlen($sgDer)],
+     array_slice($sgOut, 0, count($sgLines)) === $sgLines, $sgOut[count($sgLines)] ?? null, $sgScope === MuDesk\RdpSign::message($sgRest)[0],
+     $sgVerify(MuDesk\RdpSign::message($sgChanged($sgRest, 'full address:s:', 'evil.test'))[1], $sgDer),
+     $sgVerify(MuDesk\RdpSign::message($sgChanged($sgRest, 'redirectclipboard:i:', '0'))[1], $sgDer),
+     $sgVerify(MuDesk\RdpSign::message($sgChanged($sgRest, 'username:s:', 'otro'))[1], $sgDer)],
+    [true, 0x00010001, 1, true, true, [0x00010001, 1, true], true, 'alternate full address:s:pc.example.test', true, false, false, true]);
+[$sgExp, $sgExpK] = (static function () use ($sgKeyOpt, $cnf): array {      // a certificate that ended a moment ago (0 days)
+    $k = openssl_pkey_new($sgKeyOpt);
+    $x = openssl_csr_sign(openssl_csr_new(['commonName' => 'Caducado'], $k, ['digest_alg' => 'sha256', 'config' => $cnf]), null, $k, 0, ['digest_alg' => 'sha256', 'config' => $cnf]);
+    openssl_x509_export($x, $c);
+    openssl_pkey_export($k, $p, null, ['config' => $cnf]);
+    while (time() <= (int)(openssl_x509_parse($c)['validTo_time_t'] ?? 0)) {
+        usleep(100000);
+    }
+    return [$c, $p];
+})();
+$sgFromP12 = MuDesk\RdpSign::load($sgP12, 'Clave-pfx-1');
+check('.rdp signing: the certificate given checked: PEM and a PKCS#12 file with its password taken (its names, its end, its SHA-1 thumbprint); a wrong password, another key, not RSA, expired, nothing: refused',
+    [is_array($sgLoaded) ? [$sgLoaded['subject'], $sgLoaded['issuer'], $sgLoaded['until'] > time(), strlen($sgLoaded['sha1'])] : $sgLoaded,
+     is_array($sgFromP12) ? $sgFromP12['sha1'] === $sgLoaded['sha1'] : $sgFromP12, MuDesk\RdpSign::load($sgP12, 'otra'), MuDesk\RdpSign::load($sgC . "\n" . $sgK2),
+     MuDesk\RdpSign::load($sgEc . "\n" . $sgEcK), MuDesk\RdpSign::load($sgExp . "\n" . $sgExpK), MuDesk\RdpSign::load('nada'), MuDesk\RdpSign::load($sgC)],
+    [['Pruebas MuDesk', 'Pruebas MuDesk', true, 40], true, 'sign_cert_unreadable', 'sign_cert_key', 'sign_cert_kind', 'sign_cert_expired', 'sign_cert_unreadable', 'sign_cert_key']);
+MuDesk\Settings::signingCertificate($sgLoaded);
+$sgStored = MuDesk\Store::read('settings')['rdg_sign'] ?? [];
+$sgSigned = MuDesk\RdpSign::withSettings($sgLines);
+$sgView   = MuDesk\Settings::view()['rdg_sign'];
+MuDesk\Settings::signingCertificate(null);
+check('.rdp signing with the administrator\'s certificate: its key kept encrypted (never in the clear), the page shown its names and dates only; files signed with it; none: unsigned',
+    [str_contains(json_encode($sgStored), 'PRIVATE KEY'), array_keys($sgView ?? []), str_starts_with((string)end($sgSigned), 'signature:s:'),
+     MuDesk\RdpSign::withSettings($sgLines) === $sgLines, MuDesk\Settings::view()['rdg_sign']],
+    [false, ['subject', 'issuer', 'until', 'sha1'], true, true, null]);
 
 // Remote Desktop Gateway (MS-TSGU over WebSocket) against a gateway played by tests/fixtures/rdg_server.php: signed in with
 // NTLM and the channel binding of its certificate (computed there on its own), the tunnel and the channel to the computer
@@ -6277,13 +9751,16 @@ check('RD Gateway, RPC transport: an RTS command cut short not taken, no warning
 // the gateway's frames and packets read in one pass (each cut from the whole buffer: 4 MB of small frames took minutes of
 // CPU); with much waiting for a gateway that takes nothing, the client's bytes stay in the pair, its writes wait (before, the
 // session ended at 8 MB waiting)
-$gwBare = (new ReflectionClass(MuDesk\Rdp\Gateway::class))->newInstanceWithoutConstructor();
 $gwProp = static fn(object $g, string $name): ReflectionProperty => new ReflectionProperty(MuDesk\Rdp\Gateway::class, $name);
-$gwProp($gwBare, 'in')->setValue($gwBare, str_repeat("\x82\x40" . MuDesk\Rdp\Gateway::packet(0x0A, pack('v', 54) . str_repeat('x', 54)), 16384));
-$t0 = microtime(true);
-(new ReflectionMethod(MuDesk\Rdp\Gateway::class, 'unframe'))->invoke($gwBare);
-(new ReflectionMethod(MuDesk\Rdp\Gateway::class, 'packets'))->invoke($gwBare);
-$framesTook = microtime(true) - $t0;
+$framesTook = INF;
+for ($try = 0; $try < 3 && $framesTook >= 0.5; $try++) {    // (the best of three: the pauses of a busy computer are not the gateway's)
+    $gwBare = (new ReflectionClass(MuDesk\Rdp\Gateway::class))->newInstanceWithoutConstructor();
+    $gwProp($gwBare, 'in')->setValue($gwBare, str_repeat("\x82\x40" . MuDesk\Rdp\Gateway::packet(0x0A, pack('v', 54) . str_repeat('x', 54)), 16384));
+    $t0 = microtime(true);
+    (new ReflectionMethod(MuDesk\Rdp\Gateway::class, 'unframe'))->invoke($gwBare);
+    (new ReflectionMethod(MuDesk\Rdp\Gateway::class, 'packets'))->invoke($gwBare);
+    $framesTook = min($framesTook, microtime(true) - $t0);
+}
 $framed     = count($gwProp($gwBare, 'queue')->getValue($gwBare));
 $sink   = stream_socket_server('tcp://127.0.0.1:0');
 $toSink = stream_socket_client('tcp://' . stream_socket_get_name($sink, false));
@@ -6532,7 +10009,7 @@ $krbRead = static function (callable $f): string {
         return 'refused: ' . $e->getMessage();
     }
 };
-check('Kerberos: an RC4 account, an alternate UPN suffix (and the realm the KDC names), a service in another domain left to NTLM, a KDC\'s bad salt or key refused, a silent KDC given up; no realm for a local account', [
+check('Kerberos: an RC4 account, an alternate UPN suffix (and the realm the KDC names), a service in another domain whose KDC is not known left to NTLM, a KDC\'s bad salt or key refused, a silent KDC given up; no realm for a local account', [
     bin2hex($rc4Key), $krbRead(static fn() => MuDesk\Rdp\KerberosCrypto::rc4Decrypt($rc4Key, 8, $rc4Enc)), $rc4Bad, $krb2Res, $krb2Said, $forUpn, $silentRes,
     [MuDesk\Rdp\Kerberos::realmsFor('admin', '', 'pc1.empresa.local'), MuDesk\Rdp\Kerberos::realmsFor('admin', 'PC1', 'pc1.empresa.local'),
      MuDesk\Rdp\Kerberos::realmsFor('admin', '.', 'pc1.empresa.local'), MuDesk\Rdp\Kerberos::realmsFor('ana', 'CONTOSO', 'pc.empresa.local'),
@@ -6545,6 +10022,27 @@ check('Kerberos: an RC4 account, an alternate UPN suffix (and the realm the KDC 
       'as locked2 preauth', 'as locked2 locked'],
      ['kerberos', 'ntlm'], ['ntlm', true],
      [[], [], [], [], ['EMPRESA.COM', 'CORP.LOCAL'], ['AD.CORP.ES']]]);
+// a service in another domain whose KDC is known (the configuration's, or the DNS's): the referral followed as Windows does,
+// that domain's KDC asked with its ticket (the request's realm its own), then a second referral; a referral back to a realm
+// already asked (a loop): NTLM (before, any referral: NTLM, so no Kerberos to a computer of another domain or forest)
+$cfgProp->setValue(null, ['kerberos_kdc' => ['TEST.LOCAL' => "127.0.0.1:$kdcPort", 'OTRO.LOCAL' => "127.0.0.1:$kdcPort", 'LEJOS.LOCAL' => "127.0.0.1:$kdcPort"],
+    'kerberos_dns' => false] + $cfg0);
+$krbRef = [];
+foreach (['TERMSRV/pc.otro.local', 'TERMSRV/pc.lejos.local', 'TERMSRV/pc.bucle.local'] as $spn) {
+    try {
+        $k = new MuDesk\Rdp\Kerberos('ana', 'TEST.LOCAL', 'Clave-Krb-1', $spn);
+        $k->tickets();
+        $krbRef[] = strlen($k->initToken()) > 100 ? 'ok' : 'no token';
+    } catch (MuDesk\Rdp\ProtocolException $e) {
+        $krbRef[] = $e->key;
+    }
+}
+$krbRef[] = $kdcLines(13);
+$cfgProp->setValue(null, ['kerberos_kdc' => ['TEST.LOCAL' => "127.0.0.1:$kdcPort"]] + $cfg0);
+check('Kerberos: a service in another domain reached through its referral (one, then two), its domain\'s KDC asked in its realm; a referral back to a realm asked before: NTLM',
+    $krbRef, ['ok', 'ok', 'kerberos', ['as ana preauth', 'as ana ok', 'tgs TERMSRV/pc.otro.local referral', 'tgs TERMSRV/pc.otro.local ok OTRO.LOCAL',
+     'as ana preauth', 'as ana ok', 'tgs TERMSRV/pc.lejos.local referral', 'tgs TERMSRV/pc.lejos.local referral OTRO.LOCAL', 'tgs TERMSRV/pc.lejos.local ok LEJOS.LOCAL',
+     'as ana preauth', 'as ana ok', 'tgs TERMSRV/pc.bucle.local referral', 'tgs TERMSRV/pc.bucle.local referral OTRO.LOCAL']]);
 // a second PREAUTH_REQUIRED that names another salt (the account's keys changed meanwhile): the timestamp sent again with
 // that salt's key (before, the first key stayed: the same refusal until the sign-in was given up)
 check('Kerberos: a second PREAUTH_REQUIRED with another salt answered with that salt\'s key', [$krb2('dossal', 'TEST.LOCAL', 'TERMSRV/pc.test.local'), $kdcLines(4)],
@@ -6745,6 +10243,15 @@ $rdg2Lines();
 $krbK = MuDesk\Rdp\Kerberos::forService('ana', 'TEST.LOCAL', 'Clave-Krb-1', 'HTTP', 'rdg.test.local');
 $gwKSeen[] = $krbK === null ? 'no ticket' : [(new ReflectionProperty(MuDesk\Rdp\Kerberos::class, 'tgt'))->getValue($krbK), is_array((new ReflectionProperty(MuDesk\Rdp\Kerberos::class, 'service'))->getValue($krbK))];
 check('RD Gateway: signed in with Kerberos, its tickets and keys not kept (the user\'s once the service\'s is had)', $gwKSeen, ['kerberos', null, [null, true]]);
+// ... nor when the gateway has only the RPC transport (tests/fixtures/rpc_gateway.php: the same ticket had, as above, its
+// HTTP transport's 404 answered, then NTLM; before, only the HTTP transport's tunnel dropped them)
+$gwKr = proc_open([PHP_BINARY, __DIR__ . '/fixtures/rpc_gateway.php', 'ana', 'TEST.LOCAL', 'Clave-Krb-1', $cnf, (string)$echo2Port], [1 => ['pipe', 'w'], 2 => ['file', $nul, 'w']], $gwKrPipes);
+$gwKrG = new MuDesk\Rdp\Gateway('rdg.test.local', '127.0.0.1', (int)trim((string)fgets($gwKrPipes[1])), 'ana', 'TEST.LOCAL', 'Clave-Krb-1', 'pc.test', 3389, 'MuDesk');
+$gwKrSeen = [$gwKrG->transport, trim((string)fgets($gwKrPipes[1])), (new ReflectionProperty(MuDesk\Rdp\Gateway::class, 'krb'))->getValue($gwKrG)];
+$gwKrG->close();
+proc_terminate($gwKr);
+proc_close($gwKr);
+check('RD Gateway: Kerberos tried, then the RPC transport: its tickets and keys not kept either', $gwKrSeen, ['rpc', 'probe 404', null]);
 // the credentials CredSSP sends made around the password in one piece (each step of DER made a copy of it): the same bytes
 $tsDiff = 0;
 foreach ([0, 1, 63, 64, 127, 128, 255, 256, 40000] as $tsL) {
@@ -6806,6 +10313,30 @@ $gwFloodR[] = count($gwFlood->readable());
 fclose($gwFa);
 fclose($gwFb);
 check('RD Gateway: not read while 2 MB wait for it (a flood of pings unanswered by it)', $gwFloodR, [1, 0]);
+// 4 MB of empty packets in one turn (a hostile gateway): refused once there are too many (before, 120 MB of memory for them)
+$gwMany = (new ReflectionClass(MuDesk\Rdp\Gateway::class))->newInstanceWithoutConstructor();
+$gwManySaid = [];
+foreach ([1000, 524288] as $n) {
+    (new ReflectionProperty($gwMany, 'pkt'))->setValue($gwMany, str_repeat(pack('vvV', 0x0D, 0, 8), $n));
+    try {
+        (new ReflectionMethod($gwMany, 'packets'))->invoke($gwMany);
+        $gwManySaid[] = count((new ReflectionProperty($gwMany, 'queue'))->getValue($gwMany));
+    } catch (MuDesk\Rdp\ProtocolException $e) {
+        $gwManySaid[] = $e->getMessage();
+    }
+}
+unset($gwMany);
+check('RD Gateway: too many packets at once refused, not kept', $gwManySaid, [1000, 'Gateway: too many packets at once']);
+// a gateway sending a flood of small packets (re-authentication notices) before its answer: taken in order in one pass, the
+// answer found and those after it kept for the next step (before, array_shift moved all the rest for each one: 100,000 of
+// them kept a core busy 12 s, past the 8 s wait)
+$gwQ = (new ReflectionClass(MuDesk\Rdp\Gateway::class))->newInstanceWithoutConstructor();
+$gwQq = new ReflectionProperty(MuDesk\Rdp\Gateway::class, 'queue');
+$gwQq->setValue($gwQ, [...array_fill(0, 200000, [0x0C, '']), [0x02, 'answer'], [0x05, 'next']]);
+$gwQt = microtime(true);
+$gwQr = [(new ReflectionMethod(MuDesk\Rdp\Gateway::class, 'expect'))->invoke($gwQ, 0x02, 4, 8.0), $gwQq->getValue($gwQ)];
+check('RD Gateway: 200,000 packets before the answer taken in one pass (under a second), those after it kept', [$gwQr, microtime(true) - $gwQt < 1.0],
+    [['answer', [[0x05, 'next']]], true]);
 // ... and the rest of what a gateway sends, bounded: a chunked body of more than 1 MB in all, a body that says it is more
 // than 1 MB (all of it there), an HTTP head still coming past 64 KB, a WebSocket frame or a gateway packet over 16 MB, a
 // packet shorter than its header, the older transport's stream without its handshake in its first 128 bytes: refused at
@@ -6862,16 +10393,22 @@ for ($i = 0; $i < 12; $i++) {
     (new ReflectionMethod(MuDesk\Rdp\Gateway::class, 'control'))->invoke($gwMsgs, 0x0B, pack('v', 4) . "h\0i\0");
 }
 $gwBounds[] = count($gwMsgs->messages);
-// (pump(): its writes to the gateway's socket taken no more, 2 MB of them waiting; the gateway's next bytes left in its socket)
-[$gwPa, $gwPb] = $gwPair();
+// (pump(): its writes to the gateway's socket taken no more, 2 MB of them waiting; the gateway's next bytes left in its socket.
+// Over TCP, as a gateway is: WSL 1's Unix sockets wait on a write larger than their buffer even when told not to. Its TCP
+// sockets take some more a moment after they took nothing: full only when nothing is taken for 0.25 s, and 1 MB more waiting)
+$gwPs = stream_socket_server('tcp://127.0.0.1:0');
+$gwPa = stream_socket_client('tcp://' . stream_socket_get_name($gwPs, false), $en, $es, 5);
+$gwPb = stream_socket_accept($gwPs, 5);
+fclose($gwPs);
 stream_set_blocking($gwPa, false);
 for ($i = $zeros = 0; $i < 3000 && $zeros < 50; $i++) {
     $zeros = (int)@fwrite($gwPa, str_repeat('w', 65536)) === 0 ? $zeros + 1 : 0;
+    $zeros > 0 && usleep(5000);
 }
 fwrite($gwPb, "\x82");
 $gwPumped = (new ReflectionClass(MuDesk\Rdp\Gateway::class))->newInstanceWithoutConstructor();
 $gwPumped->sock = $gwPa;
-(new ReflectionProperty(MuDesk\Rdp\Gateway::class, 'out'))->setValue($gwPumped, str_repeat('x', 2 << 20));
+(new ReflectionProperty(MuDesk\Rdp\Gateway::class, 'out'))->setValue($gwPumped, str_repeat('x', 3 << 20));
 usleep(100000);
 $gwPumped->pump();
 $gwBounds[] = [$zeros >= 50, (new ReflectionProperty(MuDesk\Rdp\Gateway::class, 'in'))->getValue($gwPumped), (string)fread($gwPa, 10)];
@@ -6941,6 +10478,31 @@ $nlaKOld = (static function () use ($nlaKPort): array {         // (a 2003 domai
     return [$r, $c->kerberos];
 })();
 $nlaKSaid[] = trim((string)fgets($nlaKPipes[1]));
+// CredSSP's Kerberos context overwritten however NLA ended: signed in (the credentials delegated), or its ticket refused by
+// the server (another computer's name); before, its tickets and keys stayed in memory for the whole session
+$nlaKForget = [];
+foreach (['pc.test.local', 'pc2.test.local'] as $nlaKHost) {
+    $nlaKKrb = MuDesk\Rdp\Kerberos::forService('ana', 'TEST.LOCAL', 'Clave-Krb-1', 'TERMSRV', $nlaKHost);
+    if ($nlaKKrb === null) {
+        $nlaKForget[] = 'no ticket';
+        continue;
+    }
+    $nlaKT = new Transport('127.0.0.1', $nlaKPort);
+    $nlaKT->send("\x03\x00\x00\x13\x0e\xe0\x00\x00\x00\x00\x00" . pack('CCvV', 1, 0, 8, 3));
+    $nlaKT->recvPdu();
+    try {
+        (new ReflectionMethod(MuDesk\Rdp\CredSsp::class, 'withKerberos'))->invoke(null, $nlaKT, $nlaKKrb, Der::subjectPublicKey($nlaKT->startTls()), 'ana', 'TEST.LOCAL',
+            MuDesk\Secret::from('Clave-Krb-1'), true);
+        $nlaKR = 'signed in';
+    } catch (MuDesk\Rdp\ProtocolException $nlaKE) {
+        $nlaKR = $nlaKE->key;
+    }
+    $nlaKT->close();
+    $nlaKForget[] = [$nlaKR, preg_replace('/^(bad kerberos).*/', '$1', trim((string)fgets($nlaKPipes[1]))),
+        array_map(static fn(string $p) => (new ReflectionProperty(MuDesk\Rdp\Kerberos::class, $p))->getValue($nlaKKrb), ['service', 'subkey', 'key'])];
+}
+check('NLA with Kerberos: its tickets and keys overwritten once signed in, and once the server refused its ticket', $nlaKForget,
+    [['signed in', 'ok creds kerberos ana password ok', [null, null, null]], ['kerberos', 'bad kerberos', [null, null, null]]]);
 // CredSSP version 3 with Kerberos: refused too, once the server's AP-REP is in and before the key binding goes (CVE-2018-0886)
 $nlaK3 = proc_open([PHP_BINARY, __DIR__ . '/fixtures/nla_server.php', 'ana', 'TEST', 'Clave-Krb-1', $cnf, 'v3'], [1 => ['pipe', 'w'], 2 => ['file', $nul, 'w']], $nlaK3Pipes);
 $nlaK3Port = (int)trim((string)fgets($nlaK3Pipes[1]));
@@ -6965,6 +10527,8 @@ check('NLA with Kerberos: CredSSP version 3 refused before the key binding goes 
 $nlaK2 = MuDesk\WindowsLogin::class;
 proc_terminate($nlaK);
 proc_close($nlaK);
+// (the client gone as soon as it had the computer's certificate: the test server sees its TLS done, "drop", or not yet, "tls")
+in_array($nlaKSaid[2] ?? null, ['tls', 'drop'], true) && $nlaKSaid[2] = 'drop';
 check('NLA with Kerberos: credentials delegated (DNS domain, user@domain) with Windows\' tokens, the graphics pipeline taken; a wrong password stopped at the KDC; a ticket refused by the server: NTLM', [
     $nlaKRes, $nlaKSaid, $nlaKOther, $nlaKOld],
     [[['closed', true, true], ['closed', true, true], ['auth_failed', false, false]], ['ok creds kerberos ana password ok', 'ok creds kerberos ana password ok', 'drop',
@@ -7045,11 +10609,13 @@ check('RD Gateway: one never seen asked about before the password goes to it (it
 // and the password the broker gave; the target's certificate the broker vouched for is the one taken there (pinned for it), and
 // another one is refused as a changed certificate, even on a first use; audited
 MuDesk\Settings::save(['targets' => ['mode' => 'list', 'list' => ['127.0.0.1', '127.0.0.2', '127.0.0.3']]]);
-$brokerRun = static function (string $mode, ?string $pinned = null, ?string $fixed = null) use ($cnf, $nul, $wu, $wreq, $wres, $endsOf): array {
+$brokerRun = static function (string $mode, ?string $pinned = null, ?string $fixed = null, array $others = []) use ($cnf, $nul, $wu, $wreq, $wres, $endsOf): array {
     $bp   = proc_open([PHP_BINARY, __DIR__ . '/fixtures/broker_server.php', $cnf, $mode], [1 => ['pipe', 'w'], 2 => ['file', $nul, 'w']], $bpipes);
     $port = (int)trim((string)fgets($bpipes[1]));
     $bc   = MuDesk\Connections::save($wu['id'], ['host' => '127.0.0.1', 'port' => $port, 'user' => 'otro', 'security' => 'tls',
         'clipboard' => false, 'drive' => false, 'printer' => false, 'audio' => false], null);
+    // ($others: more connections of the user's at that port, as an administrator saves them, e.g. a computer recorded)
+    $others = array_map(static fn(array $o): array => MuDesk\Connections::save($wu['id'], $o + ['port' => $port], null, true, true), $others);
     $pinned !== null && MuDesk\Connections::trust($wu['id'], $bc, $pinned, '127.0.0.2');   // the target's, pinned before
     $fixed !== null && MuDesk\Connections::fixCert('127.0.0.2', $port, $fixed, 'admin');    // the target's, fixed by an administrator
     [, $body] = $wres($wreq('rdp.php?a=stream', json_encode(['c' => $bc['id'], 'sid' => bin2hex(random_bytes(16)), 'w' => 800, 'h' => 600])));
@@ -7060,6 +10626,9 @@ $brokerRun = static function (string $mode, ?string $pinned = null, ?string $fix
     proc_close($bp);
     $certs = array_keys(MuDesk\Connections::all($wu['id'])[$bc['id']]['certs'] ?? []);
     MuDesk\Connections::delete($wu['id'], $bc['id']);
+    foreach ($others as $o) {
+        MuDesk\Connections::delete($wu['id'], $o['id']);
+    }
     $fixed !== null && MuDesk\Connections::fixCert('127.0.0.2', $port, '', 'admin');
     return [$lines, $endsOf($body), $certs];
 };
@@ -7078,6 +10647,12 @@ $brokerLoop = $brokerRun('loop');
 $brokerLateLoop = $brokerRun('lateloop');
 $brokerFqdn = $brokerRun('fqdn');
 $fqdnLog = array_slice(MuDesk\Audit::search(['event' => 'rdp_redirect', 'user' => 'webuser'])['rows'], 0, 2);
+$fqdnTls = array_values(preg_grep('/^rdsh2\.empresa\.test:/', array_keys(MuDesk\Store::read('tls'))));   // (see the check below)
+$recBoth = [['host' => '127.0.0.2', 'record' => true], ['host' => '127.0.0.3', 'record' => true]];   // (each computer it names)
+$brokerRec     = $brokerRun('', null, null, $recBoth);
+$brokerRecLate = $brokerRun('late', null, null, $recBoth);
+$recDenied     = array_map(static fn(array $r): array => [$r['reason'] ?? null, $r['late'] ?? null],
+    array_slice(MuDesk\Audit::search(['event' => 'rdp_denied', 'user' => 'webuser'])['rows'], 0, 2));
 MuDesk\Settings::save(['targets' => ['mode' => 'list', 'list' => ['127.0.0.1']]]);
 // ... a redirection after the activation audited as late, one when connecting not; the computers a broker names that may
 // not be reached (the list holds the broker alone): refused, said so, the bytes of the broker's connection counted once in
@@ -7138,6 +10713,16 @@ check('connection broker: a computer named by its address and its name: the name
     array_map(static fn(array $r): array => [$r['to'] ?? null, $r['target_ip'] ?? null, $r['instead_of'] ?? null], $fqdnLog)],
     [['redirect sent', 'target Cookie: mstshash=ana cluster=13 session=42 user=ana password=Galleta-1'], ['rdsh2.empresa.test'],
      [['rdsh2.empresa.test', '127.0.0.2', 'rdsh2.empresa.test'], ['rdsh2.empresa.test', '127.0.0.3', null]]]);
+// ... how TLS went there remembered for that name at that address only (before, for the name: any server could name
+// itself so, and what it did was remembered for the computer of that name, for every user)
+check('connection broker: how TLS went with a computer named by its name at the address it gave: remembered for that address only',
+    [count($fqdnTls), preg_match('/^rdsh2\.empresa\.test:\d+@127\.0\.0\.2$/D', $fqdnTls[0] ?? '')], [1, 1]);
+// ... never to a computer the administrator keeps stricter than the connection's (recorded through another connection of
+// the user's), when connecting or once the session is up (before, those rules were the first computer's only: the session
+// went there unrecorded)
+check('connection broker: never to a computer with stricter rules (recorded), when connecting or after the activation; audited',
+    [$brokerRec[0], $brokerRec[1], $brokerRecLate[0], $brokerRecLate[1], $recDenied],
+    [['redirect sent'], ['target_denied'], ['activated', 'redirect sent'], ['target_denied'], [['redirect_stricter', true], ['redirect_stricter', null]]]);
 // ... a broker that sends the client on and on (each computer redirecting it again): followed 3 times, then ended, when
 // connecting and once the session is up
 check('connection broker: redirections in a loop followed 3 times, then ended (when connecting, and after the activation)',
@@ -7273,191 +10858,227 @@ check('connections from before the gateway: the same target, their password and 
     [true, 'clave-vieja', 'AA:BB', 'clave-vieja', 'AA:BB', 'clave-suya', 'conns_locked', 'lb', true,
      ['rdg.empresa.com', 'rdg.empresa.com', '[::1]:8443', '[::1]', 'gw', 'rdg.empresa.com:8443'], ['Oficina', 'G', 'anafull address:s:otro', 'DOM'], 'host']);
 
-// sharing a session: a link (only its secret's SHA-256 in the session's file); a guest's view over the web without an account,
-// sent the session from its admission on; the guest's input with control on a lane of its own, refused for view only and for
-// anything but keyboard, mouse and touch; a revoked link lets its guest go at once; the owner's page cannot send what is not
-// the browser's; the owner makes, lists and revokes links (not of another user's session, a RemoteApp or a queue-file one)
-$shSid  = bin2hex(random_bytes(16));
-$shSess = MuDesk\Sessions::register($shSid, ['uid' => $wu['id'], 'user' => 'webuser', 'conn' => 'Shared PC', 'host' => '127.0.0.1', 'token' => hash('sha256', 'owner-token')]);
-$shView = MuDesk\Sessions::share($shSid, 'view');
-$shCtl  = MuDesk\Sessions::share($shSid, 'control');
-$shFile = (string)file_get_contents("$tmp/data/run/$shSid.json");
-$anon   = static function (string $query, string $body, string $header = '') use ($wport) {   // a browser not signed in
-    $s = fsockopen('127.0.0.1', $wport, $en, $es, 5);
-    fwrite($s, "POST /$query HTTP/1.0\r\nHost: 127.0.0.1\r\nUser-Agent: test\r\n{$header}Content-Type: application/json\r\nContent-Length: " . strlen($body) . "\r\n\r\n$body");
-    return $s;
-};
-$pump   = static function (callable $until) use ($shSess): array {           // the session's loop: what it gets, until $until (5 s)
-    $got = [];
-    for ($end = microtime(true) + 5; microtime(true) < $end && !$until($got); usleep(20000)) {
-        array_push($got, ...$shSess->read());
+// (sharing needs a socket of the session's own: on Windows without PHP's sockets extension its input is the queue file, and
+// no link is made, said so to the page)
+if ($sockIn) {
+    // sharing a session: a link (only its secret's SHA-256 in the session's file); a guest's view over the web without an account,
+    // sent the session from its admission on; the guest's input with control on a lane of its own, refused for view only and for
+    // anything but keyboard, mouse and touch; a revoked link lets its guest go at once; the owner's page cannot send what is not
+    // the browser's; the owner makes, lists and revokes links (not of another user's session, a RemoteApp or a queue-file one)
+    $shSid  = bin2hex(random_bytes(16));
+    $shSess = MuDesk\Sessions::register($shSid, ['uid' => $wu['id'], 'user' => 'webuser', 'conn' => 'Shared PC', 'host' => '127.0.0.1', 'token' => hash('sha256', 'owner-token')]);
+    $shView = MuDesk\Sessions::share($shSid, 'view');
+    $shCtl  = MuDesk\Sessions::share($shSid, 'control');
+    $shFile = (string)file_get_contents("$tmp/data/run/$shSid.json");
+    $anon   = static function (string $query, string $body, string $header = '') use ($wport) {   // a browser not signed in
+        $s = fsockopen('127.0.0.1', $wport, $en, $es, 5);
+        fwrite($s, "POST /$query HTTP/1.0\r\nHost: 127.0.0.1\r\nUser-Agent: test\r\n{$header}Content-Type: application/json\r\nContent-Length: " . strlen($body) . "\r\n\r\n$body");
+        return $s;
+    };
+    $pump   = static function (callable $until) use ($shSess): array {           // the session's loop: what it gets, until $until (5 s)
+        $got = [];
+        for ($end = microtime(true) + 5; microtime(true) < $end && !$until($got); usleep(20000)) {
+            array_push($got, ...$shSess->read());
+        }
+        return $got;
+    };
+    $frames = static function (string $b): array {                                 // [type, payload] of a stream
+        $f = [];
+        for ($o = 0; $o + 5 <= strlen($b); $o += 5 + $n) {
+            ['t' => $t, 'n' => $n] = unpack('Ct/Vn', $b, $o);
+            $f[] = [$t, substr($b, $o + 5, $n)];
+        }
+        return $f;
+    };
+    [$badSt, $badBody] = $wres($anon('rdp.php?a=watch', json_encode(['link' => "$shSid.wrong-secret"])));
+    $g       = $anon('rdp.php?a=watch', json_encode(['link' => "$shSid.{$shView['secret']}"]));
+    $joinEv  = $pump(static fn($got) => $got !== []);
+    $shSess->toViewers('not-yet');                                                  // (a guest not admitted yet is sent nothing)
+    $watchN  = [$shSess->viewerCount(), $shSess->admitViewers()];
+    $shSess->toViewers(pack('CV', 6, 0));                                           // what the session sends from then on
+    $okUn    = MuDesk\Sessions::unshare($shSid, $shView['id']);
+    $revEv   = $pump(static fn($got) => $got !== []);
+    $leftN   = $shSess->dropViewers($shView['id']);
+    [$gSt, $gBody] = $wres($g);
+    $gFrames = $frames($gBody);
+    $gStatus = json_decode($gFrames[1][1] ?? 'null', true);
+    check('sharing: only the secret\'s SHA-256 kept; a wrong link refused; a guest\'s view without an account, sent the session from its admission; revoked: let go', [
+        str_contains($shFile, $shView['secret']), str_contains($shFile, hash('sha256', $shView['secret'])), MuDesk\Sessions::findShare("$shSid.{$shCtl['secret']}")[2] ?? null,
+        MuDesk\Sessions::findShare("$shSid.wrong-secret"), $badSt, json_decode($badBody, true)['error'] ?? null,
+        $joinEv, $watchN, $gSt, array_column($gFrames, 0), $gStatus, $okUn, $revEv, $leftN, MuDesk\Sessions::unshare($shSid, $shView['id'])],
+        [false, true, 'control', null, 404, 'share_ended', ["\x21" . $shView['id']], [0, 1], 200, [0, 3, 6],
+         ['watch' => 'view', 'owner' => 'webuser', 'conn' => 'Shared PC', 'sid' => $shSid, 'recording' => false], true, ["\x20" . $shView['id']], 0, false]);
+    $shareLog = static fn(string $ev): array => array_map(static fn($r) => [$r['owner'] ?? null, $r['share'] ?? null, $r['mode'] ?? null],
+        MuDesk\Audit::search(['event' => $ev])['rows']);
+    check('sharing: a guest joining and leaving is audited (whose session, which link)', [$shareLog('share_join')[0] ?? null, $shareLog('share_leave')[0] ?? null],
+        [['webuser', $shView['id'], 'view'], ['webuser', $shView['id'], 'view']]);
+    // a guest's input: a mouse move (input message, 1 event); with control only, on its own lane; nothing but keyboard, mouse, touch
+    $gsend = static fn(string $secret, string $payload): int => $wres($anon("rdp.php?a=send&sid=$shSid", pack('V', 7) . $payload, "X-MuDesk-Share: $secret\r\n"))[0];
+    $mouse = "\x01\x01\x20\x00\x08\x10\x00\x20\x00";
+    $shView2 = MuDesk\Sessions::share($shSid, 'view');                            // (a valid one: the first was revoked)
+    $gst   = [$gsend($shView2['secret'], $mouse), $gsend($shCtl['secret'], "\x02\x00\x04\x00\x03"), $gsend($shCtl['secret'], "\x09"), $gsend('wrong', $mouse),
+              $gsend($shCtl['secret'], "\x06"), $gsend($shCtl['secret'], $mouse)];
+    $gIn   = $pump(static fn($got) => $got !== []);
+    $own   = [$wres($anon("rdp.php?a=send&sid=$shSid", pack('V', 0) . "\x21" . $shCtl['id'], "X-MuDesk-Token: owner-token\r\n"))[0],
+              $wres($anon("rdp.php?a=send&sid=$shSid", pack('V', 0) . "\x22" . $mouse, "X-MuDesk-Token: owner-token\r\n"))[0],
+              $wres($anon("rdp.php?a=send&sid=$shSid", pack('V', 0) . "\x06", "X-MuDesk-Token: owner-token\r\n"))[0]];
+    $ownIn = $pump(static fn($got) => $got !== []);
+    check('sharing: a guest with control sends keyboard, mouse and touch on its own lane (with its link, whose control it is); view only, other messages, a wrong secret refused; the owner cannot pose as one', [
+        $gst, $gIn, MuDesk\Rdp\Client::mouseAt(substr($mouse, 2)), MuDesk\Rdp\Client::mouseAt("\x00\x1e\x20\x00\x08\x01\x00\x02\x00\x00\x9e\x60"), MuDesk\Rdp\Client::mouseAt("\x00\x1e"),
+        $own, $ownIn],
+        [[404, 404, 404, 404, 404, 204], ["\x22" . $shCtl['id'] . $mouse], pack('vv', 16, 32), pack('vv', 1, 2), null, [404, 404, 204], ["\x06"]]);
+    // the administrator's limit on sharing (share_mode, 'control' as it comes): to watch only, a link with control is one to
+    // watch (its guest's mouse refused); off, no link is found, nor a guest's input taken; lowered, the links it no longer allows
+    // revoked in the running sessions (to watch only: those with control; off: all); a value of none of the three refused
+    $smSeen = [MuDesk\Settings::get('share_mode'), MuDesk\Settings::save(['share_mode' => 'todo'])];
+    MuDesk\Settings::save(['share_mode' => 'view']);
+    $smSeen[] = [MuDesk\Sessions::findShare("$shSid.{$shCtl['secret']}")[2] ?? null, $gsend($shCtl['secret'], $mouse)];
+    MuDesk\Settings::save(['share_mode' => 'off']);
+    $smSeen[] = [MuDesk\Sessions::findShare("$shSid.{$shView2['secret']}"), $gsend($shCtl['secret'], $mouse)];
+    MuDesk\Settings::save(['share_mode' => 'control']);
+    $smC = MuDesk\Sessions::share($shSid, 'control');
+    $smV = MuDesk\Sessions::share($shSid, 'view');
+    $smSeen[] = [MuDesk\Sessions::limitShares('view') >= 1, MuDesk\Sessions::findShare("$shSid.{$smC['secret']}"), MuDesk\Sessions::findShare("$shSid.{$smV['secret']}")[2] ?? null];
+    $smSeen[] = [MuDesk\Sessions::limitShares('off') >= 1, MuDesk\Sessions::findShare("$shSid.{$smV['secret']}")];
+    check('sharing within the administrator\'s limit: to watch only, control taken as watching; off, nothing; lowered, the links past it revoked at once', $smSeen,
+        ['control', 'invalid_input', ['view', 404], [null, 404], [true, null, 'view'], [true, null]]);
+    $pump(static fn($got) => count($got) >= 4);                                     // (the owner told of the 4 links revoked)
+    $shCtl  = MuDesk\Sessions::share($shSid, 'control');                           // (for the tests after: links again)
+    $shView2 = MuDesk\Sessions::share($shSid, 'view');
+    // the owner's out-of-order lane (Sessions::OUT_OF_BAND): its camera's pictures and its folder's answers only, each taken as
+    // it comes, with no sequence number (no key waits behind a picture); anything else on it, or on the guests' lane, refused
+    $laneSend = static fn(int $seq, string $payload): int => $wres($anon("rdp.php?a=send&sid=$shSid", pack('V', $seq) . $payload, "X-MuDesk-Token: owner-token\r\n"))[0];
+    $lane = [$laneSend(0xFFFFFFFF, "\x12JPEG"), $laneSend(0xFFFFFFFF, "\x14\x03\x00\x00\x00"), $laneSend(0xFFFFFFFF, "\x15\x01"), $laneSend(0xFFFFFFFF, "\x16\x01\x00PIECE"),
+             $laneSend(0xFFFFFFFF, "\x06"), $laneSend(0xFFFFFFFF, "\x13\x00"), $laneSend(0xFFFFFFFE, $mouse), $laneSend(0xFFFFFFFE, "\x12JPEG"), $laneSend(0xFFFFFFFE, "\x16\x01\x00PIECE")];
+    $laneIn = $pump(static fn($got) => count($got) >= 4);
+    check('the browser\'s out-of-order lane: the camera\'s pictures, the folder\'s answers and a recording\'s pieces only, taken as they come; nothing else on it, nor on the guests\' lane',
+        [$lane, $laneIn], [[204, 204, 204, 204, 404, 404, 404, 404, 404], ["\x12JPEG", "\x14\x03\x00\x00\x00", "\x15\x01", "\x16\x01\x00PIECE"]]);
+    // a link for a while: refused past its time, which the session finds (to let its guests go); a guest given control that has
+    // not used it for the administrator's minutes loses it: its link's mode is view from then on (its input refused), and its
+    // guests are told in their stream (not those of another link); 0 minutes: never. The setting: 15 minutes as it comes
+    $tSid  = bin2hex(random_bytes(16));
+    $tSess = MuDesk\Sessions::register($tSid, ['uid' => $wu['id'], 'user' => 'webuser', 'conn' => 'Por un rato', 'host' => '127.0.0.1', 'token' => hash('sha256', 't')]);
+    $tA    = MuDesk\Sessions::share($tSid, 'control', 15);
+    $tB    = MuDesk\Sessions::share($tSid, 'view');
+    $tC    = MuDesk\Sessions::share($tSid, 'control');
+    $tExp  = (int)(MuDesk\Sessions::info($tSid)['shares'][$tA['id']]['expires'] ?? 0) - time();
+    $tj    = json_decode((string)file_get_contents("$tmp/data/run/$tSid.json"), true);
+    $tj['shares'][$tA['id']]['expires'] = time() - 1;
+    file_put_contents("$tmp/data/run/$tSid.json", json_encode($tj));
+    $tLink = [$tExp >= 895 && $tExp <= 900, MuDesk\Sessions::findShare("$tSid.{$tA['secret']}"), MuDesk\Sessions::expiredShares($tSid), MuDesk\Sessions::findShare("$tSid.{$tB['secret']}")[2] ?? null];
+    $cB = MuDesk\Sessions::watch($tSid, $tB['id']);
+    $cC = MuDesk\Sessions::watch($tSid, $tC['id']);
+    for ($end = microtime(true) + 5, $joined = 0; microtime(true) < $end && $joined < 2; usleep(20000)) {
+        $joined += count($tSess->read());
     }
-    return $got;
-};
-$frames = static function (string $b): array {                                 // [type, payload] of a stream
-    $f = [];
-    for ($o = 0; $o + 5 <= strlen($b); $o += 5 + $n) {
-        ['t' => $t, 'n' => $n] = unpack('Ct/Vn', $b, $o);
-        $f[] = [$t, substr($b, $o + 5, $n)];
+    $tSess->admitViewers();
+    $at    = [$tC['id'] => time() - 901, 'f00df00df00df00d' => time() - 10];
+    $kept  = [$tSess->endIdleControls($tSid, $at, time(), 0, static fn(): string => 'X'), count($at)];   // (0: never)
+    $ended = $tSess->endIdleControls($tSid, $at, time(), 900, static fn(string $id): string => "ENDED:$id");
+    $readOf = static function ($c): string {
+        stream_set_blocking($c, false);
+        $r = '';
+        for ($end = microtime(true) + 1; microtime(true) < $end; usleep(20000)) {
+            $r .= (string)fread($c, 65536);
+        }
+        return $r;
+    };
+    $tSeen = [$readOf($cC), $readOf($cB)];
+    $tCtl  = [MuDesk\Sessions::findShare("$tSid.{$tC['secret']}")[2] ?? null, MuDesk\Sessions::controlEnd($tSid, $tC['id']), MuDesk\Sessions::controlEnd($tSid, $tB['id']),
+        $wres($anon("rdp.php?a=send&sid=$tSid", pack('V', 7) . $mouse, "X-MuDesk-Share: {$tC['secret']}\r\n"))[0]];
+    fclose($cB);
+    fclose($cC);
+    $tSess->dropViewers();
+    MuDesk\Sessions::cleanup($tSid);
+    check('sharing: a link for a while refused past its time (the session finds it); a guest given control unused for the administrator\'s minutes watches on, told in its stream (not other links\' guests), its input refused; never with 0',
+        [$tLink, $kept, $ended, array_keys($at), $tSeen, $tCtl, MuDesk\Settings::get('share_control_idle_minutes')],
+        [[true, null, [$tA['id']], 'view'], [[], 2], [$tC['id']], ['f00df00df00df00d'], ["ENDED:{$tC['id']}", ''], ['view', false, false, 404], 15]);
+    // at most MAX_VIEWERS guests at once (the next ones are let go at once); all let go with the session
+    $many = [];
+    for ($i = 0; $i <= MuDesk\Sessions::MAX_VIEWERS; $i++) {
+        $many[] = MuDesk\Sessions::watch($shSid, $shCtl['id']);
     }
-    return $f;
-};
-[$badSt, $badBody] = $wres($anon('rdp.php?a=watch', json_encode(['link' => "$shSid.wrong-secret"])));
-$g       = $anon('rdp.php?a=watch', json_encode(['link' => "$shSid.{$shView['secret']}"]));
-$joinEv  = $pump(static fn($got) => $got !== []);
-$shSess->toViewers('not-yet');                                                  // (a guest not admitted yet is sent nothing)
-$watchN  = [$shSess->viewerCount(), $shSess->admitViewers()];
-$shSess->toViewers(pack('CV', 6, 0));                                           // what the session sends from then on
-$okUn    = MuDesk\Sessions::unshare($shSid, $shView['id']);
-$revEv   = $pump(static fn($got) => $got !== []);
-$leftN   = $shSess->dropViewers($shView['id']);
-[$gSt, $gBody] = $wres($g);
-$gFrames = $frames($gBody);
-$gStatus = json_decode($gFrames[1][1] ?? 'null', true);
-check('sharing: only the secret\'s SHA-256 kept; a wrong link refused; a guest\'s view without an account, sent the session from its admission; revoked: let go', [
-    str_contains($shFile, $shView['secret']), str_contains($shFile, hash('sha256', $shView['secret'])), MuDesk\Sessions::findShare("$shSid.{$shCtl['secret']}")[2] ?? null,
-    MuDesk\Sessions::findShare("$shSid.wrong-secret"), $badSt, json_decode($badBody, true)['error'] ?? null,
-    $joinEv, $watchN, $gSt, array_column($gFrames, 0), $gStatus, $okUn, $revEv, $leftN, MuDesk\Sessions::unshare($shSid, $shView['id'])],
-    [false, true, 'control', null, 404, 'share_ended', ["\x21" . $shView['id']], [0, 1], 200, [0, 3, 6],
-     ['watch' => 'view', 'owner' => 'webuser', 'conn' => 'Shared PC', 'sid' => $shSid, 'recording' => false], true, ["\x20" . $shView['id']], 0, false]);
-$shareLog = static fn(string $ev): array => array_map(static fn($r) => [$r['owner'] ?? null, $r['share'] ?? null, $r['mode'] ?? null],
-    MuDesk\Audit::search(['event' => $ev])['rows']);
-check('sharing: a guest joining and leaving is audited (whose session, which link)', [$shareLog('share_join')[0] ?? null, $shareLog('share_leave')[0] ?? null],
-    [['webuser', $shView['id'], 'view'], ['webuser', $shView['id'], 'view']]);
-// a guest's input: a mouse move (input message, 1 event); with control only, on its own lane; nothing but keyboard, mouse, touch
-$gsend = static fn(string $secret, string $payload): int => $wres($anon("rdp.php?a=send&sid=$shSid", pack('V', 7) . $payload, "X-MuDesk-Share: $secret\r\n"))[0];
-$mouse = "\x01\x01\x20\x00\x08\x10\x00\x20\x00";
-$shView2 = MuDesk\Sessions::share($shSid, 'view');                            // (a valid one: the first was revoked)
-$gst   = [$gsend($shView2['secret'], $mouse), $gsend($shCtl['secret'], "\x02\x00\x04\x00\x03"), $gsend($shCtl['secret'], "\x09"), $gsend('wrong', $mouse),
-          $gsend($shCtl['secret'], "\x06"), $gsend($shCtl['secret'], $mouse)];
-$gIn   = $pump(static fn($got) => $got !== []);
-$own   = [$wres($anon("rdp.php?a=send&sid=$shSid", pack('V', 0) . "\x21" . $shCtl['id'], "X-MuDesk-Token: owner-token\r\n"))[0],
-          $wres($anon("rdp.php?a=send&sid=$shSid", pack('V', 0) . "\x22" . $mouse, "X-MuDesk-Token: owner-token\r\n"))[0],
-          $wres($anon("rdp.php?a=send&sid=$shSid", pack('V', 0) . "\x06", "X-MuDesk-Token: owner-token\r\n"))[0]];
-$ownIn = $pump(static fn($got) => $got !== []);
-check('sharing: a guest with control sends keyboard, mouse and touch on its own lane (with its link, whose control it is); view only, other messages, a wrong secret refused; the owner cannot pose as one', [
-    $gst, $gIn, MuDesk\Rdp\Client::mouseAt(substr($mouse, 2)), MuDesk\Rdp\Client::mouseAt("\x00\x1e\x20\x00\x08\x01\x00\x02\x00\x00\x9e\x60"), MuDesk\Rdp\Client::mouseAt("\x00\x1e"),
-    $own, $ownIn],
-    [[404, 404, 404, 404, 404, 204], ["\x22" . $shCtl['id'] . $mouse], pack('vv', 16, 32), pack('vv', 1, 2), null, [404, 404, 204], ["\x06"]]);
-// the owner's out-of-order lane (Sessions::OUT_OF_BAND): its camera's pictures and its folder's answers only, each taken as
-// it comes, with no sequence number (no key waits behind a picture); anything else on it, or on the guests' lane, refused
-$laneSend = static fn(int $seq, string $payload): int => $wres($anon("rdp.php?a=send&sid=$shSid", pack('V', $seq) . $payload, "X-MuDesk-Token: owner-token\r\n"))[0];
-$lane = [$laneSend(0xFFFFFFFF, "\x12JPEG"), $laneSend(0xFFFFFFFF, "\x14\x03\x00\x00\x00"), $laneSend(0xFFFFFFFF, "\x15\x01"), $laneSend(0xFFFFFFFF, "\x16\x01\x00PIECE"),
-         $laneSend(0xFFFFFFFF, "\x06"), $laneSend(0xFFFFFFFF, "\x13\x00"), $laneSend(0xFFFFFFFE, $mouse), $laneSend(0xFFFFFFFE, "\x12JPEG"), $laneSend(0xFFFFFFFE, "\x16\x01\x00PIECE")];
-$laneIn = $pump(static fn($got) => count($got) >= 4);
-check('the browser\'s out-of-order lane: the camera\'s pictures, the folder\'s answers and a recording\'s pieces only, taken as they come; nothing else on it, nor on the guests\' lane',
-    [$lane, $laneIn], [[204, 204, 204, 204, 404, 404, 404, 404, 404], ["\x12JPEG", "\x14\x03\x00\x00\x00", "\x15\x01", "\x16\x01\x00PIECE"]]);
-// a link for a while: refused past its time, which the session finds (to let its guests go); a guest given control that has
-// not used it for the administrator's minutes loses it: its link's mode is view from then on (its input refused), and its
-// guests are told in their stream (not those of another link); 0 minutes: never. The setting: 15 minutes as it comes
-$tSid  = bin2hex(random_bytes(16));
-$tSess = MuDesk\Sessions::register($tSid, ['uid' => $wu['id'], 'user' => 'webuser', 'conn' => 'Por un rato', 'host' => '127.0.0.1', 'token' => hash('sha256', 't')]);
-$tA    = MuDesk\Sessions::share($tSid, 'control', 15);
-$tB    = MuDesk\Sessions::share($tSid, 'view');
-$tC    = MuDesk\Sessions::share($tSid, 'control');
-$tExp  = (int)(MuDesk\Sessions::info($tSid)['shares'][$tA['id']]['expires'] ?? 0) - time();
-$tj    = json_decode((string)file_get_contents("$tmp/data/run/$tSid.json"), true);
-$tj['shares'][$tA['id']]['expires'] = time() - 1;
-file_put_contents("$tmp/data/run/$tSid.json", json_encode($tj));
-$tLink = [$tExp >= 895 && $tExp <= 900, MuDesk\Sessions::findShare("$tSid.{$tA['secret']}"), MuDesk\Sessions::expiredShares($tSid), MuDesk\Sessions::findShare("$tSid.{$tB['secret']}")[2] ?? null];
-$cB = MuDesk\Sessions::watch($tSid, $tB['id']);
-$cC = MuDesk\Sessions::watch($tSid, $tC['id']);
-for ($end = microtime(true) + 5, $joined = 0; microtime(true) < $end && $joined < 2; usleep(20000)) {
-    $joined += count($tSess->read());
-}
-$tSess->admitViewers();
-$at    = [$tC['id'] => time() - 901, 'f00df00df00df00d' => time() - 10];
-$kept  = [$tSess->endIdleControls($tSid, $at, time(), 0, static fn(): string => 'X'), count($at)];   // (0: never)
-$ended = $tSess->endIdleControls($tSid, $at, time(), 900, static fn(string $id): string => "ENDED:$id");
-$readOf = static function ($c): string {
-    stream_set_blocking($c, false);
-    $r = '';
-    for ($end = microtime(true) + 1; microtime(true) < $end; usleep(20000)) {
-        $r .= (string)fread($c, 65536);
-    }
-    return $r;
-};
-$tSeen = [$readOf($cC), $readOf($cB)];
-$tCtl  = [MuDesk\Sessions::findShare("$tSid.{$tC['secret']}")[2] ?? null, MuDesk\Sessions::controlEnd($tSid, $tC['id']), MuDesk\Sessions::controlEnd($tSid, $tB['id']),
-    $wres($anon("rdp.php?a=send&sid=$tSid", pack('V', 7) . $mouse, "X-MuDesk-Share: {$tC['secret']}\r\n"))[0]];
-fclose($cB);
-fclose($cC);
-$tSess->dropViewers();
-MuDesk\Sessions::cleanup($tSid);
-check('sharing: a link for a while refused past its time (the session finds it); a guest given control unused for the administrator\'s minutes watches on, told in its stream (not other links\' guests), its input refused; never with 0',
-    [$tLink, $kept, $ended, array_keys($at), $tSeen, $tCtl, MuDesk\Settings::get('share_control_idle_minutes')],
-    [[true, null, [$tA['id']], 'view'], [[], 2], [$tC['id']], ['f00df00df00df00d'], ["ENDED:{$tC['id']}", ''], ['view', false, false, 404], 15]);
-// at most MAX_VIEWERS guests at once (the next ones are let go at once); all let go with the session
-$many = [];
-for ($i = 0; $i <= MuDesk\Sessions::MAX_VIEWERS; $i++) {
-    $many[] = MuDesk\Sessions::watch($shSid, $shCtl['id']);
-}
-$pump(static fn($got) => count($got) >= MuDesk\Sessions::MAX_VIEWERS);
-$admittedMax = $shSess->admitViewers();
-$shSess->toViewers('x');
-$gotX = array_count_values(array_map(static function ($c): string {   // the one past the limit: closed at once
-    stream_set_timeout($c, 2);
-    return (string)fread($c, 1);
-}, $many));
-ksort($gotX);
-// the owner over the web: links made, listed and revoked; not for another user's session, nor a RemoteApp or queue-file one
-$shApi = static fn(array $b): array => (static function (array $r): array { return [$r[0], json_decode($r[1], true)]; })($wres($wreq('api.php', json_encode($b))));
-[$mkSt, $mk] = $shApi(['action' => 'session.share', 'sid' => $shSid, 'mode' => 'control']);
-[, $listed]  = $shApi(['action' => 'session.shares', 'sid' => $shSid]);
-[, $mk15]    = $shApi(['action' => 'session.share', 'sid' => $shSid, 'mode' => 'view', 'minutes' => 15]);
-[, $mk7]     = $shApi(['action' => 'session.share', 'sid' => $shSid, 'mode' => 'view', 'minutes' => 7]);
-$untilOf     = static fn(array $j, string $id): ?string => array_column($j['shares'] ?? [], 'expires', 'id')[$id] ?? null;
-$shareTimes  = [abs(strtotime((string)$untilOf($mk15, $mk15['id'] ?? '')) - (time() + 900)) <= 5, $untilOf($mk7, $mk7['id'] ?? '')];
-$shApi(['action' => 'session.unshare', 'sid' => $shSid, 'id' => $mk15['id'] ?? '']);
-$shApi(['action' => 'session.unshare', 'sid' => $shSid, 'id' => $mk7['id'] ?? '']);
-$pump(static fn($got) => count($got) >= 2);
-[$unSt, $un] = $shApi(['action' => 'session.unshare', 'sid' => $shSid, 'id' => $mk['id'] ?? '']);
-$unEv        = $pump(static fn($got) => $got !== []);
-$otherSid    = bin2hex(random_bytes(16));
-$otherSess   = MuDesk\Sessions::register($otherSid, ['uid' => 'someone-else', 'user' => 'other', 'conn' => 'X', 'host' => 'h', 'token' => '']);
-$appSid      = bin2hex(random_bytes(16));
-$appSess     = MuDesk\Sessions::register($appSid, ['uid' => $wu['id'], 'user' => 'webuser', 'conn' => 'App', 'host' => 'h', 'token' => '', 'app' => true]);
-$fileSid     = bin2hex(random_bytes(16));
-file_put_contents("$tmp/data/run/$fileSid.json", json_encode(['uid' => $wu['id'], 'user' => 'webuser', 'conn' => 'Q', 'sid' => $fileSid, 'token' => '']));
-file_put_contents("$tmp/data/run/$fileSid.mode", 'file');
-$refused = array_map(static fn(array $r): array => [$r[0], $r[1]['error'] ?? null],
-    array_map(static fn(string $sid): array => $shApi(['action' => 'session.share', 'sid' => $sid, 'mode' => 'view']), [$otherSid, $appSid, $fileSid]));
-$activeRow = array_values(array_filter(MuDesk\Sessions::active(), static fn($s) => ($s['sid'] ?? '') === $shSid))[0] ?? [];
-$otherSess->close();
-$appSess->close();
-MuDesk\Sessions::cleanup($fileSid);
-$shSess->close();
-$gone = array_map(static fn($c): bool => fread($c, 1) === '' && feof($c), $many);
-check('sharing: at most 5 guests at once; the owner makes, lists and revokes links (for a while too: listed with its end; another time, as long as the session; another user\'s, RemoteApp and queue-file sessions refused); all end with the session', [
-    $admittedMax, $gotX, $mkSt, str_starts_with($mk['link'] ?? '', "$shSid."), $mk['mode'] ?? null, array_column($listed['shares'] ?? [], 'mode'), $unSt,
-    array_column($un['shares'] ?? [], 'id'), $unEv, $refused, $activeRow['shared'] ?? null, array_key_exists('shares', $activeRow), $gone,
-    MuDesk\Sessions::findShare("$shSid.{$shCtl['secret']}"), array_map(static fn($r) => $r['mode'] ?? null, MuDesk\Audit::search(['event' => 'share_create'])['rows']),
-    count(MuDesk\Audit::search(['event' => 'share_revoke'])['rows']), $shareTimes],
-    [5, ['' => 1, 'x' => 5], 200, true, 'control', ['control', 'view', 'control'], 200, [$shCtl['id'], $shView2['id']], ["\x20" . ($mk['id'] ?? '')],
-     [[404, 'not_found'], [400, 'share_unavailable'], [400, 'share_unavailable']], 2, false, [true, true, true, true, true, true], null, ['view', 'view', 'control'], 3, [true, null]]);
+    $pump(static fn($got) => count($got) >= MuDesk\Sessions::MAX_VIEWERS);
+    $admittedMax = $shSess->admitViewers();
+    $shSess->toViewers('x');
+    $gotX = array_count_values(array_map(static function ($c): string {   // the one past the limit: closed at once
+        stream_set_timeout($c, 2);
+        return (string)fread($c, 1);
+    }, $many));
+    ksort($gotX);
+    // the owner over the web: links made, listed and revoked; not for another user's session, nor a RemoteApp or queue-file one
+    $shApi = static fn(array $b): array => (static function (array $r): array { return [$r[0], json_decode($r[1], true)]; })($wres($wreq('api.php', json_encode($b))));
+    [$mkSt, $mk] = $shApi(['action' => 'session.share', 'sid' => $shSid, 'mode' => 'control']);
+    [, $listed]  = $shApi(['action' => 'session.shares', 'sid' => $shSid]);
+    [, $mk15]    = $shApi(['action' => 'session.share', 'sid' => $shSid, 'mode' => 'view', 'minutes' => 15]);
+    [, $mk7]     = $shApi(['action' => 'session.share', 'sid' => $shSid, 'mode' => 'view', 'minutes' => 7]);
+    $untilOf     = static fn(array $j, string $id): ?string => array_column($j['shares'] ?? [], 'expires', 'id')[$id] ?? null;
+    $shareTimes  = [abs(strtotime((string)$untilOf($mk15, $mk15['id'] ?? '')) - (time() + 900)) <= 5, $untilOf($mk7, $mk7['id'] ?? '')];
+    $shApi(['action' => 'session.unshare', 'sid' => $shSid, 'id' => $mk15['id'] ?? '']);
+    $shApi(['action' => 'session.unshare', 'sid' => $shSid, 'id' => $mk7['id'] ?? '']);
+    $pump(static fn($got) => count($got) >= 2);
+    [$unSt, $un] = $shApi(['action' => 'session.unshare', 'sid' => $shSid, 'id' => $mk['id'] ?? '']);
+    $unEv        = $pump(static fn($got) => $got !== []);
+    $otherSid    = bin2hex(random_bytes(16));
+    $otherSess   = MuDesk\Sessions::register($otherSid, ['uid' => 'someone-else', 'user' => 'other', 'conn' => 'X', 'host' => 'h', 'token' => '']);
+    $appSid      = bin2hex(random_bytes(16));
+    $appSess     = MuDesk\Sessions::register($appSid, ['uid' => $wu['id'], 'user' => 'webuser', 'conn' => 'App', 'host' => 'h', 'token' => '', 'app' => true]);
+    $fileSid     = bin2hex(random_bytes(16));
+    file_put_contents("$tmp/data/run/$fileSid.json", json_encode(['uid' => $wu['id'], 'user' => 'webuser', 'conn' => 'Q', 'sid' => $fileSid, 'token' => '']));
+    file_put_contents("$tmp/data/run/$fileSid.mode", 'file');
+    // (a native client's session through the gateway: its picture never passes here as such, a guest's request waited for
+    // it as long as the session lasted; a link made for it before is refused as ended)
+    $rgSid   = bin2hex(random_bytes(16));
+    $rgSess  = MuDesk\Sessions::register($rgSid, ['uid' => $wu['id'], 'user' => 'webuser', 'conn' => 'G', 'host' => 'h', 'token' => '', 'via' => 'rdg']);
+    $refused = array_map(static fn(array $r): array => [$r[0], $r[1]['error'] ?? null],
+        array_map(static fn(string $sid): array => $shApi(['action' => 'session.share', 'sid' => $sid, 'mode' => 'view']), [$otherSid, $appSid, $fileSid, $rgSid]));
+    $rgLink  = MuDesk\Sessions::share($rgSid, 'view');
+    [$rgSt, $rgBody] = $wres($anon('rdp.php?a=watch', json_encode(['link' => $rgSid . '.' . ($rgLink['secret'] ?? '')])));
+    $refused[] = [$rgSt, json_decode($rgBody, true)['error'] ?? null];
+    $rgSess->close();
+    $activeRow = array_values(array_filter(MuDesk\Sessions::active(), static fn($s) => ($s['sid'] ?? '') === $shSid))[0] ?? [];
+    $otherSess->close();
+    $appSess->close();
+    MuDesk\Sessions::cleanup($fileSid);
+    $shSess->close();
+    $gone = array_map(static fn($c): bool => fread($c, 1) === '' && feof($c), $many);
+    check('sharing: at most 5 guests at once; the owner makes, lists and revokes links (for a while too: listed with its end; another time, as long as the session; another user\'s, RemoteApp, queue-file and native clients\' sessions through the gateway refused); all end with the session', [
+        $admittedMax, $gotX, $mkSt, str_starts_with($mk['link'] ?? '', "$shSid."), $mk['mode'] ?? null, array_column($listed['shares'] ?? [], 'mode'), $unSt,
+        array_column($un['shares'] ?? [], 'id'), $unEv, $refused, $activeRow['shared'] ?? null, array_key_exists('shares', $activeRow), $gone,
+        MuDesk\Sessions::findShare("$shSid.{$shCtl['secret']}"), array_map(static fn($r) => $r['mode'] ?? null, MuDesk\Audit::search(['event' => 'share_create'])['rows']),
+        count(MuDesk\Audit::search(['event' => 'share_revoke'])['rows']), $shareTimes],
+        [5, ['' => 1, 'x' => 5], 200, true, 'control', ['control', 'view', 'control'], 200, [$shCtl['id'], $shView2['id']], ["\x20" . ($mk['id'] ?? '')],
+         [[404, 'not_found'], [400, 'share_unavailable'], [400, 'share_unavailable'], [400, 'share_unavailable'], [404, 'share_ended']], 2, false, [true, true, true, true, true, true], null, ['view', 'view', 'control'], 3, [true, null]]);
 
-// a guest joining a session that a connection broker sent to another computer: the session connected again to that computer
-// (its session, user and password from the broker), not to the broker, which would have put it in a new session
-MuDesk\Settings::save(['targets' => ['mode' => 'list', 'list' => ['127.0.0.1', '127.0.0.2', '127.0.0.3']]]);
-$rjP    = proc_open([PHP_BINARY, __DIR__ . '/fixtures/broker_server.php', $cnf, 'rejoin'], [1 => ['pipe', 'w'], 2 => ['file', $nul, 'w']], $rjPipes);
-$rjPort = (int)trim((string)fgets($rjPipes[1]));
-$rjC    = MuDesk\Connections::save($wu['id'], ['host' => '127.0.0.1', 'port' => $rjPort, 'user' => 'otro', 'security' => 'tls',
-    'clipboard' => false, 'drive' => false, 'printer' => false, 'audio' => false], null);
-$rjSid  = bin2hex(random_bytes(16));
-$rjS    = $wreq('rdp.php?a=stream', json_encode(['c' => $rjC['id'], 'sid' => $rjSid, 'w' => 800, 'h' => 600]));
-$rjSaid = [trim((string)fgets($rjPipes[1])), trim((string)fgets($rjPipes[1]))];   // the redirection, then the computer
-$rjShare = MuDesk\Sessions::share($rjSid, 'view');
-// (the guest's connection made here, as rdp.php?a=watch makes it: PHP's test server on Windows serves one request at a time)
-$rjG    = MuDesk\Sessions::watch($rjSid, $rjShare['id']);
-$rjSaid[] = trim((string)fgets($rjPipes[1]));                                   // connected again: where
-$wres($rjS);
-is_resource($rjG) && fclose($rjG);
-proc_close($rjP);
-MuDesk\Connections::delete($wu['id'], $rjC['id']);
-MuDesk\Settings::save(['targets' => ['mode' => 'list', 'list' => ['127.0.0.1']]]);
-check('connection broker: a guest joining connects the session again to the computer the broker sent it to, not to the broker', $rjSaid,
-    ['redirect sent', 'target Cookie: mstshash=ana cluster=13 session=42 user=ana password=Galleta-1',
-     'target Cookie: mstshash=ana cluster=13 session=42 user=ana password=Galleta-1']);
+    // a guest joining a session that a connection broker sent to another computer: the session connected again to that computer
+    // (its session, user and password from the broker), not to the broker, which would have put it in a new session
+    MuDesk\Settings::save(['targets' => ['mode' => 'list', 'list' => ['127.0.0.1', '127.0.0.2', '127.0.0.3']]]);
+    $rjP    = proc_open([PHP_BINARY, __DIR__ . '/fixtures/broker_server.php', $cnf, 'rejoin'], [1 => ['pipe', 'w'], 2 => ['file', $nul, 'w']], $rjPipes);
+    $rjPort = (int)trim((string)fgets($rjPipes[1]));
+    $rjC    = MuDesk\Connections::save($wu['id'], ['host' => '127.0.0.1', 'port' => $rjPort, 'user' => 'otro', 'security' => 'tls',
+        'clipboard' => false, 'drive' => false, 'printer' => false, 'audio' => false], null);
+    $rjSid  = bin2hex(random_bytes(16));
+    $rjS    = $wreq('rdp.php?a=stream', json_encode(['c' => $rjC['id'], 'sid' => $rjSid, 'w' => 800, 'h' => 600]));
+    $rjSaid = [trim((string)fgets($rjPipes[1])), trim((string)fgets($rjPipes[1]))];   // the redirection, then the computer
+    $rjShare = MuDesk\Sessions::share($rjSid, 'view');
+    // (the guest's connection made here, as rdp.php?a=watch makes it: PHP's test server on Windows serves one request at a time)
+    $rjG    = MuDesk\Sessions::watch($rjSid, $rjShare['id']);
+    $rjSaid[] = trim((string)fgets($rjPipes[1]));                                   // connected again: where
+    $wres($rjS);
+    is_resource($rjG) && fclose($rjG);
+    proc_close($rjP);
+    MuDesk\Connections::delete($wu['id'], $rjC['id']);
+    MuDesk\Settings::save(['targets' => ['mode' => 'list', 'list' => ['127.0.0.1']]]);
+    check('connection broker: a guest joining connects the session again to the computer the broker sent it to, not to the broker', $rjSaid,
+        ['redirect sent', 'target Cookie: mstshash=ana cluster=13 session=42 user=ana password=Galleta-1',
+         'target Cookie: mstshash=ana cluster=13 session=42 user=ana password=Galleta-1']);
+} else {
+    $shSid  = bin2hex(random_bytes(16));
+    $shSess = MuDesk\Sessions::register($shSid, ['uid' => $wu['id'], 'user' => 'webuser', 'conn' => 'Shared PC', 'host' => '127.0.0.1', 'token' => hash('sha256', 'owner-token')]);
+    check('sharing (Windows without PHP\'s sockets extension): no link, the session\'s input being its queue file',
+        [(string)file_get_contents("$tmp/data/run/$shSid.mode"), MuDesk\Sessions::share($shSid, 'view')], ['file', null]);
+    $shSess->close();
+}
 
 // file manager: a name the file system refuses is a 400, never an error 500 with a stack trace in the log; what is not there a 404
 $ro = MuDesk\Files::root($wu['id']) . '/ro.txt';
@@ -7479,6 +11100,52 @@ $bsid = bin2hex(random_bytes(16));
 MuDesk\Settings::save(['max_sessions_total' => 0]);
 @unlink("$tmp/data/run/$holdSid.json");
 check('gateway full: 503 busy before any output, the session not registered', [$bcode, $bbody, MuDesk\Sessions::info($bsid)], [503, '{"error":"busy"}', null]);
+// ... a balancing group too: nothing looked up or probed before the admission (its computer never reached: a probe would
+// wait in this socket's backlog; before, each of its computers was probed first, 1.5 s each, with the gateway full too).
+// Once admitted, one that does not answer passed over, the session registered with the one taken; that one at its limit
+// of sessions: refused, said so
+$gpFree = static function (): int {                                         // a port where nothing listens
+    $s = stream_socket_server('tcp://127.0.0.1:0');
+    $p = (int)substr((string)strrchr((string)stream_socket_get_name($s, false), ':'), 1);
+    fclose($s);
+    return $p;
+};
+$gpListen = static function (): array {                                     // [socket, port]
+    $s = stream_socket_server('tcp://127.0.0.1:0');
+    return [$s, (int)substr((string)strrchr((string)stream_socket_get_name($s, false), ':'), 1)];
+};
+$gpConn = static fn(int $own, int $other, int $max = 0): array => MuDesk\Connections::save($wu['id'], ['host' => '127.0.0.1', 'port' => $own,
+    'pool' => "127.0.0.1:$other", 'security' => 'tls', 'clipboard' => false, 'drive' => false, 'printer' => false, 'audio' => false, 'max_conn' => $max], null, true, true);
+[$gpOwn, $gpOwnPort] = $gpListen();
+$gpC = $gpConn($gpOwnPort, $gpFree());
+file_put_contents("$tmp/data/run/$holdSid.json", json_encode(['uid' => 'u1', 'token' => hash('sha256', 'hold')]));
+MuDesk\Settings::save(['max_sessions_total' => count(MuDesk\Sessions::active())]);
+$gpSeen = [$wres($stream($gpC['id'], bin2hex(random_bytes(16))))[0]];
+MuDesk\Settings::save(['max_sessions_total' => 0]);
+@unlink("$tmp/data/run/$holdSid.json");
+$gpSeen[] = @stream_socket_accept($gpOwn, 0.5) !== false;
+fclose($gpOwn);
+MuDesk\Connections::delete($wu['id'], $gpC['id']);
+[$gpMem, $gpMemPort] = $gpListen();                                         // its own computer silent, the other one answering
+$gpC   = $gpConn($gpFree(), $gpMemPort);
+$gpSid = bin2hex(random_bytes(16));
+$gpS   = $stream($gpC['id'], $gpSid);
+$gpIn  = [@stream_socket_accept($gpMem, 10), @stream_socket_accept($gpMem, 10)];   // (its probe, then the session's connection)
+$gpSeen[] = (MuDesk\Sessions::info($gpSid)['target'] ?? null) === "127.0.0.1:$gpMemPort";
+array_map(static fn($c) => $c && fclose($c), $gpIn);
+$wres($gpS);
+fclose($gpMem);
+MuDesk\Connections::delete($wu['id'], $gpC['id']);
+[$gpMem, $gpMemPort] = $gpListen();                                         // ... and that one at its limit (one session there)
+$gpC    = $gpConn($gpFree(), $gpMemPort, 1);
+$gpBusy = str_repeat('fd', 16);
+file_put_contents("$tmp/data/run/$gpBusy.json", json_encode(['uid' => 'u1', 'token' => 'x', 'target' => "127.0.0.1:$gpMemPort"]));
+$gpSeen[] = $endsOf($wres($stream($gpC['id'], bin2hex(random_bytes(16))))[1]);
+@unlink("$tmp/data/run/$gpBusy.json");
+fclose($gpMem);
+MuDesk\Connections::delete($wu['id'], $gpC['id']);
+check('balancing group: nothing probed before the admission (a gateway full); after it, one that does not answer passed over, the session registered with the one taken; that one at its limit refused',
+    $gpSeen, [503, false, true, ['conn_in_use']]);
 
 // a browser that leaves while the host is silent gives the PHP worker back at once (it was held until the timeout): the host sees
 // the gateway close the connection
@@ -7499,12 +11166,14 @@ proc_close($hp);
 // a session's end is written in the audit while it is still registered: a restore waits until no session is (before, the
 // registration went first, and the line went into the data the restore had just put in place). Held here, the audit's lock
 // stops the session at that line
-[$hp, $hport] = $host(' usleep(200000); fclose($c); echo "out\n";');
+$endGo  = "$tmp/end-go";                                                    // (let go only once the lock is held, however slow this computer)
+[$hp, $hport] = $host(' for ($e = microtime(true) + 60; !is_file(' . var_export($endGo, true) . ') && microtime(true) < $e; usleep(20000)) { } fclose($c); echo "out\n";');
 $endSid = bin2hex(random_bytes(16));
 $endS   = $stream($wconn($hport), $endSid);
 fgets($hpipes[1]);                                                          // connected (registered before)
 $endL   = fopen(MuDesk\Config::dir('audit/.lock'), 'c');
 flock($endL, LOCK_EX);
+touch($endGo);
 fgets($hpipes[1]);                                                          // the computer let it go
 usleep(800000);
 clearstatcache();
@@ -7514,6 +11183,7 @@ fclose($endL);
 $wres($endS);
 fclose($hpipes[1]);
 proc_close($hp);
+@unlink($endGo);
 $endSeen[] = in_array($endSid, array_column(MuDesk\Audit::search(['event' => 'rdp_end'])['rows'], 'sid'), true);
 clearstatcache();                                                           // (PHP 8.1 and 8.2 kept the answer of the first look)
 $endSeen[] = is_file("$tmp/data/run/$endSid.json");
@@ -7641,6 +11311,18 @@ $files('delete', 'enuso.txt');                                                 /
 check('file manager: a file replaced stays whole until the new one is (none left halfway, cancelled or not; one open elsewhere kept)', $ow,
     [200, 'antiguo', 1, 200, 'nuevo-1-2', [], [200, 1, 200, [], false],
      PHP_OS_FAMILY === 'Windows' ? [400, 'move_failed', 'antiguo', []] : [200, null, 'nuevo', []], true]);
+// a folder and a file sent with a space at the end of their names: on a Windows server the same file as without it, replaced
+// (before, with PHP 8.1, written at the end of the old one; since 8.4, refused); elsewhere names of their own
+$tsOld = PHP_OS_FAMILY === 'Windows' ? 'cola' : 'cola ';
+$ts = [$files('mkdirs', '', '', json_encode(['cola'])), $files('upload', 'cola/a.txt', '&o=0&last=1', 'antiguo'), $files('mkdirs', '', '', json_encode(['cola '])),
+    $files('upload', 'cola /a.txt', '&o=0&last=1', 'nuevo'), (string)@file_get_contents("$wroot/$tsOld/a.txt"),
+    $files('upload', 'cola /a.txt ', '&o=0&last=1', 'otro'), array_map(static fn(string $f): string => basename($f), glob("$wroot/$tsOld/*") ?: []),
+    $files('upload', 'cola/.. /a.txt', '&o=0&last=1', 'fuera')];
+foreach (['cola', 'cola '] as $d) {
+    is_dir("$wroot/$d") && MuDesk\Files::delete($wu['id'], "$wroot/$d");
+}
+check('file manager: a name sent with a space at its end is, on a Windows server, the one without it', $ts,
+    PHP_OS_FAMILY === 'Windows' ? [200, 200, 200, 200, 'nuevo', 200, ['a.txt'], 400] : [200, 200, 200, 200, 'nuevo', 200, ['a.txt', 'a.txt '], 404]);
 // a replacement left half way (the browser closed): its part removed by the housekeeping after a day, the old file counted
 // in the quota again (found through the note files.php keeps: the users' folders are not walked); a younger one, or one
 // whose user is uploading meanwhile, kept. Before, it stayed in the folder for good, counted instead of the old file
@@ -7665,6 +11347,40 @@ unlink("$wroot/medias.txt");
 $files('list', '', '&count=1');
 check('file manager: a replacement left half way removed by the housekeeping after a day (not while its user uploads), the old file counted again',
     $hw, [200, 1, true, 1, 1, [0, false, true, 0]]);
+// a replacement started and dropped, again and again (its part deleted by its name, or a new one started), gives no room past
+// the quota: the old file keeps its room until a new one takes its place. Before, it was given back with each first chunk and
+// charged again, refused in silence past the quota, when the part went: endless room (here 300 KB used of 1 MB)
+$rq = [$files('upload', 'rq.bin', '&o=0&last=1', str_repeat('a', 600 * 1024))];
+for ($i = 0; $i < 3; $i++) {
+    $rq[] = [$files('upload', 'rq.bin', '&o=0', 'y'), $i === 1 ? $files('delete', basename($parts()[0] ?? 'none')) : 0,
+             $files('upload', "rq-$i.bin", '&o=0&last=1', str_repeat('b', 600 * 1024))];
+}
+$rqLeft = MuDesk\Files::quotaLeft($wu['id']);
+$rq[] = [$files('upload', 'rq.bin', '&o=0&last=1', str_repeat('c', 700 * 1024)), (int)@filesize("$wroot/rq.bin"), $parts()];   // a larger version that fits once the old one is gone
+$rqLeft2 = MuDesk\Files::quotaLeft($wu['id']);
+$files('list', '', '&count=1');
+$rq[] = [$rqLeft, $rqLeft2, MuDesk\Files::quotaLeft($wu['id'])];                // the counter as the folder all along: nothing given twice
+$files('delete', 'rq.bin');
+check('file manager: a replacement started and dropped again and again gives no room past the quota; a new version that fits once the old one is gone taken',
+    $rq, [200, [200, 0, 400], [200, 200, 400], [200, 0, 400], [200, 700 * 1024, []], [1048576 - 900 * 1024 - 1, 1048576 - 1000 * 1024, 1048576 - 1000 * 1024]]);
+// a replacement whose old file is moved away before its last chunk: refused at that chunk, its part dropped, when the
+// quota without the room the old file gave back would stay passed. Before, the part took the old name all the same, the
+// old file's room never given back: two files of near the quota kept for good (here 300 KB used of 1 MB: 600 KB more,
+// then a replacement of 600 KB, the old one moved away). A replacement near the quota in two chunks still taken
+$mq = [$files('upload', 'mq.bin', '&o=0&last=1', str_repeat('a', 600 * 1024)), $files('upload', 'mq.bin', '&o=0', str_repeat('b', 600 * 1024)),
+    $files('move', 'mq.bin', '&to=mq-moved.bin')];
+[$mqCode, $mqBody] = $wres($wreq('files.php?a=upload&p=mq.bin&o=' . (600 * 1024) . '&last=1', ''));
+$mq[] = [$mqCode, json_decode($mqBody, true)['error'] ?? null, file_exists("$wroot/mq.bin"), (int)@filesize("$wroot/mq-moved.bin"), $parts()];
+$files('delete', 'mq-moved.bin');
+$files('delete', 'mq.bin');                                                     // (old code: the part in its place)
+$mq[] = [$files('upload', 'mq.bin', '&o=0&last=1', str_repeat('a', 600 * 1024)), $files('upload', 'mq.bin', '&o=0', str_repeat('c', 400 * 1024)),
+    $files('upload', 'mq.bin', '&o=' . (400 * 1024) . '&last=1', str_repeat('c', 300 * 1024)), (int)@filesize("$wroot/mq.bin"), $parts()];
+$mqLeft = MuDesk\Files::quotaLeft($wu['id']);
+$files('list', '', '&count=1');
+$mq[] = $mqLeft === MuDesk\Files::quotaLeft($wu['id']);                         // the counter as the folder all along
+$files('delete', 'mq.bin');
+check('file manager: a replacement whose old file was moved away before its last chunk refused past the quota (its part dropped); one near the quota in two chunks taken',
+    $mq, [200, 200, 200, [400, 'quota', false, 600 * 1024, []], [200, 200, 200, 700 * 1024, []], true]);
 // a list of a folder no longer walks the whole folder (seconds with many files, under the counter's lock): it shows the
 // counter; the folder is counted again when the file manager opens or refreshes (count=1)
 $listUsage = static function (string $more) use ($wreq, $wres): ?int {
@@ -7692,6 +11408,7 @@ $wget = static function (string $query) use ($wport, $wsid): array {      // [st
     $cut = (int)strpos($r, "\r\n\r\n");
     return [(int)substr($r, 9, 3), substr($r, 0, $cut), substr($r, $cut + 4)];
 };
+$wmovesBefore = MuDesk\Audit::search(['event' => 'file_move'])['total'];    // (the moves of the checks above apart)
 $wmoved = [$files('move', 'web/in', '&to=' . rawurlencode('web/out')), $files('move', 'web/out', '&to=' . rawurlencode('web/out/deeper')),
     $files('mkdirs', 'web', '', json_encode(['n1/n2', 'n3'])), $files('mkdirs', 'web', '', '{"a":"x"}')];
 [$tc, $tb] = $wres($wreq('files.php?a=tree&p=', json_encode(['', 'web'])));
@@ -7699,7 +11416,7 @@ $wmoved = [$files('move', 'web/in', '&to=' . rawurlencode('web/out')), $files('m
 $zl = preg_match('/Content-Length: (\d+)/i', $zh, $m) ? (int)$m[1] : -1;
 [$vc, $vh] = $wget('files.php?a=download&view=1&p=' . rawurlencode('web/out/p.png'));
 check('file manager over the web: moved and audited, folders at once, a ZIP with its length, bitmaps shown in a sandbox and SVG never',
-    [$wmoved, $tc, json_decode($tb, true)['dirs'][1] ?? null, $files('tree', '', '', '{"a":1}'), is_dir("$wroot/web/n1/n2"), MuDesk\Audit::search(['event' => 'file_move'])['total'] === 1, $zc, $zl === strlen($zb),
+    [$wmoved, $tc, json_decode($tb, true)['dirs'][1] ?? null, $files('tree', '', '', '{"a":1}'), is_dir("$wroot/web/n1/n2"), MuDesk\Audit::search(['event' => 'file_move'])['total'] === $wmovesBefore + 1, $zc, $zl === strlen($zb),
      array_keys($unzip($zb)), $vc, (bool)preg_match('~Content-Type: image/png~i', $vh), (bool)preg_match("~Content-Security-Policy: default-src 'none'; sandbox~i", $vh),
      $wget('files.php?a=download&view=1&p=' . rawurlencode('web/s.svg'))[0], $wget('files.php?a=zip&p=web&n[]=nothing')[0]],
     [[200, 400, 200, 400], 200, ['web', ['n1', 'n3', 'out'], false], 400, true, true, 200, true, ['out/', 'out/p.png', 'n1/', 'n1/n2/'], 200, true, true, 404, 404]);
@@ -7710,14 +11427,14 @@ check('file manager over the web: moved and audited, folders at once, a ZIP with
 $sessAt = static function (int $seen, int $since) use ($tmp, $wu, $ser): array {    // a signed-in browser: [sid, csrf]
     [$sid, $csrf] = [bin2hex(random_bytes(16)), bin2hex(random_bytes(16))];
     file_put_contents("$tmp/data/sessions/sess_$sid", 'uid|' . $ser($wu['id']) . 'username|' . $ser('webuser') . "sv|i:1;since|i:$since;seen|i:$seen;csrf|"
-        . $ser($csrf) . 'bind|' . $ser(hash('sha256', 'test')));
+        . $ser($csrf) . 'bind|' . $ser(hash('sha256', 'test')) . 'wid|' . $ser(bin2hex(random_bytes(16))));
     return [$sid, $csrf];
 };
-$areq = static function (array $who, string $path, string $body) use ($wport): array {   // [status, answer]
+$areq = static function (array $who, string $path, string $body) use ($wport, $webSaid): array {   // [status, answer]
     $s = fsockopen('127.0.0.1', $wport, $en, $es, 5);
     fwrite($s, "POST /$path HTTP/1.0\r\nHost: 127.0.0.1\r\nUser-Agent: test\r\nCookie: MUDESKSID={$who[0]}\r\nX-CSRF: {$who[1]}\r\n"
         . "Content-Type: application/json\r\nContent-Length: " . strlen($body) . "\r\n\r\n$body");
-    $r = (string)stream_get_contents($s);
+    $r = $webSaid($s);
     fclose($s);
     return [(int)substr($r, 9, 3), json_decode(substr($r, (int)strpos($r, "\r\n\r\n") + 4), true)];
 };
@@ -7732,12 +11449,13 @@ $csp = preg_match('/^Content-Security-Policy: (.*)$/mi', $cspR, $cspM) ? trim($c
 // they use), and their answers not taken in by another site
 $perm = preg_match('/^Permissions-Policy: (.*)$/mi', $cspR, $cspM) ? array_map('trim', explode(',', trim($cspM[1]))) : [];
 $corp = preg_match('/^Cross-Origin-Resource-Policy: (.*)$/mi', $cspR, $cspM) ? trim($cspM[1]) : '';
+$corp .= ' ' . (preg_match('/^Cross-Origin-Opener-Policy: (.*)$/mi', $cspR, $cspM) ? trim($cspM[1]) : '') . ' ' . (int)preg_match('/^X-Powered-By:/mi', $cspR);
 check('page policy: scripts, styles and requests of its own only; blob: images, frames and media (a recording made in the page played); features never used denied, answers kept to its own site', [
     str_contains($csp, "default-src 'self'"), str_contains($csp, "script-src 'self';"), str_contains($csp, "media-src 'self' blob:"), str_contains($csp, "frame-ancestors 'none'"),
     array_values(array_filter($perm, static fn(string $p): bool => !str_ends_with($p, '=()'))),
     array_values(array_intersect(['geolocation=()', 'usb=()', 'payment=()'], $perm)),
     array_values(array_filter($perm, static fn(string $p): bool => (bool)preg_match('/^(camera|microphone|clipboard-read|clipboard-write|fullscreen|window-management|publickey-credentials-get|publickey-credentials-create|autoplay)=/', $p))),
-    $corp], [true, true, true, true, [], ['geolocation=()', 'usb=()', 'payment=()'], [], 'same-origin']);
+    $corp], [true, true, true, true, [], ['geolocation=()', 'usb=()', 'payment=()'], [], 'same-origin same-origin 0']);
 $seenOf = static fn(array $who): int => preg_match('/seen\|i:(\d+);/', (string)file_get_contents("$tmp/data/sessions/sess_{$who[0]}"), $m) ? (int)$m[1] : -1;
 $alive  = $sessAt(time() - 100, time() - 1000);
 [$lc, $lj] = $areq($alive, 'api.php', '{"action":"session.left"}');
@@ -7796,6 +11514,10 @@ check('file manager over the web: a ZIP asked for with its names in the body, th
      (bool)preg_match('/Cache-Control: private, no-cache/i', $vh1), $v304[0], $v304[2]],
     [200, true, 200, ['out/', 'out/p.png', 'n1/', 'n1/n2/'], 403, 404, 404, true, 304, '']);
 check('file manager over the web: a ZIP id used once (its list of names leaves the session)', $wget('files.php?a=zip&p=web&z=' . ($zj['id'] ?? ''))[0], 404);
+// a thumbnail sent whole is audited as a download (view), its revalidation (304) is not. Before, never: any file renamed to
+// .png, or written so by the remote computer through the drive, left without an audit line
+check('file manager over the web: a thumbnail sent audited as a download (view), not when revalidated', count(array_filter(
+    MuDesk\Audit::search(['event' => 'file_download'], 0, 1000)['rows'], static fn(array $r): bool => ($r['path'] ?? '') === 'web/out/p.png' && !empty($r['view']))), 2);
 $sessCount = static fn(): int => count(glob("$tmp/data/sessions/sess_*") ?: []);
 $before = $sessCount();
 $nc1 = $raw("POST /files.php?a=list&p= HTTP/1.0\r\nHost: 127.0.0.1\r\nUser-Agent: test\r\nContent-Length: 0\r\n\r\n");
@@ -7807,6 +11529,16 @@ $bigBody = '[' . str_repeat('0,', (5 << 20) / 2) . '0]';
 $nc4 = $raw("POST /api.php HTTP/1.0\r\nHost: 127.0.0.1\r\nUser-Agent: test\r\nContent-Type: application/json\r\nContent-Length: " . strlen($bigBody)
     . "\r\n\r\n$bigBody");
 check('requests: a body past 4 MB refused before it is decoded', [$nc4[0], json_decode($nc4[2], true)], [413, ['error' => 'too_large']]);
+// ... under 4 MB but with more lists and objects than any page's request (4 MB of "[0]," took some 234 MB decoded, before
+// signing in): refused too, before it is decoded; one of the page's size taken
+$nodesBody = '[' . str_repeat('[0],', 60000) . '[0]]';
+$nc5 = $raw("POST /api.php HTTP/1.0\r\nHost: 127.0.0.1\r\nUser-Agent: test\r\nContent-Type: application/json\r\nContent-Length: " . strlen($nodesBody)
+    . "\r\n\r\n$nodesBody");
+$nodesOk = '{"action":"conns.list","x":[' . str_repeat('[0],', 1000) . '[0]]}';
+$nc6 = $raw("POST /api.php HTTP/1.0\r\nHost: 127.0.0.1\r\nUser-Agent: test\r\nContent-Type: application/json\r\nContent-Length: " . strlen($nodesOk)
+    . "\r\n\r\n$nodesOk");
+check('requests: a body with more lists and objects than NODES_MAX refused before it is decoded; one of a page\'s size read',
+    [$nc5[0], json_decode($nc5[2], true), $nc6[0] !== 413], [413, ['error' => 'too_large'], true]);
 // a session asked for with a list where a text goes: refused as invalid (it was the text "Array", with a PHP warning)
 $lconn = $wconn(9);
 $lists = array_map(static fn(array $b): array => [($r = $wres($wreq('rdp.php?a=stream', json_encode($b))))[0], json_decode($r[1], true)['error'] ?? null],
@@ -7816,6 +11548,20 @@ check('requests: a list where the gateway takes a text or a number refused', $li
 check('requests: a list where a text goes is no text; without a session cookie refused, no session made',
     [$wres($wreq('files.php?a=list&p[]=x'))[0], $wres($wreq('files.php?a[]=list&p=x'))[0], $nc1[0], json_decode($nc1[2], true), $nc2[0],
      json_decode($nc2[2], true), $nc3[0], $sessCount() === $before], [200, 404, 401, ['error' => 'auth'], 403, ['error' => 'csrf'], 401, true]);
+// ... nor a request another site's page can send without asking first (a form: text, a form's types or none), nor one the
+// browser says came from another site: before, another site's form sent {"action":"state"} without the cookie (SameSite),
+// a new session was opened, and its cookie took the place of the user's own (signed out). The page's own: as always
+$xs = static fn(string $type, string $more = '', string $body = '{"action":"state","a":"="}'): array => $raw("POST /api.php HTTP/1.0\r\nHost: 127.0.0.1\r\nUser-Agent: test\r\n"
+    . ($type !== '' ? "Content-Type: $type\r\n" : '') . $more . 'Content-Length: ' . strlen($body) . "\r\n\r\n$body");
+$xsBefore = $sessCount();
+$xsLimit  = MuDesk\Store::read('auditlimit');                               // (their audit lines not counted against the tests after)
+$xsSeen = [array_map(static fn(array $r): array => [$r[0], json_decode($r[2], true), stripos($r[1], 'Set-Cookie') !== false],
+    [$xs('text/plain'), $xs('application/x-www-form-urlencoded'), $xs('multipart/form-data; boundary=x'), $xs(''), $xs('application/json', "Sec-Fetch-Site: cross-site\r\n"),
+     $xs('application/json', "Sec-Fetch-Site: same-site\r\n"), $xs('text/plain;charset=UTF-8', "Cookie: MUDESKSID=$wsid\r\nX-CSRF: $wcsrf\r\n", '{"action":"conns.list"}')]),
+    $sessCount() === $xsBefore, $xs('application/json', "Sec-Fetch-Site: same-origin\r\n")[0], $areq([$wsid, $wcsrf], 'api.php', '{"action":"conns.list"}')[0]];
+MuDesk\Store::update('auditlimit', static function (array &$a) use ($xsLimit): void { $a = $xsLimit; });
+check('requests: none another site\'s page can send without asking first, nor one from another site; no session made for them', $xsSeen,
+    [array_fill(0, 7, [403, ['error' => 'csrf'], false]), true, 200, 200]);
 
 // connections of the administrator over the web: created for a user, who sees it marked and cannot delete or change it; the
 // administrator lists every user's own connections, changes and deletes them; all of it audited; a user cannot use the
@@ -7823,7 +11569,7 @@ check('requests: a list where a text goes is no text; without a session cookie r
 $wa    = MuDesk\Users::create('webadmin', 'Web-admin-' . bin2hex(random_bytes(6)), 'admin', false);
 [$asid, $acsrf] = [bin2hex(random_bytes(16)), bin2hex(random_bytes(16))];
 file_put_contents("$tmp/data/sessions/sess_$asid", 'uid|' . $ser($wa['id']) . 'username|' . $ser('webadmin') . 'sv|i:1;since|i:' . time()
-    . ';seen|i:' . time() . ';csrf|' . $ser($acsrf) . 'bind|' . $ser(hash('sha256', 'test')));
+    . ';seen|i:' . time() . ';csrf|' . $ser($acsrf) . 'bind|' . $ser(hash('sha256', 'test')) . 'wid|' . $ser(bin2hex(random_bytes(16))));
 $asAdmin = static fn(array $b): array => $areq([$asid, $acsrf], 'api.php', json_encode($b));
 $asUser  = static fn(array $b): array => $areq([$wsid, $wcsrf], 'api.php', json_encode($b));
 // the diagnostic traces listed: one that cannot be opened (removed since the folder was read; here a folder with such a name)
@@ -7916,11 +11662,17 @@ proc_close($fxP);
 $fgU = MuDesk\Connections::save($wu['id'], ['name' => 'Olvido', 'host' => 'fg.test'], null);
 $fgA = MuDesk\Connections::save($wa['id'], ['name' => 'Olvido', 'host' => 'fg.test'], null);
 Transport::tlsWorked('fg.test:3389', 'TLSv1.2');
+// (and that name behind a gateway, or at a broker's address: forgotten with it; another port, and a gateway's own, kept)
+$fgKeys = ['fg.test:3389@gw:gw.test:443', 'fg.test:3389@10.0.0.9', 'fg.test:33890', 'gw:fg.test:3389'];
+foreach ($fgKeys as $k) {
+    Transport::tlsWorked($k, 'TLSv1.2');
+}
 $fgSeen = [$asUser(['action' => 'conns.forget_cert', 'id' => $fgU['id']])[0], Transport::hadTls('fg.test:3389'),
-    $asAdmin(['action' => 'conns.forget_cert', 'id' => $fgA['id']])[0], Transport::hadTls('fg.test:3389')];
+    $asAdmin(['action' => 'conns.forget_cert', 'id' => $fgA['id']])[0], Transport::hadTls('fg.test:3389'), array_map([Transport::class, 'hadTls'], $fgKeys)];
 MuDesk\Connections::delete($wu['id'], $fgU['id']);
 MuDesk\Connections::delete($wa['id'], $fgA['id']);
-check('forget certificate: how TLS went with the computer forgotten by an administrator only', $fgSeen, [200, true, 200, false]);
+check('forget certificate: how TLS went with the computer forgotten by an administrator only (also behind a gateway or at a broker\'s address)',
+    $fgSeen, [200, true, 200, false, [false, false, true, true]]);
 check('certificate of a computer never seen: confirmed by the user (its SHA-256 and SHA-1 shown) before anything is sent; fixed for every user by an administrator (by name or address; once), another refused, a renewed one only by an administrator; trusted at once with the option off',
     $fxSeen, [['cert_new', $fx256, $fx1, false, ''], ['went on', $fx256, []], ['went on'], ['cert_new', 'cert_new', null, 'went on', $fx256], 1, 1, ['went on', $fx256],
     ['cert_unexpected', $fx256, str_repeat('0', 64)], ['went on', $fx256], [200, $fx1, 'went on', 'cert_fixed', 'cert_fixed', 403, 403, ["rdp:localhost:$fxPort"], 200, null],
@@ -7935,6 +11687,7 @@ MuDesk\Connections::fixCert('viejo.invalid', 3389, $fpB, 'admin', []);
 MuDesk\Store::update('certs', static function (array &$d) use ($fpC): void {
     $d['rdp:localhost:3389'] = ['fp' => $fpC, 'by' => 'admin', 'at' => date('c')];      // (as 1.2.0 kept it)
 });
+MuDesk\Access::forget();                                              // (the names this process looked up before)
 $luBefore = MuDesk\Access::$lookups;
 $lu = static fn(): int => MuDesk\Access::$lookups - $luBefore;
 $ipsSeen = [MuDesk\Connections::fixedCert('10.0.0.5', 3389, '10.0.0.5'), MuDesk\Connections::fixedCert('pc', 3389, '2001:db8::1'), $lu()];
@@ -8002,6 +11755,11 @@ $usersKeep = (string)file_get_contents("$tmp/data/users.json");
 file_put_contents("$tmp/data/users.json", '{"roto":');
 $health[] = array_slice($healthOf(), 0, 2);
 file_put_contents("$tmp/data/users.json", $usersKeep);
+// ... or its settings, which the guard reads before anything else (before, an error 500 that said nothing)
+$setsKeep = (string)file_get_contents("$tmp/data/settings.json");
+file_put_contents("$tmp/data/settings.json", '{"roto":');
+$health[] = array_slice($healthOf(), 0, 2);
+file_put_contents("$tmp/data/settings.json", $setsKeep);
 // its problems, in a data folder of its own: a store that cannot be read, a folder that is not there
 @mkdir("$tmp/hdata/run", 0700, true);
 file_put_contents("$tmp/hcfg.php", '<?php return ["data_dir" => ' . var_export("$tmp/hdata", true) . '];');
@@ -8021,7 +11779,7 @@ check('status: now (sessions, guests, processes, memory, disk, problems, server)
     [['day' => $day20, 'sessions' => 3, 'hours' => 3.5, 'peak' => 2], ['day' => $day19, 'sessions' => 0, 'hours' => 1.0, 'peak' => 1], 30,
      [['hours' => 4.0, 'host' => 'grafico-a.test', 'sessions' => 2], ['hours' => 0.5, 'host' => 'grafico-b.test', 'sessions' => 1]],
      [true, ['uid' => 'u1', 'token' => 'x', 'mem' => 5000000, 'mem_peak' => 9000000, 'viewers' => 2], false], [2, true, true, true, true, true],
-     [200, true, 200, 30, 403, 403], [200, '{"status":"ok"}', true, [503, '{"status":"error","problem":"store"}']], [null, 'store', 'data'], [134217728, 1073741824, 524288, 0, 2048]]);
+     [200, true, 200, 30, 403, 403], [200, '{"status":"ok"}', true, [503, '{"status":"error","problem":"store"}'], [503, '{"status":"error","problem":"store"}']], [null, 'store', 'data'], [134217728, 1073741824, 524288, 0, 2048]]);
 
 // the data folder readable from the web: nothing works (every entry point answers 503 data_exposed, its page saying what to
 // do) until it is protected. The gateway asks itself for data/web-check.txt beside the page and one folder above (here two
@@ -8031,6 +11789,10 @@ check('status: now (sessions, guests, processes, memory, disk, problems, server)
 $expoRoot = "$tmp/expo";
 @mkdir("$expoRoot/open/data", 0700, true);
 @mkdir("$expoRoot/closed/public", 0700, true);
+foreach (['open', 'closed'] as $k) {                  // (this site's own script beside the page: where it answers, it is this site)
+    @mkdir("$expoRoot/$k/public/assets", 0700, true);
+    copy(__DIR__ . '/../public/assets/datacheck.js', "$expoRoot/$k/public/assets/datacheck.js");
+}
 $expoSrv = [];
 foreach (['open', 'closed'] as $k) {
     $probe = stream_socket_server('tcp://127.0.0.1:0');
@@ -8046,9 +11808,25 @@ $st0 = MuDesk\Exposure::save('ok', 'server');
 file_put_contents("$expoRoot/open/data/web-check.txt", (string)file_get_contents("$tmp/data/web-check.txt"));
 $srvOf = static fn(int $port, string $uri = '/public/api.php', ?string $host = null): array => ['SERVER_ADDR' => '127.0.0.1', 'SERVER_PORT' => $port,
     'HTTP_HOST' => $host ?? "127.0.0.1:$port", 'REQUEST_URI' => $uri, 'SCRIPT_NAME' => (string)preg_replace('~\.php/.*$~', '.php', $uri)];
-$probeNew = static function (array $srv): ?string {                         // (nothing found before)
-    MuDesk\Exposure::save('ok', 'server');
+// (the data folders these servers give are this one's: the file with its code now, as each look changes it)
+$expoSync = static function () use ($expoRoot, $tmp): void {
+    foreach (["$expoRoot/open/data/web-check.txt", "$expoRoot/closed/Mu Desk/data/web-check.txt"] as $f) {
+        is_file($f) && copy("$tmp/data/web-check.txt", $f);
+    }
+};
+// (the site's port is public_url's: here each test server's own)
+$expoAt = static function (array $srv) use ($tmp): void {
+    file_put_contents("$tmp/expo.php", '<?php return ["data_dir" => ' . var_export("$tmp/data", true) . ', "public_url" => "http://127.0.0.1:' . $srv['SERVER_PORT'] . '"];');
+    MuDesk\Config::load("$tmp/expo.php");
+};
+$probeNow = static function (array $srv) use ($expoSync, $expoAt): ?string {
+    $expoSync();
+    $expoAt($srv);
     return MuDesk\Exposure::probe($srv)['state'] ?? null;
+};
+$probeNew = static function (array $srv) use ($probeNow): ?string {          // (nothing found before)
+    MuDesk\Exposure::save('ok', 'server');
+    return $probeNow($srv);
 };
 $dead  = stream_socket_server('tcp://127.0.0.1:0');
 $deadP = (int)substr((string)strrchr((string)stream_socket_get_name($dead, false), ':'), 1);
@@ -8062,9 +11840,10 @@ $expoSeen = [
 // a request from elsewhere never finds it protected alone: its folder is the script's (not a path the client adds after it),
 // and where it was found readable is asked again with it (another site's Host, another folder, another server); protected
 // there, it works again
-$expoSeen[] = [$probeNew($srvOf($expoPort['open'], '/public/api.php/a/b/c/')), MuDesk\Exposure::probe($srvOf($expoPort['closed']))['state'] ?? null,
-    MuDesk\Exposure::probe($srvOf($expoPort['open'], '/x/y/api.php', 'otro.test'))['state'] ?? null, MuDesk\Exposure::state()['where']['dir'] ?? null,
-    rename("$expoRoot/open/data/web-check.txt", "$expoRoot/open/data/web-check.old") ? MuDesk\Exposure::probe($srvOf($expoPort['closed']))['state'] ?? null : 'not moved'];
+$expoSeen[] = [$probeNew($srvOf($expoPort['open'], '/public/api.php/a/b/c/')), $probeNow($srvOf($expoPort['closed'])),
+    $probeNow($srvOf($expoPort['open'], '/x/y/api.php', 'otro.test')), MuDesk\Exposure::state()['where']['dir'] ?? null,
+    rename("$expoRoot/open/data/web-check.txt", "$expoRoot/open/data/web-check.old") ? $probeNow($srvOf($expoPort['closed'])) : 'not moved'];
+MuDesk\Config::load("$tmp/config.php");
 $now = time();
 $expoSeen[] = [MuDesk\Exposure::due(['state' => 'ok', 'at' => $now - 599, 'by' => 'server'], $now), MuDesk\Exposure::due(['state' => 'ok', 'at' => $now - 600, 'by' => 'server'], $now),
     MuDesk\Exposure::due(['state' => 'exposed', 'at' => $now - 30, 'by' => 'server'], $now), MuDesk\Exposure::due(['state' => 'exposed', 'at' => $now - 100, 'by' => 'browser'], $now),
@@ -8104,6 +11883,29 @@ $expoSeen[] = [$cliFirst, $cliState['state'], strlen($cliState['token']), $cliPr
 // what it knows is no session (before, a fresh one was taken for one: listed without its id or user, and counted against the
 // limits of sessions)
 $expoSeen[] = [array_filter(MuDesk\Sessions::active(), static fn(array $s): bool => isset($s['state'])), is_file(MuDesk\Config::dir('run/exposure.json'))];
+// what a request names (a web server builds SERVER_NAME and SERVER_PORT from its Host) never decides alone: a file with
+// another code there (another site's, or installation's) is not this one's (before: exposed, stopped for everyone), an
+// answer where this site's script is not is no word on it (before: protected); a folder with a space asked for encoded
+// (before: refused, taken for protected); found readable by the server, a look that cannot tell keeps it so while seen
+// within 10 minutes (before: it worked again, 10 minutes); the state and the file written whole (no part ever read)
+@mkdir("$expoRoot/closed/otra/data", 0700, true);
+file_put_contents("$expoRoot/closed/otra/data/web-check.txt", MuDesk\Config::WEB_CHECK . "\n" . str_repeat('0', 32) . "\n");
+@mkdir("$expoRoot/closed/Mu Desk/data", 0700, true);
+@mkdir("$expoRoot/closed/Mu Desk/public/assets", 0700, true);
+touch("$expoRoot/closed/Mu Desk/data/web-check.txt");
+$expoKeep = static function (int $seenAgo) use ($srvOf, $deadP, $expoAt): ?string {
+    $expoAt($srvOf($deadP));
+    MuDesk\Exposure::save('exposed', 'server', MuDesk\Exposure::target($srvOf($deadP)), time() - $seenAgo);
+    return MuDesk\Exposure::probe($srvOf($deadP))['state'] ?? null;
+};
+$expoMore = [[$probeNew($srvOf($expoPort['closed'], '/otra/public/api.php')), $probeNew($srvOf($expoPort['closed'], '/nada/api.php')),
+    $probeNew($srvOf($expoPort['closed'], '/Mu Desk/public/api.php'))], [$expoKeep(40), $expoKeep(700)]];
+MuDesk\Config::load("$tmp/config.php");
+@unlink("$tmp/expo.php");
+MuDesk\Exposure::save('ok', 'server');
+$expoMore[] = [MuDesk\Exposure::state()['state'], glob(MuDesk\Config::dir('run/exposure.json.*.tmp')) ?: [], glob(MuDesk\Config::dir('web-check.txt.*.tmp')) ?: []];
+check('data folder readable from the web: only this site\'s answers count (another code, an answer where its script is not: not known); a folder with a space asked for encoded; found by the server, kept so through a look that cannot tell (10 minutes); written whole',
+    $expoMore, [['unknown', 'unknown', 'exposed'], ['exposed', 'unknown'], ['ok', [], []]]);
 @unlink("$app/public/index.php");
 @unlink(MuDesk\Config::dir('run/exposure.json'));
 foreach ($expoSrv as $p) {
@@ -8126,6 +11928,60 @@ $pubCfg('https://Publico.Example:8443/remoto/');
 $expoName[] = MuDesk\Exposure::target($expoHost)['HTTP_HOST'];
 MuDesk\Config::load("$tmp/config.php");
 check('data folder readable from the web: asked for with the site\'s own name, never the request\'s Host', $expoName, ['mudesk.example', 'publico.example']);
+// a data folder config.php puts elsewhere inside the web root, under another name (here served by a server of its own, as a
+// web server that ignores its .htaccess would): asked for at its own place too, found readable (before, only beside the page
+// and one folder above were asked: this site's script answered there, it was taken for protected, and everything worked
+// while its users and keys could be downloaded). Outside the web root, or beside the page, nothing more is asked
+$xrRoot = "$tmp/xr";
+@mkdir("$xrRoot/public/assets", 0700, true);
+copy(__DIR__ . '/../public/assets/datacheck.js', "$xrRoot/public/assets/datacheck.js");
+$xrSock = stream_socket_server('tcp://127.0.0.1:0');
+$xrPort = (int)substr((string)strrchr((string)stream_socket_get_name($xrSock, false), ':'), 1);
+fclose($xrSock);
+$xrSrv  = proc_open([PHP_BINARY, '-S', "127.0.0.1:$xrPort", '-t', $xrRoot], [1 => ['file', DIRECTORY_SEPARATOR === '\\' ? 'NUL' : '/dev/null', 'w'],
+    2 => ['file', DIRECTORY_SEPARATOR === '\\' ? 'NUL' : '/dev/null', 'w']], $xrPipes);
+for ($i = 0; $i < 100 && !($xrUp = @fsockopen('127.0.0.1', $xrPort)); $i++) {
+    usleep(50000);
+}
+$xrUp && fclose($xrUp);
+$xrCfg = static function (string $dataDir) use ($xrRoot, $xrPort): void {
+    file_put_contents("$xrRoot.php", '<?php return ["data_dir" => ' . var_export($dataDir, true) . ', "public_url" => "http://127.0.0.1:' . $xrPort . '/public"];');
+    MuDesk\Config::load("$xrRoot.php");
+    MuDesk\Crypto::forgetAppKey();
+};
+$xrReq = ['SERVER_ADDR' => '127.0.0.1', 'SERVER_PORT' => $xrPort, 'HTTP_HOST' => "127.0.0.1:$xrPort", 'DOCUMENT_ROOT' => $xrRoot, 'SCRIPT_NAME' => '/public/api.php',
+    'REQUEST_URI' => '/public/api.php'];
+$xrCfg("$xrRoot/mudesk-datos");
+MuDesk\Exposure::save('ok', 'server');
+$xrSeen = [MuDesk\Exposure::ownPath($xrReq), MuDesk\Exposure::ownPath(['DOCUMENT_ROOT' => "$xrRoot/"] + $xrReq), MuDesk\Exposure::probe($xrReq)['state'] ?? null];
+$xrCfg("$tmp/xr-fuera");                                           // (out of the web root)
+$xrSeen[] = MuDesk\Exposure::ownPath($xrReq);
+$xrCfg("$xrRoot/data");                                            // (beside the page's folder: asked for already)
+$xrSeen[] = MuDesk\Exposure::ownPath($xrReq);
+proc_terminate($xrSrv);
+proc_close($xrSrv);
+MuDesk\Config::load("$tmp/config.php");
+MuDesk\Crypto::forgetAppKey();
+MuDesk\Files::remove($xrRoot);
+MuDesk\Files::remove("$tmp/xr-fuera");
+@unlink("$xrRoot.php");
+check('data folder readable from the web: one config.php puts elsewhere inside the web root asked for at its own place too',
+    $xrSeen, ['/mudesk-datos/web-check.txt', '/mudesk-datos/web-check.txt', 'exposed', null, '/data/web-check.txt']);
+// ... and at the site's own port: public_url's when set (its scheme's when it names none, and its TLS), else 443 or 80 as the
+// request came; never SERVER_PORT, which a web server may take from the request's Host (before, "Host: name:25" made the
+// server ask its own port 25)
+$xpReq  = ['SERVER_ADDR' => '127.0.0.1', 'SERVER_PORT' => 25, 'HTTP_HOST' => 'mudesk.example:25', 'SERVER_NAME' => 'mudesk.example', 'SCRIPT_NAME' => '/api.php'];
+$xpPort = static fn(array $srv): array => array_values(array_intersect_key(MuDesk\Exposure::target($srv), ['SERVER_PORT' => 1, 'HTTPS' => 1]));
+$xpSeen = [$xpPort($xpReq), $xpPort(['HTTPS' => 'on'] + $xpReq), $xpPort(['HTTPS' => 'off'] + $xpReq)];
+foreach (['https://publico.example:8443/remoto', 'http://publico.example/', 'https://[2001:db8::5]/'] as $xpUrl) {
+    file_put_contents("$tmp/xp.php", '<?php return ["data_dir" => ' . var_export("$tmp/data", true) . ', "public_url" => ' . var_export($xpUrl, true) . '];');
+    MuDesk\Config::load("$tmp/xp.php");
+    $xpSeen[] = $xpPort($xpReq);
+}
+MuDesk\Config::load("$tmp/config.php");
+@unlink("$tmp/xp.php");
+check('data folder readable from the web: asked for at the site\'s own port (public_url\'s, else 443 or 80), never the one the request\'s Host names',
+    $xpSeen, [[80, ''], [443, 'on'], [80, ''], [8443, 'on'], [80, ''], [443, 'on']]);
 
 // a backup: what it carries (the users, settings, connections, certificates, the audit and the data's keys; the users'
 // folders and recordings when asked; never what passes, nor another path); written in chunks of 1 MB, each authenticated with
@@ -8180,9 +12036,31 @@ final class BkWatch
     public function stream_flush(): bool { return true; }
 }
 
+/** Where a backup goes, into $sink: when its first chunk goes out, an audit line is written, as another request would (for Backup::write). */
+final class BkAuditOut
+{
+    /** @var resource|null */
+    public static $sink = null;
+    public static bool $logged = false;
+    public $context;
+    public function stream_open(string $path, string $mode, int $options, ?string &$opened): bool { return true; }
+    public function stream_write(string $data): int
+    {
+        if (!self::$logged && strlen($data) > 4096) {
+            self::$logged = true;
+            MuDesk\Audit::log('during_backup', [], 'otro', true);
+        }
+        return (int)fwrite(self::$sink, $data);
+    }
+    public function stream_eof(): bool { return false; }
+    public function stream_close(): void {}
+    public function stream_flush(): bool { return true; }
+}
+
 stream_wrapper_register('bkfull', BkFullDisk::class);
 stream_wrapper_register('bkshrink', BkShrinking::class);
 stream_wrapper_register('bkwatch', BkWatch::class);
+stream_wrapper_register('bkaudit', BkAuditOut::class);
 $bk = "$tmp/bk";
 @mkdir("$bk/data", 0700, true);
 file_put_contents("$bk/config.php", '<?php return ["data_dir" => ' . var_export("$bk/data", true) . '];');
@@ -8236,7 +12114,7 @@ $bkSeen[] = [$size === strlen($raw1), str_starts_with($raw1, MuDesk\Backup::MAGI
 // what it writes, for the server's account only (before, the process's mask: a restored secret.php readable by the other
 // accounts of a shared server); a disk that fills up: refused, nothing taken as read (before, put in place cut short)
 BkFullDisk::$room = 200000;
-$bkSeen[] = [PHP_OS_FAMILY === 'Windows' || (fileperms("$bk/out1/secret.php") & 0777) === 0600, MuDesk\Backup::extract("$bk/b1", 'Clave-de-copia-1', 'bkfull://out')];
+$bkSeen[] = [PHP_OS_FAMILY === 'Windows' || (fileperms("$bk/out1/secret.php") & 0777) === 0600, @MuDesk\Backup::extract("$bk/b1", 'Clave-de-copia-1', 'bkfull://out')];
 // a file gone meanwhile left out (as in a backup made a moment later); one that cannot be read, or grows shorter while it is
 // read: the backup ends there, without its last chunk, refused whole (before, zeros in its place, and taken for good)
 $bkWrite("$bk/b5", [['users.json', "$bk/data/users.json"], ['hosts/ido.json', "$bk/data/hosts/ido.json"]]);
@@ -8255,7 +12133,7 @@ $bkCut = static function (array $entries) use ($bkKey, $bkSalt, $bk, $try): arra
     }
 };
 $bkSeen[] = [is_file("$bk/out9/users.json"), file_exists("$bk/out9/hosts/ido.json"), $bkCut([['users.json', "$bk/data/users.json"], ['hosts/carpeta.json', "$bk/data/audit"]]),
-    $bkCut([['users.json', "$bk/data/users.json"], ['files/u1/grande.bin', 'bkshrink://grande']])];
+    $bkCut([['users.json', "$bk/data/users.json"], ['connections/grande.json', 'bkshrink://grande']])];
 $bkSeen[] = [$try($raw1, 'Otra-clave-999'), $try(substr_replace($raw1, chr(ord($raw1[$hdr + 5 + 12 + $c0 + 16 + 5 + 40]) ^ 1), $hdr + 5 + 12 + $c0 + 16 + 5 + 40, 1))[0],
     $try(substr($raw1, 0, $hdr + 5 + 12 + $c0 + 16))[0], $try($raw1 . 'x')[0], $try('PK' . str_repeat("\0", 100))[0]];
 // cut right after a chunk that ends with a whole record (its last one, empty, gone): only the last chunk's flag says that
@@ -8275,6 +12153,46 @@ BkWatch::$file = str_replace('\\', '/', "$bk/data/users.json");
 $bkWrite('bkwatch://out', [['files/u1/relleno.bin', "$bk/relleno.bin"], ['users.json', "$bk/data/users.json"]]);
 @unlink("$bk/relleno.bin");
 check('backup: a file read whole let go before it is sent', BkWatch::$open, false);
+// the audit as it was at one moment: a line written while a backup is taken (here when its first chunk goes out, after the
+// day was read and before .last) is in neither, and .last names the day's last line. Before, .last was read after it: it
+// named a line the restored day did not have, and "Verify integrity" said the restored log had been cut
+MuDesk\Audit::log('before_backup', [], 'ana', true);
+$bkDay = 'audit/' . date('Y-m-d') . '.jsonl';
+file_put_contents("$bk/relleno.bin", random_bytes(1100000));
+BkAuditOut::$sink = fopen("$bk/b9", 'wb');
+$bkWrite('bkaudit://out', [[$bkDay, "$bk/data/$bkDay"], ['files/u1/relleno.bin', "$bk/relleno.bin"], ['audit/.last', "$bk/data/audit/.last"]]);
+fclose(BkAuditOut::$sink);
+@unlink("$bk/relleno.bin");
+@mkdir("$bk/outA");
+MuDesk\Backup::extract("$bk/b9", 'Clave-de-copia-1', "$bk/outA");
+$dayA = (string)@file_get_contents("$bk/outA/$bkDay");
+$lastA = json_decode((string)strrchr("\n" . rtrim($dayA), "\n"), true);
+check('backup: the audit as it was at one moment (a line written meanwhile in neither its day nor .last)', [BkAuditOut::$logged, str_contains($dayA, 'during_backup'),
+    substr((string)@file_get_contents("$bk/outA/audit/.last"), 0, 32) === ($lastA['h'] ?? ''), str_contains((string)file_get_contents("$bk/data/$bkDay"), 'during_backup')],
+    [true, false, true, true]);
+MuDesk\Files::remove("$bk/outA");
+check('backup: never the new web sessions of each address this hour (sessionlimit.json, as ratelimit.json)', MuDesk\Backup::allowed('sessionlimit.json'), false);
+// a data store is read under its shared lock: a request saving it meanwhile (here another process, which holds the lock
+// 0.8 s while it writes) is waited for, and the backup carries the store as that request left it, whole. Before, it was
+// read without the lock (and on Windows, a save that met the file open failed after half a second)
+$bkStore = "$bk/store";
+@mkdir($bkStore);
+file_put_contents("$bkStore/users.json", '{"before":true}');
+file_put_contents("$bkStore/users.json.lock", '');
+// (saved right before the lock is let go: the backup has it only if it waited for the lock)
+$bkHolder = proc_open([PHP_BINARY, '-r', '$l = fopen($argv[1] . ".lock", "c"); flock($l, LOCK_EX); touch($argv[1] . ".held"); usleep(800000);'
+    . ' file_put_contents($argv[1] . ".tmp", "{\"saved\":\"meanwhile\"}"); rename($argv[1] . ".tmp", $argv[1]); flock($l, LOCK_UN);', "$bkStore/users.json"],
+    [1 => ['pipe', 'w']], $bkPipes, null, null, PHP_OS_FAMILY === 'Windows' ? ['bypass_shell' => true] : []);
+// (its lock taken: said by a file, not by its output, which came late)
+for ($e = microtime(true) + 10; !is_file("$bkStore/users.json.held") && microtime(true) < $e; usleep(10000)) {
+}
+$bkLocked = is_file("$bkStore/users.json.held") ? 'locked' : 'not locked';
+$bkWrite("$bk/b8", [['users.json', "$bkStore/users.json"]]);
+proc_close($bkHolder);
+$bkRead8 = $try((string)file_get_contents("$bk/b8"));
+check('backup: a data store read under its lock (a save under way waited for, the store as it left it)',
+    [$bkLocked, $bkRead8[0], (string)@file_get_contents("$bk/outx/users.json")], ['locked', 'read', '{"saved":"meanwhile"}']);
+MuDesk\Files::remove($bkStore);
 $bkWrite("$bk/b2", [['users.json', "$bk/data/users.json"]], ['version' => '99.0.0']);
 $bkWrite("$bk/b3", [['../fuera.txt', "$bk/data/users.json"]]);
 $bkSeen[] = [$try((string)file_get_contents("$bk/b2"))[0], $try((string)file_get_contents("$bk/b3"))[0], is_file("$bk/fuera.txt")];
@@ -8294,13 +12212,19 @@ $bkP   = proc_open([PHP_BINARY, '-r', 'require $argv[1]; MuDesk\Config::load($ar
     . ' usleep(300000); MuDesk\Audit::log("rdp_end", ["sid" => $argv[3]], "ana", true); $s->close(); echo json_encode($m);',
     __DIR__ . '/../src/bootstrap.php', "$bk/config.php", $bkSid], [1 => ['pipe', 'w']], $bkPipes);
 fgets($bkPipes[1]);
+MuDesk\Store::update('rdg', static function (array &$a): void {
+    $a[hash('sha256', 'bk-file')] = ['u' => 'u1', 'f' => 0];
+});
+$bkRdg = [count(MuDesk\Store::read('rdg'))];
 $r4 = MuDesk\Backup::restore("$bk/out4");
+$bkRdg[] = count(MuDesk\Store::read('rdg'));
 $bkKilled = json_decode((string)stream_get_contents($bkPipes[1]), true);
 fclose($bkPipes[1]);
 proc_close($bkP);
 $bkSeen[] = [$r4, (string)file_get_contents("$bk/data/users.json"), (string)file_get_contents("$bk/data/files/u1/docs/grande.bin"), is_file("$bk/data/sessions/sess_abc"),
     is_file("$bk/data/ratelimit.json"), glob("$bk/data/tmp/restore-old-*") ?: [], is_file("$bk/data/certs.json"), $bkKilled,
     str_contains(implode('', array_map('file_get_contents', glob("$bk/data/audit/*.jsonl") ?: [])), $bkSid)];
+check('backup: restored, the files for native clients downloaded before open nothing (a backup never carries their identifiers: they stayed)', $bkRdg, [1, 0]);
 // a session that does not end (here this process's, which never reads its input): the restore waits for it (70 s, here 1),
 // then does not go ahead, nothing moved (before, it went ahead after 5 s: a session still ending wrote into the data put in place)
 MuDesk\Backup::$waitSessions = 1;
@@ -8316,6 +12240,38 @@ MuDesk\Backup::$waitSessions = 70;
 check('backup: not restored while a session does not end (nothing moved)', [$rS, (string)file_get_contents("$bk/data/users.json"), is_file("$bk/data/run/restoring"),
     glob("$bk/data/tmp/restore-old-*") ?: [], str_contains((string)@file_get_contents("$bk/errors.log"), 'did not end')], ['backup_restore', '{"u9":{}}', false, [], true]);
 @unlink("$bk/errors.log");
+// a request in progress (here another process holding run/requests.lock as Http::guard does, 0.8 s, which saves users.json
+// right before it lets go): the restore waits for it, and the data then is the backup's; this request's own hold
+// (Backup::enter) is never waited for. Before, it went ahead at once: the request saved over the store just put in place.
+// One that does not end in time ($waitRequests, here 0.3 s): it goes ahead, said in the server's log
+@mkdir("$bk/outQ");
+MuDesk\Backup::extract("$bk/b4", 'Clave-de-copia-1', "$bk/outQ");
+$bkQ = proc_open([PHP_BINARY, '-r', '$l = fopen($argv[1], "c"); flock($l, LOCK_SH); touch($argv[1] . ".held"); usleep(800000);'
+    . ' file_put_contents($argv[2], "{\"late\":true}"); flock($l, LOCK_UN);', "$bk/data/run/requests.lock", "$bk/data/users.json"],
+    [1 => ['pipe', 'w']], $bkPipes, null, null, PHP_OS_FAMILY === 'Windows' ? ['bypass_shell' => true] : []);
+for ($e = microtime(true) + 60; !is_file("$bk/data/run/requests.lock.held") && microtime(true) < $e; usleep(10000)) {
+}
+$elog = ini_set('error_log', "$bk/errors.log");
+MuDesk\Backup::enter();
+$bkQSeen = [MuDesk\Backup::restore("$bk/outQ")];
+proc_close($bkQ);
+@unlink("$bk/data/run/requests.lock.held");
+$bkQSeen[] = (string)file_get_contents("$bk/data/users.json");
+$bkQSeen[] = str_contains((string)@file_get_contents("$bk/errors.log"), 'requests still running');
+MuDesk\Backup::$waitRequests = 0.3;
+$bkHold = fopen("$bk/data/run/requests.lock", 'c');
+flock($bkHold, LOCK_SH);
+@mkdir("$bk/outR");
+MuDesk\Backup::extract("$bk/b4", 'Clave-de-copia-1', "$bk/outR");
+$bkQSeen[] = MuDesk\Backup::restore("$bk/outR");
+flock($bkHold, LOCK_UN);
+fclose($bkHold);
+MuDesk\Backup::$waitRequests = 15.0;
+ini_set('error_log', (string)$elog);
+$bkQSeen[] = str_contains((string)@file_get_contents("$bk/errors.log"), 'requests still running');
+@unlink("$bk/errors.log");
+check('backup: a restore waits for the requests in progress (never its own), their data then the backup\'s; one that does not end in time: it goes ahead, said',
+    $bkQSeen, [true, '{"u1":{"id":"u1","username":"ana"}}', false, true, true]);
 // a move that fails half way: what was moved goes back, nothing of the backup stays
 file_put_contents("$bk/data/users.json", '{"u3":{}}');
 @mkdir("$bk/out5");
@@ -8389,12 +12345,153 @@ check('backup: what it carries (not what passes, nor another path; a user\'s fil
     $bkSeen, [[true, true, true, true, true, false, false, false, false, false, false, false, false, false, false, false, true, true, true, false, false],
     [['audit/2026-11-01.jsonl', 'connections/u1.json', 'secret.php', 'settings.json', 'users.json'], true],
     [true, true, MuDesk\VERSION, 6, [true], true, true], [true, 'backup_restore'],
-    [true, false, ['hosts/carpeta.json cannot be read', 'backup_damaged'], ['files/u1/grande.bin grew shorter while it was read', 'backup_damaged']],
+    [true, false, ['hosts/carpeta.json cannot be read', 'backup_damaged'], ['connections/grande.json grew shorter while it was read', 'backup_damaged']],
     [['backup_password', 0], 'backup_damaged', 'backup_damaged', 'backup_damaged', 'backup_format'], [true, true, 'read', 'backup_damaged'],
     ['backup_version', 'backup_damaged', false],
     [true, '{"u1":{"id":"u1","username":"ana"}}', 'cambiado', false, true, [], false, ["\x09killed"], false], ['backup_restore', '{"u3":{}}', true, true, []],
     ['backup_restore', '{"c1":{"host":"antes"}}', '{"u3":{}}', []], ['backup_kept', true, false, true], [false, true], [true, true, true, 20]]);
 unset($bigData, $raw1, $raw7, $same, $bkSeen);                                     // (megabytes the tests after need: 128 MB in all)
+// a backup restored: the audit it replaces, with the key of its chain (secret.php), kept in the data folder
+// (audit-replaced-<when>: the lines written since the backup was made among them), never in a backup nor moved by another
+// restore; the hash of its last line said in the server's log and given for the restore's audit line. Before, they were
+// removed for good: a restore erased those lines, and a backup edited and chained again left no trace of what it replaced
+$wf2 = "$tmp/wf2";
+@mkdir("$wf2/data", 0700, true);
+file_put_contents("$wf2/config.php", '<?php return ["data_dir" => ' . var_export("$wf2/data", true) . '];');
+MuDesk\Config::load("$wf2/config.php");
+MuDesk\Crypto::forgetAppKey();
+MuDesk\Settings::forget();
+MuDesk\Audit::log('wf2_before', [], 'ana', true);
+$wf2Salt = random_bytes(16);
+$wf2Key  = MuDesk\Backup::key('Clave-wf2-123', $wf2Salt);
+$wf2Make = static function (string $file) use ($wf2Key, $wf2Salt): void {
+    $h = fopen($file, 'wb');
+    MuDesk\Backup::write($h, $wf2Key, $wf2Salt, ['version' => MuDesk\VERSION], MuDesk\Backup::entries([]));
+    fclose($h);
+};
+$wf2Make("$wf2/b");
+MuDesk\Audit::log('wf2_after_backup', [], 'ana', true);                      // (after the backup: not in it)
+$wf2Last   = substr((string)file_get_contents("$wf2/data/audit/.last"), 0, 32);
+$wf2Secret = (string)file_get_contents("$wf2/data/secret.php");
+@mkdir("$wf2/out");
+MuDesk\Backup::extract("$wf2/b", 'Clave-wf2-123', "$wf2/out");
+MuDesk\Backup::$waitSessions = 1;
+$wf2Elog = ini_set('error_log', "$wf2/errors.log");
+$wf2R    = MuDesk\Backup::restore("$wf2/out");
+ini_set('error_log', (string)$wf2Elog);
+$wf2Kept = glob("$wf2/data/audit-replaced-*") ?: [];
+$wf2Dir  = (string)($wf2Kept[0] ?? '');
+$wf2Old  = implode('', array_map('file_get_contents', glob("$wf2Dir/audit/*.jsonl") ?: []));
+$wf2Now  = implode('', array_map('file_get_contents', glob("$wf2/data/audit/*.jsonl") ?: []));
+$wf2Seen = [$wf2R, count($wf2Kept), str_contains($wf2Old, 'wf2_after_backup'), str_contains($wf2Now, 'wf2_after_backup'), str_contains($wf2Now, 'wf2_before'),
+    (string)@file_get_contents("$wf2Dir/secret.php") === $wf2Secret, (MuDesk\Backup::$auditKept ?? null) === ['old_audit_last' => $wf2Last, 'old_audit_kept' => basename($wf2Dir)],
+    $wf2Last !== '' && str_contains((string)@file_get_contents("$wf2/errors.log"), $wf2Last), glob("$wf2/data/tmp/restore-old-*") ?: []];
+// ... never in a backup, and left where it is by the next restore (which keeps its own)
+$wf2Seen[] = array_values(array_filter(array_column(MuDesk\Backup::entries(['files', 'recordings']), 0), static fn(string $n): bool => str_contains($n, 'replaced')));
+$wf2Make("$wf2/b2");
+@mkdir("$wf2/out2");
+MuDesk\Backup::extract("$wf2/b2", 'Clave-wf2-123', "$wf2/out2");
+ini_set('error_log', "$wf2/errors.log");
+$wf2Seen[] = [MuDesk\Backup::restore("$wf2/out2"), is_file("$wf2Dir/secret.php"), count(glob("$wf2/data/audit-replaced-*") ?: [])];
+ini_set('error_log', (string)$wf2Elog);
+MuDesk\Backup::$waitSessions = 70;
+MuDesk\Config::load("$tmp/config.php");
+MuDesk\Crypto::forgetAppKey();
+MuDesk\Settings::forget();
+MuDesk\Files::remove($wf2);
+check('backup restored: the audit it replaced kept with its key (never in a backup, left by the next restore), its last line\'s hash said and given for the audit line',
+    $wf2Seen, [true, 1, true, false, true, true, true, true, [], [], [true, true, 2]]);
+// a user's file or a recording emptied while a backup reads it (its user deleted it: Files::delete empties it through a
+// handle of its own; here when the backup's first chunk goes out, as a slow browser takes it): what is missing of it
+// written as zeros, the backup whole; a store, a key or the audit so emptied still ends the backup there (refused whole
+// when restored). Before, any of them made the whole backup fail: a user could keep every backup from being taken
+final class Wf3Out
+{
+    public static ?Closure $first = null;
+    /** @var resource|null */
+    public static $sink = null;
+    public $context;
+    public function stream_open(string $path, string $mode, int $options, ?string &$opened): bool { return true; }
+    public function stream_write(string $data): int
+    {
+        if (self::$first !== null && strlen($data) > 4096) {
+            [$f, self::$first] = [self::$first, null];
+            $f();
+        }
+        return (int)fwrite(self::$sink, $data);
+    }
+    public function stream_close(): void {}
+    public function stream_flush(): bool { return true; }
+}
+stream_wrapper_register('wf3out', Wf3Out::class);
+$wf3 = "$tmp/wf3";
+@mkdir($wf3, 0700, true);
+$wf3Salt = random_bytes(16);
+$wf3Key  = MuDesk\Backup::key('Clave-wf3-123', $wf3Salt);
+$wf3Run  = static function (string $name) use ($wf3, $wf3Key, $wf3Salt): array {
+    file_put_contents("$wf3/big.bin", str_repeat('b', 3 * 1048576));
+    Wf3Out::$sink  = fopen("$wf3/b", 'wb');
+    Wf3Out::$first = static function () use ($wf3): void {
+        $h = fopen("$wf3/big.bin", 'r+b');
+        ftruncate($h, 0);
+        fclose($h);
+    };
+    $out = fopen('wf3out://b', 'wb');
+    try {
+        MuDesk\Backup::write($out, $wf3Key, $wf3Salt, ['version' => MuDesk\VERSION], [[$name, "$wf3/big.bin"]]);
+        $r = ['written'];
+    } catch (RuntimeException $e) {
+        $r = [$e->getMessage()];
+    } finally {
+        fclose($out);
+        fclose(Wf3Out::$sink);
+    }
+    MuDesk\Files::remove("$wf3/out");
+    @mkdir("$wf3/out");
+    $m = MuDesk\Backup::extract("$wf3/b", 'Clave-wf3-123', "$wf3/out");
+    $r[] = is_string($m) ? $m : 'read';
+    $got = (string)@file_get_contents("$wf3/out/$name");
+    $r[] = is_string($m) ? null : [strlen($got), substr($got, 0, 1048576) === str_repeat('b', 1048576), trim(substr($got, 1048576), "\0") === ''];
+    return $r;
+};
+check('backup: a user\'s file or a recording emptied while it is read: the rest as zeros, the backup whole; a store or a key so emptied: the backup ends there, refused whole',
+    [$wf3Run('files/u1/big.bin'), $wf3Run('recordings/0123456789abcdef0123456789abcdef.rec'), $wf3Run('connections/u1.json'), $wf3Run('secret.php')],
+    [['written', 'read', [3 * 1048576, true, true]], ['written', 'read', [3 * 1048576, true, true]],
+     ['connections/u1.json grew shorter while it was read', 'backup_damaged', null], ['secret.php grew shorter while it was read', 'backup_damaged', null]]);
+MuDesk\Files::remove($wf3);
+// a backup made by hand: a key file not behind its exit (any PHP in place of secret.php or audit-key.php) refused whole when
+// restored; a name the web server or PHP reads as configuration (.htaccess, web.config, .user.ini), or a Windows device,
+// never carried, in a user's folder or anywhere else. Before, both were put in place
+$wf5 = "$tmp/wf5";
+@mkdir("$wf5/src", 0700, true);
+file_put_contents("$wf5/src/plain.txt", 'x');
+file_put_contents("$wf5/src/bad-key.php", "<?php echo 'not a key';\n");
+file_put_contents("$wf5/src/good-key.php", "<?php exit; ?>\n" . base64_encode(random_bytes(32)) . "\n");
+$wf5Salt = random_bytes(16);
+$wf5Key  = MuDesk\Backup::key('Clave-wf5-123', $wf5Salt);
+$wf5Try  = static function (array $entries) use ($wf5, $wf5Key, $wf5Salt): string {
+    $h = fopen("$wf5/b", 'wb');
+    MuDesk\Backup::write($h, $wf5Key, $wf5Salt, ['version' => MuDesk\VERSION], $entries);
+    fclose($h);
+    MuDesk\Files::remove("$wf5/out");
+    @mkdir("$wf5/out");
+    $r = MuDesk\Backup::extract("$wf5/b", 'Clave-wf5-123', "$wf5/out");
+    return is_string($r) ? $r : 'read';
+};
+check('backup: a key file not behind its exit, or a name read as configuration (or a device), refused; one behind its exit, and other names, taken', [
+    array_map([MuDesk\Backup::class, 'allowed'], ['files/u1/.htaccess', 'files/u1/sub/Web.Config', 'files/u1/.user.ini', 'files/u1/nul.txt',
+        'files/u1/.HTpasswd', 'recordings/.htaccess', 'audit/web.config', 'files/u1/a.txt', 'files/u1/.mudesk-upload-0123456789abcdef', 'audit/.last']),
+    $wf5Try([['secret.php', "$wf5/src/bad-key.php"]]), $wf5Try([['audit-key.php', "$wf5/src/bad-key.php"]]),
+    $wf5Try([['files/u1/.htaccess', "$wf5/src/plain.txt"]]), $wf5Try([['files/u1/web.config', "$wf5/src/plain.txt"]]),
+    $wf5Try([['secret.php', "$wf5/src/good-key.php"], ['files/u1/a.txt', "$wf5/src/plain.txt"]])],
+    [[false, false, false, false, false, false, false, true, true, true], 'backup_damaged', 'backup_damaged', 'backup_damaged', 'backup_damaged', 'read']);
+// a backup made on Linux, with a user's file whose name ends in a space: read on Windows too, its name without it
+$wf5End = [$wf5Try([['files/u1/in /informe ', "$wf5/src/plain.txt"], ['files/u1/b.txt', "$wf5/src/plain.txt"]]),
+    is_file("$wf5/out/files/u1/" . (PHP_OS_FAMILY === 'Windows' ? 'in/informe' : 'in /informe ')), is_file("$wf5/out/files/u1/b.txt"),
+    $wf5Try([['files/u1/.. /x', "$wf5/src/plain.txt"]]), MuDesk\Backup::allowed('secret.php '), MuDesk\Backup::allowed('users.json.')];
+check('backup: a name of Linux with a space at its end read on Windows too, without it; never another of the gateway\'s files', $wf5End,
+    ['read', true, true, PHP_OS_FAMILY === 'Windows' ? 'backup_damaged' : 'read', false, false]);
+MuDesk\Files::remove($wf5);
 
 // ... over the web, in an installation of its own (its users and sessions are restored): prepared with its password (10
 // characters at least), downloaded once, by an administrator only; sent in pieces (in order), restored with its password
@@ -8417,7 +12514,7 @@ MuDesk\Settings::save(['max_sessions_total' => 9]);
 $baSess = static function (array $u) use ($ba, $ser): array {
     [$sid, $csrf] = [bin2hex(random_bytes(16)), bin2hex(random_bytes(16))];
     file_put_contents("$ba/data/sessions/sess_$sid", 'uid|' . $ser($u['id']) . 'username|' . $ser($u['username']) . 'sv|i:1;since|i:' . time()
-        . ';seen|i:' . time() . ';csrf|' . $ser($csrf) . 'bind|' . $ser(hash('sha256', 'test')));
+        . ';seen|i:' . time() . ';csrf|' . $ser($csrf) . 'bind|' . $ser(hash('sha256', 'test')) . 'wid|' . $ser(bin2hex(random_bytes(16))));
     return [$sid, $csrf];
 };
 [$baA, $baU] = [$baSess($baAdmin), $baSess($baUser)];
@@ -8456,7 +12553,7 @@ $baSeen[0][] = is_readable("$ba/data/hosts/ilegible.json") ? 'backup_unreadable'
 // its key kept in the web session sealed with the browser's session key (a cookie of its own): not downloaded without that
 // cookie (before, the key was in the session file in the clear, and the download needed nothing else)
 [, $prep0, $keyCookie0] = $baApi($baA, ['action' => 'admin.backup.prepare', 'password' => 'Clave-de-copia-1']);
-$noKey = [str_contains($keyCookie0, 'MUDESKK='), $baReq($baA, 'GET', 'backup.php?a=download&id=' . ($prep0['id'] ?? ''))[0]];
+$noKey = [(bool)preg_match('/; MUDESKK_[0-9a-f]{8}=/', $keyCookie0), $baReq($baA, 'GET', 'backup.php?a=download&id=' . ($prep0['id'] ?? ''))[0]];
 [, $prep, $keyCookie] = $baApi($baA, ['action' => 'admin.backup.prepare', 'password' => 'Clave-de-copia-1', 'with' => ['files', 'nada']]);
 $baAk = [$baA[0], $baA[1], $keyCookie];
 [$dlSt, $dl] = $baReq($baAk, 'GET', 'backup.php?a=download&id=' . ($prep['id'] ?? ''));
@@ -8575,10 +12672,11 @@ check('manual connections: the computer\'s certificate pinned for the user (firs
 [, $na] = $asAdmin(['action' => 'admin.user.save', 'username' => 'auditora', 'password' => 'Solo-lectura-' . bin2hex(random_bytes(4)), 'role' => 'auditor']);
 [, $nb] = $asAdmin(['action' => 'admin.user.save', 'username' => 'rolraro', 'password' => 'Otra-clave-' . bin2hex(random_bytes(4)), 'role' => 'root']);
 $au = MuDesk\Users::byName('auditora');
+$au === null && fwrite(STDERR, 'the auditor was not made (seen once, with the computer very busy): ' . json_encode([$na, $nb]) . "\n");
 MuDesk\Users::update($au['id'], static fn(array &$x) => $x['must_change'] = false);
 [$dsid, $dcsrf] = [bin2hex(random_bytes(16)), bin2hex(random_bytes(16))];
 file_put_contents("$tmp/data/sessions/sess_$dsid", 'uid|' . $ser($au['id']) . 'username|' . $ser('auditora') . 'sv|i:1;since|i:' . time()
-    . ';seen|i:' . time() . ';csrf|' . $ser($dcsrf) . 'bind|' . $ser(hash('sha256', 'test')));
+    . ';seen|i:' . time() . ';csrf|' . $ser($dcsrf) . 'bind|' . $ser(hash('sha256', 'test')) . 'wid|' . $ser(bin2hex(random_bytes(16))));
 $asAuditor = static fn(array $b): array => $areq([$dsid, $dcsrf], 'api.php', json_encode($b));
 $audCodes  = array_map(static fn(array $b): int => $asAuditor($b)[0], [
     ['action' => 'admin.audit', 'filter' => ['from' => date('Y-m-d'), 'to' => date('Y-m-d')]], ['action' => 'admin.audit.key'], ['action' => 'admin.audit.verify', 'day' => date('Y-m-d')],
@@ -8621,10 +12719,10 @@ for ($i = 0; $i < 100 && !($ws = @fsockopen('127.0.0.1', $iport)); $i++) {
 fclose($ws);
 MuDesk\Settings::save(['oidc_issuer' => "http://127.0.0.1:$iport", 'oidc_client_id' => 'mudesk', 'oidc_secret' => 'secreto-idp', 'oidc_label' => 'Prueba',
     'oidc_create' => false, 'oidc_domains' => ['empresa.com'], 'totp_required' => true]);
-$get = static function (string $path, array $cookies = []) use ($wport): array {   // [status, headers: name => [values], body]
+$get = static function (string $path, array $cookies = [], string $more = '') use ($wport): array {   // [status, headers: name => [values], body]
     $s = fsockopen('127.0.0.1', $wport, $en, $es, 15);
     $c = implode('; ', array_map(static fn($k, $v) => "$k=$v", array_keys($cookies), $cookies));
-    fwrite($s, "GET /$path HTTP/1.0\r\nHost: 127.0.0.1:$wport\r\nUser-Agent: test\r\n" . ($c !== '' ? "Cookie: $c\r\n" : '') . "\r\n");
+    fwrite($s, "GET /$path HTTP/1.0\r\nHost: 127.0.0.1:$wport\r\nUser-Agent: test\r\n" . ($c !== '' ? "Cookie: $c\r\n" : '') . "$more\r\n");
     $r = (string)stream_get_contents($s);
     fclose($s);
     [$head, $body] = explode("\r\n\r\n", $r, 2) + [1 => ''];
@@ -8653,9 +12751,18 @@ $round = static function (array $claims, ?string $state = null, ?array $flowCook
     return [$st, $back['location'][0] ?? '', $cookiesOf($back), $q, $flow];
 };
 [, $loc0, , $q0]  = $round(['email' => 'nuevo@empresa.com', 'email_verified' => true]);
+// begun from another site's page: sent to the page, no flow (before, any site signed in here a browser signed in with the
+// provider); from this site's page, typed or bookmarked: to the provider
+$fromSite = static function (string $site) use ($get, $cookiesOf): array {
+    [, $h] = $get('oidc.php?start=1', [], "Sec-Fetch-Site: $site\r\n");
+    return [explode('?', $h['location'][0] ?? '')[0], count($cookiesOf($h))];
+};
+check('OpenID Connect: signing in begun only from this site\'s page (or typed): another site\'s sent to the page, no flow begun',
+    [$fromSite('cross-site'), $fromSite('same-site'), $fromSite('same-origin')[0] !== './', $fromSite('none')[0] !== './', $fromSite('same-origin')[1] > 0],
+    [['./', 0], ['./', 0], true, true, true]);
 MuDesk\Settings::save(['oidc_create' => true]);
 [$st1, $loc1, $ck1, , $flow1] = $round(['email' => 'nuevo@empresa.com', 'email_verified' => true]);
-$sessCookie = ['MUDESKSID' => $ck1['MUDESKSID'] ?? ''];
+$sessCookie = ['MUDESKSID' => current(array_filter($ck1, static fn($k) => str_starts_with((string)$k, 'MUDESKSID_'), ARRAY_FILTER_USE_KEY)) ?: ''];   // (this installation's name)
 $ost = static function (array $body) use ($wport, $sessCookie): array {
     $s = fsockopen('127.0.0.1', $wport, $en, $es, 15);
     $b = json_encode($body);
@@ -8688,7 +12795,7 @@ $preLink = MuDesk\Users::get($pre['id'])['oidc']['sub'] ?? null;
 $preSess = static function (array $u, string $name, int $sv = 1) use ($tmp, $ser): array {   // ($sv: the user's, as signing in sets it)
     [$sid, $csrf] = [bin2hex(random_bytes(16)), bin2hex(random_bytes(16))];
     file_put_contents("$tmp/data/sessions/sess_$sid", 'uid|' . $ser($u['id']) . 'username|' . $ser($name) . "sv|i:$sv;since|i:" . time()
-        . ';seen|i:' . time() . ';csrf|' . $ser($csrf) . 'bind|' . $ser(hash('sha256', 'test')));
+        . ';seen|i:' . time() . ';csrf|' . $ser($csrf) . 'bind|' . $ser(hash('sha256', 'test')) . 'wid|' . $ser(bin2hex(random_bytes(16))));
     return [$sid, $csrf];
 };
 $linkStart = static function (array $who, string $pw = '') use ($wport, $cookiesOf): array {   // [status, answer, cookies set]
@@ -8770,6 +12877,51 @@ $unSeen[] = [$unlink($bossWho, $boss['id'])[0], $apiAs($bossWho, ['action' => 's
 $resetSeen = [isset(MuDesk\Users::get($des['id'])['oidc']), $apiAs($bossWho, ['action' => 'admin.user.password', 'id' => $des['id'], 'password' => 'Nueva-clave-larga-del-1'])[0],
     isset(MuDesk\Users::get($des['id'])['oidc']), MuDesk\Audit::search(['event' => 'password_reset'])['rows'][0]['oidc_unlinked'] ?? null];
 check('OpenID Connect: a link undone by a password reset of the administrator\'s, said in its audit', $resetSeen, [true, 200, false, true]);
+// ... the provider's groups the link brought go with it, undone by the administrator or by a password reset (before, they
+// stayed with the user)
+$grpSet = static fn() => MuDesk\Users::update($des['id'], static function (array &$x): void {
+    [$x['oidc'], $x['oidc_groups']] = [['iss' => 'https://idp.test', 'sub' => 'des-g'], ['g-ventas']];
+});
+$grpSet();
+$grpSeen = [[$unlink($bossWho, $des['id'])[0], array_key_exists('oidc_groups', MuDesk\Users::get($des['id']) ?? [])]];
+$grpSet();
+$grpSeen[] = [$apiAs($bossWho, ['action' => 'admin.user.password', 'id' => $des['id'], 'password' => 'Nueva-clave-larga-del-1'])[0],
+    array_key_exists('oidc_groups', MuDesk\Users::get($des['id']) ?? [])];
+check('OpenID Connect: the provider\'s groups go with the link (undone by the administrator, or by a password reset)', $grpSeen, [[200, false], [200, false]]);
+// ... and by the user's own password change, said in its audit (none to undo: not said)
+$pwcPw  = 'Pwc-clave-larga-' . bin2hex(random_bytes(4));
+$pwc    = MuDesk\Users::create('pwc@empresa.com', $pwcPw, 'user', false);
+MuDesk\Users::update($pwc['id'], static function (array &$x): void {
+    [$x['oidc'], $x['oidc_groups']] = [['iss' => 'https://idp.test', 'sub' => 'pwc-1'], ['g-ventas']];
+});
+$pwcSeen = [$apiAs($preSess($pwc, 'pwc@empresa.com'), ['action' => 'profile.password', 'old' => $pwcPw, 'new' => 'Pwc-otra-clave-larga-2'])[0],
+    array_intersect_key(MuDesk\Users::get($pwc['id']), ['oidc' => 1, 'oidc_groups' => 1]), MuDesk\Audit::search(['event' => 'password_change'])['rows'][0]['oidc_unlinked'] ?? null];
+$pwcSeen[] = $apiAs($preSess($pwc, 'pwc@empresa.com', MuDesk\Users::get($pwc['id'])['sv'] ?? 1), ['action' => 'profile.password', 'old' => 'Pwc-otra-clave-larga-2', 'new' => 'Pwc-otra-clave-larga-3'])[0];
+$pwcSeen[] = array_key_exists('oidc_unlinked', MuDesk\Audit::search(['event' => 'password_change'])['rows'][0] ?? []);
+MuDesk\Users::delete($pwc['id']);
+check('OpenID Connect: a link undone by its user\'s own password change, said in its audit', $pwcSeen, [200, [], true, 200, false]);
+// ... a link begun before a password reset or change, back after it: refused, not linked again (before, it linked the account
+// the reset had just given back). And the way back from the provider opens no session unless it signs someone in: a link and
+// a refusal set no session cookie, so the signed-in session of the user who links is kept (before, a new empty one replaced
+// it: the user came back signed out)
+$desReady = static function () use ($des): array {
+    MuDesk\Users::update($des['id'], static function (array &$x): void { $x['must_change'] = false; });
+    return MuDesk\Users::get($des['id']);
+};
+$desFlow  = $linkStart($preSess($des, 'des@empresa.com', $desReady()['sv'] ?? 1), 'Nueva-clave-larga-del-1');
+MuDesk\Users::setPassword($des['id'], 'Otra-clave-larga-del-2', null, true);
+$lateSeen = [$desFlow[0], $linkBack($desFlow, ['email' => 'des@empresa.com', 'email_verified' => true, 'sub' => 'robado-1']), isset(MuDesk\Users::get($des['id'])['oidc']),
+    MuDesk\Audit::search(['event' => 'oidc_link'])['rows'][0]['reason'] ?? null];
+$desFlow  = $linkStart($preSess($des, 'des@empresa.com', $desReady()['sv'] ?? 1), 'Otra-clave-larga-del-2');
+parse_str((string)parse_url($desFlow[1]['url'] ?? '', PHP_URL_QUERY), $desQ);
+[, $desH] = $get('oidc.php?code=' . $b64u(json_encode(['nonce' => $desQ['nonce'] ?? '', 'challenge' => $desQ['code_challenge'] ?? '',
+    'claims' => ['email' => 'des@empresa.com', 'email_verified' => true, 'sub' => 'des-3']])) . '&state=' . rawurlencode($desQ['state'] ?? ''), $desFlow[2]);
+$sidSet   = static fn(array $ck): array => array_values(array_filter(array_keys($ck), static fn($k) => str_contains((string)$k, 'MUDESKSID')));
+$lateSeen[] = [$desH['location'][0] ?? '', $sidSet($cookiesOf($desH)), MuDesk\Users::get($des['id'])['oidc']['sub'] ?? null];
+$desFail  = $round(['email' => 'des@empresa.com', 'email_verified' => true, 'sub' => 'des-9']);   // (linked to another one: refused)
+$lateSeen[] = [$desFail[1], $sidSet($desFail[2])];
+check('OpenID Connect: a link begun before a password reset refused after it; the way back sets no session cookie unless it signs someone in', $lateSeen,
+    [200, './?oidc_link=failed#/profile', false, 'account_changed', ['./?oidc_link=ok#/profile', [], 'des-3'], ['./?oidc_error=oidc_unknown_user', []]]);
 // at most 20 passkeys a user (each offered and looked for at every sign-in of theirs): one more refused before it is made
 $pkMany = MuDesk\Users::create('muchas', $pkManyPw = 'Muchas-clave-larga-' . bin2hex(random_bytes(4)), 'user', false);
 MuDesk\Users::update($pkMany['id'], static function (array &$x): void {
@@ -8804,6 +12956,44 @@ $oidcRole($oidcMade['id'], 'user');
 $oidcRole($pre['id'], 'user');
 check('OpenID Connect: an account linked as a user and made an administrator later refused (an auditor signs in; one the provider made too)',
     $oidcLater, ['./?oidc_error=oidc_unknown_user', './', './']);
+// ... and a session the provider opened for a user made an administrator meanwhile closed, said in the audit (before, it went
+// on as an administrator's, without his password or second step); one opened with the password goes on, and one the provider
+// made (no other sign-in)
+$viaIdp = static function (array $u, string $name) use ($preSess, $tmp): array {
+    $w = $preSess($u, $name, $u['sv'] ?? 1);
+    file_put_contents("$tmp/data/sessions/sess_{$w[0]}", 'via|s:4:"oidc";', FILE_APPEND);
+    return $w;
+};
+$prom   = MuDesk\Users::get($pre['id']);
+[$pIdp, $pPw, $mIdp] = [$viaIdp($prom, $prom['username']), $preSess($prom, $prom['username'], $prom['sv'] ?? 1), $viaIdp(MuDesk\Users::get($oidcMade['id']), MuDesk\Users::get($oidcMade['id'])['username'])];
+$promSeen = [$apiAs($pIdp, ['action' => 'state'])[1]['user']['role'] ?? 'signed out'];
+$oidcRole($pre['id'], 'admin');
+$oidcRole($oidcMade['id'], 'admin');
+$promSeen[] = [$apiAs($pIdp, ['action' => 'state'])[1]['user']['role'] ?? 'signed out', MuDesk\Audit::search(['event' => 'session_closed'])['rows'][0]['reason'] ?? null,
+    $apiAs($pPw, ['action' => 'state'])[1]['user']['role'] ?? 'signed out', $apiAs($mIdp, ['action' => 'state'])[1]['user']['role'] ?? 'signed out'];
+$oidcRole($pre['id'], 'user');
+$oidcRole($oidcMade['id'], 'user');
+check('OpenID Connect: a session the provider opened for a user made an administrator meanwhile closed (not one opened with the password)', $promSeen,
+    ['user', ['signed out', 'role_changed', 'admin', 'admin']]);
+// the provider's groups at each sign-in (its groups claim): kept with the user for MuDeskClient's groups, written and audited
+// only when they changed; the claim set to another name, that one; none given, none kept
+$ogSeen = [];
+$ogOf   = static fn(): array => (array)(MuDesk\Users::byName('nuevo@empresa.com')['oidc_groups'] ?? []);
+$ogSeen[] = [$round(['email' => 'nuevo@empresa.com', 'email_verified' => true, 'groups' => ['Ventas', 'Soporte']])[1], $ogOf()];
+$ogSeen[] = [$round(['email' => 'nuevo@empresa.com', 'email_verified' => true, 'groups' => ['Ventas', 'Soporte']])[1], $ogOf()];
+MuDesk\Settings::save(['oidc_groups_claim' => 'roles']);
+$ogSeen[] = [$round(['email' => 'nuevo@empresa.com', 'email_verified' => true, 'groups' => ['Ventas'], 'roles' => 'Jefes'])[1], $ogOf()];
+MuDesk\Settings::save(['oidc_groups_claim' => 'groups']);
+$ogSeen[] = [$round(['email' => 'nuevo@empresa.com', 'email_verified' => true])[1], $ogOf()];
+$ogSeen[] = array_map(static fn(array $r): array => [$r['target'] ?? null, $r['groups'] ?? null], array_reverse(MuDesk\Audit::search(['event' => 'oidc_groups'])['rows']));
+check('OpenID Connect: the provider\'s groups kept with the user at each sign-in (its groups claim), audited when they change', $ogSeen,
+    [['./', ['Ventas', 'Soporte']], ['./', ['Ventas', 'Soporte']], ['./', ['Jefes']], ['./', []],
+     [['nuevo@empresa.com', ['Ventas', 'Soporte']], ['nuevo@empresa.com', ['Jefes']], ['nuevo@empresa.com', []]]]);
+// ... with the time of each sign-in's, written also when they did not change (they count 12 hours after it: see Groups)
+MuDesk\Users::update(MuDesk\Users::byName('nuevo@empresa.com')['id'], static function (array &$x): void { $x['oidc_groups_at'] = 5; });
+$ogAt = [$round(['email' => 'nuevo@empresa.com', 'email_verified' => true])[1], (int)(MuDesk\Users::byName('nuevo@empresa.com')['oidc_groups_at'] ?? 0) >= time() - 60,
+    count(MuDesk\Audit::search(['event' => 'oidc_groups'])['rows'])];
+check('OpenID Connect: the time of the provider\'s groups written at each sign-in, also when they did not change (not audited then)', $ogAt, ['./', true, 3]);
 MuDesk\Users::delete($jefe['id']);                                              // (the next tests count the administrators)
 MuDesk\Settings::save(['oidc_issuer' => '', 'totp_required' => false]);
 [, $offH] = $get('oidc.php?start=1');
@@ -8880,6 +13070,51 @@ check('managed connections over the web: given to a user (marked, not deleted or
      $asUser(['action' => 'admin.conns'])[0]],
     [200, 1, true, [403, ['error' => 'managed']], 400, 'managed', true, 200, 'Propia (revisada)', 200, 200,
      ['admin_conn_create', 'admin_user_conn_update', 'admin_user_conn_delete', 'admin_conn_delete'], 403]);
+// ... the administrator forgets the user's saved password and the gateway's each on its own (before, "forget the password"
+// took both, and the gateway's could not be forgotten alone); the gateway's never goes into the audit, only that it changed
+// (before, as it was kept)
+$gwOwn  = MuDesk\Connections::save($wu['id'], ['name' => 'Con pasarela', 'host' => 'pc.gw', 'gw' => 'rdg.empresa'], null);
+$gwIn   = ['id' => $gwOwn['id'], 'name' => 'Con pasarela', 'host' => 'pc.gw', 'gw' => 'rdg.empresa'];
+$gwPut  = static function () use ($wu, $gwOwn): void {
+    MuDesk\Store::update('connections/' . $wu['id'], static function (array &$d) use ($gwOwn): void {
+        [$d[$gwOwn['id']]['pass'], $d[$gwOwn['id']]['gwpass']] = ['CIFRADA-PC', 'CIFRADA-PASARELA'];
+    });
+};
+$gwKept = static fn(): array => array_intersect_key(MuDesk\Connections::own($wu['id'])[$gwOwn['id']] ?? [], ['pass' => 0, 'gwpass' => 0]);
+$gwPut();
+$gwSeen = [$asAdmin(['action' => 'admin.user.conn.save', 'uid' => $wu['id'], 'conn' => $gwIn, 'forget' => true])[0], $gwKept()];
+$gwPut();
+$gwSeen[] = [$asAdmin(['action' => 'admin.user.conn.save', 'uid' => $wu['id'], 'conn' => $gwIn, 'forget_gw' => true])[0], $gwKept()];
+$gwPut();
+$asAdmin(['action' => 'admin.user.conn.save', 'uid' => $wu['id'], 'conn' => ['gw' => 'rdg.otra'] + $gwIn]);
+$gwSeen[] = MuDesk\Audit::search(['event' => 'admin_user_conn_update'])['rows'][0]['changes']['gwpass'] ?? null;
+$gwPut();
+$gwWas = MuDesk\Settings::get('users_create_conns');
+MuDesk\Settings::save(['users_create_conns' => true]);             // (the user changes the gateway back: one who may make connections)
+$gwSeen[] = $asUser(['action' => 'conns.save', 'conn' => $gwIn])[0];
+MuDesk\Settings::save(['users_create_conns' => $gwWas]);
+$gwSeen[] = MuDesk\Audit::search(['event' => 'conn_update'])['rows'][0]['changes']['gwpass'] ?? null;
+MuDesk\Connections::delete($wu['id'], $gwOwn['id']);
+check('a user\'s own connection: its password and its gateway\'s forgotten by the administrator each on its own; the gateway\'s never in the audit',
+    $gwSeen, [200, ['pass' => null, 'gwpass' => 'CIFRADA-PASARELA'], [200, ['pass' => 'CIFRADA-PC', 'gwpass' => null]], 'changed', 200, 'changed']);
+// a native client's tunnel ended by its user (their activity) or by an administrator (Active sessions): its .rdp identifier
+// voided too (before, with its process already gone, the client's reconnection undid the end)
+$rdgKill = static function (callable $as, string $action) use ($wu): array {
+    $sid = bin2hex(random_bytes(16));
+    MuDesk\Sessions::register($sid, ['uid' => $wu['id'], 'user' => 'webuser', 'token' => 't', 'via' => 'rdg']);
+    $now = time();
+    MuDesk\Store::update('rdg', static function (array &$all) use ($sid, $wu, $now): void {
+        $all[hash('sha256', $sid)] = ['u' => $wu['id'], 'n' => 'webuser', 'w' => 'w', 'c' => 'c', 'name' => 'Túnel', 'h' => 'pc', 'p' => 3389, 'm' => $now,
+            'x' => $now + 3600, 'f' => $now, 'a' => $sid, 'z' => 0, 'k' => $now, 'ip' => '127.0.0.1'];
+    });
+    $st   = $as(['action' => $action, 'sid' => $sid])[0];
+    $left = isset(MuDesk\Store::read('rdg')[hash('sha256', $sid)]);
+    MuDesk\Sessions::cleanup($sid);
+    MuDesk\Store::update('rdg', static function (array &$all) use ($sid): void { unset($all[hash('sha256', $sid)]); });
+    return [$st, $left];
+};
+check('a native client\'s tunnel ended by its user or an administrator: its .rdp identifier voided too',
+    [$rdgKill($asUser, 'profile.session.kill'), $rdgKill($asAdmin, 'admin.sessions.kill')], [[200, false], [200, false]]);
 
 
 // session recording: the picture's frames with their times, encrypted in pieces bound to their recording and their place
@@ -8932,6 +13167,7 @@ $pgInfo = MuDesk\Recording::info($pgId);
 $pgOdd  = MuDesk\Recording::newId();                            // what a page says it records, out of bounds or of another kind
 $pgOddR = MuDesk\Recording::start($pgOdd, ['kind' => 'video']);
 $pgOddR->describe(['mime' => 'text/html', 'w' => 99999, 'h' => 720, 'sound' => 0]);   // (wider than RDP allows)
+$pgOddR->frame(MuDesk\Recording::VIDEO, 'WEBM');
 $pgOddR->close();
 $pgOddI = MuDesk\Recording::info($pgOdd);
 $pgOddR2 = MuDesk\Recording::start($pgOdd2 = MuDesk\Recording::newId(), ['kind' => 'video']);
@@ -8940,10 +13176,14 @@ set_error_handler(static function () use (&$pgWarned): bool { $pgWarned = true; 
 $pgOddR2->describe(['mime' => [], 'w' => [], 'h' => null, 'sound' => []]);   // (a page's JSON of another shape: no warning)
 restore_error_handler();
 $pgOddR2->close();
-$pgRate = MuDesk\Recording::start($pgRateId = MuDesk\Recording::newId(), ['kind' => 'video']);
+// (its clock set to now before each look: the time a busy computer takes to write them is not the page's)
+$pgClock = new ReflectionProperty(MuDesk\Recording::class, 'rateT0');
+$pgRate  = MuDesk\Recording::start($pgRateId = MuDesk\Recording::newId(), ['kind' => 'video']);
 $pgRate->frame(MuDesk\Recording::VIDEO, str_repeat('v', 5 << 20));
+$pgClock->setValue($pgRate, microtime(true));
 $pgSlow = $pgRate->overRate();
 $pgRate->frame(MuDesk\Recording::VIDEO, str_repeat('v', 6 << 20));        // (11 MB in its first second: no video makes it)
+$pgClock->setValue($pgRate, microtime(true));
 $pgFast = $pgRate->overRate();
 $pgRate->close();
 $stRec  = MuDesk\Recording::newId();                            // one of the stream's frames does not take a video's
@@ -8960,6 +13200,92 @@ check('recording made in the page: only its video kept (nothing of the stream\'s
     [$pgInfo['kind'] ?? null, $pgInfo['mime'] ?? null, $pgInfo['width'] ?? null, $pgInfo['height'] ?? null, $pgInfo['sound'] ?? null, $pgInfo['stopped_by'] ?? null],
     [$pgOddI['mime'] ?? null, $pgOddI['width'] ?? null, $pgOddI['height'] ?? null, $pgOddI['sound'] ?? null], $stSize, $pgWarned, [$pgSlow, $pgFast]],
     [['33:WEBM-1', '33:WEBM-2'], ['video', 'video/webm', 1280, 720, true, 'webuser'], ['video/webm', null, null, null], 7, false, [false, true]]);
+// the rate a page may send is counted over all its recordings of a session: started again after 9 MB, 4 MB more are too
+// many; another session's are not counted (before, each new recording could send 10 s more at once, without end)
+$pgSes = bin2hex(random_bytes(16));
+$pgA   = MuDesk\Recording::start($pgAId = MuDesk\Recording::newId(), ['kind' => 'video', 'sid' => $pgSes]);
+$pgA->frame(MuDesk\Recording::VIDEO, str_repeat('v', 9 << 20));
+$pgA->close();
+$pgB = MuDesk\Recording::start($pgBId = MuDesk\Recording::newId(), ['kind' => 'video', 'sid' => $pgSes]);
+$pgB->frame(MuDesk\Recording::VIDEO, str_repeat('v', 4 << 20));
+$pgC = MuDesk\Recording::start($pgCId = MuDesk\Recording::newId(), ['kind' => 'video', 'sid' => bin2hex(random_bytes(16))]);
+$pgC->frame(MuDesk\Recording::VIDEO, str_repeat('v', 4 << 20));
+// (the session's clock, from its first recording, kept by the next; then set to now, as above)
+$pgShared = $pgClock->getValue($pgB) === $pgClock->getValue($pgA) && $pgClock->getValue($pgC) !== $pgClock->getValue($pgA);
+$pgClock->setValue($pgB, microtime(true));
+$pgClock->setValue($pgC, microtime(true));
+$pgSesSeen = [$pgB->overRate(), $pgC->overRate(), $pgShared];
+$pgB->close();
+$pgC->close();
+// ... and what a user's may take together (config.php record_user_max_mb, here 1): past it, no new one for that user
+$pgCfg  = new ReflectionProperty(MuDesk\Config::class, 'c');
+$pgCfg0 = $pgCfg->getValue();
+$pgCfg->setValue(null, ['record_user_max_mb' => 1] + $pgCfg0);
+$pgU = MuDesk\Recording::start($pgUId = MuDesk\Recording::newId(), ['kind' => 'video', 'uid' => 'pg-cap']);
+$pgU->frame(MuDesk\Recording::VIDEO, str_repeat('v', 1100000));
+$pgU->close();
+$pgSesSeen[] = MuDesk\Recording::start(MuDesk\Recording::newId(), ['kind' => 'video', 'uid' => 'pg-cap']);
+$pgV = MuDesk\Recording::start($pgVId = MuDesk\Recording::newId(), ['kind' => 'video', 'uid' => 'pg-other']);
+$pgSesSeen[] = $pgV !== null;
+$pgV?->close();
+$pgCfg->setValue(null, $pgCfg0);
+foreach ([$pgAId, $pgBId, $pgCId, $pgUId, $pgVId] as $pgX) {
+    @unlink("$tmp/data/recordings/$pgX.rec");
+    @unlink("$tmp/data/recordings/$pgX.json");
+}
+check('recording made in the page: its rate counted over all those of its session (their clock from its first); past what its user\'s may take, none more', $pgSesSeen, [true, false, true, null, true]);
+// a recording made in the page stops once what its user's take together reaches config.php record_user_max_mb (here 2):
+// looked at as it grows, it ends there, whole up to it, said in its details; the next one of that user does not start.
+// Before, only when one started: one already running went on past it for as long as its session lasted
+$wf4Cfg  = new ReflectionProperty(MuDesk\Config::class, 'c');
+$wf4Cfg0 = $wf4Cfg->getValue();
+$wf4Cfg->setValue(null, ['record_user_max_mb' => 2] + $wf4Cfg0);
+$wf4 = MuDesk\Recording::start($wf4Id = MuDesk\Recording::newId(), ['kind' => 'video', 'uid' => 'wf4-cap']);
+for ($i = 0; $i < 30 && !$wf4->failed; $i++) {
+    $wf4->frame(MuDesk\Recording::VIDEO, str_repeat('v', 1 << 20));
+}
+$wf4Seen = [$wf4->failed, $i < 30];
+$wf4->close();
+clearstatcache();
+$wf4Size = (int)filesize("$tmp/data/recordings/$wf4Id.rec");
+$wf4Seen[] = [MuDesk\Recording::info($wf4Id)['truncated'] ?? null, $wf4Size >= 2 << 20 && $wf4Size <= 12 << 20];
+$wf4Seen[] = MuDesk\Recording::start(MuDesk\Recording::newId(), ['kind' => 'video', 'uid' => 'wf4-cap']);
+$wf4Cfg->setValue(null, $wf4Cfg0);
+@unlink("$tmp/data/recordings/$wf4Id.rec");
+@unlink("$tmp/data/recordings/$wf4Id.json");
+check('recording made in the page: stopped once its user\'s reach what they may take together (said in its details); none more for that user',
+    $wf4Seen, [true, true, [true, true], null]);
+// recordings made in the page started and stopped in a loop: the session's user starts the next one only GAP seconds (5)
+// after the last one they started there (another session's, or an administrator's, not held back); one of which no video
+// came is removed when it closes (its start and stop stay in the audit). Before, each was a recording more, without end
+$wf7Ses = bin2hex(random_bytes(16));
+$wf7Own = static fn(string $ses, string $as = 'owner'): array => ['kind' => 'video', 'sid' => $ses, 'uid' => 'wf7', 'started_as' => $as];
+$wf7A   = MuDesk\Recording::start($wf7AId = MuDesk\Recording::newId(), $wf7Own($wf7Ses));
+$wf7A->frame(MuDesk\Recording::VIDEO, 'WEBM-A');
+$wf7A->close();
+$wf7Soon = MuDesk\Recording::start($wf7SoonId = MuDesk\Recording::newId(), $wf7Own($wf7Ses));
+$wf7B    = MuDesk\Recording::start($wf7BId = MuDesk\Recording::newId(), $wf7Own($wf7Ses, 'admin'));
+$wf7C    = MuDesk\Recording::start($wf7CId = MuDesk\Recording::newId(), $wf7Own(bin2hex(random_bytes(16))));
+$wf7Seen = [$wf7Soon === null, $wf7B !== null, $wf7C !== null];
+$wf7B?->close();                                                            // (no video came: removed)
+$wf7C?->frame(MuDesk\Recording::VIDEO, 'WEBM-C');
+$wf7C?->close();
+if (property_exists(MuDesk\Recording::class, 'begun')) {                   // (GAP seconds later)
+    $wf7Begun = new ReflectionProperty(MuDesk\Recording::class, 'begun');
+    $wf7Begun->setValue(null, [$wf7Ses => microtime(true) - MuDesk\Recording::GAP - 0.5] + $wf7Begun->getValue());
+}
+$wf7D = MuDesk\Recording::start($wf7DId = MuDesk\Recording::newId(), $wf7Own($wf7Ses));
+$wf7Seen[] = $wf7D !== null;
+$wf7D?->close();
+$wf7Rec = static fn(string $id, string $ext = 'rec'): bool => is_file("$tmp/data/recordings/$id.$ext");
+$wf7Seen[] = [$wf7Rec($wf7AId), $wf7Rec($wf7CId), (MuDesk\Recording::info($wf7AId)['bytes'] ?? 0) > 7, $wf7Rec($wf7BId), $wf7Rec($wf7BId, 'json'),
+    MuDesk\Recording::info($wf7BId), $wf7Rec($wf7DId), $wf7Rec($wf7SoonId)];
+foreach ([$wf7AId, $wf7SoonId, $wf7BId, $wf7CId, $wf7DId] as $wf7X) {
+    @unlink("$tmp/data/recordings/$wf7X.rec");
+    @unlink("$tmp/data/recordings/$wf7X.json");
+}
+check('recording made in the page: its session\'s user starts the next one GAP seconds after the last (another session\'s, an administrator\'s, not held back); one with no video removed when it closes',
+    $wf7Seen, [true, true, true, true, [true, true, true, false, false, null, false, false]]);
 @unlink("$tmp/data/recordings/$micOnly.rec");
 @unlink("$tmp/data/recordings/$micOnly.json");
 $rraw = (string)file_get_contents("$tmp/data/recordings/$rsid.rec");
@@ -9042,6 +13368,9 @@ check('recording: full at the largest size (said in its details); kept until del
     $r3inf['truncated'] ?? null, ($r3inf['bytes'] ?? 0) < (1 << 20), $r3read, $recDays0, $keptOld, MuDesk\Recording::info($r3sid), is_file("$tmp/data/recordings/$r3sid.json"),
     MuDesk\Recording::info($r2sid) !== null, $recDays30, MuDesk\Settings::get('record_days')],
     [true, true, [true, ''], 0, true, null, false, true, 30, 0]);
+// ... said in the audit, one line a run, with how many and which (before, they went without a trace)
+$recPurge = MuDesk\Audit::search(['event' => 'recording_purge'], 0, 1)['rows'][0] ?? [];
+check('recording: those the retention removes said in the audit', [$recPurge['count'] ?? null, $recPurge['days'] ?? null, $recPurge['recs'] ?? null], [1, 30, [$r3sid]]);
 
 // over the web: the administrator records a connection (a user cannot stop it, nor record one); the page is told before
 // anything is shown and it is audited; no recording, no session; played only by administrators and auditors, audited
@@ -9095,6 +13424,29 @@ check('recording over the web: set by the administrator only; the page told firs
     [$infoSt, $infoJ['recording']['conn'] ?? null], $asUser(['action' => 'admin.recording', 'sid' => $recSid])[0]],
     [false, true, true, ['recording', 'record_by'], true, MuDesk\Rdp\Client::F_STATUS, false, true, [['token', 'trace'], ['end']], 'record_failed',
      404, 200, true, ['webadmin', 'webuser', $recSid], [200, $recConn['name']], 404]);
+// a recording still being made: not played for an administrator (nor its details given), only for the user who started it
+// in their own session; played for the administrator once it ends (before, played again and again, it followed the session
+// a second behind: a live view, which no administrator has)
+$lvSid  = bin2hex(random_bytes(16));
+$lvSess = MuDesk\Sessions::register($lvSid, ['uid' => $wu['id'], 'user' => 'webuser', 'conn' => 'Live', 'host' => '127.0.0.1', 'token' => hash('sha256', 'lv-token')]);
+$lvRec  = MuDesk\Recording::start($lvSid, ['uid' => $wu['id'], 'user' => 'webuser', 'conn' => 'Live', 'host' => 'h', 'started_as' => 'owner']);
+$lvRec->frame(2, pack('vvC', 1024, 768, 32));
+$lvRec->frame(1, "\x01LIVE-PICTURE");
+$lvRec->tick();
+$lvRes  = [$replay([$asid, $acsrf], $lvSid)[0], $asAdmin(['action' => 'recording.info', 'sid' => $lvSid])[0], $replay([$wsid, $wcsrf], $lvSid)[0]];
+$lvRec->close(['reason' => 'user']);
+// (ended, its session going on: not yet either, nor in a backup, nor offered in the list. Before, an administrator who
+// started and stopped one again and again followed the session by its pieces)
+$lvRes[] = $replay([$asid, $acsrf], $lvSid)[0];
+$lvRes[] = array_column($asAdmin(['action' => 'admin.recordings'])[1]['recordings'] ?? [], 'live', 'id')[$lvSid] ?? null;
+$lvIn    = static fn(): bool => in_array("recordings/$lvSid.rec", array_column(MuDesk\Backup::entries(['recordings']), 0), true);
+$lvRes[] = $lvIn();
+$lvSess->close();
+$lvRes[] = $replay([$asid, $acsrf], $lvSid)[0];
+$lvRes[] = $lvIn();
+MuDesk\Recording::delete($lvSid);
+check('a recording of a session that goes on, ended or not: not played for an administrator (409, its details neither) nor in a backup; played for the user who started it; for the administrator once the session ends',
+    $lvRes, [409, 409, 200, 409, true, false, 200, true]);
 MuDesk\Connections::delete($wu['id'], $recConn['id']);
 // an administrator's own connection, from their own editor: "Record the sessions" set and cleared there; a save without it
 // (several .rdp files imported at once) keeps it; a user's own one, never (the same request)
@@ -9117,6 +13469,19 @@ check('recording: the recorded computer by another name or its address is record
      MuDesk\Connections::recordedTarget($wu['id'], ['host' => 'localhost', 'port' => 3390]), MuDesk\Connections::recordedTarget($wu['id'], ['host' => '127.0.0.2', 'port' => 3389])],
     [true, true, false, false]);
 MuDesk\Connections::delete($wu['id'], $recA['id']);
+// ... by an IPv6 address of its name, which also has IPv4 ones: recorded too (before, only IPv4 ones were compared then: a
+// connection of the user's own to the computer's IPv6 address was not recorded)
+$recB = MuDesk\Connections::save($wu['id'], ['host' => 'localhost', 'port' => 3389, 'name' => 'Por nombre'], null);
+MuDesk\Connections::adminUpdate($wu['id'], ['id' => $recB['id'], 'host' => 'localhost', 'port' => 3389, 'name' => 'Por nombre', 'record' => true], false);
+MuDesk\Access::$aaaa = static fn(string $n): array => $n === 'localhost' ? [['ipv6' => '2001:db8::5']] : [];
+MuDesk\Access::forget();                                              // (its addresses looked up before, here and kept for all)
+MuDesk\Store::update('run/names', static function (array &$d): void { $d = []; });
+check('recording: the recorded computer by an IPv6 address of its name (which has IPv4 ones too) is recorded too',
+    [MuDesk\Connections::recordedTarget($wu['id'], ['host' => '2001:db8::5', 'port' => 3389]), MuDesk\Connections::recordedTarget($wu['id'], ['host' => '[2001:DB8::5]', 'port' => 3389]),
+     MuDesk\Connections::recordedTarget($wu['id'], ['host' => '2001:db8::6', 'port' => 3389])],
+    [true, true, false]);
+MuDesk\Access::$aaaa = null;
+MuDesk\Connections::delete($wu['id'], $recB['id']);
 
 // a recording started and stopped in a running session: by an administrator, any session; by its user, their own when the
 // settings allow it (record_users) and an administrator's or the connection's never stopped by them; RemoteApp, no; another
@@ -9292,6 +13657,261 @@ foreach (file("$tmp/data/audit/" . date('Y-m-d') . '.jsonl', FILE_IGNORE_NEW_LIN
     }
 }
 check('session: one replaced by its browser connecting again ends as a normal end in the audit, not a failure', $rnEnd, ['replaced', true]);
+// a running session looks every 15 s at what it stands on: an administrator's connection deleted (or taken from its user)
+// ends it, and so do the 12 hours of the web session that opened it (before, the session went on: for the 12 hours, for as
+// long as its browser asked nothing more). Meanwhile, an administrator's recording takes the place of the user's own, and
+// only an administrator stops it (before, answered as started, and the user's went on, theirs to stop)
+$hbRun = static function (array $who, array $conn, callable $once) use ($cnf, $nul, $wport): array {   // [what $once gave, how it ended, seconds]
+    $srv  = proc_open([PHP_BINARY, __DIR__ . '/fixtures/legacy_server.php', 'twice', '2', '2', 'proprietary', $cnf], [1 => ['pipe', 'w'], 2 => ['file', $nul, 'w']], $pipes);
+    $conn = $conn + ['host' => '127.0.0.1', 'port' => (int)trim((string)fgets($pipes[1])), 'security' => 'auto', 'user' => 'ana',
+        'clipboard' => false, 'drive' => false, 'printer' => false, 'audio' => false];
+    $conn = isset($conn['given']) ? MuDesk\Connections::saveManaged($conn, [$conn['given']]) : MuDesk\Connections::save($conn['uid'], $conn, null);
+    $sid  = bin2hex(random_bytes(16));
+    $body = json_encode(['c' => $conn['id'], 'sid' => $sid, 'w' => 800, 'h' => 600, 'password' => 'Clave-XP-1']);
+    $s    = fsockopen('127.0.0.1', $wport, $en, $es, 5);
+    fwrite($s, "POST /rdp.php?a=stream HTTP/1.0\r\nHost: 127.0.0.1\r\nUser-Agent: test\r\nCookie: MUDESKSID={$who[0]}\r\nX-CSRF: {$who[1]}\r\n"
+        . "Content-Type: application/json\r\nContent-Length: " . strlen($body) . "\r\n\r\n$body");
+    stream_set_blocking($s, false);
+    [$buf, $got, $t0] = ['', null, microtime(true)];
+    while (microtime(true) - $t0 < 60 && !feof($s)) {
+        $r = [$s];
+        $w = $e = null;
+        @stream_select($r, $w, $e, 0, 50000) > 0 && $buf .= (string)fread($s, 65536);
+        if ($got === null && str_contains($buf, '"connected":true')) {
+            [$got, $t0] = [$once($sid, $conn), microtime(true)];
+        }
+    }
+    $took = microtime(true) - $t0;
+    MuDesk\Sessions::kill($sid);
+    fclose($s);
+    proc_terminate($srv);
+    proc_close($srv);
+    MuDesk\Connections::deleteManaged($conn['id']);
+    MuDesk\Connections::delete($conn['uid'] ?? 'none', $conn['id']);
+    return [$got, preg_match_all('/"end":"(\w+)"/', $buf, $m) ? end($m[1]) : null, $took];
+};
+$hbBy = static function (string $sid, ?string $want): ?string {              // who records it, once it is $want (3 s at most)
+    for ($end = microtime(true) + 3; microtime(true) < $end && (MuDesk\Sessions::info($sid)['record_by'] ?? null) !== $want; usleep(50000)) {
+        clearstatcache();
+    }
+    return MuDesk\Sessions::info($sid)['record_by'] ?? null;
+};
+$hbA = $hbRun([$wsid, $wcsrf], ['name' => 'Dada', 'given' => $wu['id']], static function (string $sid, array $conn) use ($hbBy): array {
+    $by = [];
+    foreach ([[true, 'webuser', false, 'owner'], [true, 'webadmin', true, 'admin'], [false, 'webuser', false, null], [false, 'webadmin', true, null]] as [$on, $who, $admin, $want]) {
+        MuDesk\Sessions::record($sid, $on, $who, $admin);
+        $by[] = $hbBy($sid, $want);
+    }
+    MuDesk\Connections::deleteManaged($conn['id']);
+    return $by;
+});
+$hbB = $hbRun($sessAt(time(), time() - 43200 + 12), ['uid' => $wu['id'], 'name' => 'Doce horas'], static fn(): bool => true);
+foreach (MuDesk\Recording::all(static fn(array $m): bool => ($m['conn'] ?? '') === 'Dada') as $r) {
+    MuDesk\Recording::delete($r['id']);
+}
+check('session: an administrator\'s recording takes the place of the user\'s own, stopped by an administrator only; a connection deleted ends its session, and so do the 12 hours of its web session',
+    [$hbA[0], $hbA[1], $hbA[2] < 25, $hbB[0], $hbB[1], $hbB[2] < 25], [['owner', 'admin', 'admin', null], 'killed', true, true, 'signed_out', true], json_encode([$hbA, $hbB]));
+
+// a hostile remote computer (tests/fixtures/hostile_server.php). One that asks for a megabyte of the shared folder 20,000
+// times over and takes the answers slowly: its session ends soon after the page goes and an administrator ends it (before,
+// its PHP process went on for as long as that computer wanted: a few such sessions, and the web server had none left). One
+// that opens a file before the desktop is there, then sends the client to itself: that file closed, its room counted right
+$hsPem = "$tmp/hostile.pem";
+$hsKey = openssl_pkey_new(['private_key_bits' => 2048, 'config' => $cnf]);
+$hsCrt = openssl_csr_sign(openssl_csr_new(['CN' => 'hostile.test'], $hsKey, ['config' => $cnf]), null, $hsKey, 2, ['config' => $cnf]);
+openssl_x509_export($hsCrt, $hsC);
+openssl_pkey_export($hsKey, $hsK, null, ['config' => $cnf]);
+file_put_contents($hsPem, $hsC . $hsK);
+$hsRun = static function (string $mode, ?callable $then) use ($hsPem, $nul, $wu, $wport, $wsid, $wcsrf): array {   // [what the page was told, what $then gave, the server's lines]
+    $srv  = proc_open([PHP_BINARY, __DIR__ . '/fixtures/hostile_server.php', $mode, $hsPem, '90'], [1 => ['pipe', 'w'], 2 => ['file', $nul, 'w']], $pipes);
+    $conn = MuDesk\Connections::save($wu['id'], ['host' => '127.0.0.1', 'port' => (int)trim((string)fgets($pipes[1])), 'security' => 'tls', 'user' => 'ana',
+        'clipboard' => false, 'drive' => true, 'printer' => false, 'audio' => false], null);
+    $sid  = bin2hex(random_bytes(16));
+    $body = json_encode(['c' => $conn['id'], 'sid' => $sid, 'w' => 800, 'h' => 600, 'trust' => openssl_x509_fingerprint((string)file_get_contents($hsPem), 'sha256')]);
+    $s    = fsockopen('127.0.0.1', $wport, $en, $es, 5);
+    fwrite($s, "POST /rdp.php?a=stream HTTP/1.0\r\nHost: 127.0.0.1\r\nUser-Agent: test\r\nCookie: MUDESKSID=$wsid\r\nX-CSRF: $wcsrf\r\n"
+        . "Content-Type: application/json\r\nContent-Length: " . strlen($body) . "\r\n\r\n$body");
+    stream_set_blocking($s, false);
+    [$buf, $on] = ['', null];
+    for ($end = microtime(true) + 40; microtime(true) < $end && !feof($s) && ($on === null || $then === null || microtime(true) < $on + 5); usleep(20000)) {
+        $buf .= (string)fread($s, 65536);
+        str_contains($buf, '"connected":true') && $on ??= microtime(true);
+    }
+    fclose($s);
+    $got = $then !== null ? $then($sid) : null;
+    MuDesk\Sessions::kill($sid);
+    proc_terminate($srv);
+    $said = array_values(array_filter(explode("\n", trim((string)stream_get_contents($pipes[1]))), 'strlen'));
+    proc_close($srv);
+    MuDesk\Connections::delete($wu['id'], $conn['id']);
+    return [$on !== null, $got, $said, $sid, substr($buf, -300)];
+};
+$hsHold = $hsRun('hold', static function (string $sid): bool {
+    MuDesk\Sessions::kill($sid);
+    for ($end = microtime(true) + 30; microtime(true) < $end; usleep(200000)) {
+        foreach (MuDesk\Audit::search(['event' => 'rdp_end', 'user' => 'webuser'], 0, 5)['rows'] as $r) {
+            if (($r['sid'] ?? '') === $sid) {
+                return true;
+            }
+        }
+    }
+    return false;
+});
+MuDesk\Files::delete($wu['id'], MuDesk\Files::root($wu['id']) . '/hostile.bin');
+check('session with a hostile computer that takes the answers of the shared folder slowly: it ends within 30 s of being ended',
+    [$hsHold[0], $hsHold[1]], [true, true], json_encode($hsHold));
+$hsQuota = MuDesk\Settings::get('files_quota_mb');
+MuDesk\Settings::save(['files_quota_mb' => 100]);
+for ($end = microtime(true) + 10; microtime(true) < $end && MuDesk\Sessions::active($wu['id']) !== []; usleep(50000)) {
+    clearstatcache();                                        // (its end is audited just before it leaves the registry, and with a session in it nothing is counted again)
+}
+MuDesk\Files::usage($wu['id'], true);
+$hsPre  = $hsRun('pre', null);
+usleep(500000);
+clearstatcache();
+$hsF    = MuDesk\Files::root($wu['id']) . '/hostile.txt';
+$hsSeen = [$hsPre[2], (string)@file_get_contents($hsF), 100 * 1048576 - MuDesk\Files::quotaLeft($wu['id']) - MuDesk\Files::usage($wu['id'])];
+MuDesk\Files::delete($wu['id'], $hsF);
+MuDesk\Settings::save(['files_quota_mb' => $hsQuota]);
+check('session sent to another computer before its desktop is there: what the first opened in the shared folder closed, its room counted right',
+    $hsSeen, [['sent to itself', 'activated'], 'taken', 0], json_encode($hsPre));
+
+// an upload's last piece that came cut short (the network gone, the web server handing over what it had): dropped, the file it
+// was to replace stays as it was (before, the cut one took its place). Here the server says 500 bytes more than it got
+file_put_contents("$tmp/cut.php", '<?php $_SERVER["CONTENT_LENGTH"] = (string)((int)($_SERVER["CONTENT_LENGTH"] ?? 0) + (int)($_GET["cut"] ?? 0)); '
+    . '$_SERVER["SCRIPT_NAME"] = "/files.php"; require ' . var_export("$app/public/files.php", true) . ';');
+$cuF  = stream_socket_server('tcp://127.0.0.1:0');
+$cuPt = (int)substr((string)strrchr((string)stream_socket_get_name($cuF, false), ':'), 1);
+fclose($cuF);
+$cuP  = proc_open([PHP_BINARY, '-S', "127.0.0.1:$cuPt", "$tmp/cut.php"], [1 => ['file', $nul, 'w'], 2 => ['file', $nul, 'w']], $cuPipes);
+$cuUp = static function (string $body, int $cut) use ($cuPt, $wsid, $wcsrf): ?array {
+    for ($i = 0; $i < 100 && !($s = @fsockopen('127.0.0.1', $cuPt, $en, $es, 2)); $i++) {
+        usleep(50000);
+    }
+    fwrite($s, "POST /files.php?a=upload&p=informe.txt&o=0&last=1&cut=$cut HTTP/1.0\r\nHost: 127.0.0.1\r\nUser-Agent: test\r\nCookie: MUDESKSID=$wsid\r\nX-CSRF: $wcsrf\r\n"
+        . "Content-Type: application/octet-stream\r\nContent-Length: " . strlen($body) . "\r\n\r\n$body");
+    $r = (string)stream_get_contents($s);
+    fclose($s);
+    return json_decode(substr($r, (int)strpos($r, "\r\n\r\n") + 4), true);
+};
+$cuFile = MuDesk\Files::root($wu['id']) . '/informe.txt';
+$cuSeen = [isset($cuUp('primera', 0)['error']), $cuUp('segunda', 500)['error'] ?? null, (string)@file_get_contents($cuFile), isset($cuUp('tercera', 0)['error']), (string)@file_get_contents($cuFile)];
+proc_terminate($cuP);
+proc_close($cuP);
+MuDesk\Files::delete($wu['id'], $cuFile);
+@unlink("$tmp/cut.php");
+check('upload: a last piece cut short dropped, the file it was to replace as it was', $cuSeen, [false, 'offset', 'primera', false, 'tercera']);
+
+// the data kept, each case on data of its own (a power cut, a full disk, a clock put right, two requests at once)
+@mkdir("$tmp/st/data", 0700, true);
+file_put_contents("$tmp/st/config.php", '<?php return ["data_dir" => ' . var_export("$tmp/st/data", true) . '];');
+file_put_contents("$tmp/st/cases.php", <<<'PHP'
+<?php
+require $argv[1];
+use MuDesk\{Access, Audit, Auth, Backup, Config, Connections, Files, Maintenance, Recording, Settings, Store, Users};
+Config::load($argv[2]);
+error_reporting(E_ALL);
+$dir   = Config::dir('audit');
+$day   = "$dir/" . date('Y-m-d') . '.jsonl';
+$reset = static fn() => array_map('unlink', array_filter(["$dir/.last", ...(glob("$dir/*.jsonl") ?: [])], 'is_file'));
+$fill  = static function (int $n): void { for ($i = 0; $i < $n; $i++) { Audit::log('x', ['i' => $i], 'u', true); } };
+$out   = [];
+// the audit's chain: .last emptied by someone is always said (never by a full disk: it is written aside and takes its place
+// whole); behind (the process ended between the line and it), or the last line cut: the chain goes on from the last whole one
+$fill(3); file_put_contents("$dir/.last", ''); $fill(2); $out['last empty'] = [Audit::verify()['ok'], Audit::verify()['lines']];
+$reset(); $fill(3); $l = file_get_contents("$dir/.last"); $fill(1); file_put_contents("$dir/.last", $l); $fill(2); $out['last behind'] = [Audit::verify()['ok'], Audit::verify()['lines']];
+$reset(); $fill(3); file_put_contents($day, substr((string)file_get_contents($day), 0, -40)); $fill(2); $out['line cut'] = count(Audit::search(['event' => 'x'])['rows']);
+$reset();
+// a password changed by its user while an administrator reset it: the administrator's stays
+$u = Users::create('stale', 'Vieja-clave-11', 'user', false);
+$out['stale'] = [Users::setPassword($u['id'], 'Admin-clave-22', null, true), Users::setPassword($u['id'], 'Otra-clave-333', random_bytes(32), false, true, $u),
+    password_verify('Admin-clave-22', Users::get($u['id'])['pass'])];
+// a folder deleted: its room given back, nothing left behind; a user deleted: what goes with it runs before its files go
+Settings::save(['files_quota_mb' => 50]);
+$r = Files::root($u['id']);
+Files::usage($u['id'], true); $before = Files::quotaLeft($u['id']);
+foreach (['d', 'd/e', 'd/f'] as $d) { mkdir("$r/$d"); for ($i = 0; $i < 10; $i++) { file_put_contents("$r/$d/$i", str_repeat('z', 100)); } }
+Files::usage($u['id'], true); $with = Files::quotaLeft($u['id']);
+Files::delete($u['id'], "$r/d");
+clearstatcache();
+$out['folder'] = [$with < $before, Files::quotaLeft($u['id']) === $before, is_dir("$r/d"), glob(Config::dir('tmp/gone-*'))];
+// ... the counter to be counted again at that moment (emptied: the quota was off): the folder's room given back once
+$make = static function () use ($r): void { mkdir("$r/d/e", 0700, true); file_put_contents("$r/d/e/1", str_repeat('z', 9000)); file_put_contents("$r/d/2", str_repeat('z', 500)); };
+file_put_contents("$r/stays", str_repeat('s', 50000)); Files::usage($u['id'], true); $kept = Files::quotaLeft($u['id']);
+$make(); file_put_contents(Config::dir("files/{$u['id']}.quota"), '');
+Files::delete($u['id'], "$r/d"); clearstatcache();
+$out['folder, uncounted'] = [Files::quotaLeft($u['id']) === $kept, is_dir("$r/d")];
+// ... counted again (the files page) while another request deletes: left for the next time (before, its room given back twice)
+$make(); Files::usage($u['id'], true); $left = Files::quotaLeft($u['id']);
+@mkdir(Config::dir('tmp'), 0700, true); rename("$r/d", $gone = Config::dir("tmp/gone-{$u['id']}-1")); clearstatcache();
+Files::usage($u['id'], true);
+$out['folder going'] = [Files::quotaLeft($u['id']) === $left];
+// ... cut off there: the housekeeping finishes it once old, a few seconds of it each time and the rest at the next
+Maintenance::run(); clearstatcache(); $out['folder going'][] = is_dir($gone);
+touch($gone, time() - 4000); clearstatcache(); Files::remove($gone, true, microtime(true) - 1); clearstatcache(); $out['folder going'][] = is_file("$gone/d") || is_file("$gone/2");
+Maintenance::run(); clearstatcache(); $out['folder going'][] = is_dir($gone);
+Files::usage($u['id'], true); $out['folder going'][] = Files::quotaLeft($u['id']) === $kept;
+file_put_contents("$r/last", 'x');
+Users::create('jefe', 'Jefe-clave-1111', 'admin', false);
+Users::delete($u['id'], static function () use ($r, &$there): void { $there = is_file("$r/last"); });
+clearstatcache();
+$out['user'] = [$there, is_dir($r), glob(Config::dir('tmp/gone-*')), glob(Config::dir('files/*'))];
+// the files of a backup, with a folder that goes away meanwhile
+@mkdir(Config::dir('walk/a'), 0700, true); @mkdir(Config::dir('walk/b')); @mkdir(Config::dir('walk/c'));
+foreach (['a', 'b', 'c'] as $d) { file_put_contents(Config::dir("walk/$d/1"), $d); }
+$seen = [];
+foreach ((new ReflectionMethod(Backup::class, 'walk'))->invoke(null, Config::dir('walk')) as $f) {
+    $seen[] = basename(dirname($f));
+    if (count($seen) === 1) { unlink(Config::dir('walk/b/1')); rmdir(Config::dir('walk/b')); clearstatcache(); }
+}
+$out['walk'] = $seen;
+// the clock was a year ahead, then put right: the housekeeping runs, nobody is locked for a year
+@mkdir(Config::dir('run'), 0700, true);
+touch(Config::dir('run/maintenance'), time() + 365 * 86400);
+file_put_contents($f = Config::dir('users.json.12345678.tmp'), 'x'); touch($f, time() - 200000);
+Maintenance::maybe(); clearstatcache();
+$year = time() + 365 * 86400;
+$lock = new ReflectionMethod(Auth::class, 'lockIn');
+$out['clock'] = [is_file($f), $lock->invoke(null, ['ip:1' => ['n' => 500, 'first' => $year, 'until' => $year + 900]], ['ip:1', 'u:ana']) ?: 0];
+// a recording whose details were lost: listed, and deleted
+$rid = bin2hex(random_bytes(16));
+$rec = Recording::start($rid, ['uid' => 'x', 'user' => 'ana', 'conn' => 'PC', 'host' => 'x']); $rec->frame(2, pack('vv', 800, 600)); $rec->close();
+file_put_contents(Config::dir("recordings/$rid.json"), ''); touch(Config::dir("recordings/$rid.rec"), time() - 100); clearstatcache();
+$out['recording'] = [array_column(Recording::all(), 'id') === [$rid], Recording::delete($rid), glob(Config::dir("recordings/$rid*"))];
+// the rules of a computer by its name: what was checked is what is connected to, with any number of connections with rules (a
+// name whose answer changes; before, with over 200 of them it was looked up again, and went to a recorded computer
+// unrecorded); one that does not resolve asked once; the list's names kept for the next process
+$w   = Users::create('ana', 'Ana-clave-12345', 'user', false);
+$m   = Connections::saveManaged(['name' => 'R', 'host' => '10.9.9.9', 'record' => true], ['*']);
+$own = Connections::save($w['id'], ['name' => 'Mia', 'host' => 'cambia.test'], '', true);
+$asked = []; $n = 0;
+Access::$aaaa = static fn(): array => [];
+Access::$a    = static function (string $h) use (&$asked, &$n) {
+    $asked[$h] = ($asked[$h] ?? 0) + 1;
+    return match ($h) { 'cambia.test' => [$n++ === 0 ? '10.1.1.1' : '10.9.9.9'], 'nada.test' => false, default => ['10.2.' . (crc32($h) & 255) . '.5'] };
+};
+Store::update('managed_connections', static function (array &$d) use ($m): void {
+    for ($i = 1; $i <= 250; $i++) { $id = $m['id'][0] . substr(md5("c$i"), 0, strlen($m['id']) - 1); $d[$id] = ['id' => $id, 'name' => "S$i", 'host' => $i === 1 ? 'nada.test' : "s$i.test"] + $d[$m['id']]; }
+});
+Access::forget();
+$rule = Connections::recordedTarget($w['id'], $own); Connections::targetWays($w['id'], $own); Connections::targetKey($own);
+$out['names'] = [(bool)$rule, Access::resolveTarget('cambia.test'), $asked['cambia.test'], $asked['nada.test']];
+Access::forget(); $asked = [];
+Connections::recordedTarget($w['id'], $own);
+$out['names kept'] = array_keys($asked);
+// ... one without an answer asked again soon (a lookup that failed once), the others after two minutes
+$at = Store::read('run/names'); $out['names kept'][] = [$at['nada.test'][1] - time() <= 30, $at['s2.test'][1] - time() > 60];
+echo json_encode($out);
+PHP);
+$stP   = proc_open([PHP_BINARY, "$tmp/st/cases.php", __DIR__ . '/../src/bootstrap.php', "$tmp/st/config.php"], [1 => ['pipe', 'w'], 2 => ['pipe', 'w']], $stPipes);
+$stOut = (string)stream_get_contents($stPipes[1]);
+$stErr = (string)stream_get_contents($stPipes[2]);
+proc_close($stP);
+MuDesk\Files::remove("$tmp/st");
+check('data kept: the audit\'s chain after a power cut or a full disk; a password reset not undone by a change begun before; folders and users deleted; a backup with a folder going away; a clock put right; a recording without its details; the rules of a computer with many names',
+    json_decode($stOut, true), ['last empty' => [false, 5], 'last behind' => [true, 6], 'line cut' => 4, 'stale' => [false, null, true], 'folder' => [true, true, false, []], 'folder, uncounted' => [true, false],
+        'folder going' => [true, true, true, false, true], 'user' => [true, false, [], []],
+        'walk' => ['a', 'c'], 'clock' => [false, 0], 'recording' => [true, true, []], 'names' => [false, '10.1.1.1', 1, 1], 'names kept' => ['cambia.test', [true, true]]], $stOut . $stErr);
 
 // ... the sharpest picture asked for (150 %) while the server has no room (its sessions at their limit): the session at the
 // page's own pixels, 100 %, said so in "connected" (the page sizes the desktop by it from then on), not refused
@@ -9311,7 +13931,8 @@ $hdBusy = bin2hex(random_bytes(16));
 MuDesk\Sessions::register($hdBusy, ['uid' => 'hd-other', 'token' => 't']);
 // (room for the test's own session, not for more: those of earlier tests still registered counted too)
 MuDesk\Settings::save(['max_sessions_total' => MuDesk\Sessions::inUse() + 1]);
-$hdS = $wreq('rdp.php?a=stream', json_encode(['c' => $hdConn['id'], 'sid' => $hdSid2 = bin2hex(random_bytes(16)), 'w' => 1500, 'h' => 900, 'scale' => 150, 'password' => 'Clave-XP-1']));
+$hdS = $wreq('rdp.php?a=stream', json_encode(['c' => $hdConn['id'], 'sid' => $hdSid2 = bin2hex(random_bytes(16)), 'w' => 1500, 'h' => 900, 'scale' => 150, 'password' => 'Clave-XP-1',
+    'replaces' => bin2hex(random_bytes(16)), 'rtoken' => 'x', 'logon' => true]));   // (as the page connecting again after a cut: see Client::$holdInput)
 stream_set_blocking($hdS, false);
 [$hdBuf, $hdBody, $hdGot] = ['', false, null];
 for ($end = microtime(true) + 30; microtime(true) < $end && $hdGot === null;) {
@@ -9421,6 +14042,7 @@ $rsNewRec = static function (string $before) use ($rsWait): string {      // the
     return $id;
 };
 $rsLastRec = (string)(MuDesk\Audit::search(['event' => 'recording_start', 'user' => 'webuser'])['rows'][0]['rec'] ?? '');
+$rsT0      = microtime(true);                                         // (before the session's first recording made in the page)
 $rsStarted = MuDesk\Sessions::record($rsSid2, true, 'webadmin', true);
 $rsRecOn   = $rsWait(static fn() => (MuDesk\Sessions::info($rsSid2)['record_by'] ?? null) === 'admin');
 $rsRec     = $rsNewRec($rsLastRec);
@@ -9445,7 +14067,10 @@ MuDesk\Sessions::record($rsSid2, true, 'webuser', false);
 $rsOwnOn   = $rsWait(static fn() => (MuDesk\Sessions::info($rsSid2)['record_by'] ?? null) === 'owner');
 $rsRec2    = $rsNewRec($rsRec);
 MuDesk\Sessions::send($rsSid2, $rsPiece(2, 0, 1 | 4, '', ['mime' => '', 'w' => 0, 'h' => 0, 'sound' => false]));
-$rsFailed  = $rsWait(static fn() => isset(MuDesk\Recording::info($rsRec2)['ended']));
+$rsFailed  = $rsWait(static fn() => MuDesk\Recording::info($rsRec2) === null);   // (no video came: removed, its audit lines kept)
+$rsFailed || print('recording the page cannot make, still there after 30 s: ' . json_encode([MuDesk\Recording::info($rsRec2),
+    is_file("$tmp/data/recordings/$rsRec2.rec"), MuDesk\Sessions::info($rsSid2)['record_by'] ?? null,
+    MuDesk\Audit::search(['event' => 'recording_stop', 'user' => 'webuser'])['rows'][0] ?? null]) . "\n");
 $rsInfo2   = MuDesk\Recording::info($rsRec2);
 $rsStop2   = MuDesk\Audit::search(['event' => 'recording_stop', 'user' => 'webuser'])['rows'][0] ?? [];
 // ... stopped, and the page answers that it cannot finish it (4): closed at once, failed (before, it stayed open)
@@ -9473,8 +14098,16 @@ MuDesk\Sessions::record($rsSid2, true, 'webadmin', true);
 $rsWait(static fn() => (MuDesk\Sessions::info($rsSid2)['record_by'] ?? null) === 'admin');
 $rsRec5    = $rsNewRec($rsRec4);
 $rsBig = str_repeat('F', (4 << 20) - 200);
-for ($i = 0; $i < 6; $i++) {                                              // (24 MB at once: past 1 MB a second and 10 s more)
+// (4 MB at once until it stops: past 1 MB a second and 10 s more, counted from the session's first recording made in the
+// page, which on a busy computer started a while ago: always four more than that takes by then, for 90 s at most. Before,
+// as many as it took when the first was sent: a computer busy enough took so long to send them that they were not too fast)
+for ($i = 0, $end = microtime(true) + 90; microtime(true) < $end && !isset(MuDesk\Recording::info($rsRec5)['ended']);) {
+    if ($i >= (microtime(true) - $rsT0 + 10) / 4 + 4) {
+        usleep(50000);
+        continue;
+    }
     MuDesk\Sessions::send($rsSid2, $rsPiece(5, $i, $i === 0 ? 1 : 0, $rsBig, $i === 0 ? ['mime' => 'video/webm', 'w' => 8, 'h' => 8, 'sound' => false] : null));
+    $i++;
 }
 unset($rsBig);
 $rsFast    = $rsWait(static fn() => isset(MuDesk\Recording::info($rsRec5)['ended']));
@@ -9506,8 +14139,282 @@ check('recording in a session, made in the page: started at once (no new connect
       [false, null, null, null], [true, 'admin', 4, null], [false, null, null, 'record_page'], [true, 'admin', 5, null], [false, null, null, 'record_page']],
      ['video', 'video/webm', 800, 600, true, $rsSid2, 'admin', 'webadmin', false],
      [$rsRec, 'webadmin', 'admin', $rsRec, 'webadmin', true, 32],
-     [true, true, true, 'owner', $rsRec2, 'record_page'], [true, true, 'webadmin', true, true, ['P0'], true, true], false]);
+     [true, true, null, null, $rsRec2, 'record_page'], [true, true, 'webadmin', true, true, ['P0'], true, true], false]);
 MuDesk\Connections::delete($wu['id'], $rsConn['id']);
+
+// isolation between users: a signed-in user (B) never reads, changes, uses nor even learns of another user's (A) data by
+// passing A's identifiers to the gateway (api.php, files.php, rdp.php). B may well know them: a session's id is in every link
+// its owner shares, and ids travel in addresses, logs and screenshots. Each refusal to B is the very answer an identifier
+// that does not exist gets (nothing learnt from it); A's own requests show the identifiers are real; A's data is compared
+// with how it was at the end, and nothing of A is in any answer B got. Run with B allowed what a user may be allowed (making
+// connections, recording and sharing their own sessions): those rights are for B's own things only. Its users, data and
+// settings go at the end. (The computers of the connections, 127.0.0.2x, are not allowed targets: a connection found is
+// refused before anything is sent, one not found never registers a session)
+MuDesk\Settings::forget();
+$isoWas = array_intersect_key(MuDesk\Settings::all(), array_flip(['users_create_conns', 'record_users', 'share_mode', 'max_sessions_total',
+    'max_sessions_per_user', 'targets']));
+MuDesk\Settings::save(['users_create_conns' => true, 'record_users' => true, 'share_mode' => 'control', 'max_sessions_total' => 0,
+    'max_sessions_per_user' => 3, 'targets' => ['mode' => 'list', 'list' => ['127.0.0.1']]]);
+$isoA   = MuDesk\Users::create('iso-ana', 'Iso-ana-' . bin2hex(random_bytes(6)), 'user', false);
+$isoPwB = 'Iso-bruno-' . bin2hex(random_bytes(6));
+$isoB   = MuDesk\Users::create('iso-bruno', $isoPwB, 'user', false);
+// both browsers signed in with the same sign-in id, which B could never have: it leaves the user as the only difference
+// for the session B asks to replace below
+$isoWid  = bin2hex(random_bytes(16));
+$isoSign = static function (array $u) use ($tmp, $ser, $isoWid): array {   // [session cookie, CSRF token]
+    [$sid, $csrf] = [bin2hex(random_bytes(16)), bin2hex(random_bytes(16))];
+    file_put_contents("$tmp/data/sessions/sess_$sid", 'uid|' . $ser($u['id']) . 'username|' . $ser($u['username']) . 'sv|i:1;since|i:' . time()
+        . ';seen|i:' . time() . ';csrf|' . $ser($csrf) . 'bind|' . $ser(hash('sha256', 'test')) . 'wid|' . $ser($isoWid));
+    return [$sid, $csrf];
+};
+[$isoWa, $isoWb] = [$isoSign($isoA), $isoSign($isoB)];
+$isoGot  = '';                                                              // every answer B got, headers too
+$isoHttp = static function (array $who, string $path, string $body = '', string $method = 'POST', string $head = '') use ($wport, $isoWb, &$isoGot): array {
+    $s = fsockopen('127.0.0.1', $wport, $en, $es, 5);
+    fwrite($s, "$method /$path HTTP/1.0\r\nHost: 127.0.0.1\r\nUser-Agent: test\r\nCookie: MUDESKSID={$who[0]}\r\nX-CSRF: {$who[1]}\r\n$head"
+        . "Content-Type: application/json\r\nContent-Length: " . strlen($body) . "\r\n\r\n$body");
+    $r = (string)stream_get_contents($s);
+    fclose($s);
+    $who === $isoWb && $isoGot .= $r . "\n";
+    return [(int)substr($r, 9, 3), substr($r, (int)strpos($r, "\r\n\r\n") + 4)];   // [status, body]
+};
+$asA    = static fn(array $b): array => [($r = $isoHttp($isoWa, 'api.php', json_encode($b)))[0], json_decode($r[1], true)];
+$asB    = static fn(array $b): array => [($r = $isoHttp($isoWb, 'api.php', json_encode($b)))[0], json_decode($r[1], true)];
+$isoErr = static fn(array $r): array => [$r[0], is_array($r[1]) ? $r[1]['error'] ?? null : json_decode($r[1], true)['error'] ?? null];   // [status, error key]
+$isoStream = static fn(array $who, array $b): array => $endsOf($isoHttp($who, 'rdp.php?a=stream', json_encode($b + ['w' => 800, 'h' => 600]))[1]);
+
+// A's things: their own connection, one of the administrator's given to them and one given to a group of theirs (B in
+// none), a manual one of their web session, a running session with a link for a guest, its print job and clipboard file, a
+// recording they made, files and a folder, a known browser and a passkey. B has a connection and a session of their own
+$isoOwn = MuDesk\Connections::save($isoA['id'], ['name' => 'Ana-equipo-propio', 'host' => '127.0.0.21'], null);
+$isoBc  = MuDesk\Connections::save($isoB['id'], ['name' => 'Bruno-equipo', 'host' => '127.0.0.22'], null);
+$isoG   = MuDesk\Groups::save(['name' => 'Ana-grupo', 'members' => [$isoA['id']]]);
+$isoM   = MuDesk\Connections::saveManaged(['name' => 'Ana-del-admin', 'host' => '127.0.0.23'], [$isoA['id']]);
+$isoMG  = MuDesk\Connections::saveManaged(['name' => 'Ana-del-grupo', 'host' => '127.0.0.24'], ['g:' . $isoG['id']]);
+$isoOcc = (string)($asA(['action' => 'conns.occasional', 'conn' => ['host' => '127.0.0.25']])[1]['conn']['id'] ?? '');
+$isoSid = bin2hex(random_bytes(16));
+$isoS   = MuDesk\Sessions::register($isoSid, ['uid' => $isoA['id'], 'user' => 'iso-ana', 'conn' => 'Ana-equipo-propio', 'host' => '127.0.0.21',
+    'token' => hash('sha256', 'ana-token'), 'wid' => $isoWid]);
+$isoLink = MuDesk\Sessions::share($isoSid, 'view') ?? ['id' => '', 'secret' => ''];   // (B, its guest, knows the session's id; none
+// where sessions cannot be shared: Windows without PHP's sockets extension)
+$isoBSid = bin2hex(random_bytes(16));
+$isoBS   = MuDesk\Sessions::register($isoBSid, ['uid' => $isoB['id'], 'user' => 'iso-bruno', 'conn' => 'Bruno-equipo', 'host' => '127.0.0.22',
+    'token' => hash('sha256', 'bruno-token'), 'wid' => $isoWid]);
+@mkdir(MuDesk\Rdp\Cliprdr::tmpDir($isoSid), 0700, true);
+file_put_contents(MuDesk\Rdp\Cliprdr::tmpDir($isoSid) . '/print-1', '%PDF-ANA-IMPRESO');
+$isoRec = MuDesk\Recording::newId();
+$isoR   = MuDesk\Recording::start($isoRec, ['sid' => bin2hex(random_bytes(16)), 'uid' => $isoA['id'], 'user' => 'iso-ana', 'conn' => 'Ana-equipo-propio',
+    'host' => '127.0.0.21', 'started_as' => 'owner']);
+$isoR->frame(3, '{"connected":true}');
+$isoR->close(['stopped_by' => 'iso-ana']);
+$isoRootA = MuDesk\Files::root($isoA['id']);
+mkdir("$isoRootA/ana-carpeta");
+file_put_contents("$isoRootA/ana-carpeta/ana-secreto.txt", 'ANA-CONTENIDO');
+file_put_contents("$isoRootA/ana-foto.png", "\x89PNG\r\n\x1a\nANA-FOTO");
+file_put_contents(MuDesk\Files::root($isoB['id']) . '/bruno.txt', 'B');
+$isoDev = bin2hex(random_bytes(16));
+$isoPk  = 'ana-llave-' . bin2hex(random_bytes(8));
+MuDesk\Users::update($isoA['id'], static function (array &$x) use ($isoDev, $isoPk): void {
+    $x['devices']  = [$isoDev => ['used' => time(), 'added' => time(), 'ua' => 'Ana-navegador', 'ip' => '192.0.2.21']];
+    $x['passkeys'] = [['id' => $isoPk, 'name' => 'Ana-llave', 'created' => date('c'), 'used' => null, 'dek' => null]];
+});
+// A's own requests: every identifier is real and theirs (their connections found: their computers not allowed here)
+[, $isoAl]  = $asA(['action' => 'conns.list']);
+[, $isoAct] = $asA(['action' => 'profile.activity']);
+$isoZip  = json_decode($isoHttp($isoWa, 'files.php?a=zip&check=1&p=', '["ana-carpeta"]')[1], true)['id'] ?? '';   // (a ZIP's id, kept in A's web session)
+$isoMine = [array_values(array_intersect([$isoOwn['id'], $isoM['id'], $isoMG['id']], array_column($isoAl['conns'] ?? [], 'id'))),
+    array_column($isoAl['occasional'] ?? [], 'id'), array_column($asA(['action' => 'session.shares', 'sid' => $isoSid])[1]['shares'] ?? [], 'id'),
+    array_column($isoAct['sessions'] ?? [], 'sid'), array_column($isoAct['browsers'] ?? [], 'id'),
+    array_column($asA(['action' => 'state'])[1]['user']['passkeys'] ?? [], 'id'), array_column($asA(['action' => 'recordings.mine'])[1]['recordings'] ?? [], 'id'),
+    $asA(['action' => 'recording.info', 'sid' => $isoRec])[0], $isoHttp($isoWa, 'rdp.php?a=replay', json_encode(['sid' => $isoRec]))[0],
+    $isoHttp($isoWa, "rdp.php?a=clipfile&sid=$isoSid&n=0&o=0", 'ANA-PORTAPAPELES')[0], $isoHttp($isoWa, "rdp.php?a=print&sid=$isoSid&job=1")[1],
+    $isoHttp($isoWa, 'files.php?a=download&p=' . rawurlencode('ana-carpeta/ana-secreto.txt'), '', 'GET')[1], strlen($isoZip),
+    array_map(static fn(string $c): array => $isoStream($isoWa, ['c' => $c, 'sid' => bin2hex(random_bytes(16))]), [$isoOwn['id'], $isoM['id'], $isoMG['id']])];
+check('isolation between users: A\'s identifiers are real, A\'s own requests reach each of them', $isoMine,
+    [[$isoOwn['id'], $isoM['id'], $isoMG['id']], [$isoOcc], $isoLink['id'] === '' ? [] : [$isoLink['id']], [$isoSid], [$isoDev], [$isoPk], [$isoRec], 200, 200, 200, '%PDF-ANA-IMPRESO',
+     'ANA-CONTENIDO', 16, array_fill(0, 3, ['target_denied'])]);
+// how A's data is, to compare at the end: only B's requests come in between
+$isoTree = static function (string $dir) use (&$isoTree): array {          // name => content (a folder: its own tree)
+    $out = [];
+    foreach (is_dir($dir) ? array_diff(scandir($dir) ?: [], ['.', '..']) : [] as $n) {
+        $out[$n] = is_dir("$dir/$n") ? $isoTree("$dir/$n") : (string)file_get_contents("$dir/$n");
+    }
+    return $out;
+};
+$isoState = static fn(): array => [MuDesk\Users::get($isoA['id']), MuDesk\Connections::all($isoA['id']), array_column(array_intersect_key(MuDesk\Connections::managed(),
+    array_flip([$isoM['id'], $isoMG['id']])), 'users', 'id'), MuDesk\Groups::all()[$isoG['id']] ?? null, MuDesk\Sessions::info($isoSid), MuDesk\Recording::info($isoRec),
+    $isoTree($isoRootA), $isoTree(MuDesk\Rdp\Cliprdr::tmpDir($isoSid))];
+$isoBefore = $isoState();
+$isoBeat   = static fn(): bool => $isoS->heartbeat() && $isoBS->heartbeat();   // (as their processes do: never taken for dead after 60 s)
+
+// B with A's identifiers and with ones that do not exist, of the same kind: the same refusal for both
+$isoIds   = ['own' => $isoOwn['id'], 'm' => $isoM['id'], 'mg' => $isoMG['id'], 'occ' => $isoOcc, 'sid' => $isoSid, 'share' => $isoLink['id'], 'rec' => $isoRec,
+             'dev' => $isoDev, 'pk' => $isoPk, 'uid' => $isoA['id']];
+$isoGhost = ['own' => MuDesk\Store::newId(), 'm' => 'm' . bin2hex(random_bytes(8)), 'mg' => 'm' . bin2hex(random_bytes(8)), 'occ' => 'o' . bin2hex(random_bytes(8)),
+             'sid' => bin2hex(random_bytes(16)), 'share' => bin2hex(random_bytes(8)), 'rec' => bin2hex(random_bytes(16)), 'dev' => bin2hex(random_bytes(16)),
+             'pk' => 'ana-llave-' . bin2hex(random_bytes(8)), 'uid' => MuDesk\Store::newId()];
+$isoBoth  = static function (array $probes) use ($isoIds, $isoGhost): array {   // name => [answer with A's ids, the same with ids of nothing]
+    return array_map(static fn(callable $p): array => [$p($isoIds), $p($isoGhost)], $probes);
+};
+$isoSame  = static fn(array $both): array => array_keys(array_filter($both, static fn(array $r): bool => $r[0] !== $r[1]));   // (none: nothing learnt)
+$isoFirst = static fn(array $both): array => array_map(static fn(array $r) => $r[0], $both);
+// ... the interface's actions that take an identifier (passkey.delete with B's own right password: only the id is wrong)
+$isoBeat();
+$isoNf  = [404, 'not_found'];
+$isoApi = $isoBoth([
+    'conns.save own'      => static fn(array $i): array => $isoErr($asB(['action' => 'conns.save', 'conn' => ['id' => $i['own'], 'name' => 'De Bruno', 'host' => '127.0.0.26']])),
+    'conns.save managed'  => static fn(array $i): array => $isoErr($asB(['action' => 'conns.save', 'conn' => ['id' => $i['m'], 'name' => 'De Bruno', 'host' => '127.0.0.26']])),
+    'conns.save group'    => static fn(array $i): array => $isoErr($asB(['action' => 'conns.save', 'conn' => ['id' => $i['mg'], 'name' => 'De Bruno', 'host' => '127.0.0.26']])),
+    'conns.delete own'    => static fn(array $i): array => $isoErr($asB(['action' => 'conns.delete', 'id' => $i['own']])),
+    'conns.delete managed' => static fn(array $i): array => $isoErr($asB(['action' => 'conns.delete', 'id' => $i['m']])),
+    'conns.delete group'  => static fn(array $i): array => $isoErr($asB(['action' => 'conns.delete', 'id' => $i['mg']])),
+    'conns.options own'   => static fn(array $i): array => $isoErr($asB(['action' => 'conns.options', 'id' => $i['own'], 'opts' => ['audio' => true, 'drive' => true]])),
+    'conns.options managed' => static fn(array $i): array => $isoErr($asB(['action' => 'conns.options', 'id' => $i['m'], 'opts' => ['audio' => true]])),
+    'conns.options group' => static fn(array $i): array => $isoErr($asB(['action' => 'conns.options', 'id' => $i['mg'], 'opts' => ['audio' => true]])),
+    'conns.options manual' => static fn(array $i): array => $isoErr($asB(['action' => 'conns.options', 'id' => $i['occ'], 'opts' => ['audio' => true]])),
+    'conns.forget_cert own' => static fn(array $i): array => $isoErr($asB(['action' => 'conns.forget_cert', 'id' => $i['own']])),
+    'conns.forget_cert managed' => static fn(array $i): array => $isoErr($asB(['action' => 'conns.forget_cert', 'id' => $i['m']])),
+    'conns.forget_cert group' => static fn(array $i): array => $isoErr($asB(['action' => 'conns.forget_cert', 'id' => $i['mg']])),
+    'conns.password own'  => static fn(array $i): array => $isoErr($asB(['action' => 'conns.password', 'id' => $i['own'], 'password' => 'De-Bruno-1'])),
+    'conns.password managed' => static fn(array $i): array => $isoErr($asB(['action' => 'conns.password', 'id' => $i['m'], 'password' => 'De-Bruno-1'])),
+    'conns.rdg managed'   => static fn(array $i): array => $isoErr($asB(['action' => 'conns.rdg', 'id' => $i['m']])),
+    'conns.rdg group'     => static fn(array $i): array => $isoErr($asB(['action' => 'conns.rdg', 'id' => $i['mg']])),
+    'session.share'       => static fn(array $i): array => $isoErr($asB(['action' => 'session.share', 'sid' => $i['sid'], 'mode' => 'control'])),
+    'session.shares'      => static fn(array $i): array => $isoErr($asB(['action' => 'session.shares', 'sid' => $i['sid']])),
+    'session.unshare'     => static fn(array $i): array => $isoErr($asB(['action' => 'session.unshare', 'sid' => $i['sid'], 'id' => $i['share']])),
+    'session.record'      => static fn(array $i): array => $isoErr($asB(['action' => 'session.record', 'sid' => $i['sid'], 'on' => true])),
+    'profile.session.kill' => static fn(array $i): array => $isoErr($asB(['action' => 'profile.session.kill', 'sid' => $i['sid']])),
+    'recording.info'      => static fn(array $i): array => $isoErr($asB(['action' => 'recording.info', 'sid' => $i['rec']])),
+    'admin.recording'     => static fn(array $i): array => $isoErr($asB(['action' => 'admin.recording', 'sid' => $i['rec']])),   // (recording.info's other name)
+    'recordings.delete'   => static fn(array $i): array => $isoErr($asB(['action' => 'recordings.delete', 'id' => $i['rec']])),
+    'profile.browser.forget' => static fn(array $i): array => $isoErr($asB(['action' => 'profile.browser.forget', 'id' => $i['dev']])),
+    'passkey.delete'      => static fn(array $i): array => $isoErr($asB(['action' => 'passkey.delete', 'id' => $i['pk'], 'password' => $isoPwB])),
+]);
+check('isolation between users: B with A\'s connections (own, the administrator\'s to A or A\'s group, manual), session, recording, browser or passkey: refused as one that does not exist',
+    [$isoFirst($isoApi), $isoSame($isoApi)], [array_merge(array_fill_keys(array_keys($isoApi), $isoNf),
+        ['conns.delete managed' => [403, 'managed'], 'conns.delete group' => [403, 'managed']]), []]);
+// ... the gateway's endpoints: A's connections never connected (nor a session started under A's running one's id, nor A's
+// replaced by B's even with its input token); A's session never sent anything, by no token, another one or a guest link's
+// id; A's clipboard area, print job and recording out of reach
+$isoBeat();
+$isoSend = static fn(string $sid, string $head): int => $isoHttp($isoWb, "rdp.php?a=send&sid=$sid", pack('V', 0) . "\x06", 'POST', $head)[0];
+$isoRdp  = $isoBoth([
+    'stream own'          => static fn(array $i): array => $isoStream($isoWb, ['c' => $i['own'], 'sid' => bin2hex(random_bytes(16))]),
+    'stream managed'      => static fn(array $i): array => $isoStream($isoWb, ['c' => $i['m'], 'sid' => bin2hex(random_bytes(16))]),
+    'stream group'        => static fn(array $i): array => $isoStream($isoWb, ['c' => $i['mg'], 'sid' => bin2hex(random_bytes(16))]),
+    'stream manual'       => static fn(array $i): array => $isoStream($isoWb, ['c' => $i['occ'], 'sid' => bin2hex(random_bytes(16))]),
+    'send no token'       => static fn(array $i): int => $isoSend($i['sid'], ''),
+    'send wrong token'    => static fn(array $i): int => $isoSend($i['sid'], "X-MuDesk-Token: wrong\r\n"),
+    'send B\'s token'     => static fn(array $i): int => $isoSend($i['sid'], "X-MuDesk-Token: bruno-token\r\n"),
+    'send link id'        => static fn(array $i): int => $isoSend($i['sid'], "X-MuDesk-Share: {$i['share']}\r\n"),
+    'watch link id'       => static fn(array $i): array => $isoErr($isoHttp($isoWb, 'rdp.php?a=watch', json_encode(['link' => "{$i['sid']}.{$i['share']}"]))),
+    'clipfile append'     => static fn(array $i): array => $isoErr($isoHttp($isoWb, "rdp.php?a=clipfile&sid={$i['sid']}&n=0&o=16", 'BRUNO')),
+    'clipfile new'        => static fn(array $i): array => $isoErr($isoHttp($isoWb, "rdp.php?a=clipfile&sid={$i['sid']}&n=1&o=0", 'BRUNO')),
+    'clipfile image'      => static fn(array $i): array => $isoErr($isoHttp($isoWb, "rdp.php?a=clipfile&sid={$i['sid']}&n=image.dib&o=0", 'BRUNO')),
+    'print'               => static fn(array $i): array => $isoErr($isoHttp($isoWb, "rdp.php?a=print&sid={$i['sid']}&job=1")),
+    'replay'              => static fn(array $i): array => $isoErr($isoHttp($isoWb, 'rdp.php?a=replay', json_encode(['sid' => $i['rec']]))),
+]);
+$isoOver = [$isoStream($isoWb, ['c' => $isoBc['id'], 'sid' => $isoSid]), $isoStream($isoWb, ['c' => $isoBc['id'], 'sid' => bin2hex(random_bytes(16)),
+    'replaces' => $isoSid, 'rtoken' => 'ana-token']), $isoSend($isoBSid, "X-MuDesk-Token: bruno-token\r\n")];   // (B's own: its computer not allowed here; B's token works)
+check('isolation between users: B never connects with A\'s connections, takes or replaces A\'s session, sends to it, nor reaches its clipboard files, print jobs or A\'s recording',
+    [$isoFirst($isoRdp), $isoSame($isoRdp), $isoOver], [['stream own' => ['invalid_request'], 'stream managed' => ['invalid_request'],
+    'stream group' => ['invalid_request'], 'stream manual' => ['invalid_request'], 'send no token' => 404, 'send wrong token' => 404, 'send B\'s token' => 404,
+    'send link id' => 404, 'watch link id' => [404, 'share_ended'], 'clipfile append' => [404, 'session'], 'clipfile new' => [404, 'session'],
+    'clipfile image' => [404, 'session'], 'print' => $isoNf, 'replay' => $isoNf], [], [['invalid_request'], ['target_denied'], 204]]);
+// ... the shared folder: A's by any way out of B's own (up, backslashes, a name of spaces or dots, encoded, an absolute path
+// with or without its drive): never read, listed, zipped, written, moved, deleted or made in; A's ZIP id not B's
+$isoBeat();
+$isoUp   = static fn(string $uid, string $rest): array => ["../$uid/$rest", "..\\$uid\\" . str_replace('/', '\\', $rest), "./../$uid/$rest", "x/../../$uid/$rest",
+    ".. /$uid/$rest", "../ $uid/$rest", "... /$uid/$rest", "/../$uid/$rest"];
+$isoAbs  = static fn(string $uid, string $rest): array => [$a = MuDesk\Config::dir("files/$uid/$rest"), str_replace('/', '\\', $a), (string)preg_replace('~^[A-Za-z]:~', '', $a)];
+// (encoded once more: a name of B's own with "%" in it, never decoded again into a way up; only read, as a write makes that name)
+$isoEnc  = static fn(string $uid, string $rest): array => ["..%2f$uid%2f" . str_replace('/', '%2f', $rest), "%2e%2e/$uid/$rest", "%252e%252e/$uid/$rest"];
+$isoAll  = static fn(string $uid, string $rest): array => array_merge($isoUp($uid, $rest), $isoEnc($uid, $rest), $isoAbs($uid, $rest));
+$isoFile = static fn(string $a, string $p, string $more = '', string $body = '', string $method = 'POST'): array =>
+    $isoHttp($isoWb, "files.php?a=$a&p=" . rawurlencode($p) . $more, $body, $method);
+$isoFiles = $isoBoth([
+    'download'            => static fn(array $i): array => array_map(static fn(string $p): array => $isoFile('download', $p, '', '', 'GET'),
+        $isoAll($i['uid'], 'ana-carpeta/ana-secreto.txt')),
+    'thumbnail'           => static fn(array $i): array => array_map(static fn(string $p): array => $isoFile('download', $p, '&view=1', '', 'GET'),
+        $isoAll($i['uid'], 'ana-foto.png')),
+    'list'                => static fn(array $i): array => array_map(static fn(string $p): array => $isoFile('list', $p), $isoAll($i['uid'], 'ana-carpeta')),
+    'tree'                => static fn(array $i): array => $isoFile('tree', '', '', json_encode($isoAll($i['uid'], 'ana-carpeta'))),
+    'zip'                 => static fn(array $i): array => [$isoFile('zip', "../{$i['uid']}", '&n[]=ana-carpeta', '', 'GET'),
+        $isoFile('zip', '', '&n[]=' . rawurlencode("../{$i['uid']}/ana-carpeta"), '', 'GET'), $isoFile('zip', "../{$i['uid']}", '&check=1', '["ana-carpeta"]')],
+    'upload'              => static fn(array $i): array => array_map(static fn(string $p): array => $isoFile('upload', $p, '&o=0&last=1', 'BRUNO'),
+        array_merge($isoUp($i['uid'], 'ana-carpeta/ana-secreto.txt'), $isoUp($i['uid'], 'ana-carpeta/de-bruno.txt'))),
+    'delete'              => static fn(array $i): array => array_map(static fn(string $p): array => $isoFile('delete', $p),
+        array_merge($isoUp($i['uid'], 'ana-carpeta/ana-secreto.txt'), $isoUp($i['uid'], 'ana-carpeta'))),
+    'move'                => static fn(array $i): array => [$isoFile('move', "../{$i['uid']}/ana-carpeta/ana-secreto.txt", '&to=robado.txt'),
+        $isoFile('move', 'bruno.txt', '&to=' . rawurlencode("../{$i['uid']}/ana-carpeta/de-bruno.txt")), $isoFile('move', 'bruno.txt', '&to=' . rawurlencode(".. /{$i['uid']}/de-bruno.txt"))],
+    'mkdir'               => static fn(array $i): array => [$isoFile('mkdir', "../{$i['uid']}", '&n=de-bruno'), $isoFile('mkdirs', '', '', json_encode(["../{$i['uid']}/de-bruno", ".. /{$i['uid']}/de-bruno"]))],
+]);
+$isoZipB = $isoFile('zip', '', "&z=$isoZip", '', 'GET');
+$isoZipA = $isoHttp($isoWa, "files.php?a=zip&p=&z=$isoZip", '', 'GET');
+// (what each way out is depends on the system, a 400 or a 404; never a success nor A's content. The plain "../" one refused
+// as a path out of the folder, as everywhere)
+$isoWon  = static fn(array $rs): array => array_keys(array_filter($rs, static fn(array $r): bool => $r[0] < 400 || str_contains($r[1], 'ANA-')));
+$isoF    = $isoFiles;
+check('isolation between users: B reaches nothing of A\'s shared folder, by no path (up, backslashes, dots and spaces, encoded, absolute), nor A\'s ZIP; the same answer as for a user that does not exist',
+    [array_map(static fn(array $rs): array => array_unique(array_column($rs, 0)), [$isoF['download'][0], $isoF['thumbnail'][0]]),
+     array_map($isoWon, [$isoF['list'][0], $isoF['upload'][0], $isoF['delete'][0], $isoF['move'][0], $isoF['mkdir'][0]]),
+     array_map($isoErr, [$isoF['list'][0][0], $isoF['upload'][0][0], $isoF['upload'][0][8], $isoF['delete'][0][0], $isoF['delete'][0][8], $isoF['move'][0][0],
+        $isoF['move'][0][1], $isoF['mkdir'][0][0], $isoF['mkdir'][0][1]]),
+     $isoF['tree'][0], array_column($isoF['zip'][0], 0), $isoSame($isoFiles), $isoZipB[0], [$isoZipA[0], str_contains($isoZipA[1], 'ANA-CONTENIDO')]],
+    [[[404], [404]], [[], [], [], [], []], array_merge(array_fill(0, 8, [400, 'invalid_path']), [[400, 'invalid_name']]),
+     [200, '{"dirs":[]}'], [404, 404, 404], [], 404, [200, true]]);
+// ... every administration action refused (403), whatever A's ids it is given: their names read from api.php, so a new one is
+// in this list as soon as it is written (admin.recording, recording.info's other name, is a user's own above)
+$isoBeat();
+preg_match_all("~case '(admin\.[a-z_.]+)':~", (string)file_get_contents(__DIR__ . '/../public/api.php'), $isoAdm);
+$isoAdmin = array_values(array_diff($isoAdm[1], ['admin.recording']));
+$isoAdmSeen = [];
+foreach ($isoAdmin as $isoAction) {
+    $isoAdmSeen[$isoAction] = $isoErr($asB(['action' => $isoAction, 'id' => $isoA['id'], 'uid' => $isoA['id'], 'sid' => $isoSid, 'on' => true, 'delete' => 1,
+        'username' => 'iso-ana', 'password' => 'De-Bruno-' . bin2hex(random_bytes(6)), 'role' => 'admin', 'enabled' => false, 'forget' => true,
+        'conn' => ['id' => $isoM['id'], 'name' => 'De Bruno', 'host' => '127.0.0.26'], 'users' => [$isoB['id']],
+        'group' => ['id' => $isoG['id'], 'name' => 'Ana-grupo', 'members' => [$isoB['id']]], 'settings' => ['users_create_conns' => false],
+        'csv' => "host,users\n127.0.0.26,iso-bruno\n", 'host' => '127.0.0.21', 'port' => 3389, 'fingerprint' => '', 'filter' => ['user' => 'iso-ana'], 'day' => date('Y-m-d')]));
+}
+check('isolation between users: every administration action refused to B (403), with A\'s ids', [count($isoAdmin) > 30, $isoAdmSeen],
+    [true, array_fill_keys($isoAdmin, [403, 'forbidden'])]);
+// ... and B's own lists hold B's things only: connections, manual ones, remote sessions, known browsers, recordings, files,
+// passkeys; nothing of A (ids, names, computers, contents) in any answer B got, headers too. A's data as it was; A's session
+// sent nothing but what A's own browser sends now
+$isoBeat();
+[, $isoBl]  = $asB(['action' => 'conns.list']);
+[, $isoBa]  = $asB(['action' => 'profile.activity']);
+$isoBs     = $asB(['action' => 'state'])[1]['user'] ?? [];
+$isoLists  = [array_values(array_intersect(array_column($isoBl['conns'] ?? [], 'id'), [$isoBc['id'], $isoOwn['id'], $isoM['id'], $isoMG['id']])),
+    $isoBl['occasional'] ?? null, array_column($isoBa['sessions'] ?? [], 'sid'),
+    $isoBa['browsers'] ?? null, $asB(['action' => 'recordings.mine'])[1]['recordings'] ?? null,
+    array_column(json_decode($isoFile('list', '', '&count=1')[1], true)['items'] ?? [], 'name'), [$isoBs['id'] ?? null, $isoBs['passkeys'] ?? null]];
+$isoMarks  = [$isoA['id'], 'iso-ana', $isoOwn['id'], 'Ana-equipo-propio', $isoM['id'], 'Ana-del-admin', $isoMG['id'], 'Ana-del-grupo', $isoG['id'], 'Ana-grupo',
+    $isoOcc, '127.0.0.21', '127.0.0.23', '127.0.0.24', '127.0.0.25', $isoSid, $isoLink['id'], $isoRec, $isoDev, 'Ana-navegador', '192.0.2.21', $isoPk, 'Ana-llave',
+    'ana-carpeta', 'ana-secreto', 'ana-foto', 'ANA-', $isoZip];
+$isoAfter  = $isoState();
+$isoCtl    = $isoHttp($isoWa, "rdp.php?a=send&sid=$isoSid", pack('V', 0) . "\x06", 'POST', "X-MuDesk-Token: ana-token\r\n")[0];
+for ($isoIn = [], $end = microtime(true) + 5; microtime(true) < $end && !in_array("\x06", $isoIn, true); usleep(20000)) {
+    array_push($isoIn, ...$isoS->read());
+}
+check('isolation between users: B\'s lists hold B\'s things only; nothing of A in any answer B got; A\'s data unchanged, A\'s session sent nothing by B',
+    [$isoLists, array_values(array_filter($isoMarks, static fn(string $m): bool => $m !== '' && str_contains($isoGot, $m))), strlen($isoGot) > 10000,
+     array_keys(array_filter($isoAfter, static fn($v, int $k): bool => $v !== $isoBefore[$k], ARRAY_FILTER_USE_BOTH)), $isoCtl, $isoIn],   // (which of A's changed)
+    [[[$isoBc['id']], [], [$isoBSid], [], [], ['bruno.txt'], [$isoB['id'], []]], [], true, [], 204, ["\x06"]]);
+// all of it gone: sessions (their print job and clipboard files with them), recording, the administrator's connections, the
+// group, both users (their connections, certificates and files), their web sessions and locks; the settings as they were
+$isoS->close();
+$isoBS->close();
+MuDesk\Recording::delete($isoRec);
+MuDesk\Connections::deleteManaged($isoM['id']);
+MuDesk\Connections::deleteManaged($isoMG['id']);
+MuDesk\Groups::delete($isoG['id']);
+foreach ([[$isoA, $isoWa], [$isoB, $isoWb]] as [$isoU, $isoW]) {
+    MuDesk\Users::delete($isoU['id']);
+    @unlink("$tmp/data/sessions/sess_{$isoW[0]}");
+    @unlink(MuDesk\Config::dir("tmp/upload-{$isoU['id']}.lock"));
+}
+MuDesk\Settings::save($isoWas);
 
 proc_terminate($web);
 proc_close($web);
@@ -9577,8 +14484,8 @@ file_put_contents("$papp/ok/public/assets/logo.png", 'another image');
 [, $h3] = $page('GET', 'ok/public/index.php', 'text/html', 'es');
 $fp = static fn(string $h): string => preg_match('~data-build="([0-9a-f]{10})"~', $h, $m) ? $m[1] : '';
 check('page: scripts and styles addressed with the fingerprint of their files, the same in the state; it changes with them only', [
-    $fp($h1) !== '', str_contains($h1, 'src="assets/app.js?v=' . MuDesk\VERSION . '-' . $fp($h1) . '"'), str_contains($h1, 'href="assets/app.css?v=' . MuDesk\VERSION . '-' . $fp($h1) . '"'),
-    (json_decode($j1, true)['build'] ?? null) === $fp($h1), $fp($h2) !== $fp($h1), $fp($h3) === $fp($h2)], [true, true, true, true, true, true]);
+    $fp($h1) !== '', str_contains($h1, 'src="assets/app.js?v=' . $fp($h1) . '"'), str_contains($h1, 'href="assets/app.css?v=' . $fp($h1) . '"'),
+    (json_decode($j1, true)['build'] ?? null) === $fp($h1), $fp($h2) !== $fp($h1), $fp($h3) === $fp($h2), str_contains($h1, MuDesk\VERSION)], [true, true, true, true, true, true, false]);
 check('housekeeping: started by the interface\'s requests (its hourly mark made by the first one)', is_file("$papp/ok/data/run/maintenance"), true);
 check('state: which version runs not told before signing in', array_key_exists('version', (array)json_decode($j1, true)) && json_decode($j1, true)['version'] === null, true);
 // out of memory last: on PHP 8.1 at GitHub the built-in server stopped there, and the checks after it failed with it
@@ -9588,7 +14495,7 @@ proc_close($pweb);
 $log = (string)file_get_contents("$papp/server.log");
 // (PHP 8.1's built-in server at GitHub, Ubuntu and Windows, stops on running out of memory before any page is sent, also
 // without exit() in the shutdown function; it is a development server only. There the out-of-memory page is said not
-// checkable instead of failing: it is checked with PHP 8.1 elsewhere and with 8.2 to 8.5 everywhere)
+// checkable instead of failing: it is checked with PHP 8.1 elsewhere and with 8.2 to 8.6 everywhere)
 $oomHere = !($s5 === 0 && PHP_VERSION_ID < 80200);
 if (!$oomHere) {
     echo "NOTE out-of-memory page not checkable here: PHP " . PHP_VERSION . "'s built-in server stopped on it\n";
@@ -9607,6 +14514,14 @@ foreach (['data_dir', 'tmp_dir', 'php', 'https', 'client_ip', 'config_proxies', 
 }
 check('error page: every error in both languages; "try again" only where reloading can help', [array_unique($texts), $retries],
     [[true], [true, true, false, false, true, true, false, false, false, false, false, false, true, true, true, true]]);
+// ... and it needs nothing written for PHP 8 to say that the PHP is too old (before, it loaded Http, which an older PHP cannot
+// read: that page ended with a parse error); here, in a PHP of its own, which classes it loads
+$epCode = 'spl_autoload_register(static function (string $c): void { echo $c, "\n"; require ' . var_export(__DIR__ . '/../src/', true)
+    . ' . substr($c, 7) . ".php"; }); MuDesk\ErrorPage::output(500, "php");';
+$epRun = proc_open([PHP_BINARY, '-r', $epCode], [1 => ['pipe', 'w'], 2 => ['pipe', 'w']], $epPipes);
+$epOut = [trim((string)stream_get_contents($epPipes[1])), trim((string)stream_get_contents($epPipes[2]))];
+proc_close($epRun);
+check('error page: the "PHP too old" one loads nothing written for PHP 8', $epOut, ['MuDesk\ErrorPage', 'MuDeskClient: php']);
 
 // PHP cannot write to its temporary folder (upload_tmp_dir and sys_temp_dir point nowhere): it drops a request body over
 // 16 KB, with a warning, before the script starts. The answer says so (and the log), instead of going on with an empty
@@ -9669,7 +14584,8 @@ stream_set_blocking($conn, true);
 stream_socket_enable_crypto($conn, true, STREAM_CRYPTO_METHOD_TLS_SERVER);
 usleep(300000);              // the client fills the buffers with data nobody reads
 fclose($conn);               // closing with unread data resets the connection
-$end = microtime(true) + 5;
+// (WSL 1 does not wake a socket waited on to write when its peer resets it, as Linux does: there, the write's own 15 s)
+$end = microtime(true) + (str_contains(php_uname('r'), 'Microsoft') ? 20 : 5);
 while (proc_get_status($proc)['running'] && microtime(true) < $end) {
     usleep(20000);
 }
@@ -9802,6 +14718,55 @@ $tmpOwn = [str_starts_with(basename(MuDesk\Sessions::tmpSock($deadS)), MuDesk\Se
 check('housekeeping: unfinished writes, dead sessions (their files, folder and socket), expired web sessions and deleted users\' locks removed; a recent write, a user\'s file, a running session, another installation\'s socket kept; once an hour',
     [array_keys(array_filter($swept)), array_values($stayed), is_dir(MuDesk\Config::dir("tmp/$deadS")), $notYet, $tmpOwn, $legacyKept],
     [[], array_fill(0, count($kept), true), false, true, [true, true, true], true]);
+// lock files this account's only from the moment they are made, a store's and a key file's, the audit's with its day and
+// .last too, the umask put back (before, made with the umask: 0644, and another account of a shared server could open a
+// store's lock and hold it, every sign-in waiting, or read the audit); those an earlier version left so, made this account's
+// only by the housekeeping
+if (PHP_OS_FAMILY !== 'Windows') {
+    @mkdir("$tmp/lk/data", 0700, true);
+    file_put_contents("$tmp/lk/config.php", '<?php return ["data_dir" => ' . var_export("$tmp/lk/data", true) . '];');
+    file_put_contents("$tmp/lkwatch.php", '<?php require $argv[1]; umask(0022); MuDesk\Config::load($argv[2]);'
+        . ' MuDesk\Store::update("lockcheck", static function (array &$d): void { $d["x"] = 1; }); MuDesk\Audit::log("lock_check", [], "lk", true);'
+        . ' @mkdir(MuDesk\Config::dir("run"), 0700, true); @mkdir(MuDesk\Config::dir("files"), 0700, true);'
+        . ' (new ReflectionMethod(MuDesk\Sessions::class, "bury"))->invoke(null, str_repeat("a", 32));'
+        . ' (new ReflectionMethod(MuDesk\Files::class, "counter"))->invoke(null, "lk", static fn(int &$u): int => $u);'
+        . ' $m = static fn(string $f): string => decoct(fileperms(MuDesk\Config::dir($f)) & 0777);'
+        . ' echo json_encode([$m("lockcheck.json.lock"), $m("secret.php.lock"), $m("audit/.lock"), $m("audit/" . date("Y-m-d") . ".jsonl"), $m("audit/.last"),'
+        . ' $m("run/register.lock"), $m("files/lk.quota"), decoct(umask())]);');
+    $lkP = proc_open([PHP_BINARY, "$tmp/lkwatch.php", __DIR__ . '/../src/bootstrap.php', "$tmp/lk/config.php"], [1 => ['pipe', 'w'], 2 => ['pipe', 'w']], $lkPipes);
+    $lkOut = stream_get_contents($lkPipes[1]) . stream_get_contents($lkPipes[2]);
+    proc_close($lkP);
+    MuDesk\Files::remove("$tmp/lk");
+    @unlink("$tmp/lkwatch.php");
+    @mkdir(MuDesk\Config::dir('files'), 0700, true);
+    $lkOld = [MuDesk\Config::dir('lockold.json.lock'), MuDesk\Config::dir('run/lockold.lock'), MuDesk\Config::dir('audit/.lock'), MuDesk\Config::dir('files/lockold.quota')];
+    foreach ($lkOld as $lkF) {
+        touch($lkF);
+        chmod($lkF, 0644);
+    }
+    MuDesk\Maintenance::run();
+    clearstatcache();
+    $lkSeen = array_map(static fn(string $f): string => decoct(fileperms($f) & 0777), $lkOld);
+    @unlink($lkOld[0]);
+    @unlink($lkOld[1]);
+    @unlink($lkOld[3]);
+    check('lock files, quota counters and the audit\'s files never readable by others, from the moment they are made (the umask put back); those left so by an earlier version made so by the housekeeping',
+        [$lkOut, $lkSeen], ['["600","600","600","600","600","600","600","22"]', ['600', '600', '600', '600']]);
+}
+// the web server's files given with the project: in Docker's, no value but MUDESK_WORKERS left for the environment to give (the
+// install.sh of 1.4.0, which an update runs, gives no other: Apache did not start); Apache tries a service just restarted at
+// once (retry=0), there and in every example of the documentation
+$apDocs = [];
+foreach (['docker/apache.conf', 'docs/HOSTING.md', 'docs/es/HOSTING.md', 'docs/WEBSOCKET.md', 'docs/es/WEBSOCKET.md'] as $apF) {
+    if (is_file(__DIR__ . "/../$apF")) {                                 // (an installation may go without its documentation)
+        preg_match_all('~ProxyPass ws://\S+?(?:ws|Gateway/)(?= |`|\s)(?! retry=0)~', (string)file_get_contents(__DIR__ . "/../$apF"), $apM);
+        $apDocs = [...$apDocs, ...array_map(static fn(string $l): string => "$apF: $l", $apM[0])];
+    }
+}
+$apText = preg_replace('/^\s*#.*$/m', '', (string)@file_get_contents(__DIR__ . '/../docker/apache.conf'));
+preg_match_all('/\$\{(MUDESK\w*)\}/', (string)$apText, $apM);
+check('Apache: Docker\'s configuration takes no value but MUDESK_WORKERS; the WebSocket service tried at once after a restart, there and in the documentation',
+    [array_values(array_unique($apM[1])), $apDocs], [is_file(__DIR__ . '/../docker/apache.conf') ? ['MUDESK_WORKERS'] : [], []]);
 @unlink(MuDesk\Config::dir('hosts/x.json.0a1b2c3d.tmp'));
 MuDesk\Files::remove(MuDesk\Config::dir('tmp/restore-old-0123456789ab'));
 @unlink(MuDesk\Config::dir("run/$liveS.json"));

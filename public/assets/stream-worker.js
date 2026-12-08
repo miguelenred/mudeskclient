@@ -30,7 +30,25 @@ function look() {
   ctrl?.abort();
   ws?.close();
 }
-const gfxOut = (op, transfer) => postMessage({ t: 'gfx', op }, transfer);
+// the graphics pipeline's operations of one channel message go to the page in one message (a message each: 450 small ones
+// took 7.6 ms of the two threads, one 0.8 ms); those made later (a video picture decoded, the watchdog) in one of their own,
+// at the end of the task that made them. The page draws a message's operations together (GfxSurfaces.applyAll)
+// A message's operations held past 64 MB of pixels go then, in their order, and the rest after them: before, all of one
+// message went together (68 bytes from the server made 3 GiB of pixels, held here at once)
+let gfxOps = [], gfxMove = [], gfxHeld = false, gfxBytes = 0;
+const GFX_HELD_MAX = 64 << 20;
+function gfxSend() {
+  if (gfxOps.length) postMessage({ t: 'gfx', ops: gfxOps }, gfxMove);
+  gfxOps = [];
+  gfxMove = [];
+  gfxBytes = 0;
+}
+const gfxOut = (op, transfer = []) => {                  // (a note, a log, a refresh: nothing to move)
+  gfxOps.push(op);
+  for (const x of transfer) { gfxMove.push(x); gfxBytes += x.byteLength || 0; }   // (a video frame: none of its own here)
+  if (gfxBytes > GFX_HELD_MAX) gfxSend();
+  else if (!gfxHeld && gfxOps.length === 1) queueMicrotask(gfxSend);
+};
 let gfx = new GfxPipeline(gfxOut);
 
 /**
@@ -83,9 +101,11 @@ function playCmd({ cmd, v }) {
 /** The gateway connected again (a guest joined a shared session): every decoder starts anew, as on a new connection. */
 function reset() {
   gfx.dispose();                                         // (AVC444's decoders too: their late pictures went to the new one)
-  const { stats, software } = gfx;
+  // (the desktop the page asked for, too: before, lost here, the surfaces were measured against the output the server
+  // declares alone once the connection was made again, a late redirection's or a guest's: four of 8192 x 8192 passed)
+  const { stats, software, asked } = gfx;
   gfx = new GfxPipeline(gfxOut);
-  Object.assign(gfx, { stats, software });
+  Object.assign(gfx, { stats, software, asked });
   orders = new OrderParser();
   bulk = new CompressedStream();
   palette.fill(0);
@@ -102,6 +122,11 @@ function frame(type, d) {
     const now = Date.now();
     if (watch.ping && now - watch.ping <= PING_GAP) watch.armed = true;
     watch.ping = now;
+  }
+  // a guest's or a recording's stream: the desktop its owner asked for, when the gateway says it (a status's "area": the
+  // largest said), the surfaces measured against it (see GfxPipeline#room); an owner's page says its own (cmd 'size')
+  if (type === 3) {
+    try { const a = +JSON.parse(new TextDecoder().decode(d)).area; if (a > 0) gfx.asked = Math.max(gfx.asked, a); } catch { /* (the page reads it) */ }
   }
   if (type === 14) {                                     // (and told to the page, below)
     reset();
@@ -132,14 +157,27 @@ function frame(type, d) {
     }
     post();
   } else if (type === 1 && d[0] === 0) {
-    if (!orders.parse(d.subarray(1), bpp, (cmd) => postMessage({ t: 'op', cmd }, cmd.px ? [cmd.px.buffer] : []), palette, maxBitmap)) {
-      postMessage({ t: 'log', msg: 'unsupported drawing order' });
-    }
+    // the orders of an update to the page together too, as the bitmaps above (a console's screenful of text, 335 orders:
+    // 57 ms a message each, 45 ms together); up to 256 in a message, and 4 million pixels of cached bitmaps
+    let cmds = [], move = [], pixels = 0;
+    const post = () => { if (cmds.length) postMessage({ t: 'ops', cmds }, move); cmds = []; move = []; pixels = 0; };
+    const ok = orders.parse(d.subarray(1), bpp, (cmd) => {
+      cmds.push(cmd);
+      if (cmd.px) { move.push(cmd.px.buffer); pixels += cmd.px.length; }
+      if (cmds.length === 256 || pixels >= 1 << 22) post();
+    }, palette, maxBitmap);
+    post();
+    if (!ok) postMessage({ t: 'log', msg: 'unsupported drawing order' });
   } else if (type === 9) {
+    gfxHeld = true;
     try {
       gfx.onData(d);
     } catch (e) {
+      gfxSend();
       postMessage({ t: 'log', msg: 'gfx: ' + e.message });
+    } finally {
+      gfxHeld = false;
+      gfxSend();
     }
   } else if (type === 1 && d[0] === 2) {
     paletteUpdate(d.subarray(1), palette);
@@ -243,6 +281,7 @@ onmessage = async ({ data }) => {
   if (data.cmd === 'send') { if (ws?.readyState === 1) ws.send(data.body); return; }   // (input, through the service)
   if (data.cmd === 'token') { if (ws?.readyState === 1) ws.send(JSON.stringify({ token: data.token })); return; }
   if (data.cmd === 'diag') { gfx.stats = {}; diag ||= setInterval(diagTick, 10000); return; }
+  if (data.cmd === 'size') { gfx.asked = Math.max(gfx.asked, +data.area || 0); return; }   // (the desktop the page asks for: see GfxPipeline#room)
   if (data.cmd) { playCmd(data); return; }
   Object.assign(play, { on: !!data.timed, from: data.from || 0, speed: data.speed || 1, paused: false, at: 0, ms: data.from || 0, told: 0, whole: false,
     exp: !!data.exp, cur: 0, dirty: false, drawn: 0, cap: -1, ack: null });

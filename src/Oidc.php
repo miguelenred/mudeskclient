@@ -49,6 +49,16 @@ final class Oidc
         return ($p['scheme'] ?? '') === 'https' || (($p['scheme'] ?? '') === 'http' && in_array($p['host'], ['127.0.0.1', 'localhost', '[::1]'], true));
     }
 
+    /**
+     * An endpoint the provider's configuration gives: as an issuer (validIssuer), and a query allowed (one that names the
+     * provider's policy, say). Before, refused: such a provider could not be used.
+     */
+    private static function validEndpoint(string $url): bool
+    {
+        $q = strpos($url, '?');
+        return self::validIssuer($q === false ? $url : substr($url, 0, $q)) && !str_contains($url, '#');
+    }
+
     /** Where the provider sends the browser back: oidc.php next to the page (to be registered with the provider). */
     public static function redirectUri(): string
     {
@@ -59,16 +69,18 @@ final class Oidc
         return (Http::isHttps() ? 'https' : 'http') . '://' . ($_SERVER['HTTP_HOST'] ?? 'localhost') . $dir . '/oidc.php';
     }
 
-    /** The provider's address to send the browser to, with this browser's state, nonce and PKCE verifier kept. */
     /**
+     * The provider's address to send the browser to, with this browser's state, nonce and PKCE verifier kept.
      * $link: the id of a user linking their own account to the provider's (from their profile, signed in: see oidc.php), kept
-     * in the flow, sealed with the rest (the provider's redirect back brings no Strict session cookie).
+     * in the flow, sealed with the rest (the provider's redirect back brings no Strict session cookie), with the account's
+     * version of now (its "sv": a password changed or reset, or a link undone, changes it): oidc.php links only the account as
+     * it was. Before, a flow started before an administrator's reset linked the account again after it.
      */
     public static function start(?string $link = null): string
     {
         $conf = self::configuration() ?? throw new \RuntimeException('oidc_provider');
         $flow = ['state' => self::random(), 'nonce' => self::random(), 'verifier' => self::random(), 'exp' => time() + self::FLOW]
-            + ($link !== null ? ['link' => $link] : []);
+            + ($link !== null ? ['link' => $link, 'sv' => (int)(Users::get($link)['sv'] ?? 1)] : []);
         self::cookie(self::b64(Crypto::encrypt(Crypto::appKey(), json_encode($flow), 'oidc-flow')), time() + self::FLOW);
         return $conf['authorization_endpoint'] . (str_contains($conf['authorization_endpoint'], '?') ? '&' : '?') . http_build_query([
             'response_type' => 'code', 'client_id' => Settings::get('oidc_client_id'), 'redirect_uri' => self::redirectUri(),
@@ -83,7 +95,7 @@ final class Oidc
      */
     public static function finish(array $q): array|string
     {
-        $raw  = self::unb64((string)($_COOKIE[self::COOKIE] ?? ''));
+        $raw  = self::unb64((string)($_COOKIE[Auth::cookie(self::COOKIE)] ?? ''));
         $flow = $raw === false ? null : json_decode((string)Crypto::decrypt(Crypto::appKey(), $raw, 'oidc-flow'), true);
         self::cookie('', 1);                                // used once, whatever happens
         if (!is_array($flow) || !is_int($flow['exp'] ?? null) || $flow['exp'] < time() || !is_string($flow['state'] ?? null)
@@ -120,7 +132,9 @@ final class Oidc
         if ($domains !== [] && !in_array(strtolower(substr((string)strrchr($name, '@'), 1)), $domains, true)) {
             return 'oidc_domain';
         }
-        return ['name' => $name, 'sub' => $claims['sub'], 'iss' => (string)$claims['iss'], 'link' => is_string($flow['link'] ?? null) ? $flow['link'] : null];
+        return ['name' => $name, 'sub' => $claims['sub'], 'iss' => (string)$claims['iss'], 'link' => is_string($flow['link'] ?? null) ? $flow['link'] : null,
+            'sv' => is_int($flow['sv'] ?? null) ? $flow['sv'] : null,   // (the linking account's version when the flow began)
+            'groups' => Groups::fromClaims($claims, (string)Settings::get('oidc_groups_claim'))];   // (its groups there: see Groups)
     }
 
     /** The claims of a valid ID token, or 'oidc_token' (bad signature, issuer, audience, time or nonce). */
@@ -179,16 +193,16 @@ final class Oidc
         }
         [$status, $body] = self::http(rtrim($iss, '/') . '/.well-known/openid-configuration');
         $conf = json_decode($body, true);
-        if ($status !== 200 || !is_array($conf) || ($conf['issuer'] ?? null) !== $iss) {
+        $ok   = $status === 200 && is_array($conf) && ($conf['issuer'] ?? null) === $iss;
+        foreach (['authorization_endpoint', 'token_endpoint', 'jwks_uri'] as $k) {
+            $ok = $ok && is_string($conf[$k] ?? null) && self::validEndpoint($conf[$k]);
+        }
+        if (!$ok) {
+            // (an endpoint that is not valid too: before, not kept, and every sign-in asked the provider again)
             Store::update('oidc', static function (array &$d) use ($iss): void {
                 $d = ['issuer' => $iss, 'failed' => time()];
             });
             return null;
-        }
-        foreach (['authorization_endpoint', 'token_endpoint', 'jwks_uri'] as $k) {
-            if (!is_string($conf[$k] ?? null) || !self::validIssuer($conf[$k])) {
-                return null;
-            }
         }
         $conf = array_intersect_key($conf, array_flip(['issuer', 'authorization_endpoint', 'token_endpoint', 'jwks_uri']));
         Store::update('oidc', static function (array &$d) use ($iss, $conf): void {
@@ -279,9 +293,9 @@ final class Oidc
 
     private static function cookie(string $value, int $expires): void
     {
-        $_COOKIE[self::COOKIE] = $value;
+        $_COOKIE[Auth::cookie(self::COOKIE)] = $value;
         if (!headers_sent()) {
-            setcookie(self::COOKIE, $value, ['expires' => $expires, 'path' => '/', 'secure' => Http::isHttps(), 'httponly' => true, 'samesite' => 'Lax']);
+            setcookie(Auth::cookie(self::COOKIE), $value, ['expires' => $expires, 'path' => '/', 'secure' => Http::isHttps(), 'httponly' => true, 'samesite' => 'Lax']);
         }
     }
 

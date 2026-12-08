@@ -15,6 +15,8 @@ export const HISTORY = 25, HISTORY_TEXT = 1 << 20, HISTORY_IMAGE = 4 << 20;
 /** How long a drop waits for the application there to ask for the files (ms): measured 1.8 s on the Windows 11 desktop,
  *  longer when Windows is busy; without it, they are pasted by hand (a late answer still says they were pasted). */
 export const PASTE_WAIT = 10000;
+const SETTLE = 3000;                                       // ms from a connection's start: the remote lists that come are not copies made now
+const READY = 60000;                                       // ms, at most, that what goes with a connection being made again waits for it
 const fits = (text) => text.length <= HISTORY_TEXT / 3 || enc.encode(text).length <= HISTORY_TEXT;
 const canvas = (w, h) => Object.assign(document.createElement('canvas'), { width: w, height: h });
 
@@ -35,8 +37,21 @@ async function dibToPng(u8) {
   // what the header says must be there (a 40-byte image claiming 16000 x 16000 made 1 GB and a long loop on the page)
   if (w <= 0 || h <= 0 || w * h > 1 << 26 || ![1, 4, 8, 16, 24, 32].includes(bpp) || off + stride * h > u8.length) throw new Error('DIB');
   const img = new ImageData(w, h);
+  // up to 256 colours: each one's pixel as a word, looked up (before, worked out pixel by pixel: 8 MB of 1 bit took 3.5 s)
+  const words = bpp <= 8 && new Uint32Array(img.data.buffer), table = words && new Uint32Array(256);
+  if (words) {
+    const px = new Uint8Array(table.buffer);
+    for (let i = 0; i < 1 << bpp; i++) px.set([u8[pal + i * 4 + 2], u8[pal + i * 4 + 1], u8[pal + i * 4], 255], i * 4);
+  }
   for (let y = 0; y < h; y++) {
     const row = off + (topDown ? y : h - 1 - y) * stride;
+    if (words) {
+      const mask = (1 << bpp) - 1;
+      for (let x = 0, o = y * w, p = row; x < w; p++) {
+        for (let s = 8 - bpp, v = u8[p]; s >= 0 && x < w; s -= bpp, x++) words[o++] = table[(v >> s) & mask];
+      }
+      continue;
+    }
     for (let x = 0; x < w; x++) {
       let r, g, b;
       if (bpp === 32 || bpp === 24) { const p = row + x * (bpp >> 3); b = u8[p]; g = u8[p + 1]; r = u8[p + 2]; }
@@ -44,10 +59,6 @@ async function dibToPng(u8) {
         const v = u8[row + x * 2] | (u8[row + x * 2 + 1] << 8);
         if (comp === 3) { r = (v >> 11) << 3; g = ((v >> 5) & 0x3f) << 2; b = (v & 0x1f) << 3; }
         else { r = ((v >> 10) & 0x1f) << 3; g = ((v >> 5) & 0x1f) << 3; b = (v & 0x1f) << 3; }
-      } else {
-        const per = 8 / bpp, byte = u8[row + Math.floor(x / per)];
-        const idx = (byte >> ((per - 1 - (x % per)) * bpp)) & ((1 << bpp) - 1);
-        b = u8[pal + idx * 4]; g = u8[pal + idx * 4 + 1]; r = u8[pal + idx * 4 + 2];
       }
       const o = (y * w + x) * 4;
       img.data[o] = r; img.data[o + 1] = g; img.data[o + 2] = b; img.data[o + 3] = 255;
@@ -121,8 +132,17 @@ const download = (blob, name) => {
 };
 
 export class ClipboardBridge {
-  /** @param ui {toast, t, onChange}  @param history the session window's clipboard history (kept across reconnections) */
-  constructor(session, ui, history = []) {
+  /**
+   * @param ui {toast, t, onChange}  @param history the session window's clipboard history (kept across reconnections)
+   * @param way which way the connection's clipboard and files may go ({clip, files}: 'both', 'to_remote', 'from_remote'),
+   * set by the administrator; the gateway holds to it whatever the page sends, the page only leaves out what would fail
+   */
+  constructor(session, ui, history = [], way = {}) {
+    const clip = way.clip || 'both', files = way.files || 'both';
+    this.in = clip !== 'from_remote';                      // text and images may go to the remote computer
+    this.out = clip !== 'to_remote';                       // ... and come from it
+    this.filesIn = this.in && files !== 'from_remote';
+    this.filesOut = this.out && files !== 'to_remote';
     this.s = session;
     this.ui = ui;
     this.history = history;
@@ -132,6 +152,20 @@ export class ClipboardBridge {
     this.sent = null;                                      // the files sent last to the remote clipboard: { files: [{name, size, done}], state }
     this.progress = null;
     this.lastSent = '';
+    // what this computer's clipboard held when last seen here (as lastSent names it), whether something was copied on the
+    // remote computer since (and whether it was emptied there instead), and whether the user has been elsewhere since, where
+    // something may have been copied here: an older local copy is not sent over the remote one (see #older)
+    this.local = null;
+    this.remoteNewer = false;
+    this.remoteEmpty = false;
+    this.left = true;
+    this.since = -SETTLE;                                  // when the connection was made (performance.now())
+    // the text the remote clipboard holds, copied here or there ({ text, html? }; null: something else, or emptied): a new
+    // connection's clipboard starts empty over there, so it goes again (see connected())
+    this.kept = null;
+    this.going = null;                                     // what was announced last, until the remote computer has it
+    this.dib = null;                                       // the remote image waiting for the one being converted
+    this.converting = false;
     this.ack = null;
     this.pasteWait = PASTE_WAIT;                           // (a field: the tests shorten it)
   }
@@ -142,13 +176,22 @@ export class ClipboardBridge {
     const kind = String.fromCharCode(d[0]), body = d.subarray(1);
     switch (kind) {
       case 'A': this.ack?.(); this.ack = null; break;
-      case 'L': this.#replaced(); break;                  // a new remote clipboard
+      case 'L':                                            // a new remote clipboard; 'L0': emptied
+        this.#replaced();
+        this.remoteEmpty = body[0] === 48;
+        if (this.remoteEmpty) this.lastSent = '';
+        this.holdsFiles = false;
+        this.kept = null;
+        if (performance.now() - this.since >= SETTLE) this.#newer();
+        else this.lastSent = '';                           // (the list a connection begins with: what was there, not a copy made now)
+        break;
       case 'T': {
         let text = new TextDecoder('utf-16le').decode(body);
         text = text.replace(/\0[\s\S]*$/, '');               // up to its NUL: the data block can be larger than the text
         this.remoteText = text;
         this.lastSent = 'T' + text;
-        navigator.clipboard?.writeText(text).catch(() => {});
+        this.kept = text && fits(text) ? { text } : null;
+        navigator.clipboard?.writeText(text).then(() => { this.local = 'T' + text; }, () => {});
         this.#remember({ text }, 'remote');
         this.ui.onChange();
         break;
@@ -160,24 +203,25 @@ export class ClipboardBridge {
           this.remoteText = new DOMParser().parseFromString(html, 'text/html').body.textContent.trim();
           this.lastSent = 'T' + this.remoteText;
         }
+        if (this.remoteText && fits(this.remoteText) && fits(html)) this.kept = { text: this.remoteText, html };
         this.#remember({ text: this.remoteText, html }, 'remote');   // the text item, now with its formatting
         this.ui.onChange();
         const blob = (x, type) => new Blob([x], { type });
-        if (window.ClipboardItem) navigator.clipboard?.write([new ClipboardItem({ 'text/html': blob(html, 'text/html'), 'text/plain': blob(this.remoteText, 'text/plain') })]).catch(() => {});
+        if (window.ClipboardItem) navigator.clipboard?.write([new ClipboardItem({ 'text/html': blob(html, 'text/html'), 'text/plain': blob(this.remoteText, 'text/plain') })])
+          .then(() => { this.local = 'T' + this.remoteText; }, () => {});
         break;
       }
       case 'I':
         this.lastSent = 'I*';                              // the local clipboard gets the remote image: not sent back (syncFromLocal)
-        dibToPng(body).then((png) => {
-          if (this.remoteImage) URL.revokeObjectURL(this.remoteImage);
-          this.remoteImage = URL.createObjectURL(png);
-          if (window.ClipboardItem) navigator.clipboard?.write([new ClipboardItem({ 'image/png': png })]).catch(() => {});
-          this.#remember({ image: png }, 'remote');
-          this.ui.onChange();
-        }).catch(() => {});
+        this.dib = body;
+        this.#convert();
         break;
       case 'F':
-        this.lastSent = '';                                // the remote clipboard holds files: any local text goes
+        this.lastSent = '';                                // the remote clipboard holds files: any local text sent by hand goes
+        this.holdsFiles = true;
+        if (!this.remoteNewer) this.#newer();
+        this.#look();
+        this.progress = null;                              // (a download of the ones before ended with them)
         this.remoteFiles = JSON.parse(new TextDecoder().decode(body));
         this.ui.toast(this.ui.t('remote_files') + ': ' + this.remoteFiles.length);
         this.#refreshFiles();
@@ -203,10 +247,86 @@ export class ClipboardBridge {
         this.onPasted?.(true);
         if (this.sent?.state === 'ready') { this.sent.state = 'pasted'; this.#refreshFiles(); }
         break;
-      case 'R': this.progress = null; this.ui.toast('Error', true); this.#refreshFiles(); break;
+      case 'R': {
+        this.progress = null;
+        let why = null;
+        try { why = JSON.parse(new TextDecoder().decode(body)).error; } catch { /* (an error without its reason) */ }
+        this.ui.toast(why === 'clip_way' ? this.ui.t('e_clip_way') : 'Error', true);
+        this.#refreshFiles();
+        break;
+      }
     }
     this.prev = kind;
   }
+
+  /** The remote images made into PNG one at a time, the newest only (before, each one that came, all at once). */
+  async #convert() {
+    if (this.converting) return;
+    this.converting = true;
+    while (this.dib) {
+      const d = this.dib;
+      this.dib = null;
+      await new Promise((r) => setTimeout(r));             // (the page draws, and newer ones come in, between two of them)
+      if (this.dib) continue;
+      try {
+        const png = await dibToPng(d);
+        if (this.remoteImage) URL.revokeObjectURL(this.remoteImage);
+        this.remoteImage = URL.createObjectURL(png);
+        if (window.ClipboardItem) navigator.clipboard?.write([new ClipboardItem({ 'image/png': png })]).catch(() => {});
+        this.#remember({ image: png }, 'remote');
+        this.ui.onChange();
+      } catch { /* not an image this can read */ }
+    }
+    this.converting = false;
+  }
+
+  /**
+   * A new connection of the session (its first, or made again after a cut): its gateway process holds nothing sent before, and
+   * Windows empties its own clipboard when the new one starts. The text it held, copied here or there, goes again by itself
+   * (before, only with a Ctrl+V after it, and one pressed meanwhile pasted nothing); files copied there are lost, as with any
+   * client. A download of remote files under way ended with the connection before.
+   */
+  connected() {
+    this.lastSent = '';
+    this.since = performance.now();
+    this.remoteNewer = this.remoteNewer && !!this.holdsFiles;   // (no older text of here in the place of files copied there)
+    this.remoteEmpty = false;
+    const before = this.ack;
+    this.ack = null;
+    if (this.kept && this.in) {
+      this.lastSent = 'T' + this.kept.text;
+      this.#announce(this.#bytes(this.kept), this.kept, 5000).then(() => before?.());   // (a paste that waits for it presses its V then)
+    } else before?.();
+    if (this.progress) {
+      this.progress = null;
+      this.ui.toast(this.ui.t('r_network'), true);
+      this.#refreshFiles();
+    }
+  }
+
+  /** Whether files are being sent to the remote clipboard or received from it. */
+  get busy() { return !!this.progress || this.sent?.state === 'uploading'; }
+
+  /**
+   * Whether this computer's clipboard (key) is older than what was copied on the remote computer: the same as when last seen
+   * here, or the user has not been anywhere else since the remote copy. Ctrl+V pastes the remote copy there. Before, the older
+   * local text was sent first and took its place (files copied on the remote computer were never pasted there with Ctrl+V).
+   * The remote clipboard emptied (a password manager does): what is here goes with Ctrl+V (byHand), never by itself.
+   */
+  #older(key, byHand = false) {
+    const older = this.remoteNewer && !(byHand && this.remoteEmpty) && (this.local === key || !this.left);
+    this.local = key;
+    return older;
+  }
+
+  /** Something copied on the remote computer: newer than what is here, until the user goes elsewhere (away()). */
+  #newer() {
+    this.remoteNewer = true;
+    this.left = false;
+  }
+
+  /** The user goes where something may be copied on this computer: another window, a panel, the clipboard history (Win+V). */
+  away() { this.left = true; }
 
   #progress(f) {
     const total = this.remoteFiles.reduce((n, x) => n + (x.dir ? 0 : x.size), 0) || 1;
@@ -311,39 +431,62 @@ export class ClipboardBridge {
 
   // ------------------------------------------------------------ local -> remote
 
-  #announce(bytes) {
-    return new Promise((resolve) => {
+  /**
+   * Something for the remote clipboard (kept: the text it is, see `kept`); done once the remote computer has it, or 2 s later:
+   * 5 s with a connection made again (Windows starts its clipboard anew), counted from when its desktop is back.
+   */
+  #announce(bytes, kept = null, ms = 2000) {
+    this.remoteNewer = false;
+    this.kept = kept;
+    let left = ms;
+    const t0 = performance.now();
+    const p = this.going = new Promise((resolve) => {
       this.ack = resolve;
       this.s.sendClip(bytes);
-      setTimeout(() => { if (this.ack === resolve) { this.ack = null; resolve(); } }, 2000);
-    });
+      const late = () => {
+        if (this.ack !== resolve) return;
+        left = (this.s.token === null || this.s.up === false) && !this.s.stopped && performance.now() - t0 < READY ? 5000 : left - 250;
+        if (left > 0) { setTimeout(late, 250); return; }
+        this.ack = null;
+        resolve();
+      };
+      setTimeout(late, 250);
+    }).then(() => { if (this.going === p) this.going = null; });
+    return p;
+  }
+
+  /** The message that puts a text on the remote clipboard: 'X' and the text, or 'H', its length, the text and its formatting. */
+  #bytes({ text, html }) {
+    const t = enc.encode(text), h = html ? cfHtml(html) : null, at = h ? 5 : 1;
+    const m = new Uint8Array(at + t.length + (h ? h.length : 0));
+    m[0] = h ? 72 : 88;
+    m.set(t, at);
+    if (h) {
+      new DataView(m.buffer).setUint32(1, t.length, true);
+      m.set(h, at + t.length);
+    }
+    return m;
+  }
+
+  /** A text for the remote clipboard; the one it holds already does not go again, but for a connection being made again. */
+  #text(it) {
+    if (this.lastSent === 'T' + it.text && this.s.token !== null) return this.going || Promise.resolve();   // (also stops echoing back what came from the server)
+    this.lastSent = 'T' + it.text;
+    this.#replaced();
+    return this.#announce(this.#bytes(it), fits(it.text) && fits(it.html || '') ? it : null);
   }
 
   sendText(text) {
+    if (!this.in) return Promise.resolve();                // (the administrator's: nothing goes to the remote clipboard)
     this.#remember({ text }, 'local');
-    if (!text || this.lastSent === 'T' + text) return Promise.resolve();
-    this.lastSent = 'T' + text;
-    this.#replaced();
-    const b = enc.encode(text);
-    const m = new Uint8Array(b.length + 1);
-    m[0] = 88;                                             // 'X'
-    m.set(b, 1);
-    return this.#announce(m);
+    return text ? this.#text({ text }) : Promise.resolve();
   }
 
   /** Text with its formatting (HTML): the server gets both and each application pastes the one it prefers. */
   sendHtml(text, html) {
+    if (!this.in) return Promise.resolve();
     this.#remember({ text, html }, 'local');
-    if (this.lastSent === 'T' + text) return Promise.resolve();   // also stops echoing back what came from the server
-    this.lastSent = 'T' + text;
-    this.#replaced();
-    const t = enc.encode(text), h = cfHtml(html);
-    const m = new Uint8Array(5 + t.length + h.length);
-    m[0] = 72;                                             // 'H'
-    new DataView(m.buffer).setUint32(1, t.length, true);
-    m.set(t, 5);
-    m.set(h, 5 + t.length);
-    return this.#announce(m);
+    return this.#text({ text, html });
   }
 
   async #upload(name, blob) {
@@ -358,6 +501,7 @@ export class ClipboardBridge {
   }
 
   async sendImage(blob) {
+    if (!this.in) return;
     this.#remember({ image: blob }, 'local');
     const key = 'I' + blob.size + ':' + blob.type;
     if (this.lastSent === key) return;
@@ -381,6 +525,10 @@ export class ClipboardBridge {
   async sendFiles(files, at = null) {
     if (!files.length || !this.s.sid) return;
     const { t } = this.ui;
+    if (!this.filesIn) {                                   // (the administrator's: files do not go to the remote computer)
+      this.ui.toast(t('e_clip_way_files'), true, 8000);
+      return false;
+    }
     const sent = this.sent = { files: files.map((f) => ({ name: f.name, size: f.size, done: false })), state: 'uploading' };   // shown in the Files panel
     this.#refreshFiles();
     try {
@@ -424,10 +572,13 @@ export class ClipboardBridge {
     if (!dt) return;
     if (dt.files?.length) {
       const images = [...dt.files].filter((f) => f.type.startsWith('image/'));
-      if (images.length === dt.files.length && images.length === 1 && !dt.getData('text/uri-list')) return this.sendImage(images[0]);
+      const image = images.length === dt.files.length && images.length === 1 && !dt.getData('text/uri-list');
+      if (this.#older(image ? `I${images[0].size}:${images[0].type}` : 'F' + [...dt.files].map((f) => `${f.name}:${f.size}:${f.type}:${f.lastModified}`).join('|'), true)) return;
+      if (image) return this.sendImage(images[0]);
       return this.sendFiles([...dt.files]);
     }
     const text = dt.getData('text/plain'), html = dt.getData('text/html');
+    if ((text || html) && this.#older('T' + text, true)) return this.going;
     if (html) return this.sendHtml(text, html);
     if (text) return this.sendText(text);
   }
@@ -467,13 +618,14 @@ export class ClipboardBridge {
   /** Pastes a text of the history into the active remote application (the gateway puts it on the remote clipboard, presses
    *  Ctrl+V and then puts back what the clipboard held: see Cliprdr::typeText). */
   pasteItem(item) {
-    if (!item.image) this.s.pasteText(item.text);
+    if (!item.image && this.in) this.s.pasteText(item.text);
   }
 
   /** Makes an item of the history the current clipboard, here and on the remote computer (then Ctrl+V pastes it). */
   async copyItem(item) {
     if (item.image) {
       if (window.ClipboardItem) navigator.clipboard?.write([new ClipboardItem({ [item.image.type]: item.image })]).catch(() => {});
+      if (!this.in) return;                                // (here only: it may not go to the remote computer)
       this.lastSent = '';                                  // also when the image came from there: it becomes current again
       return this.sendImage(item.image);
     }
@@ -485,19 +637,36 @@ export class ClipboardBridge {
     return item.html ? this.sendHtml(item.text, item.html) : this.sendText(item.text);
   }
 
+  /** What this computer's clipboard holds, if the browser already allows reading it: { key, image } or { key, text, html }. */
+  async #read() {
+    const p = await navigator.permissions?.query({ name: 'clipboard-read' });
+    if (p?.state !== 'granted' || !navigator.clipboard?.read) return null;
+    for (const item of await navigator.clipboard.read()) {
+      const img = item.types.find((x) => x.startsWith('image/'));
+      if (img) {
+        const image = await item.getType(img);
+        return { key: `I${image.size}:${image.type}`, image };
+      }
+      const get = async (type) => (item.types.includes(type) ? (await item.getType(type)).text() : '');
+      const text = await get('text/plain'), html = await get('text/html');
+      if (text || html) return { key: 'T' + text, text, html };
+    }
+    return null;
+  }
+
+  /** Files copied on the remote computer: what is here now is older, and known when the window comes back from another one. */
+  #look() {
+    if (this.in) this.#read().then((c) => { if (c && !this.left) this.local = c.key; }, () => {});
+  }
+
   /** When the window regains focus, mirror the local clipboard if the browser already allows reading it. */
   async syncFromLocal() {
+    if (!this.in) return;
     try {
-      const p = await navigator.permissions?.query({ name: 'clipboard-read' });
-      if (p?.state !== 'granted' || !navigator.clipboard?.read) return;
-      for (const item of await navigator.clipboard.read()) {
-        const img = item.types.find((x) => x.startsWith('image/'));
-        if (img) return this.lastSent === 'I*' ? undefined : this.sendImage(await item.getType(img));
-        const get = async (type) => (item.types.includes(type) ? (await item.getType(type)).text() : '');
-        const text = await get('text/plain'), html = await get('text/html');
-        if (html) return this.sendHtml(text, html);
-        if (text) return this.sendText(text);
-      }
+      const c = await this.#read();
+      if (!c || (c.image && this.lastSent === 'I*') || this.#older(c.key)) return;
+      if (c.image) return this.sendImage(c.image);
+      return c.html ? this.sendHtml(c.text, c.html) : this.sendText(c.text);
     } catch { /* not allowed: Ctrl+V and the panel still work */ }
   }
 }

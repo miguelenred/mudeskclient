@@ -85,7 +85,9 @@ export class WebmRemux {
     this.scale = 1000000;                                // TimecodeScale (ns a tick)
     this.tracks = null;                                  // the Tracks element, as it was
     this.videoTrack = 1;
-    this.clusters = [];                                  // Blobs of the clusters made
+    this.clusters = [];                                  // Blobs of the clusters made, small ones together
+    this.small = [];                                     // ... and those for the next Blob, with their bytes
+    this.smallSize = 0;
     this.offset = 0;                                     // their bytes
     this.cues = [];                                      // [time, offset of its cluster]
     this.open = null;                                    // the cluster being read: {time, parts, end (bytes left, -1: unknown), key}
@@ -130,7 +132,7 @@ export class WebmRemux {
     }
     if (this.state === 'segment' && e.id === 0x1F43B675) {   // a cluster: its children follow
       this.state = 'cluster';
-      this.open = { time: 0, parts: [], end: e.size, key: null };
+      this.open = { time: 0, parts: [], end: e.size, key: null, blocks: 0 };
       return e.len;
     }
     if (e.size < 0) { this.bad = true; return 0; }
@@ -190,23 +192,35 @@ export class WebmRemux {
     let track = d[0] & ((0x100 >> n) - 1);
     for (let i = 1; i < n; i++) track = track * 256 + d[i];
     const time = this.open.time + new DataView(d.buffer, d.byteOffset + n, 2).getInt16(0);
+    this.open.blocks++;
     this.end = Math.max(this.end, time);
     if (track === this.videoTrack && (simple ? d[n + 2] & 0x80 : key) && this.open.key === null) this.open.key = time;
   }
 
+  /** (a cluster without blocks left out, and Blobs of 1 MB: before, 1 MB of empty clusters made 200,000 of them) */
   #close() {
     if (!this.open) return;
-    const c = el(ID.Cluster, this.open.parts);
-    if (this.open.key !== null) this.cues.push([this.open.key, this.offset]);
-    this.clusters.push(new Blob([c]));
-    this.offset += c.length;
+    const { parts, key, blocks } = this.open;
     this.open = null;
     this.state = 'segment';
+    if (!blocks) return;
+    const c = el(ID.Cluster, parts);
+    if (key !== null) this.cues.push([key, this.offset]);
+    this.small.push(c);
+    this.offset += c.length;
+    if ((this.smallSize += c.length) >= 1 << 20) this.#flush();
+  }
+
+  #flush() {
+    if (this.small.length) this.clusters.push(new Blob(this.small));
+    this.small = [];
+    this.smallSize = 0;
   }
 
   /** The file (the pieces given), or the bytes as they came when they were not a WebM this can read. */
   finish() {
     if (this.state === 'cluster') this.#close();
+    this.#flush();
     if (!this.ebml || !this.tracks) return null;
     const frame = Math.round(1e9 / 15 / this.scale);     // (the last picture shows for a frame)
     const info = el(ID.Info, [elUint(ID.TimecodeScale, this.scale), elFloat(ID.Duration, this.end + frame),

@@ -158,5 +158,20 @@ check('bitmap: larger than the desktop or of no RDP depth refused', msg === 'dra
   check('palette: a short update taken as far as it goes, never thrown', err === '' && pal[0] === 0xff030201 && pal[1] === 7, err || pal[0].toString(16));
 }
 
+// an update of many bitmaps of the desktop's size and next to no data (a hostile computer): four of them, then refused; a
+// desktop in tiles, several times over, drawn whole
+{
+  const many = (n, w, h) => {
+    const u = new Uint8Array(4 + 18 * n), dv = new DataView(u.buffer);
+    dv.setUint16(2, n, true);
+    for (let i = 0; i < n; i++) [0, 0, w - 1, h - 1, w, h, 16, 0x0401, 0].forEach((v, k) => dv.setUint16(4 + 18 * i + 2 * k, v, true));
+    let drawn = 0, err = '';
+    try { bitmapUpdate(u, new Uint32Array(256), () => drawn++, 640 * 512); } catch (e) { err = e.message; }
+    return [drawn, err];
+  };
+  const got = JSON.stringify([many(1000, 640, 512), many(3 * 80, 64, 64)]);
+  check('bitmap update: four desktops of bitmaps at most', got === '[[4,"too many bitmaps in an update"],[240,""]]', got);
+}
+
 console.log(failed ? `\n${failed} failed` : '\nAll tests passed');
 process.exit(failed ? 1 : 0);

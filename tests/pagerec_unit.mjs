@@ -344,6 +344,15 @@ function elements(b) {
   withVoid.push(head);
   withVoid.push(known);
   const voidBlocks = elements(new Uint8Array(await withVoid.finish().arrayBuffer())).filter((x) => x.id === 0xA3).map((x) => new TextDecoder().decode(x.data.subarray(4)));
+  // thousands of clusters: those without a block left out, the small ones together in Blobs of 1 MB (before, one Blob each:
+  // a video read back with a million of them ran out of memory)
+  {
+    const r = new WebmRemux(), many = recorderWebm(Array.from({ length: 5000 }, (_, i) => [i % 60000, i % 2 ? [] : [[2, 0, true, v('K' + i)]]]));
+    r.push(many);
+    const file = r.finish(), list = elements(new Uint8Array(await file.arrayBuffer()));
+    check('remux: clusters without blocks left out, small ones together', r.clusters.length <= 2 && list.filter((x) => x.id === 0x1F43B675).length === 2500
+      && list.filter((x) => x.id === 0xA3).length === 2500 && new TextDecoder().decode(list.filter((x) => x.id === 0xA3).at(-1).data.subarray(4)) === 'K4998', String(r.clusters.length));
+  }
   check('remux: MediaRecorder\'s WebM given in pieces made seekable: lengths, duration, tracks and blocks as they were, cues at the clusters with a key frame of the video; one cut short to its last whole block; not a WebM: nothing; garbage after a piece lost not waited for (no hang); a large block in small pieces joined once; a Void and a CRC-32 in a cluster',
     same && lengths && Math.abs(duration - 2567) < 1 && clusters.length === 3 && blocks.join() === 'KEY0,aud0,d1,aud1,d2,KEY2,d3'
       && cueTimes.join() === '0,2000' && cuesPointAtClusters && cueTrack.join() === '2,2' && cutBlocks.join() === 'KEY0,aud0,d1,aud1,d2,KEY2'
@@ -381,6 +390,21 @@ function elements(b) {
     JSON.stringify(asked) === JSON.stringify(['rdp.php?a=replay', 'ab'.repeat(16), 'tok']) && blob.type === 'video/webm' && blocks === 1 && progress === whole.length
       && mp4.type === 'video/mp4' && (await mp4.text()) === 'MP4-BYTES' && JSON.stringify(damaged) === '["recording_damaged",true]' && refused.join() === 'not_found,auth,csrf,not_found,recording_damaged',
     JSON.stringify({ asked, type: blob.type, blocks, progress, damaged, refused }));
+  // large frames in small pieces of the network (16 MB in pieces of 4 KB, a header cut between two): each joined once, the
+  // bytes as they were. Before, what was left was copied again with every piece: 32 GB copied, minutes
+  const big = new Uint8Array(16 << 20).map((_, i) => (i * 7) & 255);
+  const stream = new Uint8Array([...frame(33, Uint8Array.of(1, 2, 3)), ...frame(33, big.subarray(0, 8 << 20)), ...frame(7, Uint8Array.of(9)),
+    ...frame(33, big.subarray(8 << 20)), ...frame(0, new TextEncoder().encode('end'))]);
+  const small = [stream.subarray(0, 5)];
+  for (let o = 5; o < stream.length; o += 4096) small.push(stream.subarray(o, o + 4096));
+  globalThis.fetch = answer(small);
+  const t0 = performance.now();
+  const bigBlob = await loadPageVideo({ sid: 'x', csrf: 't', mime: 'video/mp4' });
+  const bigMs = performance.now() - t0;
+  const back = new Uint8Array(await bigBlob.arrayBuffer());
+  const same = back.length === 3 + big.length && back[0] === 1 && back[2] === 3 && back.subarray(3).every((v, i) => v === big[i]);
+  check('page recording read back: large frames in small pieces each joined once (fast), the bytes as they were', same && bigMs < 3000,
+    JSON.stringify({ same, length: back.length, bigMs: Math.round(bigMs) }));
 }
 
 console.log(failures ? `\n${failures} failed` : '\nAll tests passed');

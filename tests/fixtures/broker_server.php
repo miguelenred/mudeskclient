@@ -18,6 +18,10 @@
 // "target <X.224 cookie> cluster=<flags> session=<id> user=<user> password=<password>" for the second (or "target gone" if it
 // left before its Client Info), and last "done".
 declare(strict_types=1);
+// (a command-line tool: nothing when a web server runs it, as OpenLiteSpeed without its rewriting did)
+if (PHP_SAPI !== 'cli' && PHP_SAPI !== 'phpdbg') {
+    exit;
+}
 
 use MuDesk\Text;
 

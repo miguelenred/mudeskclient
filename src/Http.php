@@ -18,13 +18,36 @@ final class Http
 
     public static function clientIp(): string
     {
-        $ip      = $_SERVER['REMOTE_ADDR'] ?? '0.0.0.0';
+        return self::clientOf((string)($_SERVER['REMOTE_ADDR'] ?? '0.0.0.0'),
+            self::proxyVouched((string)($_SERVER['HTTP_X_MUDESK_PROXY'] ?? '')) ? (string)($_SERVER['HTTP_X_FORWARDED_FOR'] ?? '') : '');
+    }
+
+    /**
+     * Whether a request's proxy said config.php's proxy_secret ($given: its X-MuDesk-Proxy header); always, when none is set.
+     * With one, X-Forwarded-For and X-Forwarded-Proto are believed only on requests that say it. Without, any program of a
+     * trusted proxy's computer (a user of a Remote Desktop server where the proxy is this same computer, say) could send them
+     * as the proxy: any address, past the allowed clients and the sign-in locks, and "HTTPS".
+     */
+    public static function proxyVouched(string $given): bool
+    {
+        $s = (string)Config::get('proxy_secret');
+        return $s === '' || hash_equals($s, $given);
+    }
+
+    /**
+     * The client of a request that came from $remote with X-Forwarded-For $xff, as clientIp() says it (the WebSocket service
+     * and its gateway for native clients say it the same way: before, the gateway took the last address of the header, and
+     * behind a trusted proxy in front every native client was that proxy).
+     */
+    public static function clientOf(string $remote, string $xff): string
+    {
+        $ip      = $remote !== '' ? $remote : '0.0.0.0';
         $proxies = (array)Config::get('trusted_proxies');
-        if (self::fromProxy() && !empty($_SERVER['HTTP_X_FORWARDED_FOR'])) {
+        if (in_array(self::canon($ip), $proxies, true) && trim($xff) !== '') {
             // each proxy appends the address it saw: the client is the right-most one that is not a trusted proxy
             // (what is further left was sent by the client itself)
-            foreach (array_reverse(explode(',', (string)$_SERVER['HTTP_X_FORWARDED_FOR'])) as $fwd) {
-                $fwd = trim($fwd);
+            foreach (array_reverse(explode(',', $xff)) as $fwd) {
+                $fwd = self::bareAddr($fwd);
                 if (@inet_pton($fwd) === false) {
                     break;
                 }
@@ -35,6 +58,23 @@ final class Http
             }
         }
         return $ip;
+    }
+
+    /**
+     * An address as a proxy may write it in X-Forwarded-For, the address alone: "[2001:db8::1]:51000" and "192.0.2.1:51000"
+     * (IIS's proxy, ARR, adds the client's port unless told not to), "[fe80::1%8]" (ARR's IPv6, in brackets even without a
+     * port, with its zone), "fe80::1%8". Anything else as it came (the caller checks that it is an address). Before, those
+     * were no address: the client of a connection through ARR was audited as 0.0.0.0.
+     */
+    public static function bareAddr(string $a): string
+    {
+        $a = trim($a);
+        if (preg_match('/^\[([0-9A-Fa-f:.]{2,45})(?:%[0-9A-Za-z._-]{1,32})?\](?::\d{1,5})?$/D', $a, $m)
+            || preg_match('/^((?:\d{1,3}\.){3}\d{1,3}):\d{1,5}$/D', $a, $m)
+            || preg_match('/^([0-9A-Fa-f:.]{2,45})%[0-9A-Za-z._-]{1,32}$/D', $a, $m)) {
+            return $m[1];
+        }
+        return $a;
     }
 
     /** Short description of a browser from its User-Agent, e.g. "Chrome 140 · Windows" ('' when nothing is recognised). */
@@ -81,7 +121,8 @@ final class Http
     /** Whether the request came from a trusted proxy (its address compared as an address, however it is written). */
     private static function fromProxy(): bool
     {
-        return in_array(self::canon($_SERVER['REMOTE_ADDR'] ?? ''), (array)Config::get('trusted_proxies'), true);
+        return in_array(self::canon($_SERVER['REMOTE_ADDR'] ?? ''), (array)Config::get('trusted_proxies'), true)
+            && self::proxyVouched((string)($_SERVER['HTTP_X_MUDESK_PROXY'] ?? ''));
     }
 
     /** An IP address as PHP writes it (IPv6 in lower case and shortened); anything else as it is. */
@@ -89,6 +130,26 @@ final class Http
     {
         $b = @inet_pton($ip);
         return $b === false ? $ip : (string)inet_ntop($b);
+    }
+
+    /**
+     * The pages' policy: their own scripts, styles and requests only; images, frames and media from blob: too. With the
+     * gateway for native clients on, also the address its .rdp files give (RdGateway::address: public_url's host, checked
+     * there, with its port), where the page checks that its path reaches the WebSocket service (app.js probeRdg). 'self' is
+     * this page's own host and port only: before, the page opened by another name (on the local network, say) was refused
+     * that check by its own policy, and said the path did not reach the service. (An IPv6 address cannot be written in a
+     * policy: left out, and the page does not check it, probeRdg.)
+     */
+    public static function csp(): string
+    {
+        try {
+            $rdg = Settings::get('rdg_enabled') && Config::get('websocket') !== false ? RdGateway::address()[0] : null;
+        } catch (\Throwable) {
+            $rdg = null;                         // (the settings could not be read: this page's own requests only, as before)
+        }
+        $connect = "'self'" . (is_string($rdg) && preg_match('/^[a-z0-9.-]+(?::[0-9]{1,5})?$/D', $rdg) ? " wss://$rdg" : '');
+        return "default-src 'self'; img-src 'self' data: blob:; media-src 'self' blob:; style-src 'self'; script-src 'self'; connect-src $connect; "
+            . "frame-src 'self' blob:; frame-ancestors 'none'; base-uri 'none'; form-action 'self'";
     }
 
     /** Common headers, HTTPS enforcement and client allow-list. Call first in every entry point. */
@@ -99,7 +160,11 @@ final class Http
         header('X-Frame-Options: DENY');
         header('Permissions-Policy: ' . self::PERMISSIONS);
         header('Cross-Origin-Resource-Policy: same-origin');   // (its answers, files and downloads not taken in by another site)
-        header("Content-Security-Policy: default-src 'self'; img-src 'self' data: blob:; media-src 'self' blob:; style-src 'self'; script-src 'self'; connect-src 'self'; frame-src 'self' blob:; frame-ancestors 'none'; base-uri 'none'; form-action 'self'");
+        // (a window of another site that opened this page, or that it opened, cannot reach it: before, one opened from another
+        // site's page could be sent elsewhere by it, as a sign-in look-alike. The page's own windows are of this site)
+        header('Cross-Origin-Opener-Policy: same-origin');
+        header('Content-Security-Policy: ' . self::csp());
+        header_remove('X-Powered-By');                         // (which PHP runs: not told, as expose_php off does)
         // this computer itself (development) needs no HTTPS, but not a proxy on it: every client would count as local
         $local = in_array($_SERVER['REMOTE_ADDR'] ?? '', ['127.0.0.1', '::1'], true) && !self::fromProxy();
         if (Config::get('force_https') && !self::isHttps() && !$local) {
@@ -114,7 +179,10 @@ final class Http
             ErrorPage::send(403, 'client_ip');
         }
         Exposure::guard();                       // nothing works while the data folder can be read from the web
-        if (Backup::restoring()) {               // (a backup being put in place: a few seconds)
+        // a backup being put in place (a few seconds): refused; else a restore that starts now waits for this request to end
+        // (Backup::enter: run/requests.lock held shared). Before, a request that came in just before it wrote on into the
+        // data put in place (a store saved over the backup's, an audit line signed with the replaced key)
+        if (!Backup::enter()) {
             ErrorPage::send(503, 'restoring');
         }
     }
@@ -161,12 +229,23 @@ final class Http
 
     /**
      * A session's request handed over by the WebSocket service (tools/ws-session.php): its body, given instead of php://input,
-     * and the service's end of its standard input, whose closing says the browser left (connection_aborted() knows nothing
-     * there). Both null: an ordinary web request.
+     * and the service's end of its standard input, which brings the browser's messages (see serviceRead) and whose closing
+     * says the browser left (connection_aborted() knows nothing there). Both null: an ordinary web request.
      */
     public static ?string $serviceBody = null;
     /** @var resource|null */
     public static mixed $serviceIn = null;
+    /** What came on $serviceIn and was not taken yet: the browser's messages, each [its length, 4 bytes LE][it] (Sessions::read). */
+    public static string $serviceInput = '';
+    /**
+     * The session holds its browser's connection itself (WsDirect): what reads its messages into $serviceInput (the
+     * WebSocket frames read there), instead of the service's pipe. Null: the service's pipe.
+     */
+    public static ?\Closure $serviceReader = null;
+    /** $serviceIn ended (the browser left): not read again, nor waited on. */
+    public static bool $serviceEnded = false;
+    /** When $serviceIn was last read (hrtime): aborted() looks again only 50 ms after (see there). */
+    private static int $serviceAt = 0;
     /**
      * Output buffers a session of the WebSocket service keeps under its own (on Windows its frames go to the service through
      * one of them, see tools/ws-session.php): rdp.php empties those above it only. 0: none, as over HTTP.
@@ -179,8 +258,38 @@ final class Http
         if (self::$serviceIn === null) {
             return connection_aborted() !== 0;
         }
-        $c = is_resource(self::$serviceIn) ? @fread(self::$serviceIn, 64) : false;   // (non-blocking: nothing else ever comes)
-        return $c === false || ($c === '' && feof(self::$serviceIn));
+        // (read again only 50 ms after the last read: the session's loop called this after each frame it sent, and each read
+        // with nothing there was two system calls. Its input is read as soon as it comes anyway: Sessions::read, on the
+        // select's word; the browser leaving makes that input readable, so it is seen in the same turn)
+        if (!self::$serviceEnded && hrtime(true) - self::$serviceAt < 50000000) {
+            return false;
+        }
+        return !self::serviceRead();
+    }
+
+    /**
+     * (The WebSocket service) What came on the session's input so far, added to $serviceInput without waiting; false once it
+     * ended. The browser's messages come there, on the connection the session already has. Before, each came on a connection
+     * of its own to the session (as an HTTP request brings it), and on Windows every one of those left a port of this
+     * computer taken for minutes after it (TIME_WAIT): a few sessions moving the mouse took all of them.
+     */
+    public static function serviceRead(): bool
+    {
+        if (self::$serviceEnded || !is_resource(self::$serviceIn)) {
+            return !(self::$serviceEnded = true);
+        }
+        self::$serviceAt = hrtime(true);
+        if (self::$serviceReader !== null) {
+            return (self::$serviceReader)() || !(self::$serviceEnded = true);
+        }
+        do {
+            $d = @fread(self::$serviceIn, 65536);
+            if ($d === false || ($d === '' && feof(self::$serviceIn))) {
+                return !(self::$serviceEnded = true);
+            }
+            self::$serviceInput .= $d;
+        } while ($d !== '' && strlen(self::$serviceInput) < 8 << 20);   // (the rest once these were taken: Sessions::read)
+        return true;
     }
 
     /** Answers {"error": key} (plus $more, e.g. why the session closed) and ends the request. */
@@ -194,6 +303,11 @@ final class Http
 
     /** Largest body of a JSON request: the longest is a ZIP's list of 10,000 names (about 2.6 MB at 255 bytes each). */
     public const BODY_MAX = 4 << 20;
+    /**
+     * Lists and objects ([ and {) a JSON request may have, at most: the page's have a few hundred. Before, any number: 4 MB
+     * of "[0]," decoded took some 234 MB, before signing in, on any request that reads its body.
+     */
+    public const NODES_MAX = 50000;
 
     /**
      * The body of a JSON request, up to BODY_MAX (413 past it). PHP's post_max_size does not limit php://input: an 8 MB
@@ -238,7 +352,11 @@ final class Http
     public static function input(): array
     {
         if (self::$in === null) {
-            $in       = json_decode(self::body(), true);
+            $body = self::body();
+            if (substr_count($body, '[') + substr_count($body, '{') > self::NODES_MAX) {   // (inside strings too: none of the page's has so many)
+                self::fail('too_large', 413);
+            }
+            $in       = json_decode($body, true);
             self::$in = is_array($in) ? $in : [];
         }
         return self::$in;
@@ -255,12 +373,12 @@ final class Http
      * as the session lasts (PHP's own copy of its body too) holds no password in the clear either; one sent in the clear
      * (password) is taken as well. The caller removes it from its own copy of input() first (else that copy is not wiped).
      */
-    public static function takePassword(string $csrf): Secret
+    public static function takePassword(string $csrf, string $field = 'password'): Secret
     {
         self::input();
-        $sealed = self::$in['password_sealed'] ?? null;
-        $pw     = self::$in['password'] ?? '';
-        unset(self::$in['password'], self::$in['password_sealed']);
+        $sealed = self::$in[$field . '_sealed'] ?? null;   // ($field: also the gateway's own account's, gw_password)
+        $pw     = self::$in[$field] ?? '';
+        unset(self::$in[$field], self::$in[$field . '_sealed']);
         Secret::wipe(self::$raw);
         self::$raw = '';
         if (self::$serviceBody !== null) {

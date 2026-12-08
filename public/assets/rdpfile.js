@@ -19,8 +19,8 @@ export function decodeRdp(bytes) {
 function settings(text) {
   const v = {};
   for (const line of text.split(/\r\n|\r|\n/)) {
-    const m = /^\s*([^:]+?)\s*:\s*([is])\s*:(.*)$/i.exec(line);
-    if (m) v[m[1].toLowerCase()] = m[2].toLowerCase() === 'i' ? Number.parseInt(m[3].trim(), 10) : m[3].trim();
+    const m = /^([^:]+):\s*([is])\s*:(.*)$/i.exec(line.trim());   // (before, a line of thousands of spaces took minutes to read)
+    if (m) v[m[1].trim().toLowerCase()] = m[2].toLowerCase() === 'i' ? Number.parseInt(m[3].trim(), 10) : m[3].trim();
   }
   return v;
 }
@@ -72,7 +72,7 @@ export function parseRdp(text, name = '') {
   if (conn.gw) notes.push(['rdp_gateway', conn.gw]);
   if (v.loadbalanceinfo) conn.lb = String(v.loadbalanceinfo).trim().slice(0, 512);
   if (v['alternate shell'] && !on('remoteapplicationmode')) notes.push(['rdp_shell', String(v['alternate shell'])]);
-  if (/^\s*password 51\s*:\s*b\s*:/im.test(text)) notes.push(['rdp_file_password', '']);
+  if (/^[ \t]*password 51[ \t]*:[ \t]*b[ \t]*:/im.test(text)) notes.push(['rdp_file_password', '']);
   return { conn, notes };
 }
 

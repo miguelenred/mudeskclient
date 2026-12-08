@@ -108,5 +108,47 @@ check('paced by a worker\'s timer: a picture each tick, none without; stopped, i
   workers.length === 2 && workers[0].url.endsWith('/tick-worker.js') && Math.abs(workers[0].posted[0] - 1000 / 30) < 0.01 && untick === 0 && ticked === 3 && workers[0].ended
   && workers[1].ended && sent.length > ticked + 2 && nos.at(-1) === 12, JSON.stringify({ workers: workers.length, untick, ticked, after: sent.length, ended: workers.map((w) => w.ended) }));
 delete globalThis.Worker;
+
+// H.264 (WebCodecs), when the gateway says so (F_CAM's 8th byte, 1): one encoder, Constrained Baseline in Annex B at the size
+// and rate chosen; a picture encoded each tick (a key one first, then one each 2 s, and when the gateway asks: F_CAM 2 with
+// the start's number); each one sent as it comes out, said key or not; a start of JPEG without the byte as before; stopped,
+// the encoder closed; a browser without the encoder: told as a camera that failed (the gateway answers its requests)
+const enc = { configs: [], encoded: [], closed: 0 };
+globalThis.VideoFrame = class { constructor(src, o) { this.o = o; } close() { this.closed = true; } };
+globalThis.VideoEncoder = class {
+  static async isConfigSupported(c) { return { supported: c.codec === 'avc1.42E01F' && c.avc?.format === 'annexb' }; }
+  constructor(o) { this.o = o; this.state = 'unconfigured'; this.encodeQueueSize = 0; enc.encoder = this; }
+  configure(c) { enc.configs.push(c); this.state = 'configured'; }
+  encode(f, o) {
+    enc.encoded.push(!!o?.keyFrame);
+    const data = Uint8Array.of(0, 0, 0, 1, o?.keyFrame ? 0x65 : 0x41);
+    this.o.output({ type: o?.keyFrame ? 'key' : 'delta', byteLength: data.length, copyTo: (a) => a.set(data) });
+  }
+  close() { this.state = 'closed'; enc.closed++; }
+};
+const hsent = [];
+const hcam = new CamCapture({ send: (p, no, key) => hsent.push([Array.from(p), no, key]), fail: (no) => fails.push(no), onError: (k) => errors.push(k) });
+const hstart = (w, h, fps, no, format) => { const d = new Uint8Array(format === undefined ? 7 : 8), v = new DataView(d.buffer); d[0] = 1; v.setUint16(1, w, true); v.setUint16(3, h, true); d[5] = fps; d[6] = no; if (format !== undefined) d[7] = format; hcam.onMessage(d); };
+const h264 = await CamCapture.h264();
+hstart(640, 480, 2, 21, 1);                              // 2 a second: a key picture every 4
+await until(() => hsent.length >= 6, 5000);
+hcam.onMessage(Uint8Array.of(2, 99));                    // (another start's number: nothing)
+hcam.onMessage(Uint8Array.of(2, 21));                    // asked for a key picture
+const k0 = enc.encoded.length;
+await until(() => enc.encoded.length > k0, 3000);
+const askedKey = enc.encoded[k0];
+hcam.stop();
+const cfg = enc.configs[0] || {};
+const firstKeys = enc.encoded.slice(0, 5);
+const errs0 = errors.length;
+delete globalThis.VideoEncoder;
+hstart(640, 480, 30, 22, 1);
+await until(() => errors.length > errs0, 3000);
+check('camera in H.264: one encoder (Constrained Baseline, Annex B, the size and rate), a key picture first, each 2 s and when asked; sent in order, said key or not; stopped: closed; no encoder: failed',
+  h264 && cfg.codec === 'avc1.42E01F' && cfg.avc?.format === 'annexb' && cfg.width === 640 && cfg.height === 480 && cfg.framerate === 2 && cfg.latencyMode === 'realtime'
+  && JSON.stringify(firstKeys) === '[true,false,false,false,true]' && askedKey === true && enc.closed === 1
+  && hsent[0][0][4] === 0x65 && hsent[0][1] === 21 && hsent[0][2] === true && hsent[1][2] === false && fails.at(-1) === 22 && errors.at(-1) === 'cam_failed',
+  JSON.stringify({ h264, cfg, firstKeys, askedKey, closed: enc.closed, first: hsent[0], fails: fails.at(-1), err: errors.at(-1) }));
+delete globalThis.VideoFrame;
 console.log(failed ? `${failed} failed` : 'All tests passed');
 process.exit(failed ? 1 : 0);

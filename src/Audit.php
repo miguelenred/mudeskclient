@@ -8,11 +8,17 @@ namespace MuDesk;
  * Audit log: one JSON line per event, one file per day (data/audit/YYYY-MM-DD.jsonl).
  * Every line carries "p", the "h" of the line before, and "h", an HMAC (server key) of the line: an edited line no
  * longer matches its "h", and removed lines leave a "p" that does not match the line before; .last names the last line
- * (with a MAC), so lines removed at the end are noticed too. verify() reports all of them; the entries are still shown. Passwords and the contents of the clipboard or of files are never written.
+ * and the line before the first one kept (the last one purged, see purge()), with a MAC, so lines removed at the end and
+ * at the start are noticed too. verify() reports all of them; the entries are still shown. Not noticed: the folder put
+ * back whole as it was at an earlier moment (a copy of its files taken then), which takes away the lines written since;
+ * only a copy kept elsewhere (a backup, a signed export) shows it. Passwords and the contents of the clipboard or of files
+ * are never written.
  */
 final class Audit
 {
     private const DAY      = '/^\d{4}-\d{2}-\d{2}$/';
+    /** A line of the chain: its body up to "p" (1), "p" (2) and "h" (3). */
+    private const CHAINED  = '/^(.*,"p":"([0-9a-f]{32})?"),"h":"([0-9a-f]{32})"\}$/';
     private const ANON_IP  = 100;                    // lines an hour about refused requests of someone not signed in, per address
     private const ANON_ALL = 5000;                   // and from all addresses
     private const KEY_HEAD = "<?php exit; ?>\n";      // data/audit-key.php: PHP shows nothing even if the folder were served
@@ -27,18 +33,52 @@ final class Audit
              + $data
              + ['ua' => substr((string)($_SERVER['HTTP_USER_AGENT'] ?? ''), 0, 160), 'ws' => $sid === '' || $sid === false ? '' : substr(hash('sha256', $sid), 0, 12)];
         $dir  = Config::dir('audit');
-        $lock = fopen($dir . '/.lock', 'c');
+        $lock = Store::lockFile($dir . '/.lock');
         if ($lock === false || !flock($lock, LOCK_EX)) {
             return;
         }
+        // its files this account's only (umask): before, a day's file was made with the server's umask (0644), readable by
+        // the other accounts of a shared server
+        $mask = umask(0077);
         try {
             self::migrate($dir);
-            $rec['p'] = substr((string)@file_get_contents($dir . '/.last'), 0, 32);
+            [$last, $head, $trusted, $raw] = self::last($dir);
+            $cut  = false;                          // (the log's end is a line cut halfway: the next one goes on a line of its own)
+            $last = self::lastWritten($dir, $last, $trusted, $cut);
+            $rec['p'] = substr($last, 0, 32);
             $body     = json_encode($rec, JSON_UNESCAPED_SLASHES | JSON_UNESCAPED_UNICODE | JSON_INVALID_UTF8_SUBSTITUTE | JSON_PARTIAL_OUTPUT_ON_ERROR);
             $h        = self::mac($body);
-            file_put_contents($dir . '/' . date('Y-m-d') . '.jsonl', substr($body, 0, -1) . ',"h":"' . $h . "\"}\n", FILE_APPEND);
-            file_put_contents($dir . '/.last', $h . ':' . self::mac('last:' . $h));   // MAC: a shortened log can not name a new last line
+            // the line whole or nothing of it, and only then named the last one. Before, a line that could not be written (a
+            // full disk) was named by .last all the same, and a part of one stayed: the log said for good it had been cut
+            $line = substr($body, 0, -1) . ',"h":"' . $h . "\"}\n";
+            // never to an older day than one already written: a process whose time zone is ahead (the WebSocket service's
+            // php.ini against the web server's) may have started the next day's file. Before, the lines of both went to two
+            // files at once, each to its own, and verify() reported lines missing that never were. Time zones are at most
+            // 26 hours apart: two days after this one are looked at
+            $day = date('Y-m-d');
+            foreach ([2, 1] as $ahead) {
+                if (is_file($dir . '/' . ($next = date('Y-m-d', strtotime("+$ahead days"))) . '.jsonl')) {
+                    $day = $next;
+                    break;
+                }
+            }
+            $fh    = @fopen($dir . '/' . $day . '.jsonl', 'ab');
+            $at    = $fh === false ? 0 : (int)(fstat($fh)['size'] ?? 0);
+            $line  = $cut && $at > 0 ? "\n" . $line : $line;
+            $wrote = $fh !== false && @fwrite($fh, $line) === strlen($line);
+            if ($fh !== false) {
+                $wrote || ftruncate($fh, $at);
+                fclose($fh);
+            }
+            if (!$wrote) {
+                error_log("MuDeskClient: an audit line could not be written ($event)");
+                return;
+            }
+            // MAC: a shortened log can not name a new last line. The line before the first one kept goes on as it was: none
+            // when the chain starts here, one that can no longer be trusted ('-': never a line's) from a .last altered
+            self::putLast($dir, $h, $raw === '' ? '' : ($trusted ? $head : '-'));
         } finally {
+            umask($mask);
             flock($lock, LOCK_UN);
             fclose($lock);
         }
@@ -51,10 +91,12 @@ final class Audit
      * Whether a line about a refused request of someone not signed in may be written: at most ANON_IP an hour from one
      * address and ANON_ALL from all of them (then one line says the rest were left out). Before, each such request wrote
      * a line, without limit and without an account: a day's file could outgrow what reading it at sign-in could hold.
+     * An address as Auth::addressKey gives it (an IPv6 one by its /64): before, each of a network's many addresses had
+     * its own ANON_IP.
      */
     public static function anonymous(): bool
     {
-        $ip    = Http::clientIp();
+        $ip    = Auth::addressKey();
         $hour  = intdiv(time(), 3600);
         $state = [0, 0];
         $seen  = Store::read('auditlimit');
@@ -173,6 +215,76 @@ final class Audit
     }
 
     /**
+     * What .last says: [the last line's "h", the "h" of the line before the first one kept (null where an earlier version
+     * wrote it: not known), whether its MAC is right, the file as it is ('' when there is none: the chain starts)].
+     */
+    private static function last(string $dir): array
+    {
+        $raw = (string)@file_get_contents($dir . '/.last');
+        [$h, $tag, $head] = explode(':', $raw, 3) + ['', '', null];
+        return [$h, $head, hash_equals(self::mac($head === null ? 'last:' . $h : "last:$h:$head"), $tag), $raw];
+    }
+
+    /**
+     * The "h" the next line goes on from: $last (.last's), or the log's last line's when that one comes after it, by lines of
+     * this server (their MAC): a process ended between writing its line and naming it in .last. Before, the next line went on
+     * from the one before, and the log said for good that lines were missing. $cut: the log ends in half a line (a power cut);
+     * before, the next line was written after it on the same line, and both were lost.
+     */
+    private static function lastWritten(string $dir, string $last, bool $trusted, bool &$cut): string
+    {
+        $file = ($d = self::days()[0] ?? null) === null ? null : "$dir/$d.jsonl";
+        $h    = $file === null ? false : @fopen($file, 'rb');
+        if ($h === false) {
+            return $last;
+        }
+        $size = (int)fstat($h)['size'];
+        fseek($h, max(0, $size - 64));
+        $end = (string)fread($h, 64);
+        fclose($h);
+        $cut = $size > 0 && !str_ends_with($end, "\n");
+        if (!$trusted || $last === '' || str_ends_with($end, '"h":"' . $last . "\"}\n")) {
+            return $last;
+        }
+        $next = $first = null;                      // (the "p" of the line after this one; the newest line's "h")
+        $n    = 0;
+        foreach (self::backwards($file, false) as $l) {
+            if (++$n > 100) {
+                break;
+            }
+            if (!preg_match(self::CHAINED, $l, $m) || ($next !== null && $m[3] !== $next)) {
+                if ($cut && $n === 1) {
+                    continue;                       // (the half line)
+                }
+                break;
+            }
+            if ($m[3] === $last) {
+                return $first ?? $last;
+            }
+            if (!hash_equals(self::mac($m[1] . '}'), $m[3])) {
+                break;
+            }
+            $first ??= $m[3];
+            $next    = $m[2];
+        }
+        return $last;
+    }
+
+    /** Writes .last: the last line's "h" and the line before the first one kept ($head, null: not known), with a MAC of both. */
+    private static function putLast(string $dir, string $h, ?string $head): void
+    {
+        // (a file that takes its place whole: written over, a full disk left it empty, and the log said for good it was altered)
+        $s   = $h . ':' . ($head === null ? self::mac('last:' . $h) : self::mac("last:$h:$head") . ':' . $head);
+        $tmp = $dir . '/last.' . bin2hex(random_bytes(4)) . '.tmp';
+        $ok  = @file_put_contents($tmp, $s) === strlen($s);
+        for ($i = 0; $ok && !@rename($tmp, $dir . '/.last'); $i++) {   // (Windows: verify() reading it at that moment)
+            $ok = $i < 50;
+            $ok && usleep(10000);
+        }
+        $ok || @unlink($tmp);
+    }
+
+    /**
      * Monthly files of earlier versions are split into days once. Their lines stay outside the chain; how many there
      * were is kept with a MAC (.legacy), so verify() does not take more unchained lines for old ones.
      */
@@ -181,7 +293,11 @@ final class Audit
         foreach (glob($dir . '/[0-9][0-9][0-9][0-9]-[0-9][0-9].jsonl') ?: [] as $f) {
             $days = [];
             foreach (file($f, FILE_IGNORE_NEW_LINES | FILE_SKIP_EMPTY_LINES) ?: [] as $l) {
-                $days[substr((string)(json_decode($l, true)['t'] ?? basename($f, '.jsonl') . '-01'), 0, 10)][] = $l;
+                // its day from the line's time only when that is a day; else the month's first. Before, it was taken as it
+                // came: a line altered or damaged with a "t" such as "../../x" wrote a file out of the audit's folder
+                $r = json_decode($l, true);
+                $d = is_array($r) && is_string($r['t'] ?? null) ? substr($r['t'], 0, 10) : '';
+                $days[preg_match(self::DAY, $d) ? $d : basename($f, '.jsonl') . '-01'][] = $l;
             }
             $n = self::legacy($dir);
             foreach ($days as $d => $lines) {
@@ -201,7 +317,12 @@ final class Audit
         return hash_equals(self::mac('legacy:' . $n), $tag) ? (int)$n : 0;
     }
 
-    /** Deletes the days older than the retention (0 = keep everything) and records it in the log itself. */
+    /**
+     * Deletes the days older than the retention (0 = keep everything) and records it in the log itself. The last line of
+     * the days deleted is named in .last (with its MAC) as the line before the first one kept: verify() so notices lines
+     * removed at the start too. Before, any line could come first after a purge: the oldest lines kept could be taken
+     * away unnoticed.
+     */
     public static function purge(): void
     {
         $keep = (int)Settings::get('audit_retention_days');
@@ -209,9 +330,40 @@ final class Audit
             return;
         }
         $limit = date('Y-m-d', strtotime("-$keep days"));
-        $gone  = array_values(array_filter(self::days(), static fn($d) => $d < $limit));
-        foreach ($gone as $d) {
-            @unlink(Config::dir("audit/$d.jsonl"));
+        if (array_filter(self::days(), static fn($d) => $d < $limit) === []) {
+            return;
+        }
+        $dir  = Config::dir('audit');
+        $lock = Store::lockFile($dir . '/.lock');
+        if ($lock === false || !flock($lock, LOCK_EX)) {
+            $lock && fclose($lock);
+            return;
+        }
+        $mask = umask(0077);
+        try {
+            $gone = array_values(array_filter(self::days(), static fn($d) => $d < $limit));   // (newest first; again, under the lock)
+            // named before the days go, and the newest of them goes last: a purge cut off half way leaves that line there,
+            // and verify() takes it so. Never in a .last altered, whose MAC is not made right again
+            [$last, , $trusted] = self::last($dir);
+            foreach ($gone as $d) {
+                foreach (self::backwards("$dir/$d.jsonl", false) as $l) {
+                    if (preg_match(self::CHAINED, $l, $m)) {
+                        if ($trusted) {
+                            self::putLast($dir, $last, $m[3]);
+                        }
+                        break 2;
+                    }
+                }
+            }
+            foreach (array_reverse($gone) as $d) {
+                if (is_file("$dir/$d.jsonl") && !@unlink("$dir/$d.jsonl")) {
+                    break;                                       // (the newer ones left for the next purge too)
+                }
+            }
+        } finally {
+            umask($mask);
+            flock($lock, LOCK_UN);
+            fclose($lock);
         }
         if ($gone !== []) {
             self::log('audit_purge', ['from' => $gone[count($gone) - 1], 'to' => $gone[0], 'days' => count($gone), 'kept_from' => $limit]);
@@ -236,6 +388,8 @@ final class Audit
     {
         $from  = preg_match(self::DAY, (string)($f['from'] ?? '')) ? $f['from'] : date('Y-m-d', strtotime('-6 days'));
         $to    = preg_match(self::DAY, (string)($f['to'] ?? '')) ? $f['to'] : date('Y-m-d');
+        // up to today is up to now: the two days after it too, which a process in a time zone ahead may have started (log())
+        $upTo  = $to >= date('Y-m-d') ? max($to, date('Y-m-d', strtotime('+2 days'))) : $to;
         $q     = Text::valid(trim((string)($f['q'] ?? '')));
         $user  = Text::valid(trim((string)($f['user'] ?? '')));
         $event = trim((string)($f['event'] ?? ''));
@@ -259,7 +413,7 @@ final class Audit
         $userIs  = preg_match('/[\x80-\xff]/', $user) ? static fn(string $u): bool => preg_match('~^' . preg_quote($user, '~') . '$~iu', $u) === 1
                  : static fn(string $u): bool => strcasecmp($u, $user) === 0;
         foreach (self::days() as $d) {
-            if ($d > $to || $d < $from) {
+            if ($d > $upTo || $d < $from) {
                 continue;
             }
             foreach (self::backwards(Config::dir("audit/$d.jsonl")) as $num => $l) {
@@ -288,7 +442,7 @@ final class Audit
                 }
                 if ($show || $hit === null || $user !== '' || $ip !== '') {
                     $r = json_decode($l, true);
-                    if (!is_array($r) || ($hit === null && !self::shows($r, $qIn)) || ($user !== '' && !$userIs((string)($r['user'] ?? '')))
+                    if (!is_array($r) || ($hit === null && !self::shows($r, $qIn, str_contains($q, '='))) || ($user !== '' && !$userIs((string)($r['user'] ?? '')))
                         || ($ip !== '' && !str_starts_with((string)($r['ip'] ?? ''), $ip))) {
                         continue;
                     }
@@ -311,8 +465,11 @@ final class Audit
     /** Fields the viewer shows as they are; the others as key=value. */
     private const PLAIN = ['user', 'ip', 'event', 'ua'];
 
-    /** Whether $in finds its text in what the viewer shows of a line: user, IP, event, browser and each detail as key=value. */
-    private static function shows(array $r, \Closure $in): bool
+    /**
+     * Whether $in finds its text in what the viewer shows of a line: user, IP, event, browser and each detail, as key=value
+     * when the text has a "=" ($named), else its value (before, a line with a backslash or quotes was found by its field names).
+     */
+    private static function shows(array $r, \Closure $in, bool $named): bool
     {
         foreach ($r as $k => $v) {
             if (in_array($k, self::UNSEARCHED, true)) {
@@ -325,7 +482,7 @@ final class Audit
                 is_bool($v)   => $v ? 'true' : 'false',
                 default       => (string)json_encode($v, JSON_UNESCAPED_SLASHES | JSON_UNESCAPED_UNICODE),
             };
-            if ($in($plain ? $s : $k . '=' . $s)) {
+            if ($in($plain || !$named ? $s : $k . '=' . $s)) {
                 return true;
             }
         }
@@ -509,21 +666,24 @@ final class Audit
         $dir    = Config::dir('audit');
         $legacy = self::legacy($dir);
         // the end of the check, taken under the writers' lock and only for that moment: the days, the size of the newest
-        // and its last line (.last, with its MAC: if that line is not found, lines were removed at the end). Lines
+        // and its last line (.last, with its MAC: if that line is not found, lines were removed at the end), and the line
+        // before the first one kept (if the first line does not follow it, lines were removed at the start). Lines
         // written while checking are left for the next check (a line still being written was reported as changed).
-        $lock = fopen($dir . '/.lock', 'c');
+        $lock = Store::lockFile($dir . '/.lock');
         if ($lock !== false) {                 // (without it, nothing can be written either)
             flock($lock, LOCK_SH);
         }
         $days = array_reverse(self::days());
         clearstatcache();
         $size = $days === [] ? 0 : (int)filesize("$dir/" . end($days) . '.jsonl');
-        [$last, $tag] = explode(':', (string)@file_get_contents($dir . '/.last'), 2) + ['', ''];
+        [$last, $head, $trusted] = self::last($dir);
         if ($lock !== false) {
             flock($lock, LOCK_UN);
             fclose($lock);
         }
-        $seen   = hash_equals(self::mac('last:' . $last), $tag) ? null : false;
+        $seen   = $trusted ? null : false;
+        $head   = $trusted ? $head : null;       // (a .last altered: its end is reported, its start not known)
+        $start  = null;
         $prev   = null;
         $end    = null;
         $lines  = 0;
@@ -541,22 +701,31 @@ final class Audit
                 $n = $num - 1;
                 $lines++;
                 $end = [$d, $n + 2];
-                if (!preg_match('/^(.*,"p":"([0-9a-f]{32})?"),"h":"([0-9a-f]{32})"\}$/', $l, $m)) {
+                if (!preg_match(self::CHAINED, $l, $m)) {
                     if ($prev === null && $plain < $legacy) {   // lines of earlier versions, written before the chain existed
                         $plain++;
                     } else {
                         $add([$d, $n + 1, 'changed']);
+                        $start ??= false;                       // (the first line, reported already)
                     }
                     continue;
                 }
                 if (!hash_equals(self::mac($m[1] . '}'), $m[3])) {
                     $add([$d, $n + 1, 'changed']);
-                } elseif ($prev !== null && $m[2] !== $prev) {     // the first kept line may follow purged days
+                } elseif ($prev !== null && $m[2] !== $prev) {     // (the first kept line: see below)
                     $add([$d, $n + 1, 'missing_before']);
                 }
+                $start ??= [$d, $n + 1, $m[2]];
+                $head = $head === $m[3] ? null : $head;         // (still there: a purge cut off half way, nothing missing)
                 $prev = $m[3];
                 $seen ??= $m[3] === $last ? true : null;
             }
+        }
+        // the first line kept follows the last one purged (or none: the chain started there). Before, any line could be
+        // the first: the oldest lines could be taken away unnoticed. Not known where .last comes from an earlier version
+        if (is_array($start) && $head !== null && $start[2] !== $head) {
+            array_unshift($bad, [$start[0], $start[1], 'missing_before']);
+            $count++ >= 1000 && array_pop($bad);
         }
         if ($prev !== null && $seen !== true) {
             $add([...$end, 'missing_after']);

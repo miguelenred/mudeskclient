@@ -2,7 +2,7 @@
 
 [English](../INSTALL.md)
 
-Este manual explica cómo poner MuDeskClient en marcha **sin conocimientos de informática**, paso a paso, en un hosting o en un equipo de tu red local con Apache y PHP. Al final hay una guía de problemas frecuentes.
+Este manual explica cómo poner MuDeskClient en marcha **sin conocimientos de informática**, paso a paso, en un hosting o en un equipo de tu red local con Apache y PHP. Los problemas frecuentes están en el [apartado 11](#11-problemas-frecuentes).
 
 MuDeskClient es de **copiar y pegar**: no hay que compilar nada, no usa base de datos ni instala programas. Se copia la carpeta en el servidor y se abre en el navegador.
 
@@ -20,7 +20,7 @@ Más detalles técnicos (Nginx, IIS, PHP-FPM, capacidad): [HOSTING](HOSTING.md).
 
 ## 1. Qué necesitas
 
-**Un sitio donde instalarlo**, una de estas tres opciones:
+**Un sitio donde instalarlo**, una de estas tres opciones (o Docker, Kubernetes o Proxmox VE: apartados 12 a 14; o un Mac: [WEBSOCKET, apartado 9](WEBSOCKET.md#9-macos)):
 
 | Opción | Para quién | Apartado |
 |---|---|---|
@@ -36,22 +36,22 @@ Requisitos del servidor:
 |---|---|
 | PHP | 8.1, 8.2, 8.3, 8.4, 8.5 u 8.6 de 64 bits |
 | Extensiones de PHP | `openssl` y `session` (vienen activadas en casi todos los PHP) |
-| Servidor web | Apache o LiteSpeed (con ellos todo funciona solo); Nginx e IIS necesitan unos ajustes: ver [HOSTING](HOSTING.md) |
+| Servidor web | Apache o LiteSpeed (con ellos todo funciona solo); Nginx, IIS y OpenLiteSpeed necesitan unos ajustes: ver [HOSTING](HOSTING.md) |
 | HTTPS | Obligatorio. En un hosting suele ser gratis (Let's Encrypt); en la red local sirve un certificado propio |
 | Conexión de salida | Desde el servidor web hasta el puerto RDP de cada equipo remoto |
 | OPcache | Recomendable (ver abajo) |
 
-**OPcache** es la caché de código de PHP y viene con PHP. Con OPcache, cada tecla, cada movimiento del ratón y cada confirmación de la pantalla le cuesta al servidor unos 5 ms en vez de 15 (medido en Windows con el servidor integrado de PHP). Para activarlo: en un hosting, en sus ajustes de PHP (en cPanel, *Select PHP Version*, la extensión `opcache`); en XAMPP, en `C:\xampp\php\php.ini`, las líneas `zend_extension=opcache` y `opcache.enable=1` sin `;` delante, y reinicia Apache; en Ubuntu o Debian, `sudo apt install php-opcache` (puede que ya esté instalado) y `sudo systemctl restart apache2`. La imagen de Docker lo trae activado.
+**OPcache** es la caché de código de PHP y viene con PHP. Con OPcache, cada tecla, cada movimiento del ratón y cada confirmación de la pantalla le cuesta al servidor unos 5 ms en vez de 15 (medido en Windows con el servidor integrado de PHP). Para activarlo: en un hosting, en sus ajustes de PHP (en cPanel, *Select PHP Version*, la extensión `opcache`); en XAMPP, en `C:\xampp\php\php.ini`, las líneas `zend_extension=opcache` y `opcache.enable=1` sin `;` delante, y reinicia Apache; en Ubuntu o Debian, `sudo apt install php-opcache` (puede que ya esté instalado; desde PHP 8.5 forma parte de PHP y ese paquete no existe) y `sudo systemctl restart apache2`. La imagen de Docker lo trae activado.
 
 ## 2. Descargar MuDeskClient
 
-1. Descarga el ZIP de MuDeskClient desde [miguelenred.es/mudeskclient](https://miguelenred.es/mudeskclient) o desde su página de GitHub (botón **Code → Download ZIP**).
-2. Descomprímelo. Obtendrás una carpeta llamada `MuDeskClient` (o `mudeskclient-main` si viene de GitHub).
+1. Descarga el ZIP de MuDeskClient desde [miguelenred.es/mudeskclient](https://miguelenred.es/mudeskclient) o desde su página de GitHub (en **Releases**, el archivo `MuDeskClient-` y su versión; o el botón **Code → Download ZIP**).
+2. Descomprímelo. Obtendrás una carpeta llamada `MuDeskClient` (o `mudeskclient-main` si viene de **Code → Download ZIP**).
 3. Cámbiale el nombre a **`mudesk`**. Es el nombre que se usa en este manual; puedes usar otro, y entonces cambia `mudesk` por tu nombre en todas las direcciones.
 
-Dentro verás las carpetas `public`, `src`, `data`, `docs`, `tests`, `tools` y varios archivos. **Hay que copiar la carpeta entera**: solo `public` se ve desde Internet, pero las demás son necesarias.
+Dentro verás las carpetas `public`, `src`, `data`, `deploy`, `docker`, `docs`, `tests`, `tools` y varios archivos. **Hay que copiar la carpeta entera**: solo `public` se ve desde Internet, pero las demás son necesarias.
 
-**Con Composer** (para quien lo use; no hace falta): `composer create-project miguelenred/mudeskclient mudesk` descarga la última versión en la carpeta `mudesk`, lista para usarse igual. MuDeskClient no tiene dependencias: Composer solo comprueba la versión de PHP (8.1 a 8.5) y la extensión OpenSSL, y añade una carpeta `vendor` que la aplicación no usa (las reglas incluidas la dejan fuera de alcance, como las demás carpetas privadas). Para actualizar, sigue el apartado 9 con los archivos de la versión nueva.
+**Con Composer** (para quien lo use; no hace falta): `composer create-project miguelenred/mudeskclient mudesk` descarga la última versión en la carpeta `mudesk`, lista para usarse igual. MuDeskClient no tiene dependencias: Composer solo comprueba la versión de PHP (8.1 a 8.6) y la extensión OpenSSL, y añade una carpeta `vendor` que la aplicación no usa (las reglas incluidas la dejan fuera de alcance, como las demás carpetas privadas). Para actualizar, sigue el apartado 9 con los archivos de la versión nueva.
 
 ## 3. Opción A: en un hosting
 
@@ -83,7 +83,7 @@ Carpetas que necesitan permiso de **escritura**:
 | Carpeta temporal de PHP (`upload_tmp_dir` en php.ini, o la del sistema) | escritura; ya la tiene en los hostings, en XAMPP (`C:\xampp\tmp`) y en Linux (`/tmp`). PHP guarda allí lo que se envía al servidor de más de 16 KB (archivos que se suben, pegados largos) mientras llega |
 | todo lo demás (`public`, `src`, `config.php`…) | solo lectura |
 
-PHP necesita **escribir** en `mudesk/data`. En la mayoría de hostings ya puede. Si al abrir la aplicación ves «No se puede guardar en la carpeta de datos», en el Administrador de archivos selecciona `data`, pulsa **Permisos** y pon `755` (o `775` si con `755` sigue fallando). Nunca `777`.
+PHP necesita **escribir** en `mudesk/data`. En la mayoría de hostings ya puede. Déjala solo para la cuenta del propio sitio: en el Administrador de archivos selecciona `data`, pulsa **Permisos** y pon `700` (o `770` si al abrir la aplicación ves «No se puede guardar en la carpeta de datos»). Nunca `755` ni `777`: las demás cuentas del servidor podrían entrar en ella.
 
 Si al subir un archivo aparece «PHP no puede escribir en su carpeta temporal», pide al proveedor del hosting que arregle la carpeta temporal de PHP (el registro de errores del servidor dice cuál es).
 
@@ -91,8 +91,8 @@ Si al subir un archivo aparece «PHP no puede escribir en su carpeta temporal»,
 
 1. Abre **`https://tu-dominio/mudesk/`** en el navegador.
 2. La pantalla pide un **código de instalación**. Está en el archivo `mudesk/data/setup-code.php`, que se crea en ese momento. Ábrelo con el Administrador de archivos (**Ver** o **Editar**, no lo abras en el navegador: no mostraría nada). La segunda línea es el código, con este aspecto: `1A2B3-C4D5E-F6A7B-8C9D0`. Cópialo.
-3. Escribe el código y pulsa **Comprobar el servidor**. MuDeskClient comprueba el servidor paso a paso, cada comprobación en verde, ámbar o rojo con lo que hay que hacer cuando no está en verde: la versión, las funciones y la memoria de PHP, la carpeta de datos (que se pueda escribir y que no se pueda leer desde la web), HTTPS, un proxy delante, cómo llegan el teclado y el ratón a una sesión; y después, desde tu navegador, una petición larga como la de una sesión (12 s) y cuántas peticiones PHP atiende el servidor a la vez. Si quieres, escribe la dirección y el puerto de un equipo remoto y pulsa **Probar**: dice si responde, con NLA o TLS, o por qué no (muchas veces un cortafuegos). Las comprobaciones en rojo se pueden arreglar después; hasta entonces MuDeskClient no funcionará bien.
-4. Pulsa **Continuar** y escribe el nombre del administrador y una contraseña de **al menos 12 caracteres** (con 4 distintos como mínimo, que no sea una contraseña común ni contenga el nombre). Si el servidor atiende menos peticiones a la vez de las que necesitan 20 sesiones, una casilla marcada pone *Sesiones RDP a la vez* en lo que admite. El código solo sirve una vez y el archivo se borra al terminar. Sirve durante un día: después otro código ocupa su lugar en el mismo archivo (vuelve a abrirlo).
+3. Escribe el código y pulsa **Comprobar el servidor**. MuDeskClient comprueba el servidor paso a paso, cada comprobación en verde, ámbar o rojo con lo que hay que hacer cuando no está en verde: la versión, las funciones y la memoria de PHP, la carpeta de datos (que se pueda escribir y que no se pueda leer desde la web), HTTPS, un proxy delante, cómo llegan el teclado y el ratón a una sesión, OPcache; y después, desde tu navegador, una petición larga como la de una sesión (12 s), cuántas peticiones PHP atiende el servidor a la vez y si responde el servicio WebSocket opcional. Si quieres, escribe la dirección y el puerto de un equipo remoto y pulsa **Probar**: dice si responde, con NLA o TLS, o por qué no (muchas veces un cortafuegos). Las comprobaciones en rojo se pueden arreglar después; hasta entonces MuDeskClient no funcionará bien.
+4. Pulsa **Continuar** y escribe el nombre del administrador y una contraseña de **al menos 12 caracteres** (con 4 distintos como mínimo, que no sea una contraseña común ni contenga el nombre), dos veces; después pulsa **Crear administrador**. Si el servidor atiende menos peticiones a la vez de las que necesitan 20 sesiones, una casilla marcada pone *Sesiones RDP a la vez* en lo que admite. El código solo sirve una vez y el archivo se borra al terminar. Sirve durante un día: después otro código ocupa su lugar en el mismo archivo (vuelve a abrirlo).
 
 Este código existe para que nadie más pueda adueñarse de una instalación recién copiada antes que tú.
 
@@ -102,11 +102,11 @@ Abre **`https://tu-dominio/mudesk/data/web-check.txt`**. Debe salir un error **4
 
 ### 3.6 Comprobar que el hosting llega a tus equipos
 
-Algunos hostings **no dejan salir conexiones** a otros puertos, entre ellos el de Escritorio remoto. Para comprobarlo antes de nada:
+Algunos hostings **no dejan salir conexiones** a otros puertos, entre ellos el de Escritorio remoto. El botón **Probar** del primer arranque ([3.4](#34-primer-arranque)) ya lo dice; para comprobarlo antes del primer arranque, o más adelante:
 
 1. Abre `mudesk/tools/check.php` con el editor del Administrador de archivos y cambia `CAMBIAR` en la línea `const TOKEN = 'CAMBIAR';` por un secreto tuyo de 16 caracteres o más.
 2. Copia ese archivo a la carpeta `mudesk/public/`.
-3. Abre `https://tu-dominio/mudesk/public/check.php`, escribe tu palabra secreta en *Token* y, en *RDP saliente*, la dirección de tu equipo remoto y **su puerto** (3389 si no se cambió; si tu equipo usa otro, escribe ese). Pulsa el botón de la prueba.
+3. Abre `https://tu-dominio/mudesk/public/check.php`, escribe tu secreto en *Token* y, en *Conexión RDP saliente*, la dirección de tu equipo remoto y **su puerto** (3389 si no se cambió; si tu equipo usa otro, escribe ese). Pulsa **Probar**.
 4. Si dice que no puede conectar, revisa el [apartado 7, cortafuegos](#7-cortafuegos-que-hay-que-dejar-pasar).
 5. **Borra `public/check.php` al terminar.** Funciona durante un día desde que se copió, y mientras está allí la administración lo dice en rojo.
 
@@ -126,7 +126,7 @@ XAMPP es un paquete gratuito que instala Apache y PHP en Windows con un solo ins
 
 Copia la carpeta `mudesk` dentro de **`C:\xampp\htdocs`**. Debe quedar `C:\xampp\htdocs\mudesk\public`, `C:\xampp\htdocs\mudesk\data`…
 
-XAMPP ya trae lo que MuDeskClient necesita: `.htaccess` activados, `mod_rewrite` y HTTPS con un certificado propio.
+XAMPP ya trae lo que MuDeskClient necesita: `.htaccess` activados, `mod_rewrite` y HTTPS con un certificado propio. Activa también la extensión `sockets` de PHP: en `C:\xampp\php\php.ini`, la línea `extension=sockets` sin `;` delante, y reinicia Apache. Sin ella, el teclado y el ratón llegan a la sesión por un archivo que se lee cada 20 ms (algo más lento) y las sesiones no se pueden compartir.
 
 ### 4.3 Primer arranque
 
@@ -136,7 +136,9 @@ XAMPP ya trae lo que MuDeskClient necesita: `.htaccess` activados, `mod_rewrite`
 
 Desde **otros ordenadores de la red**, abre `https://IP-DEL-PC/mudesk/` (la IP del PC con XAMPP se ve con el comando `ipconfig`, por ejemplo `192.168.1.20`) y acepta también el aviso del certificado.
 
-Si `data` no tiene permiso de escritura (aparece «No se puede guardar en la carpeta de datos»), ver *Permisos de escritura* en [HOSTING](HOSTING.md): con Apache como servicio, la cuenta del servicio necesita el permiso *Modificar* sobre `data` y sobre `C:\xampp\tmp` (la carpeta temporal de PHP en XAMPP).
+Si `data` no tiene permiso de escritura (aparece «No se puede guardar en la carpeta de datos»), ver *Permisos de escritura* en [HOSTING](HOSTING.md): con Apache como servicio, la cuenta del servicio necesita el permiso *Modificar* sobre `data` y sobre `C:\xampp\tmp` (la carpeta temporal de PHP en XAMPP). En un PC en el que entran otras personas, quita también, como explica esa sección, la lectura que `data` hereda para todos los usuarios del equipo.
+
+Opcional, para menos retraso con el teclado y el ratón y menos procesos de Apache: el servicio WebSocket de MuDeskClient. Haz doble clic en `C:\xampp\htdocs\mudesk\tools\windows\INSTALL.cmd` y responde *Sí* y **S**: además activa `sockets` y deja `data` cerrada a los demás usuarios ([manual de WebSocket](WEBSOCKET.md#4-windows-iis-o-xampp)).
 
 ## 5. Opción C: en un equipo con Linux (Ubuntu o Debian)
 
@@ -151,7 +153,7 @@ sudo a2enmod rewrite headers ssl
 sudo a2ensite default-ssl
 ```
 
-`php -v` muestra la versión de PHP: Ubuntu 22.04 trae 8.1, Ubuntu 24.04 trae 8.3 y Debian 12 trae 8.2; todas sirven.
+`php -v` muestra la versión de PHP: Ubuntu 22.04 trae 8.1, Ubuntu 24.04 trae 8.3, Debian 12 trae 8.2 y Debian 13 trae 8.4; todas sirven.
 
 ### 5.2 Activar los archivos `.htaccess`
 
@@ -169,12 +171,13 @@ sudo systemctl restart apache2
 
 ### 5.3 Copiar MuDeskClient
 
-Con el ZIP en tu carpeta personal (uno descargado de las versiones de GitHub: compruébalo antes con el `SHA256SUMS` de esa misma versión, junto a él, con `sha256sum -c --ignore-missing SHA256SUMS`, que tiene que decir `OK`):
+Con el ZIP en tu carpeta personal (`MuDeskClient-` y su versión, descargado de las versiones de GitHub: compruébalo antes con el `SHA256SUMS` de esa misma versión, junto a él, con `sha256sum -c --ignore-missing SHA256SUMS`, que tiene que decir `OK`):
 
 ```bash
-sudo unzip MuDeskClient.zip -d /var/www/html/
+sudo unzip MuDeskClient-*.zip -d /var/www/html/
 sudo mv /var/www/html/MuDeskClient /var/www/html/mudesk
 sudo chown -R www-data:www-data /var/www/html/mudesk/data
+sudo chmod 700 /var/www/html/mudesk/data
 ```
 
 Si el cortafuegos `ufw` está activado, deja entrar HTTPS: `sudo ufw allow 443/tcp`.
@@ -187,7 +190,7 @@ Abre `https://IP-DEL-EQUIPO/mudesk/` (la IP se ve con `hostname -I`), acepta el 
 sudo cat /var/www/html/mudesk/data/setup-code.php
 ```
 
-Opcional, para menos retraso con el teclado y el ratón y menos procesos de Apache: el servicio WebSocket de MuDeskClient, montado paso a paso como dice el [manual de WebSocket](WEBSOCKET.md) (`deploy/lxc/install.sh`, [apartado 14](#14-opción-f-proxmox-ve-un-contenedor-lxc), lo monta solo).
+Opcional, para menos retraso con el teclado y el ratón y menos procesos de Apache: el servicio WebSocket de MuDeskClient, montado paso a paso como dice el [manual de WebSocket](WEBSOCKET.md) (`deploy/lxc/install.sh`, [apartado 14](#14-opción-f-proxmox-ve-un-contenedor-lxc), lo monta solo, pero es otra forma de instalar, en lugar de este apartado: no usa la carpeta copiada aquí).
 
 ## 6. Preparar los equipos Windows a los que te vas a conectar
 
@@ -226,13 +229,15 @@ Para más usuarios: *Administración → Usuarios → Nuevo usuario*. La casilla
 
 ## 9. Actualizar a una versión nueva
 
-1. Haz una copia de seguridad de la carpeta `data` (ver abajo).
-2. Copia los archivos de la versión nueva encima de los antiguos, **sin borrar la carpeta `data`** ni tu `config.php` si lo tienes.
+1. Lee lo que hay que tener en cuenta al actualizar, al principio de la versión nueva en el [CHANGELOG](../../CHANGELOG.es.md), y haz una copia de seguridad de la carpeta `data` (ver abajo).
+2. Copia los archivos de la versión nueva encima de los antiguos, **sin borrar la carpeta `data`** ni tu `config.php` si lo tienes. Si tienes instalado el servicio WebSocket, [reinícialo](WEBSOCKET.md#7-actualizar-reiniciar-o-desactivar).
 3. Las páginas abiertas avisan de que hay una versión nueva y ofrecen recargar.
+
+Con Docker, Kubernetes o Proxmox VE, actualiza como dicen los apartados 12 a 14.
 
 ## 10. Copias de seguridad
 
-Todo lo tuyo está en la carpeta **`data`**: usuarios, conexiones, auditoría, archivos compartidos y la clave del servidor (`data/secret.php`). *Administración → Copia de seguridad* la descarga cifrada con una contraseña que eliges (con las carpetas de los usuarios y las grabaciones si se marcan) y la restaura; o copia la carpeta entera. Hazlo con regularidad, a un lugar seguro. **Sin `secret.php`** los códigos de las aplicaciones de autenticación dejan de servir y la auditoría no se puede verificar. Guarda esa copia, y la contraseña de la copia, como algo confidencial.
+Todo lo tuyo está en la carpeta **`data`**: usuarios, conexiones, auditoría, archivos compartidos y la clave del servidor (`data/secret.php`). *Administración → Copia de seguridad* la descarga cifrada con una contraseña que eliges (con las carpetas de los usuarios y las grabaciones si se marcan) y la restaura; o copia la carpeta entera. Hazlo con regularidad, a un lugar seguro. **Sin `secret.php`** los códigos de las aplicaciones de autenticación dejan de servir, las grabaciones no se pueden ver y la auditoría no se puede verificar. Guarda esa copia, y la contraseña de la copia, como algo confidencial.
 
 ## 11. Problemas frecuentes
 
@@ -246,26 +251,29 @@ Todo lo tuyo está en la carpeta **`data`**: usuarios, conexiones, auditoría, a
 | «Código de instalación incorrecto» | Copia la segunda línea de `data/setup-code.php` entera, con los guiones |
 | «No se puede conectar con el equipo remoto» | Equipo encendido, dirección, **puerto** y [cortafuegos](#7-cortafuegos-que-hay-que-dejar-pasar) |
 | «Usuario o contraseña remotos incorrectos» | Usuario y contraseña de **Windows** del equipo remoto (no los de MuDeskClient). Para una cuenta local, escribe `.\usuario`; para una de dominio, `DOMINIO\usuario` (un dominio que bloquea NTLM necesita Kerberos: el dominio por su nombre DNS; README, *Limitaciones*) |
-| «El servidor solo admite la seguridad RDP antigua (Windows XP, Server 2003)…» | Pon la *Seguridad* de la conexión en *Automática* (en *Opciones avanzadas*); sus riesgos están en [SECURITY](../../SECURITY.es.md) |
-| «El servidor no cifra la conexión…» | El equipo está configurado para no cifrar nada, o alguien en la red se hace pasar por él: revisa su nivel de cifrado ([HOSTING](HOSTING.md#equipos-remotos)) y la red que hay en medio |
+| «El servidor solo admite la seguridad RDP antigua (Windows XP, Server 2003, o un Windows posterior…» | Pon la *Seguridad* de la conexión en *Automática* (en *Red y seguridad*); sus riesgos están en [SECURITY](../../SECURITY.es.md) |
+| «El servidor no cifra la conexión…» o «El servidor eligió un cifrado de 40 o 56 bits…» | El equipo está configurado para no cifrar nada o para cifrar demasiado poco (MuDeskClient solo acepta 128 bits o FIPS), o alguien en la red se hace pasar por él: revisa su nivel de cifrado ([HOSTING](HOSTING.md#equipos-remotos)) y la red que hay en medio |
 | «El equipo usa una versión de CredSSP sin la actualización de seguridad de 2018…» | Actualiza Windows en ese equipo (Windows 7 y Server 2008 R2 sin las actualizaciones de mayo de 2018). Mientras no se pueda, un administrador puede permitirlo con `'credssp_unpatched' => true` en `config.php`, con el riesgo que explica [SECURITY](../../SECURITY.es.md) |
-| «El servidor está ocupado: hay demasiadas sesiones abiertas» | Se ha llegado al máximo de sesiones a la vez: inténtalo más tarde, o súbelo en *Administración → Ajustes* si el hosting lo permite ([HOSTING](HOSTING.md), *Capacidad*) |
-| La sesión se corta cada minuto y medio y vuelve a conectar | Hay un proxy delante (por ejemplo Cloudflare) que corta las conexiones largas: usa una conexión directa |
-| Página en blanco o error 500 | Mira el registro de errores de PHP del hosting (en XAMPP, `C:\xampp\php\logs\php_error_log`) |
+| «Se ha alcanzado el límite de sesiones RDP a la vez de este servidor, que fija el administrador» | Inténtalo más tarde, o sube *Sesiones RDP a la vez (todos los usuarios)* en *Administración → Ajustes* si el hosting lo permite ([HOSTING](HOSTING.md), *Capacidad*) |
+| «El administrador no permite conectar a ese equipo» | El equipo no está en *Equipos remotos permitidos* (*Administración → Ajustes*), el servidor no encuentra su nombre, o es el propio servidor de MuDeskClient: con *Todo permitido* a ese no se llega nunca; para conectarte a él, elige *Solo la lista* y pon su dirección con las de los demás |
+| La sesión se para un par de segundos cada minuto y medio (vuelve a conectar sola) | Hay un proxy delante (por ejemplo Cloudflare) que corta las conexiones largas: usa una conexión directa |
+| «Algo ha fallado», una página en blanco o un error 500 | Mira el registro de errores de PHP del hosting (en XAMPP, `C:\xampp\php\logs\php_error_log`) |
 
 Si nada de esto lo resuelve, el *Modo diagnóstico* de la ventana al conectar guarda una traza técnica de la sesión que el administrador puede descargar ([USO](USO.md)).
 
 ## 12. Opción D: Docker (para probarlo, o en un servidor con Docker)
 
-La imagen `ghcr.io/miguelenred/mudeskclient` (la misma en Docker Hub como `miguelenred/mudeskclient`, desde la 1.3.0) trae Apache, PHP 8.6 y MuDeskClient listos, con HTTPS. Un solo comando:
+La imagen `ghcr.io/miguelenred/mudeskclient` (la misma en Docker Hub como `miguelenred/mudeskclient`, desde la 1.3.0) trae Apache, PHP 8.6 y MuDeskClient listos, con HTTPS, para procesadores amd64 y arm64. Un solo comando:
 
 ```bash
-docker run -d --name mudesk --restart unless-stopped -p 8443:443 -v mudesk-data:/var/www/mudesk/data ghcr.io/miguelenred/mudeskclient
+docker run -d --name mudesk --restart unless-stopped --stop-timeout 45 -p 8443:443 -v mudesk-data:/var/www/mudesk/data ghcr.io/miguelenred/mudeskclient
 ```
+
+(`--stop-timeout 45`: tiempo para terminar sus sesiones en orden; los 10 s de Docker las cortaban.)
 
 1. Abre **`https://localhost:8443`** (o `https://DIRECCIÓN-DEL-SERVIDOR:8443` desde otro equipo) y acepta el aviso del certificado: es uno autofirmado que se crea al primer arranque.
 2. El código de instalación: `docker exec mudesk cat /var/www/mudesk/data/setup-code.php` (su segunda línea).
-3. Tus datos quedan en el volumen `mudesk-data`. Para actualizar, ejecuta `docker pull ghcr.io/miguelenred/mudeskclient`, borra el contenedor (`docker rm -f mudesk`) y vuelve a lanzar el mismo comando.
+3. Tus datos quedan en el volumen `mudesk-data`. Para actualizar, ejecuta `docker pull ghcr.io/miguelenred/mudeskclient`, detén y borra el contenedor (`docker stop mudesk` y `docker rm mudesk`: `docker rm -f` cortaría sus sesiones sin esperar los 45 s) y vuelve a lanzar el mismo comando.
 
 **Con Docker Compose**: el proyecto trae un `compose.yaml` (en el zip y en el repositorio) con los mismos ajustes: puerto 8443, los datos en el volumen `mudesk-data`, el certificado en `mudesk-tls` y arranque automático. En su carpeta:
 
@@ -273,21 +281,22 @@ docker run -d --name mudesk --restart unless-stopped -p 8443:443 -v mudesk-data:
 docker compose up -d
 ```
 
-El código de instalación: `docker compose exec mudesk cat /var/www/mudesk/data/setup-code.php`. `compose.yaml` nombra la imagen de su versión (`ghcr.io/miguelenred/mudeskclient:1.4.0`, por ejemplo), que no cambia sola. Para actualizar: pon allí el número de la nueva versión y después `docker compose pull` y `docker compose up -d`. Usa la imagen publicada; para construir la imagen con el código de esa carpeta, quita el comentario de la línea `build: .` en `compose.yaml` y arráncalo con `docker compose up -d --build`. El nombre del certificado (`MUDESK_HOSTNAME`) y tu propio certificado también se ponen en ese archivo.
+El código de instalación: `docker compose exec mudesk cat /var/www/mudesk/data/setup-code.php`. `compose.yaml` nombra la imagen de su versión (`ghcr.io/miguelenred/mudeskclient:1.5.0`, por ejemplo), que no cambia sola. Para actualizar: pon allí el número de la nueva versión y después `docker compose pull` y `docker compose up -d`. Usa la imagen publicada; para construir la imagen con el código de esa carpeta, quita el comentario de la línea `build: .` en `compose.yaml` y arráncalo con `docker compose up -d --build`. El nombre del certificado (`MUDESK_HOSTNAME`), tu propio certificado y las opciones de abajo (`MUDESK_WORKERS`, `MUDESK_GATEWAY_OLDER_TRANSPORT`) también se ponen en ese archivo.
 
 Opciones:
 
-- **Tu propio certificado**: monta una carpeta con `cert.pem` y `key.pem` en `/etc/mudesk/tls` (`-v /ruta/a/tls:/etc/mudesk/tls:ro`). Sin él, `-e MUDESK_HOSTNAME=nombre` pone ese nombre en el certificado autofirmado (también como subjectAltName, que los navegadores comprueban). Esa carpeta es un volumen propio, así que el certificado autofirmado se mantiene al rehacer el contenedor en una actualización (ponle nombre, `-v mudesk-tls:/etc/mudesk/tls`, para conservarlo con `docker rm`). El código no se puede escribir desde el servidor web (solo `data/`), y OPcache está activado.
+- **Tu propio certificado**: monta una carpeta con `cert.pem` y `key.pem` en `/etc/mudesk/tls` (`-v /ruta/a/tls:/etc/mudesk/tls:ro`), con `key.pem` de root y permisos 600 (el registro del contenedor avisa si otros pueden leerlo). Sin él, `-e MUDESK_HOSTNAME=nombre` pone ese nombre en el certificado autofirmado (también como subjectAltName, que los navegadores comprueban). Para conservar el certificado autofirmado al borrar y rehacer el contenedor en una actualización, dale a esa carpeta un volumen con nombre, `-v mudesk-tls:/etc/mudesk/tls` (`compose.yaml` ya lo hace). El código no se puede escribir desde el servidor web (solo `data/`), y OPcache está activado.
 - **Detrás de tu proxy inverso** (Nginx, Caddy, Traefik): apúntalo a `https://contenedor:443`. Pon su dirección en `trusted_proxies` de un `config.php` montado en `/var/www/mudesk/config.php`, y deja abiertas las peticiones largas (ver [HOSTING](HOSTING.md)).
-- **Una versión**: `ghcr.io/miguelenred/mudeskclient:1.4.0` en lugar de la última.
+- **Una versión**: `ghcr.io/miguelenred/mudeskclient:1.5.0` en lugar de la última.
 - **WebSocket**: la imagen ejecuta también el servicio WebSocket de MuDeskClient detrás de su Apache, y la página lo usa cuando responde (menos retraso con el teclado y el ratón, menos procesos de Apache: [HOSTING](HOSTING.md#websocket-opcional)); `'websocket' => false` en un `config.php` montado lo desactiva. Detrás de tu proxy inverso, deja pasar también los WebSocket (Nginx: las cabeceras `Upgrade` y `Connection`) y conserva el `Host` del sitio; si no, la página sigue por HTTP.
+- **Conexión a Escritorio remoto a través de MuDeskClient** (desactivada de serie: [RD-GATEWAY](RD-GATEWAY.md)): la imagen ya pasa `/remoteDesktopGateway/` a su servicio WebSocket; para los clientes anteriores a Windows 10, añade `-e MUDESK_GATEWAY_OLDER_TRANSPORT=1`, que deja llegar los cuerpos de las peticiones a cualquier ritmo en todo el sitio.
 - **En producción**: la imagen comprueba su propia salud cada 30 s (pide `health.php` desde dentro; `docker ps` muestra *healthy*, y los orquestadores pueden usarlo; con una lista de clientes permitidos, añade `127.0.0.1`). `-e MUDESK_WORKERS=N` fija cuántos procesos de Apache pueden ir a la vez (256 por defecto, de 10 a 20000: cada sesión ocupa uno, y hasta 4 más mientras se usan su teclado y su ratón, ninguno con el servicio WebSocket; ver [HOSTING](HOSTING.md), *Capacidad*). `compose.yaml` rota los registros del contenedor (3 archivos de 10 MB), lo ejecuta con `no-new-privileges` y trae límites de memoria y CPU para quitarles el comentario y ajustarlos a las sesiones que esperes.
 
 El contenedor tiene que llegar al puerto RDP de los equipos remotos; los paquetes de Wake-on-LAN solo salen de él con `--network host` (Linux).
 
 ## 13. Opción E: Kubernetes (Helm)
 
-El chart está en `deploy/helm/mudeskclient` (en el zip y en el repositorio). Ejecuta la imagen de Docker en **un solo pod** (cada sesión RDP vive en un proceso PHP de ese pod, y la carpeta de datos se escribe con bloqueos de archivo, así que nunca ejecuta dos), con sus datos en un volumen que se queda al desinstalar la versión:
+El chart está en `deploy/helm/mudeskclient` (en el zip y en el repositorio). Ejecuta la imagen de Docker en **un solo pod** (cada sesión RDP vive en un proceso PHP de ese pod, y la carpeta de datos se escribe con bloqueos de archivo, así que nunca ejecuta dos), con sus datos en un volumen que se queda al desinstalarlo:
 
 ```bash
 helm install mudesk deploy/helm/mudeskclient
@@ -295,14 +304,14 @@ kubectl port-forward svc/mudesk-mudeskclient 8443:443
 kubectl exec deploy/mudesk-mudeskclient -- cat /var/www/mudesk/data/setup-code.php
 ```
 
-Abre `https://localhost:8443` mientras el puerto está redirigido, lee después el código de instalación en otra terminal (su segunda línea: la página lo crea al abrirse por primera vez) y escríbelo. Los valores (`deploy/helm/mudeskclient/values.yaml`) fijan:
+Abre `https://localhost:8443` mientras el puerto está redirigido, lee después el código de instalación en otra terminal (su segunda línea: la página lo crea al abrirse por primera vez) y escríbelo. Los valores (`deploy/helm/mudeskclient/values.yaml`; da los tuyos con `-f tus-valores.yaml`) fijan:
 
-- **Cómo se llega a él**: `service.type` `LoadBalancer` con `service.externalTrafficPolicy: Local` conserva la dirección de cada cliente (la usan los bloqueos de acceso y los clientes permitidos). Con `ingress.enabled` el chart crea un Ingress con lo que una sesión necesita de ingress-nginx (HTTPS hasta el pod, peticiones abiertas durante horas, nada acumulado, cuerpos de hasta 8 MB; los WebSocket pasan tal cual, para el servicio WebSocket de la imagen); entonces pon las direcciones del controlador de ingress en `trusted_proxies`, o todos los clientes cuentan como una sola dirección.
-- **Tu certificado**: `tls.existingSecret`, un secreto de tipo `kubernetes.io/tls`; sin él, se crea un certificado autofirmado al primer arranque y se guarda en un pequeño volumen propio.
+- **Cómo se llega a él**: `service.type` `LoadBalancer` con `service.externalTrafficPolicy: Local` conserva la dirección de cada cliente (la usan los bloqueos de acceso y los clientes permitidos). Con `ingress.enabled` el chart crea un Ingress con lo que una sesión necesita de ingress-nginx (HTTPS hasta el pod, peticiones abiertas durante horas, nada acumulado, cuerpos de hasta 8 MB; los WebSocket pasan tal cual, para el servicio WebSocket de la imagen); entonces pon las direcciones del controlador de ingress en `trusted_proxies`, o todos los clientes cuentan como una sola dirección. La puerta de enlace para Conexión a Escritorio remoto ([RD-GATEWAY](RD-GATEWAY.md)) con clientes anteriores a Windows 10 necesita `olderTransport: true` y, detrás de ingress-nginx, `client-body-timeout: "86400"` en el ConfigMap del controlador (no hay anotación para ello); el segundo Ingress del chart (`<nombre>-gateway`) ya acepta cuerpos de cualquier tamaño.
+- **Tu certificado**: `tls.existingSecret`, un secreto de tipo `kubernetes.io/tls`; sin él, se crea un certificado autofirmado al primer arranque (para el nombre de `hostname`) y se guarda en un pequeño volumen propio.
 - **`config.php`**: `config`, su texto completo (ver `config.sample.php`).
 - **Tamaño**: `resources`, `workers` (procesos de Apache a la vez) y `persistence.data.size` (ver [HOSTING](HOSTING.md), *Capacidad*).
 
-El pod está listo mientras `health.php` dice que la pasarela funciona (con una lista de clientes permitidos, añade las direcciones de los nodos: el kubelet pregunta desde ellas), y vivo mientras Apache responde, así que una restauración en marcha nunca se corta con un reinicio. Tiene que llegar al puerto RDP de los equipos remotos; Wake-on-LAN no sale de la red de un pod.
+El pod está listo mientras `health.php` dice que la pasarela funciona (con una lista de clientes permitidos, añade las direcciones de los nodos: el kubelet pregunta desde ellas), y vivo mientras Apache responde, así que una restauración en marcha nunca se corta con un reinicio. Para actualizar, en la carpeta de la versión nueva: `helm upgrade mudesk deploy/helm/mudeskclient -f tus-valores.yaml` (sin `-f` si no diste ninguno). Tiene que llegar al puerto RDP de los equipos remotos; Wake-on-LAN no sale de la red de un pod.
 
 ## 14. Opción F: Proxmox VE (un contenedor LXC)
 
@@ -314,4 +323,4 @@ bash deploy/proxmox/create-lxc.sh --hostname mudesk --storage local-lvm --bridge
 
 Crea un contenedor Debian 12 sin privilegios (2 núcleos, 2 GB y 8 GB de disco por defecto; `--cores`, `--memory`, `--disk`, `--ip 192.168.1.50/24 --gw 192.168.1.1` para una dirección fija, `--id`, `--version`, `--workers`), que arranca con el host, e instala en él MuDeskClient (el mismo desde el que se ejecuta; con `--version`, esa versión de GitHub) con `deploy/lxc/install.sh`: Apache y PHP de Debian, HTTPS con un certificado autofirmado (o el tuyo en `/etc/mudesk/tls`), solo `public/` servido, HTTP sin cifrar enviado a HTTPS, los ajustes de Apache y PHP de la imagen de Docker y el servicio WebSocket (el servicio de systemd `mudesk-ws`). Al terminar muestra la dirección y el código de instalación.
 
-`deploy/lxc/install.sh` también funciona solo, como root, en cualquier Debian 12 o posterior o Ubuntu 22.04 o posterior (otro contenedor LXC, una máquina virtual, un servidor): `bash install.sh` descarga la última versión (`--version X.Y.Z` para otra, `--from CARPETA` para una descomprimida) y comprueba su ZIP con el `SHA256SUMS` publicado con ella (se detiene si no coinciden). Ejecútalo de nuevo para actualizar: se sustituye el código y se quedan `data/` y `config.php` (en el contenedor creado arriba: `pct exec ID -- bash /root/mudesk-install.sh`).
+`deploy/lxc/install.sh` también funciona solo, como root, en cualquier Debian 12 o posterior o Ubuntu 22.04 o posterior (otro contenedor LXC, una máquina virtual, un servidor; no en uno que ya tenga otras webs: desactiva el sitio por defecto de Apache y pone el suyo): `bash install.sh` descarga la última versión (`--version X.Y.Z` para otra, `--from CARPETA` para una descomprimida) y comprueba su ZIP con el `SHA256SUMS` publicado con ella (se detiene si no coinciden); `--hostname NOMBRE` es el nombre de su certificado autofirmado, `--workers N` los procesos de Apache a la vez (256 por defecto) y `--older-transport` permite a la puerta de enlace para Conexión a Escritorio remoto atender clientes anteriores a Windows 10 ([RD-GATEWAY](RD-GATEWAY.md)). Ejecútalo de nuevo para actualizar: se sustituye el código y se quedan `data/` y `config.php` (en el contenedor creado arriba: `pct exec ID -- bash /root/mudesk-install.sh`; si se creó con la 1.4.0 o una anterior, pon antes en él el script nuevo, desde la carpeta de la versión nueva en el host: `pct push ID deploy/lxc/install.sh /root/mudesk-install.sh`); vuelve a dar `--workers` y `--older-transport`, o recuperan sus valores por defecto.

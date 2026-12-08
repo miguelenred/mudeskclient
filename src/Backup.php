@@ -24,7 +24,11 @@ final class Backup
     private const CHUNK = 1048576, ROUNDS = 400000, ROUNDS_MAX = 5000000;
     private const DIRS = ['connections', 'hosts', 'audit', 'files', 'recordings'];
     private const KEYS = ['secret.php', 'audit-key.php'];
-    private const SKIP = ['ratelimit.json', 'auditlimit.json', 'tls.json'];
+    /** What a key file starts with (as Crypto and Audit write them): PHP shows nothing even if the data folder were served */
+    private const KEY_HEAD = "<?php exit; ?>\n";
+    // (rdg.json: the gateway's identifiers; brought back, one revoked after the copy was made would open again;
+    // sessionlimit.json: the new web sessions of each address this hour, as ratelimit.json)
+    private const SKIP = ['ratelimit.json', 'auditlimit.json', 'sessionlimit.json', 'tls.json', 'rdg.json'];
 
     /** @var (\Closure(string, string): bool)|null how an item is moved (rename); the tests make one fail */
     public static ?\Closure $move = null;
@@ -33,16 +37,74 @@ final class Backup
      *  see Sessions), so that only a session still running stops it; the tests make it short */
     public static int $waitSessions = 70;
 
+    /** Seconds a restore waits for the requests in progress (enter()) to end before it goes ahead; the tests make it short */
+    public static float $waitRequests = 15.0;
+
+    /** @var resource|null this request's shared hold of run/requests.lock (enter()) */
+    private static $gate = null;
+
+    /**
+     * What the last restore did with the audit it replaced, for its audit line (api.php, backup_restore): the hash of that
+     * audit's last line and the folder of the data folder it is kept in (see keepAudit()); empty when there was none.
+     * @var array{old_audit_last?: string, old_audit_kept?: string}
+     */
+    public static array $auditKept = [];
+
+    /**
+     * Called for every request (Http::guard): false while a restore puts a backup in place (the request is answered 503);
+     * else the request holds run/requests.lock shared until it ends (or leave()), and a restore waits for it before it
+     * moves anything. Before, a request that had come in just before kept writing meanwhile: a store saved over the one just
+     * put in place (the restore undone for it, silently), an audit line signed with the key the restore had replaced.
+     * (The lock is in run/, which a restore does not move: Windows renames no folder with a file open in it.)
+     */
+    public static function enter(): bool
+    {
+        if (self::restoring()) {
+            return false;
+        }
+        if (self::$gate === null && ($h = @Store::lockFile(Config::dir('run/requests.lock'))) !== false) {
+            if (flock($h, LOCK_SH)) {                // (waits while a restore moves things: then the flag says what to do)
+                self::$gate = $h;
+            } else {
+                fclose($h);
+            }
+        }
+        if (self::restoring()) {                     // (one started meanwhile)
+            self::leave();
+            return false;
+        }
+        return true;
+    }
+
+    /**
+     * This request's hold let go (restore(): its own is not waited for). Not for a download: on Windows a file still open in
+     * a folder stops that folder's move, so a restore had better wait for it (up to $waitRequests).
+     */
+    public static function leave(): void
+    {
+        if (self::$gate !== null) {
+            flock(self::$gate, LOCK_UN);
+            fclose(self::$gate);
+            self::$gate = null;
+        }
+    }
+
     /**
      * Whether $name (relative, with "/") is one a backup carries: never another path of the server. A user's folder whole,
-     * whatever its files are called (a "yarn.lock" too: before, such names were left out, and a restore then removed them);
-     * of the gateway's own, never its unfinished writes and locks.
+     * whatever its files are called (a "yarn.lock" too: before, such names were left out, and a restore then removed them),
+     * of the names the file manager and the drive can make; of the gateway's own, never its unfinished writes and locks.
      */
     public static function allowed(string $name): bool
     {
         $parts = explode('/', $name);
         if ($name === '' || strlen($name) > 65535 || in_array('', $parts, true) || in_array('.', $parts, true) || in_array('..', $parts, true)
             || preg_match('~[\x00-\x1f\\\\:*?"<>|]~', $name)) {
+            return false;
+        }
+        // each name as the file manager takes it (Files::clean): never one the web server or PHP reads as configuration
+        // (.htaccess, web.config, .user.ini), nor a Windows device. Before, a backup made by hand put one in a user's folder
+        // (a name as Linux has it, with a dot or a space at its end, is one too: extract() writes it as Windows can)
+        if (Files::clean($name, false) !== $name) {
             return false;
         }
         if ($parts[0] === 'files') {
@@ -71,15 +133,46 @@ final class Backup
             if ((in_array($d, self::OPTIONAL, true) && !in_array($d, $with, true)) || !is_dir("$root/$d")) {
                 continue;
             }
-            $it = new \RecursiveIteratorIterator(new \RecursiveDirectoryIterator("$root/$d", \FilesystemIterator::SKIP_DOTS));
-            foreach ($it as $file) {
-                $name = $d . '/' . str_replace('\\', '/', substr($file->getPathname(), strlen("$root/$d") + 1));
-                if ($file->isFile() && !$file->isLink() && self::allowed($name)) {
-                    $out[] = [$name, $file->getPathname()];
+            // (a recording whose session goes on stays out: no administrator follows a live session, see rdp.php's replay)
+            $live = $d === 'recordings' ? array_flip(array_column(Recording::all(Recording::live(...)), 'id')) : [];
+            foreach (self::walk("$root/$d") as $file) {
+                if (isset($live[pathinfo($file, PATHINFO_FILENAME)])) {
+                    continue;
+                }
+                $name = substr($file, strlen($root) + 1);
+                if (self::allowed($name)) {
+                    $out[] = [$name, $file];
                 }
             }
         }
         return $out;
+    }
+
+    /**
+     * The files under $dir, no link followed. A folder that goes away meanwhile is left out (before, the backup failed); one
+     * that cannot be read throws: no backup without it.
+     */
+    private static function walk(string $dir): \Generator
+    {
+        $names = @scandir($dir);
+        if ($names === false) {
+            clearstatcache();
+            if (is_dir($dir)) {
+                throw new \RuntimeException('Backup: the folder ' . basename($dir) . ' cannot be read');
+            }
+            return;
+        }
+        foreach ($names as $n) {
+            $p = "$dir/$n";
+            if ($n === '.' || $n === '..' || Files::isLink($p)) {
+                continue;
+            }
+            if (is_dir($p)) {
+                yield from self::walk($p);
+            } elseif (is_file($p)) {
+                yield $p;
+            }
+        }
     }
 
     /** The key of $password and $salt (its rounds: the file's). */
@@ -92,7 +185,9 @@ final class Backup
      * Writes a backup of $entries to $out with $key (and its $salt), $manifest first. Returns the bytes written. A file that
      * goes away meanwhile is left out (as in a backup made a moment later); one that cannot be read, or grows shorter while it
      * is read, throws: the backup ends there without its last chunk, refused whole when restored. Before, such a file was
-     * written as zeros, and the backup taken for good (a secret.php so restored stopped the whole installation).
+     * written as zeros, and the backup taken for good (a secret.php so restored stopped the whole installation). Except a
+     * user's file or a recording (OPTIONAL) that grows shorter: what is missing of it is written as zeros (its user deleted or
+     * emptied it meanwhile). Before, that made the whole backup fail: a user could keep every backup from being taken.
      */
     public static function write($out, string $key, string $salt, array $manifest, array $entries): int
     {
@@ -113,7 +208,52 @@ final class Backup
         };
         $json = (string)json_encode($manifest + ['files' => count($entries)], Http::JSON);
         $push(pack('n', 9) . '.manifest' . pack('J', strlen($json)) . $json);
+        // the audit as it was at one moment, under its lock: each day as long as it was then, its other files (.last) as they
+        // were then. Before, a day and .last were read at different moments (a chunk sent to a slow browser between them): a
+        // line written meanwhile was named by .last and missing from its day, and the restored log failed its verification
+        $snap  = [];
+        $audit = array_filter($entries, static fn(array $e): bool => str_starts_with((string)$e[0], 'audit/'));
+        if ($audit !== [] && ($l = @Store::lockFile(Config::dir('audit/.lock'))) !== false) {
+            try {
+                if (flock($l, LOCK_SH)) {
+                    foreach ($audit as [$name, $path]) {
+                        clearstatcache(true, $path);
+                        $v = str_ends_with($name, '.jsonl') ? @filesize($path) : @file_get_contents($path);
+                        if ($v !== false) {
+                            $snap[$name] = $v;
+                        }
+                    }
+                }
+            } finally {
+                flock($l, LOCK_UN);
+                fclose($l);
+            }
+        }
         foreach ($entries as [$name, $path]) {
+            if (is_string($snap[$name] ?? null)) {
+                $push(pack('n', strlen($name)) . $name . pack('J', strlen($snap[$name])) . $snap[$name]);
+                continue;
+            }
+            $cap = $snap[$name] ?? null;                   // (an audit day: as long as it was with its .last)
+            // a data store (its .lock beside it): read whole under its shared lock, as Store::read does, so it is never taken
+            // between an update's steps, and a request saving it meanwhile waits for the read instead of failing (on Windows
+            // a file open here cannot be replaced: "Cannot write store" after half a second)
+            if (str_ends_with($path, '.json') && is_file("$path.lock") && ($l = @Store::lockFile("$path.lock")) !== false) {
+                try {
+                    $data = flock($l, LOCK_SH) ? @file_get_contents($path) : false;
+                } finally {
+                    flock($l, LOCK_UN);
+                    fclose($l);
+                }
+                if ($data === false) {
+                    if (!file_exists($path)) {
+                        continue;
+                    }
+                    throw new \RuntimeException("$name cannot be read");
+                }
+                $push(pack('n', strlen($name)) . $name . pack('J', strlen($data)) . $data);
+                continue;
+            }
             $h = is_file($path) ? @fopen($path, 'rb') : false;
             if ($h === false) {
                 if (!file_exists($path)) {
@@ -122,9 +262,14 @@ final class Backup
                 throw new \RuntimeException("$name cannot be read");
             }
             // its size from what is read: a file of up to a chunk whole first (one being written meanwhile, as it is then)
-            $first = (string)fread($h, self::CHUNK);
-            $whole = feof($h);
-            $size  = $whole ? strlen($first) : max(strlen($first), (int)(fstat($h)['size'] ?? 0));
+            if (is_int($cap)) {
+                $first = $cap > 0 ? (string)fread($h, min($cap, self::CHUNK)) : '';
+                [$whole, $size] = [strlen($first) >= $cap, $cap];
+            } else {
+                $first = (string)fread($h, self::CHUNK);
+                $whole = feof($h);
+                $size  = $whole ? strlen($first) : max(strlen($first), (int)(fstat($h)['size'] ?? 0));
+            }
             if ($whole) {
                 // let go before it is sent: kept open while a slow browser took a chunk, on Windows no request could replace
                 // it meanwhile (a store: "Cannot write store")
@@ -133,7 +278,9 @@ final class Backup
             $push(pack('n', strlen($name)) . $name . pack('J', $size) . $first);
             for ($left = $size - strlen($first); $left > 0;) {
                 $d = (string)fread($h, min(self::CHUNK, $left));
-                if ($d === '') {
+                if ($d === '' && in_array(explode('/', $name)[0], self::OPTIONAL, true)) {
+                    $d = str_repeat("\0", min(self::CHUNK, $left));   // (a user's file or a recording: see above)
+                } elseif ($d === '') {
                     fclose($h);
                     throw new \RuntimeException("$name grew shorter while it was read");
                 }
@@ -148,7 +295,8 @@ final class Backup
 
     /**
      * Reads backup $file with $password into folder $dir, every chunk checked: its manifest, or why not ('backup_password': the
-     * first chunk does not open, a wrong password; 'backup_damaged': cut, changed or more after its end; 'backup_format': not a
+     * first chunk does not open, a wrong password; 'backup_damaged': cut, changed or more after its end, a name it may not
+     * carry (allowed()), a key file not behind its exit (KEY_HEAD); 'backup_format': not a
      * backup; 'backup_version': of a newer version; 'backup_restore': a file it could not write, the disk full, say). Its files
      * only for the server's account, as the gateway writes its own (before, the process's mask: a restored secret.php readable
      * by other accounts of a shared server). While it reads, $file and $dir say they are in use (housekeeping removes them
@@ -213,6 +361,12 @@ final class Backup
                         return $fail('backup_damaged');
                     }
                     if ($name !== '.manifest') {
+                        // (on Windows without the dots and spaces at the end of a name: one such file of a backup made on
+                        // Linux, and nothing of it could be restored there)
+                        $name = Files::clean($name);
+                        if ($name === null) {
+                            return $fail('backup_damaged');
+                        }
                         @mkdir(dirname("$dir/$name"), 0700, true);
                         $out = @fopen("$dir/$name", 'xb');
                         if ($out === false) {
@@ -227,6 +381,9 @@ final class Backup
                     $rec[2] .= substr($pending, 0, $take);
                 } elseif ($take > 0 && @fwrite($out, substr($pending, 0, $take)) !== $take) {
                     return $fail('backup_restore');      // (the disk full: before, taken as read, and put in place cut short)
+                }
+                if (in_array($rec[0], self::KEYS, true) && strlen($rec[2]) < strlen(self::KEY_HEAD)) {   // (its start: see below)
+                    $rec[2] .= substr($pending, 0, min($take, strlen(self::KEY_HEAD) - strlen($rec[2])));
                 }
                 $pending = (string)substr($pending, $take);
                 $rec[1] -= $take;
@@ -243,10 +400,17 @@ final class Backup
                         return $fail('backup_version');
                     }
                 } else {
-                    $closed = fclose($out);
+                    // (the keys and stores on the disk before they take the place of the ones there: not the users' files)
+                    $closed = fflush($out) && (str_starts_with($rec[0], 'files/') || str_starts_with($rec[0], 'recordings/') || fsync($out));
+                    $closed = fclose($out) && $closed;
                     $out    = null;
                     if (!$closed) {
                         return $fail('backup_restore');
+                    }
+                    // a key file only behind the exit that keeps PHP from running or showing it (KEY_HEAD). Before, a backup
+                    // made by hand could put any PHP in its place
+                    if (in_array($rec[0], self::KEYS, true) && $rec[2] !== self::KEY_HEAD) {
+                        return $fail('backup_damaged');
                     }
                 }
                 $rec = null;
@@ -263,7 +427,8 @@ final class Backup
     /**
      * Puts what folder $dir holds (an extract()) in place of the data folder's, each item whole (renamed). The data that lasts
      * is the backup's: also a store it did not have then goes (certificates fixed since, say); the users' folders and the
-     * recordings only when it carries them ($with: its manifest's), else as they are. On any failure what was moved goes back;
+     * recordings only when it carries them ($with: its manifest's), else as they are; the audit it replaces is kept, with the
+     * key of its chain, in audit-replaced-<when> (keepAudit()). On any failure what was moved goes back;
      * what could not go back is never removed: kept in the data folder (restore-kept-<when>), said in the server's log. Every
      * session ends first (the remote ones, and the web ones after: their users are the backup's now; a remote one that does
      * not end in time: nothing moves). True, 'backup_restore' (all as it was), or 'backup_kept' (not all of it could go back).
@@ -273,6 +438,7 @@ final class Backup
         $live = Config::dir();
         $old  = Config::dir('tmp/restore-old-' . bin2hex(random_bytes(6)));
         $flag = Config::dir('run/restoring');
+        self::$auditKept = [];
         @file_put_contents($flag, (string)time());              // (meanwhile Config::load makes no folder of these again)
         $running = static fn(): array => array_filter(Sessions::active(), static fn(array $s): bool => Sessions::validSid((string)($s['sid'] ?? '')));
         foreach ($running() as $s) {                            // (their processes stop writing before their files move)
@@ -289,6 +455,33 @@ final class Backup
             error_log('MuDeskClient: a restore did not go ahead: ' . count($left) . ' session(s) did not end');
             return 'backup_restore';
         }
+        // the files for native clients downloaded before: none opens anything after it (a backup never carries their
+        // identifiers, so they stayed, and the backup's users, with what they were allowed then, could open tunnels with them)
+        RdGateway::revokeAll();
+        // then until the requests that came in before the flag have ended (enter()): held alone while things move. One still
+        // running after $waitRequests (a long download) does not stop it: it goes ahead, as before
+        self::leave();                                           // (this request's own)
+        $gate = @Store::lockFile(Config::dir('run/requests.lock'));
+        $held = false;
+        for ($end = microtime(true) + self::$waitRequests; $gate !== false && !($held = flock($gate, LOCK_EX | LOCK_NB)) && microtime(true) < $end;) {
+            usleep(50000);
+        }
+        if ($gate !== false && !$held) {
+            error_log('MuDeskClient: a restore went ahead with requests still running');
+        }
+        try {
+            return self::put($dir, $with, $live, $old, $flag);
+        } finally {
+            if ($gate !== false) {
+                $held && flock($gate, LOCK_UN);   // (after the flag is gone: the requests waiting go on, with the backup's data)
+                fclose($gate);
+            }
+        }
+    }
+
+    /** restore(), once nothing else runs: the items moved (see there). */
+    private static function put(string $dir, array $with, string $live, string $old, string $flag): bool|string
+    {
         @mkdir($old, 0700, true);
         $mv    = self::$move ?? static fn(string $from, string $to): bool => @rename($from, $to);
         $items = [];
@@ -324,11 +517,11 @@ final class Backup
                 }
             }
         }
-        if ($lost === []) {
+        if ($lost === [] && (!$ok || self::keepAudit($old))) {   // (the audit replaced kept; when it cannot be: $old, said)
             Files::remove($old);
             // (what could not be removed now, a file still open: by the housekeeping, which never removes restore-old-*)
             is_dir($old) && @rename($old, Config::dir('tmp/restore-done-' . bin2hex(random_bytes(6))));
-        } else {                                                 // never removed: the data that was there (where the
+        } elseif ($lost !== []) {                                // never removed: the data that was there (where the
             $kept = Config::dir('restore-kept-' . date('Ymd-His'));   // rename fails, as restore-old-*: kept too)
             $kept = @rename($old, $kept) ? $kept : $old;
             error_log('MuDeskClient: a restore that failed could not put back ' . implode(', ', $lost) . "; what was there is kept in $kept");
@@ -342,6 +535,34 @@ final class Backup
         }
         @unlink($flag);
         return $ok ?: ($lost === [] ? 'backup_restore' : 'backup_kept');
+    }
+
+    /**
+     * The audit a restore replaced and the key its chain is signed with (secret.php), set aside in $old: moved to
+     * audit-replaced-<when> in the data folder, never removed and never in a backup (allowed()), the hash of its last line
+     * said in the server's log and kept for the restore's audit line ($auditKept), which so names where the replaced chain
+     * ended. Before, they were removed with the rest: a restore erased for good the lines written since the backup was made,
+     * and a backup edited and chained again with its own key left no trace of what it had replaced. False when they could
+     * not be moved: $old is kept then (tmp/restore-old-*, never removed by the housekeeping), said in the server's log.
+     */
+    private static function keepAudit(string $old): bool
+    {
+        $items = array_values(array_filter(['audit', 'secret.php'], static fn(string $i): bool => file_exists("$old/$i")));
+        if ($items === []) {
+            return true;
+        }
+        $last = substr((string)@file_get_contents("$old/audit/.last"), 0, 32);
+        $name = 'audit-replaced-' . date('Ymd-His');
+        for ($n = 2; file_exists(Config::dir($name)); $n++) {   // (two restores in the same second)
+            $name = 'audit-replaced-' . date('Ymd-His') . "-$n";
+        }
+        $kept = Config::dir($name);
+        $made = @mkdir($kept, 0700);
+        $left = array_values(array_filter($items, static fn(string $i): bool => !$made || !@rename("$old/$i", "$kept/$i")));
+        self::$auditKept = ['old_audit_last' => $last, 'old_audit_kept' => $left === $items ? 'tmp/' . basename($old) : $name];
+        error_log('MuDeskClient: a backup was restored; the audit it replaced (its last line ' . ($last === '' ? 'none' : $last)
+            . ') and its key are kept in ' . ($left === [] ? $kept : ($left === $items ? $old : "$kept (" . implode(', ', $left) . " in $old)")));
+        return $left === [];
     }
 
     /** Whether a restore is putting the backup in place now (other requests wait: 503). */

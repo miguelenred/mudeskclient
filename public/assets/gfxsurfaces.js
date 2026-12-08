@@ -8,14 +8,17 @@ const opaque = (px) => { for (let i = 0; i < px.length; i++) if (px[i] < 0xff000
 export class GfxSurfaces {
   /**
    * out(): {ctx, canvas} of the desktop; dirty(x, y, w, h) after each change; reset(w, h); ack(frameId, decoded); log(error);
-   * note(info); refresh(): a full picture asked of the server (an H.264 decoder failed), optional.
+   * note(info); refresh(): a full picture asked of the server (an H.264 decoder failed), optional. RemoteApp (its windows on
+   * surfaces of their own): place(window) its desktop point [x, y] (null: not known, or not shown), zorder() its windows,
+   * the topmost first.
    */
-  constructor({ out, dirty, reset, ack, log, note, refresh }) {
-    Object.assign(this, { out, dirty, reset, ack, log, note, refresh });
+  constructor({ out, dirty, reset, ack, log, note, refresh, place, zorder }) {
+    Object.assign(this, { out, dirty, reset, ack, log, note, refresh, place, zorder });
     this.surfaces = new Map();
     this.cache = new Map();
     this.glyphs = new Map();                            // ClearCodec glyph cache: index -> canvas
     this.decoded = 0;
+    this.gen = 0;                                       // the batch being drawn (see #show)
   }
 
   /** A scratch canvas of at least w x h, cleared there (to copy an area of a surface onto itself). */
@@ -33,12 +36,64 @@ export class GfxSurfaces {
     return c;
   }
 
-  /** Copies a rectangle of a surface to the desktop if the surface is mapped. */
+  /** Copies a rectangle of a surface to the desktop if the surface is mapped (in a batch: once all its operations are drawn). */
   #show(s, x, y, w, h) {
+    if (s.win !== undefined) { this.winsDirty = true; return; }   // (a RemoteApp window's: put together at the frame's end)
     if (!s.mapped || w <= 0 || h <= 0) return;
+    if (this.batch) {
+      // a surface's copies in one batch: past its own area, or 1,024 of them, one of all of it instead, once. Before, as
+      // many as came: 65,535 rectangles of one fill (213 bytes from a server) made as many copies of the whole surface
+      if (s.qg !== this.gen) { s.qg = this.gen; s.qa = 0; s.qn = 0; }
+      if (s.qa < 0) return;                             // (all of it owed already)
+      if ((s.qa += w * h) > s.w * s.h || ++s.qn > 1024) { s.qa = -1; x = 0; y = 0; w = s.w; h = s.h; }
+      this.batch.push(s, x, y, w, h);
+      return;
+    }
     const { ctx } = this.out();
     ctx.drawImage(s.c, x, y, w, h, s.ox + x, s.oy + y, w, h);
     this.dirty(s.ox + x, s.oy + y, w, h);
+  }
+
+  /**
+   * The copies a batch put off, in their order (each takes the surface as the batch left it: the later ones cover the same).
+   * One that throws stops none of the others (before, it lost the rest of the message: its other surfaces, its video
+   * frames left open, its end of frame never acknowledged).
+   */
+  #commit() {
+    const b = this.batch;
+    this.batch = null;
+    if (!b) return;
+    for (let i = 0; i < b.length; i += 5) {
+      try { this.#show(b[i], b[i + 1], b[i + 2], b[i + 3], b[i + 4]); } catch (e) { reportError(e); }
+    }
+  }
+
+  /**
+   * The operations of one message of the worker (a graphics channel message: one frame, often hundreds of operations),
+   * drawn in one task, their copies to the desktop made after all of them: a surface drawn on after it was copied in the
+   * same task is copied whole first (1920 x 1080: 7.6 ms an operation, measured), so copying as each one is drawn is never
+   * done here. Operations that move, map or drop surfaces make the copies owed first. RemoteApp's windows are put together
+   * once, after all of them (before, at each end of frame: as many in one message as a server wanted), and of several changes
+   * of size in a row only the last is made.
+   */
+  applyAll(ops) {
+    this.batch = [];
+    this.gen++;
+    this.ended = false;
+    try {
+      for (const [i, o] of ops.entries()) {
+        if (o.op === 'reset' && ops[i + 1]?.op === 'reset') continue;
+        try {
+          if (this.batch.length && (o.op === 'map' || o.op === 'delete' || o.op === 'reset' || o.op === 'create')) { this.#commit(); this.batch = []; this.gen++; }
+          this.apply(o);
+        } catch (e) {                                    // (one that throws stops none of the others, as a message of its own did)
+          reportError(e);
+        }
+      }
+    } finally {
+      this.#commit();
+      if (this.ended && this.winsDirty) this.windows();
+    }
   }
 
   /**
@@ -58,16 +113,42 @@ export class GfxSurfaces {
     later.length = 0;
   }
 
+  /**
+   * RemoteApp's windows on surfaces of their own (HiDef RemoteApp): the desktop put together again from them, each where its
+   * window is, from the bottom one up (zorder: the topmost first; one not in it on top), at the size it is mapped to (scaled
+   * to its target size). The page shows the desktop only where the windows are (Rail), so what a window left behind is
+   * never seen; it is cleared all the same, under the ones drawn again. Called at each frame's end that changed one, and
+   * when a window moves, changes size or order.
+   */
+  windows() {
+    this.winsDirty = false;
+    const wins = [...this.surfaces.values()].filter((s) => s.win !== undefined);
+    if (!wins.length) return;
+    const { ctx } = this.out(), z = this.zorder?.() || [];
+    const rank = (s) => z.indexOf(s.win);
+    wins.sort((a, b) => rank(b) - rank(a));
+    const c = ctx.canvas;
+    ctx.clearRect(0, 0, c.width, c.height);
+    for (const s of wins) {
+      const p = this.place?.(s.win);
+      if (p && s.mw > 0 && s.mh > 0) ctx.drawImage(s.c, 0, 0, s.mw, s.mh, p[0], p[1], s.tw || s.mw, s.th || s.mh);
+    }
+    this.dirty(0, 0, c.width, c.height);
+  }
+
   apply(o) {
     const s = this.surfaces.get(o.id);
     switch (o.op) {
       case 'create': {
         const c = this.#canvas(o.w, o.h);
-        this.surfaces.set(o.id, { c, ctx: c.getContext('2d'), w: o.w, h: o.h, mapped: false, ox: 0, oy: 0 });
+        this.surfaces.set(o.id, { c, ctx: c.getContext('2d'), w: o.w, h: o.h, mapped: false, ox: 0, oy: 0, qg: 0, qa: 0, qn: 0 });
         break;
       }
       case 'delete': this.surfaces.delete(o.id); break;
-      case 'map': if (s) { Object.assign(s, { mapped: true, ox: o.x, oy: o.y }); this.#show(s, 0, 0, s.w, s.h); } break;
+      case 'map': if (s) { delete s.win; Object.assign(s, { mapped: true, ox: o.x, oy: o.y }); this.#show(s, 0, 0, s.w, s.h); } break;
+      case 'mapWindow':                                  // a RemoteApp window's surface: drawn where the window is (see windows)
+        if (s) { Object.assign(s, { mapped: false, win: o.win, mw: Math.min(o.w, s.w), mh: Math.min(o.h, s.h), tw: o.tw, th: o.th }); this.winsDirty = true; }
+        break;
       case 'reset': this.reset(o.w, o.h); for (const t of this.surfaces.values()) t.mapped = false; break;
       case 'px': {
         if (!s || !o.w || !o.h) break;                   // an empty rectangle draws nothing (ImageData of 0 threw)
@@ -188,7 +269,10 @@ export class GfxSurfaces {
           this.#show(s, o.x, o.y, o.w, o.h);
         }
         break;
-      case 'end': this.ack(o.frame, ++this.decoded); break;
+      case 'end':
+        if (this.batch) this.ended = true; else if (this.winsDirty) this.windows();
+        this.ack(o.frame, ++this.decoded);
+        break;
       case 'log': this.log(o.msg); break;
       case 'note': this.note(o.msg); break;
       case 'refresh': this.refresh?.(); break;

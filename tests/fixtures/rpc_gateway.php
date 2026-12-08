@@ -27,6 +27,10 @@
 // "pipe", "ping", "recycled", "in recycled", "in recycle bad", "in lifetime bad", "in overrun", "in after its end",
 // "close channel", "close answered", and when a client's channel ends "relayed <bytes up> <bytes down>".
 declare(strict_types=1);
+// (a command-line tool: nothing when a web server runs it, as OpenLiteSpeed without its rewriting did)
+if (PHP_SAPI !== 'cli' && PHP_SAPI !== 'phpdbg') {
+    exit;
+}
 
 use MuDesk\Rdp\{Ntlm, Rc4};
 use MuDesk\Text;

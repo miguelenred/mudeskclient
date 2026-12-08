@@ -183,32 +183,40 @@ const quantsOf = (s, p, n) => {
 /**
  * A region's rectangles as they are while they are few and cover the surface once at most; else their bounding box. Every
  * tile is converted for each rectangle it meets: 65,535 copies of one full-surface rectangle (well under 1 KB compressed)
- * took 1.2-1.6 s per tile, hours with many (as reported against other clients' decoders).
+ * took 1.2-1.6 s per tile, hours with many (as reported against other clients' decoders). Rectangles over more pixels than
+ * their bounding box overlap (Windows' never do): the box too. Before, 64 copies of one rectangle were kept, each tile
+ * converted 64 times (2,000 tiles of 19 bytes took 14 s).
  */
 function bounded(rects, w, h) {
-  if (rects.length <= 64) {
-    let area = 0;
-    for (const r of rects) area += r.w * r.h;
-    if (area <= w * h) return rects;
-  }
-  let x0 = Infinity, y0 = Infinity, x1 = 0, y1 = 0;
+  let area = 0, x0 = Infinity, y0 = Infinity, x1 = 0, y1 = 0;
   for (const r of rects) {
+    area += r.w * r.h;
     if (!r.w || !r.h) continue;
     x0 = Math.min(x0, r.x); y0 = Math.min(y0, r.y); x1 = Math.max(x1, r.x + r.w); y1 = Math.max(y1, r.y + r.h);
   }
+  if (rects.length <= 64 && area <= w * h && (!area || area <= (x1 - x0) * (y1 - y0))) return rects;
   return x1 > x0 && y1 > y0 ? [{ x: x0, y: y0, w: x1 - x0, h: y1 - y0 }] : [];
 }
+
+/** The work of a message (see decode): each tile decoded counts as its 4,096 pixels, each pixel converted or allotted as one. */
+const TILE_WORK = 4096;
 
 export class RfxDecoder {
   constructor() {
     this.mode = 1;
     this.planes = [new Int16Array(4096), new Int16Array(4096), new Int16Array(4096)];
+    this.work = 0;
   }
 
-  /** Decodes one message for a w x h destination: RGBA words, alpha 0 outside the region. */
-  decode(s, w, h) {
+  /**
+   * Decodes one message for a w x h destination: RGBA words, alpha 0 outside the region. limit: the most work it may take
+   * (this.work after it: see TILE_WORK); past it, it throws. Before, any number of tiles: 65,535 of them (a few hundred
+   * bytes after ZGFX) took the worker some 8 minutes.
+   */
+  decode(s, w, h, limit = Infinity) {
     const dv = new DataView(s.buffer, s.byteOffset, s.byteLength);
     const out = new Uint32Array(w * h);
+    this.work = 0;
     let rects = [{ x: 0, y: 0, w, h }];
     let p = 0;
     while (p + 6 <= s.length) {
@@ -235,6 +243,13 @@ export class RfxDecoder {
           if (tl < 19) break;                            // shorter than its header: corrupt (and it would be decoded again and again)
           const q = [s[t + 6], s[t + 7], s[t + 8]], tx = dv.getUint16(t + 9, true) * 64, ty = dv.getUint16(t + 11, true) * 64;
           if (q[0] >= nq || q[1] >= nq || q[2] >= nq) throw new Error('RemoteFX: bad quantizer index');
+          // a tile that meets no rectangle within the destination shows nothing: not decoded
+          let meets = false;
+          for (const r of rects) {
+            if (Math.max(tx, r.x) < Math.min(tx + 64, r.x + r.w, w) && Math.max(ty, r.y) < Math.min(ty + 64, r.y + r.h, h)) { meets = true; break; }
+          }
+          if (!meets) { t += tl; continue; }
+          if ((this.work += TILE_WORK) > limit) throw new Error('RemoteFX: a message past its budget');
           let d = t + 19;
           for (let c = 0; c < 3; c++) {
             const n = dv.getUint16(t + 13 + c * 2, true);
@@ -247,7 +262,10 @@ export class RfxDecoder {
           }
           for (const r of rects) {                       // the tile where it intersects the region
             const x0 = Math.max(tx, r.x), y0 = Math.max(ty, r.y), x1 = Math.min(tx + 64, r.x + r.w, w), y1 = Math.min(ty + 64, r.y + r.h, h);
-            if (x1 > x0 && y1 > y0) ycbcrToRgba(this.planes[0], this.planes[1], this.planes[2], out, w, x0, y0, x1 - x0, y1 - y0, x0 - tx, y0 - ty);
+            if (x1 > x0 && y1 > y0) {
+              this.work += (x1 - x0) * (y1 - y0);
+              ycbcrToRgba(this.planes[0], this.planes[1], this.planes[2], out, w, x0, y0, x1 - x0, y1 - y0, x0 - tx, y0 - ty);
+            }
           }
           t += tl;
         }
@@ -339,13 +357,39 @@ function idwtInterpolate(buf, off, W, nL, LL) {
   }
 }
 
+/**
+ * The vertical pass of idwtLine over every column at once, row by row (the same values; a column at a time read ptmp a
+ * row apart each step): ptmp holds the nL L rows, then the nH H rows, W wide; written into buf from off.
+ */
+function idwtColumns(buf, off, W, nL, nH) {
+  const hb = nL * W;
+  for (let c = 0; c < W; c++) buf[off + c] = clamp16(ptmp[c] - ptmp[hb + c]);              // X0
+  for (let j = 1; j < nH; j++) {                                                            // X_j, row 2j
+    const o = off + 2 * j * W, l = j * W, h = hb + j * W;
+    for (let c = 0; c < W; c++) buf[o + c] = clamp16(ptmp[l + c] - half(ptmp[h - W + c] + ptmp[h + c]));
+  }
+  for (let j = 0; j < nH - 1; j++) {                                                        // the odd rows between them
+    const o = off + (2 * j + 1) * W, h = hb + j * W;
+    for (let c = 0; c < W; c++) buf[o + c] = clamp16(half(buf[o - W + c] + buf[o + W + c]) + 2 * ptmp[h + c]);
+  }
+  const last = off + 2 * (nH - 1) * W, h = hb + (nH - 1) * W;                               // the tail, as idwtLine's
+  if (nL <= nH) { for (let c = 0; c < W; c++) buf[last + W + c] = clamp16(buf[last + c] + 2 * ptmp[h + c]); return; }
+  const l = nH * W, one = nL === nH + 1;
+  for (let c = 0; c < W; c++) {
+    const H0 = ptmp[h + c], X2 = buf[last + c], X0 = clamp16(ptmp[l + c] - (one ? H0 : half(H0)));
+    buf[last + W + c] = clamp16(half(X0 + X2) + 2 * H0);
+    buf[last + 2 * W + c] = X0;
+    if (!one) buf[last + 3 * W + c] = clamp16(half(X0 + ptmp[l + W + c]));
+  }
+}
+
 function idwtExtrapolateLevel(buf, b32, off, level) {
   const nL = (64 >> level) + 1, nH = level === 1 ? 31 : (64 + (1 << (level - 1))) >> level, W = nL + nH;
   const HL = off, LH = HL + nH * nL, HH = LH + nL * nH, LL = HH + nH * nH;
   if (zeros(buf, b32, HL, LL)) { idwtInterpolate(buf, off, W, nL, LL); return; }
   for (let r = 0; r < nL; r++) idwtLine(buf, LL + r * nL, 1, buf, HL + r * nH, 1, ptmp, r * W, 1, nL, nH);
   for (let r = 0; r < nH; r++) idwtLine(buf, LH + r * nL, 1, buf, HH + r * nH, 1, ptmp, (nL + r) * W, 1, nL, nH);
-  for (let c = 0; c < W; c++) idwtLine(ptmp, c, W, ptmp, nL * W + c, W, buf, off + c, W, nL, nH);
+  idwtColumns(buf, off, W, nL, nH);
 }
 
 /** buf: a component of 4096 coefficients; b32: an Int32Array over the same memory (made when not given). */
@@ -399,6 +443,20 @@ export class ProgressiveDecoder {
     this.maxTiles = TILES_MAX;                         // (a tile without its state is drawn whole again by its next first pass)
     this.buf = [new Int16Array(4096), new Int16Array(4096), new Int16Array(4096)];
     this.b32 = this.buf.map((b) => new Int32Array(b.buffer));   // (for idwtExtrapolate)
+    this.work = 0;                                     // the last message's (see RfxDecoder.decode)
+  }
+
+  /**
+   * The tile states kept at most for surfaces of px pixels in all: the tiles that cover them, and 1,024 more (a surface's
+   * edges take whole tiles). Before, TILES_MAX whatever the surfaces: 16,384 surfaces of 1 x 1 pixel kept 768 MB.
+   */
+  fit(px) {
+    this.maxTiles = Math.min(TILES_MAX, Math.ceil(px / 4096) + 1024);
+    while (this.kept.size > this.maxTiles) {
+      const old = this.kept.values().next().value;
+      this.kept.delete(old);
+      old.home.delete(old.key);
+    }
   }
 
   deleteSurface(id) {
@@ -452,26 +510,31 @@ export class ProgressiveDecoder {
    * Decodes a message for surface id (w x h). Returns the updated area as boxes with their RGBA words ([{x, y, w, h, px}],
    * alpha 0 = unchanged): the bounding box of all the rectangles, or one box per rectangle when they cover less than half
    * of it (two tiles in opposite corners gave a box of the whole screen, almost all transparent); [] when nothing changed.
+   * limit: the most work it may take (this.work after it: see TILE_WORK, the boxes' pixels counted too); past it, it throws.
    */
-  decode(id, s, w, h) {
+  decode(id, s, w, h, limit = Infinity) {
     const dv = new DataView(s.buffer, s.byteOffset, s.byteLength);
     if (!this.surfaces.has(id)) this.surfaces.set(id, new Map());
     const tiles = this.surfaces.get(id);
-    const regions = [];
+    const regions = [];                                  // each region: where its block starts, its rectangles (bounded)
     let x0 = w, y0 = h, x1 = 0, y1 = 0, area = 0;
+    this.work = 0;
     for (let p = 0; p + 6 <= s.length;) {
       const type = dv.getUint16(p, true), len = dv.getUint32(p + 2, true);
       if (len < 6 || p + len > s.length) break;
       if (type === 0xccc4) {
-        regions.push(p + 6);
         const rects = [];
         for (let i = 0, r = p + 18; i < dv.getUint16(p + 7, true) && r + 8 <= p + len; i++, r += 8) {
           rects.push({ x: dv.getUint16(r, true), y: dv.getUint16(r + 2, true), w: dv.getUint16(r + 4, true), h: dv.getUint16(r + 6, true) });
         }
+        // (#region takes these, read within the block: before, it read its count of them past the block's end, into the
+        // tiles after it, rectangles this count never saw: 21 KB took 316 MB)
+        const kept = bounded(rects, w, h);
+        regions.push(p + 6, kept);
         // what #region will allocate: the rectangles as bounded() leaves them, cut to the surface. Before, the area of the
         // rectangles as they came: 65 of 1 x 1 in opposite corners counted 65 pixels while bounded() made a box of the whole
         // surface of them, one for each region (a 32 KB message took 1.9 GB of a 4K surface)
-        for (const q of bounded(rects, w, h)) {
+        for (const q of kept) {
           const rx1 = Math.min(w, q.x + q.w), ry1 = Math.min(h, q.y + q.h);
           if (rx1 <= q.x || ry1 <= q.y) continue;
           x0 = Math.min(x0, q.x); y0 = Math.min(y0, q.y);
@@ -484,23 +547,27 @@ export class ProgressiveDecoder {
     if (x1 <= x0 || y1 <= y0) return [];
     let box = { x: x0, y: y0, w: x1 - x0, h: y1 - y0 };
     if (box.w * box.h > 2 * area) box = null;            // sparse: each region makes a box per rectangle
-    else { box.px = new Uint32Array(box.w * box.h); box.parts = []; }
-    const boxes = regions.flatMap((b) => this.#region(s, dv, b, tiles, box, w, h));
+    else {
+      if ((this.work += box.w * box.h) > limit) throw new Error('RemoteFX progressive: a message past its budget');
+      box.px = new Uint32Array(box.w * box.h);
+      box.parts = [];
+    }
+    const boxes = [];
+    for (let i = 0; i < regions.length; i += 2) boxes.push(...this.#region(s, dv, regions[i], regions[i + 1], tiles, box, w, h, limit));
     return box ? [box] : boxes;
   }
 
-  /** Decodes the tiles of a region into box, or into a box per rectangle (returned) when box is null. */
-  #region(s, dv, b, tiles, box, w, h) {
+  /** Decodes the tiles of a region (rects: its rectangles, bounded) into box, or into a box per rectangle (returned) when box is null. */
+  #region(s, dv, b, rects, tiles, box, w, h, limit) {
     const nRects = dv.getUint16(b + 1, true), nQuant = s[b + 3], nProg = s[b + 4], extrapolate = !!(s[b + 5] & 1);
     const nTiles = dv.getUint16(b + 6, true);
-    let p = b + 12;
-    let rects = [];
-    for (let i = 0; i < nRects; i++, p += 8) rects.push({ x: dv.getUint16(p, true), y: dv.getUint16(p + 2, true), w: dv.getUint16(p + 4, true), h: dv.getUint16(p + 6, true) });
-    rects = bounded(rects, w, h);
+    let p = b + 12 + nRects * 8;
     const boxes = rects.map((r) => {                       // where the tiles go for each rectangle
       if (box) return box;
       const bw = Math.min(w, r.x + r.w) - r.x, bh = Math.min(h, r.y + r.h) - r.y;
-      return bw > 0 && bh > 0 ? { x: r.x, y: r.y, w: bw, h: bh, px: new Uint32Array(bw * bh), parts: [] } : null;
+      if (bw <= 0 || bh <= 0) return null;
+      if ((this.work += bw * bh) > limit) throw new Error('RemoteFX progressive: a message past its budget');
+      return { x: r.x, y: r.y, w: bw, h: bh, px: new Uint32Array(bw * bh), parts: [] };
     });
     const quants = [];
     for (let i = 0; i < nQuant; i++, p += 5) quants.push(quantRead(s, p));
@@ -511,6 +578,7 @@ export class ProgressiveDecoder {
       const qi = [s[p + 6], s[p + 7], s[p + 8]], tx = dv.getUint16(p + 9, true), ty = dv.getUint16(p + 11, true);
       if (len < 6) break;                                  // corrupt (and it would be decoded again and again)
       if (tx * 64 >= w || ty * 64 >= h) { p += len; continue; }   // outside the surface: never shown, so never kept
+      if ((this.work += TILE_WORK) > limit) throw new Error('RemoteFX progressive: a message past its budget');
       const key = ty * 65536 + tx;
       let t = tiles.get(key);
       if (!t) {                                            // (sign: see below)
@@ -554,6 +622,7 @@ export class ProgressiveDecoder {
         const x0 = Math.max(x0t, r.x, o.x), y0 = Math.max(y0t, r.y, o.y);
         const x1 = Math.min(x0t + 64, r.x + r.w, o.x + o.w), y1 = Math.min(y0t + 64, r.y + r.h, o.y + o.h);
         if (x1 > x0 && y1 > y0) {
+          this.work += (x1 - x0) * (y1 - y0);
           ycbcrToRgba(this.buf[0], this.buf[1], this.buf[2], o.px, o.w, x0 - o.x, y0 - o.y, x1 - x0, y1 - y0, x0 - x0t, y0 - y0t);
           o.parts.push(x0 - o.x, y0 - o.y, x1 - x0, y1 - y0);
         }

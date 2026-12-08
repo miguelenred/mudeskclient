@@ -49,7 +49,7 @@ final class Users
 
     public static function validName(string $name): bool
     {
-        return (bool)preg_match('/^[\p{L}\p{N}._@-]{2,64}$/u', $name);
+        return (bool)preg_match('/^[\p{L}\p{N}._@-]{2,64}$/Du', $name);
     }
 
     /**
@@ -84,6 +84,9 @@ final class Users
         // the name checked again under the lock: two administrators creating the same one at once (the hashes above take
         // about 0.7 s) made two accounts, and the second one could never sign in
         $free = Store::update('users', static function (array &$d) use ($u): bool {
+            if (($u['source'] ?? '') === 'ad' && WindowsNames::taken($d, $u['username']) !== null) {
+                return false;                       // (a Windows account already here, its name written another way)
+            }
             foreach ($d as $x) {
                 if (strcasecmp($x['username'], $u['username']) === 0) {
                     return false;
@@ -144,8 +147,12 @@ final class Users
         });
     }
 
-    /** Deletes a user and what it keeps; false (nothing deleted) when it is the last enabled administrator (checked under the lock). */
-    public static function delete(string $id): bool
+    /**
+     * Deletes a user and what it keeps; false (nothing deleted) when it is the last enabled administrator (checked under the
+     * lock). $then runs before its files go: with many of them, the hosting may end the request there (before, its sessions
+     * went on then, its name stayed in the connections and nothing was audited).
+     */
+    public static function delete(string $id, ?callable $then = null): bool
     {
         $done = Store::update('users', static function (array &$d) use ($id): bool {
             $rest = $d;
@@ -159,6 +166,7 @@ final class Users
         if ($done) {
             Store::delete('connections/' . $id);
             Store::delete('hosts/' . $id);          // (the certificates of the computers reached with occasional connections)
+            $then !== null && $then();
             Files::removeAll($id);
         }
         return $done;
@@ -166,25 +174,43 @@ final class Users
 
     /**
      * Sets a new password. Without the old data key the saved RDP passwords become unreadable and are removed, and the
-     * passkeys stop signing in without a password (they wrap the old key).
+     * passkeys stop signing in without a password (they wrap the old key). A local account's link to the single sign-on
+     * provider's account is undone too, with its provider groups ($unlink false: kept, the same password written again):
+     * whoever had the password could have linked their own, and before, it went on signing them in after the owner changed
+     * it. Returns whether a link was undone. $from: the user as read when the old password was checked; changed meanwhile (an
+     * administrator reset it), nothing is written: null. Before, the user's own change, begun a moment earlier by whoever had
+     * the old password, undid the administrator's.
      */
-    public static function setPassword(string $id, string $password, ?string $dek, bool $mustChange): void
+    public static function setPassword(string $id, #[\SensitiveParameter] string $password, ?string $dek, bool $mustChange, bool $unlink = true, ?array $from = null): ?bool
     {
-        $lost = $dek === null;
-        $dek ??= random_bytes(32);
-        self::update($id, static function (array &$u) use ($password, $dek, $id, $mustChange, $lost): void {
-            $u['pass']        = self::hash($password);
-            $u['dek']         = Crypto::wrapKey($password, $dek, $id);
+        $lost     = $dek === null;
+        $unlinked = $changed = false;
+        // (worked out before the users' lock: every sign-in waited for them, most of a second)
+        [$hash, $key] = [self::hash($password), Crypto::wrapKey($password, $dek ?? random_bytes(32), $id)];
+        self::update($id, static function (array &$u) use ($hash, $key, $mustChange, $lost, $unlink, $from, &$unlinked, &$changed): void {
+            if ($from !== null && ($changed = ($u['sv'] ?? 1) !== ($from['sv'] ?? 1))) {
+                return;
+            }
+            $u['pass']        = $hash;
+            $u['dek']         = $key;
             $u['must_change'] = $mustChange;
             $u['sv']          = ($u['sv'] ?? 1) + 1;   // closes the user's other sessions
             $u['devices']     = [];                    // and forgets the known browsers (id => last sign-in)
             if ($lost) {
                 $u['passkeys'] = array_map(static fn(array $p): array => ['dek' => null] + $p, $u['passkeys'] ?? []);
             }
+            if ($unlink && !isset($u['source'])) {     // (one the provider made has no other sign-in: never)
+                $unlinked = isset($u['oidc']);
+                unset($u['oidc'], $u['oidc_groups'], $u['oidc_groups_at']);
+            }
         });
+        if ($changed) {
+            return null;
+        }
         if ($lost) {
             Connections::forgetPasswords($id);
         }
+        return $unlinked;
     }
 
     public static function hasSecondFactor(array $u): bool
@@ -257,8 +283,9 @@ final class Users
             'oidc_linked' => isset($u['oidc']),   // (a local user linked to the single sign-on provider's account: see oidc.php)
             'must_change' => $u['must_change'], 'lang' => $u['lang'], 'max_sessions' => $u['max_sessions'],
             'created' => $u['created'], 'last_login' => $u['last_login'], 'totp' => !empty($u['totp']['enabled']),
-            'passkeys' => array_map(static fn($p) => ['id' => $p['id'], 'name' => $p['name'], 'created' => $p['created'],
-                                                      'used' => $p['used'], 'passwordless' => $p['dek'] !== null], $u['passkeys'] ?? []),
+            // (a passkey's record without a field, written by hand or restored from an older copy: no warning, as at sign-in)
+            'passkeys' => array_map(static fn($p) => ['id' => $p['id'] ?? '', 'name' => $p['name'] ?? '', 'created' => $p['created'] ?? null,
+                                                      'used' => $p['used'] ?? null, 'passwordless' => ($p['dek'] ?? null) !== null], $u['passkeys'] ?? []),
         ];
     }
 }

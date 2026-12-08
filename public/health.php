@@ -9,9 +9,13 @@ use MuDesk\{Http, Status};
 
 require __DIR__ . '/../src/bootstrap.php';
 
-Http::guard();
+try {
+    Http::guard();
+    $problem = Status::problem();
+} catch (RuntimeException $e) {               // the settings cannot be read (the guard reads them first: before, an error 500)
+    $problem = Status::problem() ?? throw $e;
+}
 header('Content-Type: application/json; charset=utf-8');
 header('Cache-Control: no-store');
-$problem = Status::problem();
 http_response_code($problem === null ? 200 : 503);
 echo json_encode($problem === null ? ['status' => 'ok'] : ['status' => 'error', 'problem' => $problem]);

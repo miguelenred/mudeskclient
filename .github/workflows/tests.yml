@@ -1,5 +1,5 @@
 # MuDeskClient - https://miguelenred.es/mudeskclient - Apache License 2.0
-# Unit and fuzz tests on Linux and Windows (no RDP server needed): the gateway with every supported PHP version, where
+# Unit and fuzz tests on Linux, Windows and macOS (no RDP server needed): the gateway with every supported PHP version, where
 # any PHP warning, notice or deprecation fails the run; the browser code with the current and the previous Node LTS.
 name: tests
 
@@ -71,17 +71,23 @@ jobs:
           docker exec mudesk test ! -e /var/www/mudesk/tests
           docker exec mudesk sh -c 'test "$(stat -c %U /var/www/mudesk/data)" = www-data'
           docker logs mudesk 2>&1 | grep -c 'self-signed certificate made' > /dev/null
-      - name: Its health (health.php from inside) becomes healthy; Apache's processes at once from MUDESK_WORKERS, 256 when missing or out of range
+      - name: Its health (health.php from inside) becomes healthy; Apache's processes at once from MUDESK_WORKERS, 256 when missing or out of range; a request's body at Debian's pace, at any pace with the gateway's older transport on
         run: |
           for i in $(seq 1 60); do test "$(docker inspect -f '{{.State.Health.Status}}' mudesk)" = healthy && break; sleep 2; done
           test "$(docker inspect -f '{{.State.Health.Status}}' mudesk)" = healthy
           docker logs mudesk 2>&1 | grep -c 'up to 256 Apache processes at once' > /dev/null
-          docker run -d --name mudesk-w300 -e MUDESK_WORKERS=300 -p 8444:443 mudesk
+          docker run -d --name mudesk-w300 -e MUDESK_WORKERS=300 -e MUDESK_GATEWAY_OLDER_TRANSPORT=1 -p 8444:443 mudesk
+          # a body that stops coming: ended by Apache after 10 s (400 or 408); with the older transport on, still waited for
+          slow() { (printf 'POST /health.php HTTP/1.1\r\nHost: localhost\r\nContent-Length: 1000\r\n\r\nab'; sleep "$2") \
+            | timeout "$(($2 + 2))" openssl s_client -quiet -connect "localhost:$1" 2> /dev/null | head -1 || true; }
+          slow 8443 20 | grep -cE '^HTTP/1\.1 40[08]' > /dev/null
           docker run -d --name mudesk-w5 -e MUDESK_WORKERS=5 -p 8445:443 mudesk
           for p in 8444 8445; do for i in $(seq 1 30); do curl -sk -o /dev/null https://localhost:$p/ && break; sleep 1; done; done
           curl -sk https://localhost:8444/ | grep -c '<title>MuDeskClient</title>' > /dev/null
           curl -sk https://localhost:8445/ | grep -c '<title>MuDeskClient</title>' > /dev/null
           docker logs mudesk-w300 2>&1 | grep -c 'up to 300 Apache processes at once' > /dev/null
+          docker logs mudesk-w300 2>&1 | grep -c "the gateway's older transport on" > /dev/null
+          test -z "$(slow 8444 15)"
           docker logs mudesk-w5 2>&1 | grep -c 'MUDESK_WORKERS must be from 10 to 20000; 256 taken' > /dev/null
           docker rm -f mudesk-w300 mudesk-w5
       - name: The WebSocket service answers through Apache (/ws), only to the site's own pages; config.php's websocket => false turns it off
@@ -204,6 +210,119 @@ jobs:
             bash /src/deploy/lxc/install.sh --from /src --hostname ci.test
             for i in $(seq 1 20); do test "$(ws)" = 101 && break; sleep 1; done
             test "$(ws)" = 101'
+
+  nginx:
+    # the manual's rules (the first nginx block of docs/HOSTING.md and the one of docs/WEBSOCKET.md), the whole project under /mudesk/
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - name: Nginx with PHP-FPM and the manual's rules answers with the setup screen, keeps the private folders out of reach and passes /ws on to the WebSocket service, only for the site's own pages
+        run: |
+          sudo apt-get update -q && sudo apt-get install -qy nginx php-fpm php-cli php-mbstring
+          sudo mkdir -p /srv/site
+          sudo cp -r . /srv/site/mudesk
+          sudo chown -R www-data /srv/site/mudesk/data
+          openssl req -x509 -newkey rsa:2048 -nodes -days 2 -subj /CN=localhost -keyout key.pem -out cert.pem 2> /dev/null
+          sudo cp key.pem cert.pem /srv/
+          rules() { awk '/```nginx/ {f = 1; next} /```/ && f {exit} f' "$1"; }
+          { echo 'server {'
+            echo 'listen 8443 ssl; ssl_certificate /srv/cert.pem; ssl_certificate_key /srv/key.pem; root /srv/site; index index.php;'
+            rules docs/HOSTING.md
+            rules docs/WEBSOCKET.md | sed 's~/mudesk/ws~/mudesk/public/ws~'
+            echo "location ~ \.php\$ { include snippets/fastcgi-php.conf; fastcgi_pass unix:$(ls /run/php/php*.*-fpm.sock | head -1); }"
+            echo '}'; } | sudo tee /etc/nginx/conf.d/mudesk.conf
+          sudo nginx -t
+          sudo systemctl restart nginx
+          sudo -u www-data sh -c 'nohup php /srv/site/mudesk/tools/ws-server.php > /tmp/ws.log 2>&1 &'
+          sleep 2
+          site=https://localhost:8443
+          ws() { curl -sk --http1.1 -o /dev/null -w '%{http_code}' --max-time 3 -H 'Connection: Upgrade' -H 'Upgrade: websocket' -H 'Sec-WebSocket-Version: 13' -H 'Sec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==' -H "Origin: $1" $site/mudesk/public/ws || true; }
+          curl -skL $site/mudesk/ | grep -c '<title>MuDeskClient</title>' > /dev/null
+          test "$(curl -sk $site/mudesk/public/health.php)" = '{"status":"ok"}'
+          for f in data/web-check.txt src/bootstrap.php tools/ws-server.php config.sample.php README.md; do test "$(curl -sk -o /dev/null -w '%{http_code}' $site/mudesk/$f)" = 403; done
+          test "$(ws $site)" = 101
+          test "$(ws https://evil.example)" = 403
+      - name: An answer sent as rdp.php sends a session's (bursts, then a mark every half second) arrives as it is written, six at once
+        run: |
+          sudo tee /srv/site/stream.php > /dev/null <<'PHP'
+          <?php
+          while (ob_get_level()) { ob_end_clean(); }
+          header('X-Accel-Buffering: no');
+          header('Content-Type: application/octet-stream');
+          for ($e = microtime(true) + 20; microtime(true) < $e;) {
+              for ($i = 0; $i < 12; $i++) { echo str_repeat('A', random_int(200, 24000)); flush(); usleep(random_int(0, 4000)); }
+              for ($i = 0; $i < 5; $i++) { usleep(500000); echo 'mark'; flush(); }
+          }
+          echo 'END';
+          PHP
+          cat > stream.py <<'PY'
+          import socket, ssl, threading, time
+          out = {}
+          def read(n):
+              c = ssl._create_unverified_context().wrap_socket(socket.create_connection(('127.0.0.1', 8443)), server_hostname='localhost')
+              c.settimeout(10)
+              c.sendall(b'GET /stream.php HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n')
+              last, gap, tail = time.time(), 0, b''
+              while d := c.recv(65536):
+                  gap, last, tail = max(gap, time.time() - last), time.time(), (tail + d)[-20:]
+              out[n] = (round(gap, 1), b'END' in tail)
+          t = [threading.Thread(target=read, args=(i,)) for i in range(6)]
+          [x.start() for x in t]
+          [x.join() for x in t]
+          print(out)
+          raise SystemExit(0 if len(out) == 6 and all(gap < 2 and end for gap, end in out.values()) else 1)
+          PY
+          python3 stream.py
+      - name: The logs
+        if: always()
+        run: cat /tmp/ws.log; sudo tail -n 30 /var/log/nginx/error.log
+
+  macos:
+    # a Mac with Apple's processor and one with Intel's: PHP and Apache from Homebrew, as deploy/macos/install.sh leaves them
+    strategy:
+      fail-fast: false
+      matrix:
+        runner: [macos-latest, macos-15-intel]
+    runs-on: ${{ matrix.runner }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - name: deploy/macos/install.sh answers over HTTPS with the setup screen, serves only public/, its WebSocket service behind /ws; run again, it keeps the data
+        run: |
+          bash deploy/macos/install.sh
+          site=https://localhost:8443
+          ws() { curl -sk --http1.1 -o /dev/null -w '%{http_code}' --max-time 3 -H 'Connection: Upgrade' -H 'Upgrade: websocket' -H 'Sec-WebSocket-Version: 13' -H 'Sec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==' -H "Origin: $1" $site/ws || true; }
+          curl -sk $site/ | grep -c '<title>MuDeskClient</title>' > /dev/null
+          curl -sk -H 'Content-Type: application/json' -d '{"action":"state"}' $site/api.php | grep -c '"setup":true' > /dev/null
+          curl -sk -H 'Content-Type: application/json' -d '{"action":"state"}' $site/api.php | grep -c '"ws":"ws"' > /dev/null
+          test "$(curl -sk -o /dev/null -w '%{http_code}' $site/src/bootstrap.php)" = 404
+          test "$(curl -sk $site/health.php)" = '{"status":"ok"}'
+          test "$(ws $site)" = 101
+          test "$(ws https://evil.example)" = 403
+          test "$(sudo stat -f '%Su %Lp' /opt/mudeskclient/app/data)" = '_www 700'
+          test "$(stat -f '%Su' /opt/mudeskclient/app/src/bootstrap.php)" = root
+          for p in $(pgrep -f /opt/mudeskclient/); do test "$(ps -o user= -p "$p" | tr -d ' ')" = _www; done
+          code="$(sudo sed -n 2p /opt/mudeskclient/app/data/setup-code.php)"
+          test -n "$code"
+          # its service ended by force: started again by launchd
+          sudo pkill -9 -f /opt/mudeskclient/app/tools/ws-server.php
+          for i in $(seq 1 20); do sleep 1; test "$(ws $site)" = 101 && break; done
+          test "$(ws $site)" = 101
+          bash deploy/macos/install.sh
+          test "$(sudo sed -n 2p /opt/mudeskclient/app/data/setup-code.php)" = "$code"
+          test "$(ws $site)" = 101
+      - name: Unit tests with Homebrew's PHP, no PHP warning, notice or deprecation
+        run: |
+          "$(brew --prefix)/opt/php/bin/php" -d error_reporting=-1 -d display_errors=1 -d log_errors=0 tests/run.php 2>&1 | tee php.log
+          if grep -E '^(PHP )?(Warning|Notice|Deprecated|Fatal error|Parse error)' php.log; then exit 1; fi
+      - name: The logs of the two services
+        if: always()
+        run: for f in web-start.log web.log ws.log; do sudo tail -n 40 /opt/mudeskclient/logs/$f || true; done
+      - name: Removed, its data left
+        run: |
+          bash deploy/macos/install.sh --uninstall
+          if curl -sk -o /dev/null --max-time 5 https://localhost:8443/; then exit 1; fi
+          sudo test -s /opt/mudeskclient/app/data/setup-code.php
+          test ! -e /opt/mudeskclient/app/src
 
   js:
     strategy:

@@ -6,7 +6,7 @@ namespace MuDesk\Rdp;
 
 use MuDesk\{Config, Secret, Text};
 
-/** Network Level Authentication (MS-CSSP) over the TLS connection, using NTLM. */
+/** Network Level Authentication (MS-CSSP) over the TLS connection, using Kerberos or NTLM. */
 final class CredSsp
 {
     /**
@@ -24,11 +24,17 @@ final class CredSsp
     }
 
     private const VERSION = 6;
+    // The errorCode (NTSTATUS) of a server's TSRequest. The logon hours and the workstations are the account's
+    // restrictions, as Kerberos says them; the last line, the server unable to check the password at all (no domain
+    // controller, a broken trust, NTLM blocked, an authentication firewall, its clock): 'protocol', not counted against
+    // the user (before, each was said as a wrong password, and Auth counted it)
     private const STATUS  = [
         0xC000006D => 'auth_failed', 0xC0000064 => 'auth_failed', 0xC000006A => 'auth_failed',
         0xC0000071 => 'password_expired', 0xC0000224 => 'password_expired', 0xC0000234 => 'account_locked',
         0xC0000072 => 'account_disabled', 0xC000006E => 'account_restricted', 0xC000015B => 'logon_not_granted',
-        0xC0000193 => 'account_expired',
+        0xC0000193 => 'account_expired', 0xC000006F => 'account_restricted', 0xC0000070 => 'account_restricted',
+        0xC000005E => 'protocol', 0xC000018C => 'protocol', 0xC000018D => 'protocol', 0xC0000192 => 'protocol',
+        0xC0000413 => 'protocol', 0xC0000418 => 'protocol', 0xC0000133 => 'protocol',
     ];
 
     private static function request(int $version, ?string $token = null, ?string $auth = null, ?string $pubKey = null, ?string $nonce = null): string
@@ -144,41 +150,48 @@ final class CredSsp
     private static function withKerberos(Transport $t, Kerberos $krb, string $pubKey, string $user, string $domain, Secret $password,
                                          bool $delegate): void
     {
+        // its tickets and keys overwritten once signed in, or once it failed (before, never: the user's ticket and the
+        // context's keys stayed in this process's memory for the whole session)
         try {
-            $t->send(self::request(self::VERSION, $krb->initToken('', Kerberos::SEQUENCED)));   // (its answer checked in order)
-            $f       = self::response($t->recvDer());
-            $version = min(self::VERSION, Der::toInt($f[0] ?? throw new ProtocolException('NLA: missing version', 'protocol')));
-            $mic     = $krb->accept(self::token($f));
-            if (!$krb->established()) {
-                throw new ProtocolException('NLA: no AP-REP from the server', 'kerberos');
+            try {
+                $t->send(self::request(self::VERSION, $krb->initToken('', Kerberos::SEQUENCED)));   // (its answer checked in order)
+                $f       = self::response($t->recvDer());
+                $version = min(self::VERSION, Der::toInt($f[0] ?? throw new ProtocolException('NLA: missing version', 'protocol')));
+                $mic     = $krb->accept(self::token($f));
+                if (!$krb->established()) {
+                    throw new ProtocolException('NLA: no AP-REP from the server', 'kerberos');
+                }
+            } catch (ProtocolException $e) {
+                // the server refused the ticket (an SPN that is another computer's, a DNS alias, its clock...) after the
+                // KDC said the password is right: not the user's failure, NTLM instead (an account's own state, e.g.
+                // locked, stays)
+                throw in_array($e->key, ['auth_failed', 'closed', 'kerberos', 'kerberos_integrity', 'protocol'], true)
+                    ? new ProtocolException('NLA: Kerberos refused by the server (' . $e->getMessage() . ')', 'kerberos') : $e;
             }
-        } catch (ProtocolException $e) {
-            // the server refused the ticket (an SPN that is another computer's, a DNS alias, its clock...) after the KDC said
-            // the password is right: not the user's failure, NTLM instead (an account's own state, e.g. locked, stays)
-            throw in_array($e->key, ['auth_failed', 'closed', 'kerberos', 'kerberos_integrity', 'protocol'], true)
-                ? new ProtocolException('NLA: Kerberos refused by the server (' . $e->getMessage() . ')', 'kerberos') : $e;
-        }
-        self::refuseUnpatched($version);
-        $nonce   = $version >= 5 ? random_bytes(32) : null;
-        $binding = $nonce === null ? $pubKey : hash('sha256', "CredSSP Client-To-Server Binding Hash\0" . $nonce . $pubKey, true);
-        $t->send(self::request($version, $mic, null, $krb->wrap($binding), $nonce));
+            self::refuseUnpatched($version);
+            $nonce   = $version >= 5 ? random_bytes(32) : null;
+            $binding = $nonce === null ? $pubKey : hash('sha256', "CredSSP Client-To-Server Binding Hash\0" . $nonce . $pubKey, true);
+            $t->send(self::request($version, $mic, null, $krb->wrap($binding), $nonce));
 
-        $f      = self::response($t->recvDer());
-        $server = isset($f[3]) ? $krb->unwrap(Der::value($f[3])) : null;
-        $expect = $nonce === null
-            ? chr((ord($pubKey[0]) + 1) & 0xff) . substr($pubKey, 1)
-            : hash('sha256', "CredSSP Server-To-Client Binding Hash\0" . $nonce . $pubKey, true);
-        if ($server === null || !hash_equals($expect, $server)) {
-            throw new ProtocolException('NLA: server key binding mismatch', 'mitm');
+            $f      = self::response($t->recvDer());
+            $server = isset($f[3]) ? $krb->unwrap(Der::value($f[3])) : null;
+            $expect = $nonce === null
+                ? chr((ord($pubKey[0]) + 1) & 0xff) . substr($pubKey, 1)
+                : hash('sha256', "CredSSP Server-To-Client Binding Hash\0" . $nonce . $pubKey, true);
+            if ($server === null || !hash_equals($expect, $server)) {
+                throw new ProtocolException('NLA: server key binding mismatch', 'mitm');
+            }
+            if (!$delegate) {
+                return;
+            }
+            if (str_contains($user, '@') && $domain === '') {   // (user@domain: the name as given, no domain)
+                [$name, $dom] = [$user, ''];
+            } else {
+                [$name, $dom] = [$user, $domain];
+            }
+            $t->send(self::request($version, null, self::sealedCreds($dom, $name, $password, $krb->wrap(...))));
+        } finally {
+            $krb->forget();
         }
-        if (!$delegate) {
-            return;
-        }
-        if (str_contains($user, '@') && $domain === '') {   // (user@domain: the name as given, no domain)
-            [$name, $dom] = [$user, ''];
-        } else {
-            [$name, $dom] = [$user, $domain];
-        }
-        $t->send(self::request($version, null, self::sealedCreds($dom, $name, $password, $krb->wrap(...))));
     }
 }

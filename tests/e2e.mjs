@@ -42,6 +42,10 @@ await page.screenshot({ path: out + '/02-edit.png' });
 await page.click('.modal .btn.primary');
 await page.waitForSelector('.conn');
 log('connection saved');
+// nothing drawn by mistake in the cards' buttons row (a value of 0 put before && is drawn as the text "0")
+const stray = await page.$$eval('.conn .row', (rows) => rows.flatMap((r) => [...r.childNodes]
+  .filter((n) => n.nodeType === 3 && n.textContent.trim()).map((n) => n.textContent.trim())));
+if (stray.length) errors.push('text in the connection cards: ' + stray.join(' '));
 
 const href = await page.getAttribute('.conn:has-text("Prueba ' + port + '") a.btn.primary >> nth=0', 'href');
 const s = await ctx.newPage();

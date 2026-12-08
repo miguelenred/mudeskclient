@@ -11,7 +11,7 @@ declare(strict_types=1);
  *  POST ?a=replay JSON {sid}   -> a session's recording, for an administrator or an auditor, or for its user one they started (see Recording)
  */
 
-use MuDesk\{Access, Audit, Auth, Config, Connections, Files, Http, Recording, Secret, Sessions, Settings, Users, WakeOnLan};
+use MuDesk\{Access, Audit, Auth, Config, Connections, Files, Http, Recording, Secret, Sessions, Settings, Store, Users, WakeOnLan, WebSocket};
 use MuDesk\Rdp\{Bulk, Client, Cliprdr, Drdynvc, Gateway, ProtocolException, Rail, Rdpdr, Rdpsnd, Redirection, Trace, Transport};
 
 require_once __DIR__ . '/../src/bootstrap.php';   // PHP's messages to the log only: a warning printed into the binary stream broke it
@@ -73,6 +73,7 @@ if ($a === 'send') { // hot path for input: no PHP session, authorised by the pe
 if ($a === 'watch') { // a guest's view of a shared session: no account, the secret of the link (in the body: URLs are logged)
     $in    = Http::input();
     $share = is_string($in['link'] ?? null) ? Sessions::findShare($in['link']) : null;
+    $share = ($share[3]['via'] ?? '') === 'rdg' ? null : $share;   // (a native client's session: never shared, see api.php)
     // a guest holds a PHP process as a session does: within the limit of all users (before, not counted)
     $total = Settings::get('max_sessions_total');
     if ($share !== null && $total > 0 && Sessions::inUse() >= $total) {
@@ -113,7 +114,7 @@ if ($a === 'watch') { // a guest's view of a shared session: no account, the sec
     exit;
 }
 
-if (!isset($_COOKIE['MUDESKSID'])) {             // signed out: no session file is made for the request
+if (!Auth::hasCookie()) {             // signed out: no session file is made for the request
     Http::fail('auth', 401);
 }
 Auth::start();
@@ -137,7 +138,7 @@ if ($a === 'clipfile') { // chunked upload of clipboard files/images: ?sid=&n=<i
     $path = $dir . '/' . $name;
     // one at a time with the user's uploads: copied at once, each wrote up to the room left (then given back), and two
     // with the same file wrote into it together
-    $lock = fopen(Config::dir('tmp/upload-' . $user['id'] . '.lock'), 'c');
+    $lock = Store::lockFile(Config::dir('tmp/upload-' . $user['id'] . '.lock'));
     flock($lock, LOCK_EX);
     if ($off === 0) {
         if (is_file($path)) {                 // copied again: the old file gives its quota back
@@ -167,6 +168,16 @@ if ($a === 'clipfile') { // chunked upload of clipboard files/images: ?sid=&n=<i
     }
     $n    = (int)stream_copy_to_stream($in, $out, $left < PHP_INT_MAX ? $left + 1 : null);
     fclose($out);
+    if ($n < (int)($_SERVER['CONTENT_LENGTH'] ?? 0)) {   // (the connection cut: none of this piece kept, as in files.php)
+        if ($off > 0 && ($h = @fopen($path, 'r+')) !== false) {
+            ftruncate($h, $off);
+            fclose($h);
+        } else {
+            Files::charge($user['id'], -$off);
+            @unlink($path);
+        }
+        Http::fail('offset');
+    }
     if ($n > $left || !Files::charge($user['id'], $n)) {   // charged once written: a session may have taken the room meanwhile
         Files::charge($user['id'], -$off);
         @unlink($path);
@@ -208,6 +219,12 @@ if ($a === 'replay') { // a recorded session, for an administrator or an auditor
     if ($info === null || (!in_array($ru['role'], ['admin', 'auditor'], true) && !Recording::ownedBy($info, $ru))) {
         Http::fail('not_found', 404);
     }
+    // one still being made, only by the user who started it in their own session: an administrator's or an auditor's view
+    // of it, played again and again, followed the session a second behind (no administrator watches a live session). Nor one
+    // that ended while its session goes on (before, started and stopped again and again, its pieces followed the session)
+    if (Recording::live($info) && !Recording::ownedBy($info, $ru)) {
+        Http::fail('recording_live', 409);
+    }
     Audit::log('recording_view', ['sid' => $rsid, 'conn' => $info['conn'] ?? '', 'owner' => $info['user'] ?? ''], null, true);
     stream_start();
     $whole = Recording::read($rsid, static function (string $p): bool {
@@ -232,6 +249,8 @@ foreach (['sid', 'c', 'password', 'password_sealed', 'user', 'w', 'h', 'tz', 'tr
     }
 }
 $dek  = Auth::dek();
+$wid0 = Auth::wid();                          // (this sign-in: still there once the session is registered? see below)
+$endsAt = time() + Auth::maxLeft();            // its 12 hours: no remote session outlives them (looked at in the loop below)
 Auth::release();
 $sid  = (string)($in['sid'] ?? '');
 $conn = Connections::get($user['id'], (string)($in['c'] ?? ''));
@@ -239,8 +258,40 @@ if ($conn !== null && !empty($conn['occasional']) && !Auth::createsConns($user))
     $conn = null;                             // an occasional connection: only while the user may make connections
 }
 $occasional = !empty($conn['occasional']) ? ['occasional' => true] : [];   // (said in its audit lines)
-if ($conn !== null && empty($conn['record']) && Connections::recordedTarget($user['id'], $conn)) {
-    $conn['record'] = true;                   // its computer is recorded through another connection: recorded through this one too
+// a balancing group (its computer and the others listed with it): the session goes to the one its user had last (within 8
+// hours, where Windows keeps their session), else to the one with the fewest sessions (Connections::poolOrder), past one
+// that does not answer (found once the session is admitted: see $poolOrder below); from here on that computer is the
+// connection's: its sessions counted, recorded and limited, its certificate pinned apart from the connection's own
+// computer's ($verify), its Wake-on-LAN only for that own computer
+$poolMain = $poolWhy = $poolOf = null;
+$poolOrder = [];
+$poolAt    = static function (array $c, array $saved, string $host, int $port): array {   // ($poolMain, and $c at that computer)
+    $own = strcasecmp($host, (string)$saved['host']) === 0 && $port === (int)$saved['port'];
+    [$c['host'], $c['port'], $c['wol']] = [$host, $port, $own ? (string)($saved['wol'] ?? '') : ''];
+    return [$own ? null : (string)$saved['host'], $c];
+};
+if ($conn !== null && ($conn['pool'] ?? []) !== []) {
+    // (no name looked up and no computer probed before the admission: before, up to 21 of each, 1.5 s each, before any
+    // limit was checked, also for a user at their limit or a gateway full)
+    $poolOf    = $conn;
+    $poolOrder = Connections::poolOrder($user['id'], $conn);
+    [$pHost, $pPort, $poolWhy] = $poolOrder[0];
+    [$poolMain, $conn] = $poolAt($conn, $poolOf, $pHost, $pPort);
+}
+// the administrator's rules for the computer of connection $c: its sessions recorded when it is recorded through another of
+// the user's connections; which way its clipboard and files may go, the strictest of the user's connections to it (one of
+// their own would be a way around an administrator's; neither way: none at all, see below). [$c with them, the ways]
+$rulesOf = static function (array $c) use ($user): array {
+    if (empty($c['record']) && Connections::recordedTarget($user['id'], $c)) {
+        $c['record'] = true;
+    }
+    $w   = Connections::targetWays($user['id'], $c);
+    $way = static fn(bool $in, bool $out): string => $in && $out ? 'both' : ($in ? 'to_remote' : ($out ? 'from_remote' : 'none'));
+    [$c['clip_dir'], $c['files_dir']] = [$way($w[0], $w[1]), $way($w[2], $w[3])];
+    return [$c, $w];
+};
+if ($conn !== null) {
+    [$conn, [$clipIn, $clipOut, $filesIn, $filesOut]] = $rulesOf($conn);
 }
 if (!Users::withinHours($user)) {             // outside the user's sign-in hours: no new session (open ones go on)
     Audit::log('rdp_denied', ['conn' => $conn['name'] ?? '', 'reason' => 'outside_hours'] + $occasional, null, false);
@@ -254,11 +305,13 @@ $limit = $user['max_sessions'] ?: Settings::get('max_sessions_per_user');
 $total = Settings::get('max_sessions_total');
 $token = bin2hex(random_bytes(16));
 $sess  = !Sessions::validSid($sid) || Sessions::info($sid) !== null || $conn === null ? 'invalid_request'
-       : Sessions::register($sid, ['uid' => $user['id'], 'user' => $user['username'], 'conn' => $conn['name'], 'host' => $conn['host'],
+       : Sessions::register($sid, ['uid' => $user['id'], 'user' => $user['username'], 'conn' => $conn['name'], 'host' => $conn['host'], 'target' => Connections::targetKey($conn),
                                    'ip' => Http::clientIp(), 'token' => hash('sha256', $token), 'wid' => Auth::wid(), 'app' => ($conn['app'] ?? '') !== '', 'record' => !empty($conn['record']),
                                    'record_by' => empty($conn['record']) ? null : 'policy', 'mem_limit' => (string)ini_get('memory_limit')], $limit, $total,
                                    // (the session this browser had before it was cut off: its place given back, see Sessions::register)
-                                   isset($in['replaces']) ? ['sid' => (string)$in['replaces'], 'token' => (string)($in['rtoken'] ?? '')] : null);
+                                   isset($in['replaces']) ? ['sid' => (string)$in['replaces'], 'token' => (string)($in['rtoken'] ?? '')] : null,
+                                   // (the sessions with its computer at once, of all users: the administrator's, see Connections::targetLimit)
+                                   $conn === null ? 0 : ($perTarget = Connections::targetLimit($conn)));
 // the session cut off before ended without saying so (its process gone): said in the audit now (one still running says it)
 if ($sess instanceof Sessions && $sess->replaced !== null && !$sess->replaced['running']) {
     Audit::log('rdp_end', ['conn' => (string)($sess->replaced['conn'] ?? ''), 'host' => (string)($sess->replaced['host'] ?? ''), 'reason' => 'lost',
@@ -268,6 +321,13 @@ if ($sess === 'busy' || $sess === 'register_failed') {   // (the limit of all us
     Audit::log('rdp_denied', ['conn' => $conn['name'], 'reason' => $sess] + ($sess === 'busy' ? ['limit' => $total] : []) + $occasional, null, false);
     Http::$auditFailures = false;             // logged just above
     Http::fail($sess, 503);
+}
+
+// signed out meanwhile (a sign-out, a password changed or reset, the account disabled, between release() and the
+// registration): the sessions it ended were listed before this one was among them, so it ends here (Auth::stillSignedIn)
+if ($sess instanceof Sessions && !Auth::stillSignedIn($wid0)) {
+    $sess->close();
+    Http::fail('auth', 401);
 }
 
 // ---------------------------------------------------------------- streaming response
@@ -307,6 +367,15 @@ $status = static function (array $s) use ($emit, $flush): void {
 $emit(0, str_repeat("\0", 2048)); // padding: makes some proxies start forwarding
 $flush();
 
+if ($sess === 'conn_in_use') {
+    // its computer has as many sessions as the administrator allows: said with who has the first of them, since when (as its
+    // card says: Connections::inUse), for a connection the administrator gives only. A user's own or occasional one is counted
+    // here before its computer is checked against the allowed targets: who uses a computer they may not reach is not said
+    $first = Connections::isManaged((string)$conn['id']) ? Connections::inUse([$conn], true)[(string)$conn['id']]['sessions'][0] ?? ['', ''] : ['', ''];
+    Audit::log('rdp_denied', ['conn' => $conn['name'], 'reason' => $sess, 'limit' => $perTarget] + $occasional, null, false);
+    $status(['end' => $sess, 'by' => $first[0], 'since' => $first[1], 'limit' => $perTarget]);
+    exit;
+}
 if (is_string($sess)) {
     Audit::log('rdp_denied', ($sess === 'too_many_sessions' ? ['conn' => $conn['name'], 'reason' => $sess, 'limit' => $limit]
         : ($sess === 'too_many_starts' ? ['conn' => $conn['name'], 'reason' => $sess, 'limit' => (int)Config::get('session_starts_per_minute')]
@@ -328,6 +397,7 @@ $cleanup = static function () use (&$cleaned, &$drive, &$rec, &$recEnd, $sess, $
     if (!$cleaned) {
         $cleaned = true;
         $rec?->close($recEnd ?? []);                           // what waits is written, its details completed
+        $drive?->closeAll();                                   // the shared folder's files the server left open: closed, audited
         $drive?->removeLocal(false);                           // this computer's folder: its files still open audited
         $drive?->release();                                    // drive quota taken in advance and not used
         Files::charge($user['id'], -$clipBytes($sid));         // the clipboard files and print jobs go with the session
@@ -340,12 +410,47 @@ register_shutdown_function(static function () use (&$cleaned, $cleanup, $audit, 
     if (!$cleaned) {
         ini_set('memory_limit', (string)(memory_get_usage() + (16 << 20)));   // the memory of the failed request is still held
         try {
-            Audit::log('rdp_end', $audit + ['reason' => 'fatal', 'seconds' => time() - $started], null, false);   // (still registered: see the end)
+            // (stopped by the WebSocket service: see WebSocket::endOnStop)
+            Audit::log('rdp_end', $audit + ['reason' => WebSocket::$stopped ? 'stopped' : 'fatal', 'seconds' => time() - $started], null, false);   // (still registered: see the end)
         } finally {
             $cleanup();
         }
     }
 });
+// a balancing group's computer that does not answer: the next one in its order, looked for only now that the session is
+// admitted, 5 s in all (1.5 s each at most); none answering in time, the first. The one then taken brings its own rules
+// and its own limit of sessions, its registration moved to it (Sessions::retarget: a computer at its limit refused)
+if (count($poolOrder) > 1 && $conn['gw'] === '') {
+    $until = microtime(true) + 5.0;
+    foreach ($poolOrder as $n => [$pHost, $pPort]) {
+        $left = $until - microtime(true);
+        if ($n > 0 && $left <= 0) {
+            break;
+        }
+        $pIp = Access::resolveTarget($pHost);
+        if ($pIp === null || !Transport::reachable($pIp, $pPort, max(0.2, min(1.5, $left)))) {
+            continue;
+        }
+        if ($n > 0) {
+            [$pMain, $moved] = $poolAt($poolOf, $poolOf, $pHost, $pPort);
+            [$moved, $pWays] = $rulesOf($moved);
+            $perTarget = Connections::targetLimit($moved);
+            $moveSaid  = Sessions::retarget($sid, (string)$moved['host'], Connections::targetKey($moved), $perTarget);
+            if ($moveSaid !== 'ok') {
+                $first = $moveSaid === 'conn_in_use' && Connections::isManaged((string)$moved['id'])
+                    ? Connections::inUse([$moved], true)[(string)$moved['id']]['sessions'][0] ?? ['', ''] : ['', ''];
+                Audit::log('rdp_denied', $audit + ['host' => $moved['host'], 'port' => $moved['port'], 'reason' => $moveSaid, 'pool' => 'failover']
+                    + ($moveSaid === 'conn_in_use' ? ['limit' => $perTarget] : []), null, false);
+                $cleanup();
+                $status(['end' => $moveSaid] + ($moveSaid === 'conn_in_use' ? ['by' => $first[0], 'since' => $first[1], 'limit' => $perTarget] : []));
+                exit;
+            }
+            !empty($moved['record']) !== !empty($conn['record']) && Sessions::recording($sid, !empty($moved['record']) ? 'policy' : null);
+            [$conn, $poolMain, $poolWhy, [$clipIn, $clipOut, $filesIn, $filesOut]] = [$moved, $pMain, 'failover', $pWays];
+        }
+        break;
+    }
+}
 // through a Remote Desktop Gateway: the gateway must be an allowed target (it reaches the computer, by its own rules)
 $gw = $conn['gw'] !== '' ? Connections::gateway($conn['gw']) : null;
 if ($conn['gw'] !== '' && $gw === null) {      // (one stored that is not a gateway: never straight to the computer instead)
@@ -369,6 +474,13 @@ foreach (['audio', 'mic', 'clipboard', 'drive', 'printer'] as $k) {
         $conn[$k] = (bool)$opts[$k] && ($max[$k] ?? true);
     }
 }
+// a clipboard or files that may go neither way (see Connections::targetWays): off, whatever was chosen (files through the
+// clipboard too: Cliprdr)
+$conn['clipboard'] = $conn['clipboard'] && $conn['clip_dir'] !== 'none';
+$conn['drive']     = $conn['drive'] && $conn['files_dir'] !== 'none';
+// the virtual printer's documents come out of the remote computer: only where files may come from it (before, also with
+// files only to it, or neither way: a document printed there was offered to the browser all the same)
+$conn['printer']   = $conn['printer'] && in_array($conn['files_dir'], ['both', 'from_remote'], true);
 if (isset($opts['gfx'])) {
     $conn['gfx'] = Connections::gfxMode($opts['gfx']); // 'auto' is decided by the client after NLA (with 32 bpp when used)
 }
@@ -380,12 +492,22 @@ $paste    = isset($opts['paste']) ? (bool)$opts['paste'] : Connections::pasteMod
 // the password sealed at once (see Secret) and taken out of what the request keeps (Http::takePassword): always, also when a
 // saved one is used. Before, it stayed in the clear in the session's process for its whole length (its body, its JSON,
 // this variable, the classes that sign in with it)
-unset($in['password'], $in['password_sealed']);
+unset($in['password'], $in['password_sealed'], $in['gw_password'], $in['gw_password_sealed']);
 $typed     = Http::takePassword((string)($_SERVER['HTTP_X_CSRF'] ?? ''));
+$gwTyped   = Http::takePassword((string)($_SERVER['HTTP_X_CSRF'] ?? ''), 'gw_password');   // (the gateway's own account's)
 $saved     = Settings::get('save_passwords') ? Connections::password($conn, $dek) : null;   // none used once the administrator forbids them
 $fromSaved = $saved !== null;
 $password  = $saved !== null ? Secret::of($saved) : $typed;
 [$login, $domain] = Connections::splitUser($conn['user'] !== '' ? $conn['user'] : (string)($in['user'] ?? ''), $conn['domain']);
+// the Remote Desktop Gateway's own account, when the connection has one (else the computer's, as before): its saved password
+// or the one typed for it
+if (($conn['gw_user'] ?? '') !== '') {
+    [$gwLogin, $gwDomain] = Connections::splitUser((string)$conn['gw_user'], (string)($conn['gw_domain'] ?? ''));
+    $gwSaved    = Settings::get('save_passwords') ? Connections::gwPassword($conn, $dek) : null;
+    $gwPassword = $gwSaved !== null ? Secret::of($gwSaved) : $gwTyped;
+} else {
+    [$gwLogin, $gwDomain, $gwPassword] = [$login, $domain, $password];
+}
 $p        = $conn['perf'];
 $perf     = ($p['wallpaper'] ? 0 : 0x1) | ($p['drag'] ? 0 : 0x2) | ($p['animations'] ? 0 : 0x4) | ($p['themes'] ? 0 : 0x8)
           | 0x20 | ($p['smoothing'] ? 0x80 : 0) | ($p['themes'] ? 0x100 : 0);
@@ -400,12 +522,14 @@ if ($conn['drive'] || $conn['printer'] || $conn['audio'] || $conn['mic']) { // t
     $channels[] = ['rdpsnd', 0xC0000000];
 }
 $channels[] = ['drdynvc', 0xC0000000];
-// RemoteApp: the program's windows (rail channel); drawn from bitmaps and drawing orders (each window of the graphics pipeline
-// comes on a surface of its own, not supported); on several screens too (the page's one is the primary monitor)
+// RemoteApp: the program's windows (rail channel); on several screens too (the page's one is the primary monitor). With the
+// graphics pipeline as for a desktop (HiDef RemoteApp: each window on a surface of its own, which the page puts where the
+// window is: H.264 and the other codecs), its choice 'auto' (Windows 8.1 / 2012 R2 or later); config.php's
+// 'remoteapp_graphics' => false keeps the bitmaps and drawing orders of before
 $app = (string)($conn['app'] ?? '');
 if ($app !== '') {
     $channels[] = ['rail', 0xC0200000];
-    $conn['gfx'] = 'off';
+    $conn['gfx'] = Config::get('remoteapp_graphics') === false ? 'off' : 'auto';
 }
 
 // several monitors: [[x, y, w, h, primary], ...] relative to the primary monitor; the desktop is their bounding box
@@ -479,16 +603,21 @@ $endOf    = static fn(string $m): string => ord($m[0] ?? "\0") === 5 ? 'user'
     : (in_array(substr($m, 1), ['signed_out', 'replaced'], true) ? substr($m, 1) : 'killed');
 // the session's messages while it connects (Transport::$waiting): its end at once, the others kept for the main loop (8 MB
 // of them at most; past that they wait where they are). Before, read only once connected: an administrator's end, a
-// disabled account's, waited through a wake-on-LAN (two minutes) and the sign-in, the password still sent to Windows
+// disabled account's, waited through a wake-on-LAN (two minutes) and the sign-in, the password still sent to Windows.
+// Once an end was read, said each time (and kept for the main loop): a channel's own catch may have taken it as its error
 $keep     = static function () use ($sess, &$held, $endOf): void {
+    static $ended = null;
+    if ($ended !== null) {
+        throw new ProtocolException('Ended while connecting', $ended);
+    }
     if (array_sum(array_map('strlen', $held)) > 8 << 20) {
         return;
     }
     foreach ($sess->read() as $m) {
-        if (in_array(ord($m[0] ?? "\0"), [5, 9], true)) {
-            throw new ProtocolException('Ended while connecting', $endOf($m));
-        }
         $held[] = $m;
+        if (in_array(ord($m[0] ?? "\0"), [5, 9], true)) {
+            throw new ProtocolException('Ended while connecting', $ended = $endOf($m));
+        }
     }
 };
 $consent  = static function (string $text) use ($status, $sess, $audit, &$held, &$accepted): bool {
@@ -525,26 +654,40 @@ $consent  = static function (string $text) use ($status, $sess, $audit, &$held, 
     return $ok === true;
 };
 // the gateway opened for the computer the client connects to (also one a broker sent it to)
-$gwOpen = $gw === null ? null : static function (string $target, int $port) use ($gw, $ip, $login, $domain, $password, $pinFor, $consent): Gateway {
-    return new Gateway($gw[0], $ip, $gw[1], $login, $domain, $password, $target, $port, Rdpdr::CLIENT_NAME,
+$gwOpen = $gw === null ? null : static function (string $target, int $port) use ($gw, $ip, $gwLogin, $gwDomain, $gwPassword, $pinFor, $consent): Gateway {
+    return new Gateway($gw[0], $ip, $gw[1], $gwLogin, $gwDomain, $gwPassword, $target, $port, Rdpdr::CLIENT_NAME,
         static fn(string $fp, string $sha1 = '') => $pinFor($gw[0], $fp, null, true, $sha1), $consent);
 };
-$redirect = null;                             // a connection broker's redirection being followed: [info, host, ip]
-$build = static function () use (&$client, &$dvc, &$rail, &$clip, &$snd, &$drive, &$size, &$redirect, &$localDir, $tr, $conn, $ip, $gw, $gwOpen, $login, $domain, $password, $perf, $channels, $app, $in, $emit, $sid, $user, $scale): void {
+$redirect = null;                             // a connection broker's redirection being followed: [info, host, ip, the others, TLS scope]
+// (what the shared folder of the session this one replaces counted: see Rdpdr::carry)
+$counted = $sess->replaced;
+$build = static function () use (&$client, &$dvc, &$rail, &$clip, &$snd, &$drive, &$size, &$redirect, &$localDir, &$watched, $counted, $tr, $conn, $ip, $gw, $gwOpen, $login, $domain, $password, $perf, $channels, $app, $in, $emit, $sid, $user, $scale): void {
     [$w, $h, $mons] = $size;
+    // no bulk compression while guests watch (the connection is made again when one joins) or the connection is recorded:
+    // a compressed PDU goes to the page whole, read there, and so to them, the server's Save Session Info too (the Windows
+    // account's domain and name, and its automatic reconnection cookie); uncompressed, that one is read here and never sent
+    $zip = $watched || !empty($conn['record']) ? 0 : Bulk::level(Config::get('bulk_compression'));
     $co = [
         'host' => $conn['host'], 'ip' => $gw === null ? $ip : '', 'port' => $conn['port'], 'lb' => $conn['lb'], 'gateway' => $gwOpen, 'user' => $login, 'domain' => $domain, 'password' => $password,
         'width' => max(200, min($mons ? 32766 : 8192, $w & ~1)), 'height' => max(200, min($mons ? 32766 : 8192, $h)),
         'monitors' => $mons, 'scale' => $mons ? 100 : $scale,
-        'bpp' => $conn['bpp'], 'kbd' => $conn['kbd'], 'audio' => $conn['audio'], 'mic' => $conn['mic'], 'orders' => (bool)Config::get('drawing_orders'), 'gfx' => $conn['gfx'], 'compression' => Bulk::level(Config::get('bulk_compression')), 'perf' => $perf, 'security' => $conn['security'],
+        'bpp' => $conn['bpp'], 'kbd' => $conn['kbd'], 'audio' => $conn['audio'], 'mic' => $conn['mic'], 'orders' => (bool)Config::get('drawing_orders'), 'gfx' => $conn['gfx'], 'compression' => $zip, 'perf' => $perf, 'security' => $conn['security'],
         'tzBias' => max(-840, min(840, Http::int($in['tz'] ?? 0))), 'clientName' => Rdpdr::CLIENT_NAME, 'channels' => $channels, 'app' => $app,
-        'vm' => $conn['vm'] !== '' ? $conn['vm'] . ($conn['vm_enhanced'] ? ';EnhancedMode=1' : '') : '',
+        'vm' => $conn['vm'] !== '' ? $conn['vm'] . ($conn['vm_enhanced'] ? ';EnhancedMode=1' : '') : '', 'console' => !empty($conn['console']),
+        // how TLS went with a computer behind a gateway: remembered for that gateway only (see Client::connect)
+        'tlsScope' => $gw !== null ? '@gw:' . strtolower($gw[0]) . ':' . $gw[1] : '',
     ];
-    $client = new Client($redirect === null ? $co : Client::redirected($co, $redirect[0], $redirect[1], $redirect[2]), $emit);
+    $o = $redirect === null ? $co : Client::redirected($co, $redirect[0], $redirect[1], $redirect[2]);
+    $o['tlsScope'] .= $redirect[4] ?? '';           // (a broker's computer at the address it gave: see $follow)
+    $client = new Client($o, $emit);
     $client->trace = $tr;
-    // the camera with the microphone (one option), if the browser has one; its name in Windows in the language of the page
+    // the same page connected again after a cut, to a computer that said when the user was in (the page saw it), with the
+    // password (without one, it is typed on Windows' own screen)
+    $client->holdInput = isset($in['replaces']) && !empty($in['logon']) && !$password->isEmpty() ? 8.0 : 0.0;
+    // the camera with the microphone (one option), if the browser has one; its name in Windows in the language of the page;
+    // H.264 when the browser encodes it (about a tenth of the bytes of JPEG)
     $dvc = new Drdynvc($client, !empty($in['avc']), $conn['mic'], $conn['touch'],
-        $conn['mic'] && !empty($in['cam']) ? (($in['lang'] ?? '') === 'en' ? 'MuDesk camera' : 'Cámara de MuDesk') : null);
+        $conn['mic'] && !empty($in['cam']) ? (($in['lang'] ?? '') === 'en' ? 'MuDesk camera' : 'Cámara de MuDesk') : null, !empty($in['cam_h264']));
     $client->addChannel($dvc);
     $rail = $app !== '' ? new Rail($client, $app, (string)($conn['app_args'] ?? ''), !empty($in['again']), !empty($in['resume'])) : null;   // it may be running there
     if ($rail) {
@@ -553,16 +696,20 @@ $build = static function () use (&$client, &$dvc, &$rail, &$clip, &$snd, &$drive
             $rail->workArea(...$main);                  // several screens: the work area is the page's monitor (with its taskbar)
         }
     }
-    $clip = $conn['clipboard'] ? new Cliprdr($client, $sid, $conn['name']) : null;
+    // (which way the clipboard and the files may go: the administrator's, for each connection)
+    $clip = $conn['clipboard'] ? new Cliprdr($client, $sid, $conn['name'], $conn['clip_dir'], $conn['files_dir']) : null;
     if ($clip) {
         $client->addChannel($clip);
-        $client->paster = $clip->typeText(...);         // pastes text through the remote clipboard (see Client::pasteText)
+        // pastes text through the remote clipboard (see Client::pasteText), where this computer's may go there; else typed
+        // character by character (before, through the clipboard all the same: the phone keyboard's text, a guest's)
+        $client->paster = $clip->takesIn() ? $clip->typeText(...) : null;
     }
     if ($conn['drive'] || $conn['printer']) {
         $before = $drive;
         $client->addChannel($drive = new Rdpdr($client, $user['id'], $conn['drive'], $conn['printer'], Cliprdr::tmpDir($sid), $sid, $conn['name'],
-            ($in['lang'] ?? '') === 'en' ? 'Shared folder' : 'Carpeta compartida'));   // in the language of the page
-        $before !== null && $drive->carry($before);     // (the session's limits: see carry)
+            ($in['lang'] ?? '') === 'en' ? 'Shared folder' : 'Carpeta compartida',   // in the language of the page
+            $conn['files_dir']));                       // (read only, or write only, for the remote computer)
+        $before !== null ? $drive->carry($before) : ($counted !== null && $drive->carry($counted));   // (the session's limits: see carry)
         $localDir !== null && $drive->addLocal(...$localDir);   // (this computer's folder, shared before a connection made again)
     }
     $snd = $conn['audio'] ? new Rdpsnd($client) : null;   // (its confirms sent as each block is played: see Rdpsnd::tick)
@@ -593,9 +740,11 @@ if (!empty($conn['record'])) {
 }
 Audit::log('rdp_connect', $audit + ['host' => $conn['host'], 'target_ip' => $ip, 'port' => $conn['port'], 'rdp_user' => ($domain !== '' ? "$domain\\" : '') . $login,
     'password' => $fromSaved ? 'saved' : 'typed', 'security' => $conn['security'], 'gateway' => $gw[0] ?? null, 'routing_token' => $conn['lb'] !== '',
+    'gateway_account' => $gw === null ? null : (($conn['gw_user'] ?? '') !== '' ? 'own' : 'same'),
     'size' => ($in['w'] ?? 0) . 'x' . ($in['h'] ?? 0), 'monitors' => max(1, count($monitors)), 'bpp' => $conn['bpp'],
     'audio' => $conn['audio'], 'mic' => $conn['mic'], 'clipboard' => $conn['clipboard'], 'paste' => $paste, 'drive' => $conn['drive'], 'printer' => $conn['printer'],
-    'gfx' => $conn['gfx'], 'h264' => !empty($in['avc']), 'compression' => Bulk::level(Config::get('bulk_compression')), 'orders' => (bool)Config::get('drawing_orders'), 'trace' => $trace]
+    'clip_dir' => $conn['clip_dir'], 'files_dir' => $conn['files_dir'],
+    'gfx' => $conn['gfx'], 'h264' => !empty($in['avc']), 'compression' => !empty($conn['record']) ? 0 : Bulk::level(Config::get('bulk_compression')), 'orders' => (bool)Config::get('drawing_orders'), 'trace' => $trace]
     + ($rec !== null ? ['recording' => true] : []));
 // while the host is slow to answer, a browser that left gives the worker back at once (PHP only sees it when writing: an
 // empty keep-alive frame each second of waiting); the session also stays fresh in the registry meanwhile
@@ -636,17 +785,36 @@ try {
     // names that are allowed targets (by address first, as Windows' own client), each tried in turn while one cannot be
     // reached (a broker names every address of its computer, some of them out of this server's reach); through one, by name
     // first (the gateway's policies name the computers, and decide)
-    $follow = static function (Redirection $r, bool $late = false) use (&$redirect, $conn, $gw, $ip, $login, $audit): void {
+    // a computer the administrator keeps stricter than this connection's (recorded, the clipboard or the files one way only,
+    // a limit of sessions at once: see the admission above) is never gone to by a redirection: those rules were checked for
+    // the connection's own computer only (before, a broker, or a computer of the user's that sent one, took the session to
+    // a recorded computer unrecorded, its clipboard both ways, out of its limit)
+    $clipUsed  = $conn['clipboard'];
+    $filesUsed = $conn['clipboard'] || $conn['drive'] || $conn['printer'];
+    $stricter  = static function (string $host) use ($user, $conn, $clipIn, $clipOut, $filesIn, $filesOut, $clipUsed, $filesUsed): bool {
+        $peer = ['host' => $host, 'port' => $conn['port'], 'clip_dir' => 'both', 'files_dir' => 'both', 'vm' => $conn['vm']];
+        if (empty($conn['record']) && Connections::recordedTarget($user['id'], $peer)) {
+            return true;
+        }
+        $w    = Connections::targetWays($user['id'], $peer);
+        $have = [$clipUsed && $clipIn, $clipUsed && $clipOut, $filesUsed && $filesIn, $filesUsed && $filesOut];
+        if ([$have[0] && $w[0], $have[1] && $w[1], $have[2] && $w[2], $have[3] && $w[3]] !== $have) {
+            return true;
+        }
+        return Connections::targetKey($peer) !== Connections::targetKey($conn) && Connections::targetLimit($peer) > 0;
+    };
+    $follow = static function (Redirection $r, bool $late = false) use (&$redirect, $conn, $gw, $ip, $login, $audit, $stricter): void {
+        $late && Access::forget();            // (maybe hours after the session started: its names looked up again)
         $targets = Client::redirectTargets($r->info, $gw !== null);
         if ($targets === []) {
-            $to = [[$redirect[1] ?? $conn['host'], $redirect[2] ?? ($gw !== null ? '' : $ip)]];
+            $to = [[$redirect[1] ?? $conn['host'], $redirect[2] ?? ($gw !== null ? '' : $ip), $redirect[4] ?? '']];   // (the same computer)
         } elseif ($gw !== null) {
-            $to = array_map(static fn(string $t): array => [$t, ''], $targets);
+            $to = array_map(static fn(string $t): array => [$t, '', ''], $targets);
         } else {
             $to = [];
             foreach ($targets as $t) {
                 if (($a = Access::resolveTarget($t)) !== null && !in_array($a, array_column($to, 1), true)) {
-                    $to[] = [$t, $a];
+                    $to[] = [$t, $a, ''];
                 }
             }
             if ($to === []) {
@@ -655,20 +823,30 @@ try {
             }
             // its addresses named by the computer's name the broker gave too (TargetFQDN): that name for Kerberos, TLS and the
             // certificate's pin, the address checked connected to (before, Kerberos found no realm for an address: NTLM,
-            // which a domain that turns NTLM off refuses)
+            // which a domain that turns NTLM off refuses). How TLS went there is remembered for that name at that address
+            // only (third: see Client::connect; before, any server could name itself so, and what it did was remembered for
+            // the computer of that name, for every user)
             $fqdn = (string)($r->info['fqdn'] ?? '');
-            if ($fqdn !== '' && strlen($fqdn) <= 253 && preg_match('/^[A-Za-z0-9](?:[A-Za-z0-9.-]*[A-Za-z0-9])?$/', $fqdn)) {
+            if ($fqdn !== '' && strlen($fqdn) <= 253 && preg_match('/^[A-Za-z0-9](?:[A-Za-z0-9.-]*[A-Za-z0-9])?$/D', $fqdn)) {
                 foreach ($to as $i => [$t]) {
                     if (filter_var($t, FILTER_VALIDATE_IP) !== false) {
-                        $to[$i][0] = $fqdn;
+                        $to[$i] = [$fqdn, $t, '@' . strtolower($t)];
                     }
                 }
+            }
+        }
+        if ($targets !== []) {
+            // (each one by its name, and by the address connected to)
+            $to = array_values(array_filter($to, static fn(array $e): bool => !$stricter($e[0]) && ($e[1] === '' || !$stricter($e[1]))));
+            if ($to === []) {
+                Audit::log('rdp_denied', $audit + ['host' => $targets[0], 'reason' => 'redirect_stricter', 'redirected' => true] + ($late ? ['late' => true] : []), null, false);
+                throw new ProtocolException($targets[0], 'target_denied');
             }
         }
         Audit::log('rdp_redirect', $audit + ['to' => $to[0][0], 'target_ip' => $to[0][1] !== '' ? $to[0][1] : null, 'session' => $r->info['session'],
             'routing_token' => $targets === [] && $r->info['lb'] !== null, 'user_changed' => ($r->info['user'] ?? '') !== '' && strcasecmp($r->info['user'], $login) !== 0]
             + ($late ? ['late' => true] : []), null, true);
-        $redirect = [$r->info, $to[0][0], $to[0][1], array_slice($to, 1)];
+        $redirect = [$r->info, $to[0][0], $to[0][1], array_slice($to, 1), $to[0][2]];
     };
     // the bytes of a connection that ends, added once (then zeroed: the end adds what the last one has; before, a redirection
     // refused added its connection's twice)
@@ -680,7 +858,13 @@ try {
         }
     };
     // connected, following a broker's redirections (at most 3 in a row); the bytes of each connection counted
-    $connectTo = static function (callable $verify) use (&$client, &$redirect, $build, $follow, $audit, $tally): void {
+    $connectTo = static function (callable $verify) use (&$client, &$redirect, &$drive, $build, $follow, $audit, $tally): void {
+        // what a computer opened of the shared folder before it sent the client on: closed and audited, as once connected
+        $left = static function () use (&$drive): void {
+            $drive?->closeAll();
+            $drive?->removeLocal(false);
+            $drive?->release();
+        };
         for ($hop = 0; ; ) {
             try {
                 $client->connect($verify);
@@ -688,6 +872,7 @@ try {
             } catch (Redirection $r) {
                 $tally();
                 $client->disconnect();
+                $left();
                 if ($hop++ >= 3) {
                     throw new ProtocolException('Too many redirections', 'redirect');
                 }
@@ -702,17 +887,30 @@ try {
                     $tally();
                     $client->disconnect();
                 }
-                [$to, $toIp] = array_shift($redirect[3]);
+                $left();
+                [$to, $toIp, $toScope] = array_shift($redirect[3]);
                 Audit::log('rdp_redirect', $audit + ['to' => $to, 'target_ip' => $toIp !== '' ? $toIp : null, 'instead_of' => $redirect[1], 'reason' => $e->key], null, true);
-                $redirect = [$redirect[0], $to, $toIp, $redirect[3]];
+                $redirect = [$redirect[0], $to, $toIp, $redirect[3], $toScope];
                 $build();
             }
         }
     };
     // each computer's certificate checked against the one pinned for it, read again each time (a guest's join, a broker's
     // redirection back to a computer already seen)
-    $verify = static function (string $fp, string $sha1 = '') use ($conn, $user, $in, $audit, $sess, &$redirect, $pinFor, $certEnd, $ip, $gw): void {
+    $verify = static function (string $fp, string $sha1 = '') use ($conn, $user, $in, $audit, $sess, &$redirect, $pinFor, $certEnd, $ip, $gw, $poolMain): void {
         $sess->heartbeat();                   // mid-connection: the loop's first one comes 15 s after it
+        if ($poolMain !== null && ($redirect === null || strcasecmp($redirect[1], $conn['host']) === 0)) {   // (not one it sent the client to: below)
+            // another computer of its balancing group: the certificate an administrator fixed for it only, else its own,
+            // pinned for the user apart from the connection's own computer's (as a broker's computers)
+            $fixed = Connections::fixedCert((string)$conn['host'], (int)$conn['port'], $gw === null ? (string)$ip : '');
+            if ($fixed === null) {
+                $pinFor($conn['host'] . ':' . $conn['port'], $fp, null, false, $sha1);
+            } elseif (!hash_equals($fixed, strlen($fixed) === 40 ? $sha1 : $fp)) {
+                Audit::log('cert_mismatch', $audit + ['host' => $conn['host'], 'expected' => $fixed, 'received' => $fp, 'fixed_by_admin' => true], null, false);
+                $certEnd('cert_unexpected', $fp, $sha1, (string)$conn['host']);
+            }
+            return;
+        }
         $vouched = $redirect[0]['cert'] ?? null;   // the certificate the broker gave for the computer it sent the client to
         if ($redirect !== null && strcasecmp($redirect[1], $conn['host']) !== 0) {
             // another computer of the broker's: the certificate an administrator fixed for it only (before, the user was asked,
@@ -763,9 +961,13 @@ try {
     };
     $connectTo($verify);
     $sess->heartbeat();                       // a connection over 45 s was taken for stale and its files removed
+    if ($poolWhy !== null) {                  // (its user's next session goes back to this computer of the group)
+        Connections::poolRemember($user['id'], (string)$conn['id'], (string)$conn['host'], (int)$conn['port']);
+    }
     Audit::log('rdp_start', $audit + ['host' => $conn['host'], 'fingerprint' => $client->certFingerprint, 'gfx_used' => $client->gfx,
         'server' => $client->serverVersion ? implode('.', $client->serverVersion) : null] + ($rec !== null ? ['recording' => true] : [])
         + ($redirect !== null ? ['redirected_to' => $redirect[1]] : []) + ($client->denied !== [] ? ['gateway_denied' => $client->denied] : [])
+        + ($poolWhy !== null ? ['pool' => $poolWhy, 'pool_of' => $poolMain ?? $conn['host']] : [])   // (a balancing group's: why this one)
         + ($client->kerberos ? ['nla' => 'kerberos'] : []) + ($client->rdpSecurity !== null ? ['rdp_security' => $client->rdpSecurity] : [])
         + ($client->scale() > 100 ? ['scale' => $client->scale()] : [])   // (the sharpest picture: more pixels sent)
         + (($g = $client->t->gw) !== null ? ['gateway_transport' => $g->transport, 'gateway_sign_in' => $g->auth] : []), null, true);
@@ -773,7 +975,14 @@ try {
     // let the last ones last (Sessions::cutLimit), for the page to connect again quietly before then
     // (not through the WebSocket service: the hosting does not end its sessions so)
     $cutAt = Settings::get('rdp_renew') && Http::$serviceIn === null ? Sessions::cutLimit() : null;
-    $status(['connected' => true, 'cert' => $client->certFingerprint, 'scale' => $client->scale()]
+    // the desktop asked for, in its pixels (with the sharpest picture, the screen's): said with the statuses that reach the
+    // guests watching and the recordings, whose pages measure the graphics surfaces against it (as the owner's page does
+    // with its own: see stream-worker.js); the largest said counts
+    $area = static function () use (&$size, &$client): int {
+        $k = max(1, ($client?->scale() ?? 100) / 100);
+        return (int)ceil($size[0] * $size[1] * $k * $k);
+    };
+    $status(['connected' => true, 'cert' => $client->certFingerprint, 'scale' => $client->scale(), 'area' => $area()]
         + ($cutAt !== null ? ['renew_in' => max(0, (int)round($cutAt - (microtime(true) - (float)($_SERVER['REQUEST_TIME_FLOAT'] ?? microtime(true)))))] : []));
 
     // a recording started in the session (an administrator from the active sessions, or its user when allowed: see
@@ -787,7 +996,7 @@ try {
         $rec?->close(($recEnd ?? []) + ($failed ? ['failed' => true] : []));
         $rec = $recBy = $recEnd = null;
     };
-    $startRec = static function (array $w) use (&$rec, &$recBy, &$recGen, &$recNext, &$recEnd, $closeRec, $sid, $user, $conn, $audit, $status): void {
+    $startRec = static function (array $w) use (&$rec, &$recBy, &$recGen, &$recNext, &$recEnd, $closeRec, $sid, $user, $conn, $audit, $status, $area): void {
         $recEnd !== null && $closeRec();     // one stopped whose page has not sent the rest yet: closed as it is
         Recording::cleanup();
         $id  = Recording::newId();
@@ -801,7 +1010,7 @@ try {
         [$recBy, $recGen, $recNext] = [$w['as'], $recGen % 65535 + 1, 0];
         Audit::log('recording_start', $audit + ['rec' => $id, 'by' => $w['by'], 'as' => $w['as'], 'recording' => true], null, true);
         Sessions::recording($sid, $recBy);                 // (after its audit line: whoever sees it recorded finds that line)
-        $status(['recording' => true, 'record_by' => $recBy, 'record_video' => $recGen]);
+        $status(['recording' => true, 'record_by' => $recBy, 'record_video' => $recGen, 'area' => $area()]);
     };
     $stopRec = static function (string $by, bool $asAdmin, ?string $failed = null) use (&$rec, &$recBy, &$recEnd, $closeRec, $sid, $audit, $status): void {
         if ($rec === null || $recEnd !== null || ($recBy !== 'owner' && !$asAdmin && $failed === null)) {
@@ -852,6 +1061,7 @@ try {
             $outV      = '';
             $tally();
             $client->disconnect();
+            $drive?->closeAll();                 // (the shared folder's files the server left open: closed, audited)
             $drive?->removeLocal(false);         // (its files still open audited; the folder shared again on the new one)
             $drive?->release();
             $dvc->stopCapture();                 // (the browser lets go of its microphone and camera until asked again)
@@ -904,7 +1114,10 @@ try {
                         $as = ($rw['as'] ?? '') === 'admin' ? 'admin' : 'owner';
                         if (empty($rw['on'])) {
                             $stopRec((string)($rw['by'] ?? ''), $as === 'admin');
-                        } elseif (($rec === null || $recEnd !== null) && $rail === null) {   // (RemoteApp: its windows are no one picture)
+                        } elseif (($rec === null || $recEnd !== null || ($recBy === 'owner' && $as === 'admin')) && $rail === null) {   // (RemoteApp: its windows are no one picture)
+                            // (an administrator's while the user records: the user's ends, theirs starts, which only an
+                            // administrator stops. Before, it was answered as started, and nothing was)
+                            $recBy === 'owner' && $recEnd === null && $stopRec((string)($rw['by'] ?? ''), true);
                             $startRec(['by' => (string)($rw['by'] ?? ''), 'as' => $as]);
                         }
                     }
@@ -923,7 +1136,7 @@ try {
             } elseif ($type === 8 && strlen($m) <= 1048577) {   // several characters at once from an on-screen keyboard (UTF-8)
                 $lastIn = time();
                 $client->pasteText(substr($m, 1), $paste);   // pasted with the option "phone keyboard through the clipboard", else typed
-            } elseif ($type === 12 && $clip && strlen($m) <= 1048577) {   // a text of the clipboard history (UTF-8): always pasted
+            } elseif ($type === 12 && $clip?->takesIn() && strlen($m) <= 1048577) {   // a text of the clipboard history (UTF-8): always pasted
                 $lastIn = time();
                 $client->pasteText(substr($m, 1));
             } elseif ($type === 2 && strlen($m) >= 5) {
@@ -932,8 +1145,11 @@ try {
                     $client->resized($wh['w'], $wh['h']);
                     $size = [$wh['w'], $wh['h'], []];
                     $rail?->workArea($wh['w'], $wh['h']);    // maximized windows fill the new size
+                    // (only when made, as with several monitors: before, a size refused, or a computer without the display
+                    // control channel, was said resized too)
+                    Audit::log('rdp_resize', $audit + ['size' => $wh['w'] . 'x' . $wh['h']]);
+                    $status(['area' => $area()]);
                 }
-                Audit::log('rdp_resize', $audit + ['size' => $wh['w'] . 'x' . $wh['h']]);
             } elseif ($type === 13 && strlen($m) <= 4096) {   // several monitors, each the size of its window: JSON [[x, y, w, h, primary], ...]
                 $mons = Drdynvc::monitors((array)json_decode(substr($m, 1), true));
                 if ($mons !== null && $dvc->resizeMonitors($mons)) {
@@ -944,6 +1160,7 @@ try {
                         $rail->workArea(...$main);          // RemoteApp: the page's monitor, its taskbar left out
                     }
                     Audit::log('rdp_resize', $audit + ['size' => "{$bw}x{$bh}", 'monitors' => count($mons)]);
+                    $status(['area' => $area()]);
                 }
             } elseif ($type === 14 && $rail && strlen($m) <= 1024) {   // RemoteApp: the desktop synced; a window brought to the front, minimized...
                 $rail->command(substr($m, 1));
@@ -959,12 +1176,12 @@ try {
             } elseif ($type === 16 && strlen($m) <= 62) {   // multitouch: a frame of the fingers on the screen (Rdpei)
                 $lastIn = time();                            // (in use: a session used only with the fingers ended as idle)
                 $dvc->touchData(substr($m, 1));
-            } elseif ($type === 15) {               // microphone: 16-bit PCM in the format the browser was told (F_MIC)
+            } elseif ($type === 15) {               // microphone: 16-bit PCM or IMA ADPCM, in the format the browser was told (F_MIC)
                 $heard = $dvc->micData(substr($m, 1));
-                if ($heard !== '') {
-                    $rec?->frame(Recording::MIC, $heard);   // what the remote computer heard, recorded with the session's sound
+                if ($heard !== '' && $rec !== null) {   // what the remote computer heard, recorded with the session's sound (as PCM)
+                    $rec->frame(Recording::MIC, $dvc->micPcm($heard));
                 }
-            } elseif ($type === 18) {               // camera: u8 its start (F_CAM), a JPEG picture at the size it was told; nothing, it could not open it
+            } elseif ($type === 18) {               // camera: u8 its start (F_CAM), an H.264 or JPEG picture at the size it was told; nothing, it could not open it
                 $dvc->camData(substr($m, 1));
             } elseif ($type === 22 && strlen($m) >= 8) {   // the page's recording: u16 its number, u32 the piece's, u8 flags, the video's next bytes
                 ['g' => $g, 'n' => $n, 'f' => $f] = unpack('vg/Vn/Cf', $m, 1);
@@ -1032,12 +1249,13 @@ try {
             $watched = $sess->admitViewers() > 0;
             $tally();
             $client->disconnect();
+            $drive?->closeAll();                 // (the shared folder's files the server left open: closed, audited)
             $drive?->removeLocal(false);         // (its files still open audited; the folder shared again on the new one)
             $drive?->release();
             $dvc->stopCapture();                 // (the browser lets go of its microphone and camera until asked again)
             $build();
             $emit(Client::F_RESET, '');
-            $status(['viewers' => $watchers = $sess->viewerCount()]);
+            $status(['viewers' => $watchers = $sess->viewerCount(), 'area' => $area()]);
             Sessions::report($sid, ['viewers' => $watchers]);   // (for the administration's status)
             $connectTo($verify);                 // (each computer's pinned certificate: the same as when it started)
             $sess->heartbeat();
@@ -1102,8 +1320,16 @@ try {
             // password: every change ends the remote sessions that must end (Sessions::killUser), while an own change keeps
             // those of the web session that made it; comparing the session version here ended those too.
             $u = Users::get($user['id']);
-            if ($u === null || !$u['enabled']) {
+            // (and the web session's 12 hours: before, only a request of its browser ended it, and one that asked nothing more
+            // kept the session open)
+            if ($u === null || !$u['enabled'] || $now >= $endsAt) {
                 $reason = 'signed_out';
+                break;
+            }
+            // an administrator's connection deleted, or no longer given to this user: its session ends (as its tunnels of
+            // native clients do; before, it went on for hours). Never for one only changed
+            if (Connections::isManaged((string)$conn['id']) && Connections::get($user['id'], (string)$conn['id'], $started) === null) {
+                $reason = 'killed';
                 break;
             }
         }
@@ -1130,6 +1356,7 @@ try {
     $client->trace?->log('internal error', ['message' => $e->getMessage(), 'at' => basename($e->getFile()) . ':' . $e->getLine(),
         'stack' => array_map(static fn($f) => basename($f['file'] ?? '?') . ':' . ($f['line'] ?? 0) . ' ' . ($f['function'] ?? ''), array_slice($e->getTrace(), 0, 12))]);
 } finally {
+    Transport::$waiting = null;               // (ended: nothing more to look at)
     if (isset($client->t)) {
         $client->disconnect();
     }

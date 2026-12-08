@@ -12,9 +12,12 @@ use MuDesk\Text;
  * browser's. The server opens that camera's channel, several times at once (Windows 11 opens two or more and spreads its
  * requests across them): the camera is one, its state shared by them all, and each request is answered on the channel it
  * came on. The server activates the camera, asks its streams and formats, starts one and asks for each picture (one answer
- * each). The pictures are JPEG (Motion JPEG) the browser makes from its camera at the size and rate the server chose;
- * Windows decodes them for the programs that want them uncompressed (DecodingRequired). Only the newest picture waits: a slow
- * network shows fewer pictures, never later ones. Windows 10 1803 and later, Server 2019 and later.
+ * each). The pictures are H.264 when the browser can encode it (WebCodecs: about a tenth of the bytes of JPEG), else JPEG
+ * (Motion JPEG), made from its camera at the size and rate the server chose; Windows decodes them for the programs that want
+ * them uncompressed (DecodingRequired). JPEG: only the newest picture waits. H.264: its pictures go in order (each one is
+ * made from the one before); when more than a second of them waits, they are dropped up to the next key picture, which the
+ * browser is asked for. Either way, a slow network shows fewer pictures, never later ones. Windows 10 1803 and later,
+ * Server 2019 and later.
  */
 final class Rdpecam
 {
@@ -26,8 +29,8 @@ final class Rdpecam
         CURRENT_MEDIA = 0x0D, CURRENT_MEDIA_REPLY = 0x0E, START = 0x0F, STOP = 0x10, SAMPLE = 0x11, SAMPLE_REPLY = 0x12,
         SAMPLE_ERROR = 0x13, PROPERTY_LIST = 0x14, PROPERTY_LIST_REPLY = 0x15, PROPERTY_VALUE = 0x16, SET_PROPERTY = 0x18;
     private const UNEXPECTED = 1, INVALID_MESSAGE = 2, INVALID_REQUEST = 4, INVALID_STREAM = 5, INVALID_MEDIA_TYPE = 6, ITEM_NOT_FOUND = 8;
-    private const MJPG = 0x02;
-    /** The sizes offered, Motion JPEG at 30 pictures a second, the first the current one: the browser scales its camera to the one chosen */
+    private const H264 = 0x01, MJPG = 0x02;
+    /** The sizes offered, at 30 pictures a second (H.264 first, when the browser encodes it; then Motion JPEG), the first the current one: the browser scales its camera to the one chosen */
     public const SIZES = [[640, 480], [1280, 720], [640, 360], [320, 240]];
     /** Largest picture taken from the browser */
     public const SAMPLE_MAX = 2 * 1048576;
@@ -39,7 +42,10 @@ final class Rdpecam
     private array $channels = [];
     /** @var array<int, true> the channels that activated the camera (it stays active while one of them has) */
     private array $active = [];
-    private ?array $media = null;      // [width, height, pictures a second] while its stream runs
+    private ?array $media = null;      // [width, height, pictures a second, format] while its stream runs
+    /** @var list<string> H.264: its pictures not sent yet, in order (more than a second of them: dropped up to a key picture) */
+    private array $queue = [];
+    private bool $needKey = false;     // H.264: pictures dropped, the next sent must be a key picture
     /** @var list<int> the channel of each Sample Request not answered yet, oldest first */
     private array $asked = [];
     private ?string $picture = null;   // the newest picture from the browser, not sent yet
@@ -50,9 +56,10 @@ final class Rdpecam
 
     /**
      * $sendEnum(message) / $sendDevice(channel id, message) send on the enumeration channel and on one of the camera's;
-     * $name is the camera's in Windows, in the language of the page.
+     * $name is the camera's in Windows, in the language of the page; $h264: the browser encodes H.264.
      */
-    public function __construct(private Client $c, private \Closure $sendEnum, private \Closure $sendDevice, private string $name)
+    public function __construct(private Client $c, private \Closure $sendEnum, private \Closure $sendDevice, private string $name,
+        private bool $h264 = false)
     {
     }
 
@@ -130,7 +137,11 @@ final class Rdpecam
                 } elseif ($stream !== 0) {
                     $this->error($ch, self::INVALID_STREAM);
                 } else {
-                    $this->reply($ch, self::MEDIA_LIST_REPLY, implode('', array_map(static fn(array $s): string => self::mediaType($s[0], $s[1], 30), self::SIZES)));
+                    $types = '';
+                    foreach ($this->h264 ? [self::H264, self::MJPG] : [self::MJPG] as $f) {
+                        $types .= implode('', array_map(static fn(array $s): string => self::mediaType($s[0], $s[1], 30, $f), self::SIZES));
+                    }
+                    $this->reply($ch, self::MEDIA_LIST_REPLY, $types);
                 }
                 break;
             case self::CURRENT_MEDIA:
@@ -139,7 +150,8 @@ final class Rdpecam
                 } elseif ($stream !== 0) {
                     $this->error($ch, self::INVALID_STREAM);
                 } else {
-                    $this->reply($ch, self::CURRENT_MEDIA_REPLY, $this->media !== null ? self::mediaType(...$this->media) : self::mediaType(self::SIZES[0][0], self::SIZES[0][1], 30));
+                    $this->reply($ch, self::CURRENT_MEDIA_REPLY, $this->media !== null ? self::mediaType(...$this->media)
+                        : self::mediaType(self::SIZES[0][0], self::SIZES[0][1], 30, $this->h264 ? self::H264 : self::MJPG));
                 }
                 break;
             case self::START:
@@ -161,13 +173,17 @@ final class Rdpecam
         }
     }
 
-    /** MEDIA_TYPE_DESCRIPTION: Motion JPEG, decoded by Windows for the programs that need it, square pixels. */
-    private static function mediaType(int $w, int $h, int $fps): string
+    /** MEDIA_TYPE_DESCRIPTION: H.264 or Motion JPEG, decoded by Windows for the programs that need it, square pixels. */
+    private static function mediaType(int $w, int $h, int $fps, int $format = self::MJPG): string
     {
-        return pack('CVVVVVVC', self::MJPG, $w, $h, $fps, 1, 1, 1, 0x01);
+        return pack('CVVVVVVC', $format, $w, $h, $fps, 1, 1, 1, 0x01);
     }
 
-    /** Start Streams: one START_STREAM_INFO for stream 0, in Motion JPEG of a size offered; the browser starts its camera. */
+    /**
+     * Start Streams: one START_STREAM_INFO for stream 0, of a format and size offered (H.264 only when the browser encodes
+     * it); the browser starts its camera (F_CAM: u8 1, u16 width, u16 height, u8 pictures a second, u8 its number, u8 the
+     * format: 1 H.264, 2 Motion JPEG).
+     */
     private function start(int $ch, string $infos): void
     {
         if (strlen($infos) !== 27) {
@@ -179,19 +195,22 @@ final class Rdpecam
             $this->error($ch, self::INVALID_STREAM);
             return;
         }
-        if ($m['format'] !== self::MJPG || !in_array([$m['w'], $m['h']], self::SIZES, true) || $m['num'] === 0 || $m['den'] === 0) {
+        if (($m['format'] !== self::MJPG && ($m['format'] !== self::H264 || !$this->h264)) || !in_array([$m['w'], $m['h']], self::SIZES, true)
+            || $m['num'] === 0 || $m['den'] === 0) {
             $this->error($ch, self::INVALID_MEDIA_TYPE);
             return;
         }
-        $media = [$m['w'], $m['h'], max(1, min(30, intdiv($m['num'] + intdiv($m['den'], 2), $m['den'])))];
+        $media = [$m['w'], $m['h'], max(1, min(30, intdiv($m['num'] + intdiv($m['den'], 2), $m['den']))), $m['format']];
         $this->active[$ch] = true;                    // (started there: active at least as long as that channel)
         $again = $this->failed;                       // (it could not open its camera: asked again, the user may allow it now)
         [$this->asked, $this->picture, $this->failed] = [[], null, false];
         if ($media !== $this->media || $again) {
             $this->media = $media;
+            [$this->queue, $this->needKey] = [[], $media[3] === self::H264];   // (a new stream starts at a key picture)
             $this->run   = self::$runs = (self::$runs + 1) & 0xFF;
-            $this->c->trace?->log('camera start', ['channel' => $ch, 'size' => "{$media[0]}x{$media[1]}", 'fps' => $media[2]]);
-            $this->c->emit(Client::F_CAM, pack('CvvCC', 1, $media[0], $media[1], $media[2], $this->run));
+            $this->c->trace?->log('camera start', ['channel' => $ch, 'size' => "{$media[0]}x{$media[1]}", 'fps' => $media[2],
+                'format' => $media[3] === self::H264 ? 'H.264' : 'Motion JPEG']);
+            $this->c->emit(Client::F_CAM, pack('CvvCCC', 1, $media[0], $media[1], $media[2], $this->run, $media[3]));
         }
         $this->reply($ch, self::SUCCESS);
     }
@@ -208,6 +227,8 @@ final class Rdpecam
         };
         if ($error !== 0) {
             $this->reply($ch, self::SAMPLE_ERROR, pack('CV', $stream ?? 0, $error));
+        } elseif ($this->queue) {                     // (H.264: the oldest first)
+            $this->send($ch, array_shift($this->queue));
         } elseif ($this->picture !== null) {
             $this->send($ch, $this->picture);
             $this->picture = null;
@@ -225,11 +246,35 @@ final class Rdpecam
         $this->reply($ch, self::SAMPLE_REPLY, "\0" . $jpeg);
     }
 
-    /** A picture from the browser (JPEG) of the start numbered $run: to the oldest request waiting, else kept in place of the one before. */
+    /**
+     * A picture from the browser of the start numbered $run: JPEG, to the oldest request waiting, else kept in place of the
+     * one before; H.264 (u8 flags: 1 a key picture, then the picture), to the oldest request waiting, else after the others.
+     * More than a second of H.264 waiting: all dropped, and so are the next until a key picture, which the browser is asked
+     * for (F_CAM: u8 2, u8 the start's number).
+     */
     public function fromBrowser(int $run, string $jpeg): void
     {
         if ($this->media === null || $run !== $this->run || $jpeg === '' || strlen($jpeg) > self::SAMPLE_MAX) {
             return;                                   // stopped meanwhile, of a start before (another size), or not a picture
+        }
+        if ($this->media[3] === self::H264) {
+            $key = (ord($jpeg[0]) & 1) === 1;
+            $pic = substr($jpeg, 1);
+            if ($pic === '' || ($this->needKey && !$key)) {
+                return;                               // (its decoder would not have the pictures it is made from)
+            }
+            $this->needKey = false;
+            if ($this->asked) {
+                $this->send(array_shift($this->asked), $pic);
+                return;
+            }
+            $this->queue[] = $pic;
+            if (count($this->queue) > $this->media[2]) {
+                $this->c->trace?->log('camera behind', ['dropped' => count($this->queue)]);
+                [$this->queue, $this->needKey] = [[], true];
+                $this->c->emit(Client::F_CAM, pack('CC', 2, $this->run));
+            }
+            return;
         }
         if ($this->asked) {
             $this->send(array_shift($this->asked), $jpeg);
@@ -259,7 +304,7 @@ final class Rdpecam
             $this->c->emit(Client::F_CAM, "\0");
             $this->c->trace?->log('camera stop', []);
         }
-        [$this->media, $this->asked, $this->picture, $this->failed] = [null, [], null, false];
+        [$this->media, $this->asked, $this->picture, $this->failed, $this->queue, $this->needKey] = [null, [], null, false, [], false];
     }
 
     private function reply(int $ch, int $id, string $body = ''): void

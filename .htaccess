@@ -8,6 +8,11 @@ DirectoryIndex index.php
     RewriteRule ^(?!public/)(.*)$ public/$1 [L]
 </IfModule>
 
+# a git clone's .git folder (its history: anything ever committed) never served, also without mod_rewrite
+<IfModule mod_alias.c>
+    RedirectMatch 404 /\.git(/|$)
+</IfModule>
+
 # without mod_rewrite: at least the files of this folder are not served
 <FilesMatch "^(config(\.sample)?\.php|web\.config|.+\.(md|json|txt|lock|log)|LICENSE|NOTICE|\.git.*)$">
     <IfModule mod_authz_core.c>

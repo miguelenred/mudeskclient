@@ -37,6 +37,10 @@
 //     connections kept open after the answer (no close frame either: the client ends them); no computer behind it;
 //   - a keep-alive sent right after the channel is opened.
 declare(strict_types=1);
+// (a command-line tool: nothing when a web server runs it, as OpenLiteSpeed without its rewriting did)
+if (PHP_SAPI !== 'cli' && PHP_SAPI !== 'phpdbg') {
+    exit;
+}
 
 use MuDesk\Rdp\Ntlm;
 use MuDesk\Text;

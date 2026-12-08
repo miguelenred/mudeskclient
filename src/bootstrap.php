@@ -6,7 +6,7 @@ namespace MuDesk;
 
 ini_set('zend.exception_ignore_args', '1');   // no arguments (a password) in the stack traces of the error log
 
-const VERSION = '1.4.0';
+const VERSION = '1.5.0';
 
 spl_autoload_register(static function (string $class): void {
     if (strncmp($class, 'MuDesk\\', 7) === 0) {
@@ -39,7 +39,8 @@ if (PHP_SAPI !== 'cli') {
     register_shutdown_function(static function (): void {   // a fatal error (memory, time): our page, not a blank one
         $e = error_get_last();
         if ($e !== null && ($e['type'] & (E_ERROR | E_PARSE | E_CORE_ERROR | E_COMPILE_ERROR)) && !headers_sent()) {
-            if (str_starts_with((string)$e['message'], 'Allowed memory size')) {   // the page needs a little memory: none is left
+            // the page needs a little memory: none is left (strpos: this file runs on an older PHP too, to say it is one)
+            if (strpos((string)$e['message'], 'Allowed memory size') === 0) {
                 @ini_set('memory_limit', (string)(memory_get_usage() + (32 << 20)));
             }
             ErrorPage::output(500, 'internal');                 // (no exit() inside a shutdown function)

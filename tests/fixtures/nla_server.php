@@ -1,6 +1,10 @@
 <?php
 // MuDeskClient - https://miguelenred.es/mudeskclient - Apache License 2.0
 declare(strict_types=1);
+// (a command-line tool: nothing when a web server runs it, as OpenLiteSpeed without its rewriting did)
+if (PHP_SAPI !== 'cli' && PHP_SAPI !== 'phpdbg') {
+    exit;
+}
 // A Windows computer for the tests of WindowsLogin: the server side of RDP's NLA (X.224 negotiation, TLS, CredSSP v6 with
 // NTLMv2) for one account, without a real Windows. It checks the NTLMv2 proof with the password it knows, answers the
 // client's key binding, and says what came next: "creds" (the client delegated its credentials) or "none". A first token

@@ -98,6 +98,122 @@ check('remote image not sent back when the window gets the focus', uploads.lengt
     !image && b.remoteFiles[0].got === 0 && toasts.includes('Error!') && b.progress === null, JSON.stringify({ image, got: b.remoteFiles[0].got, toasts }));
 }
 
+// what was copied last is what Ctrl+V pastes over there: files copied on the remote computer after a text of this one, the
+// same text still here (its paste event comes with each Ctrl+V), is not sent over them; another text, or the same one sent by
+// hand, is. Before, the old text went first and took the files' place. After a reconnection the gateway holds nothing: the
+// same text goes again (before, Ctrl+V pasted nothing), and a download under way ends (before, "receiving" for good)
+{
+  const acts = [], toasts = [];
+  const b = new ClipboardBridge({ sid: 's', csrf: 'c', sendClip: (m) => { acts.push(String.fromCharCode(m[0]) + (m[0] === 88 ? text(m.subarray(1)) : '')); queueMicrotask(() => b.onMessage(msg('A', []))); } },
+    { toast: (m, e) => toasts.push(m + (e ? '!' : '')), t: (k) => k, onChange() {} });
+  const paste = (s) => b.fromPasteEvent({ files: [], getData: (k) => (k === 'text/plain' ? s : '') });
+  const step = async (f) => { acts.length = 0; await f(); return acts.join(); };
+  const remoteFiles = () => b.onMessage(msg('F', new TextEncoder().encode('[{"name":"a.txt","size":3,"dir":false}]')));
+  const r = [await step(() => paste('uno')), await step(() => paste('uno'))];
+  remoteFiles();
+  r.push(await step(() => paste('uno')));
+  b.away();                                             // (another window, where "dos" is copied)
+  r.push(await step(() => paste('dos')));
+  remoteFiles();
+  r.push(await step(() => b.sendText('dos')));
+  r.push(await step(() => { b.connected(); return paste('dos'); }));
+  remoteFiles();
+  b.download();
+  const busy = [b.busy];
+  b.connected();
+  busy.push(b.busy);
+  check('clipboard: files copied over there after this computer\'s text are what Ctrl+V pastes; a reconnection sends the same text again and ends a download',
+    JSON.stringify(r) === '["Xuno","","","Xdos","Xdos","Xdos"]' && JSON.stringify(busy) === '[true,false]' && toasts.includes('r_network!'), JSON.stringify({ r, busy, toasts }));
+}
+
+// ... an old text this page never saw (copied here before the session) neither, until the user goes where something may be
+// copied; seen when the files are copied over there, where the browser lets the page read it, it does not go by itself when
+// the window comes back. The remote clipboard emptied (a password manager does): the text of here goes with Ctrl+V, not by
+// itself. A text pasted while the session connects again goes with the new connection, its V pressed once it is there; the
+// list a connection begins with is not a copy made now
+{
+  const acts = [], s = { sid: 's', csrf: 'c', token: 't', sendClip: (m) => { if (!s.token) return; acts.push(String.fromCharCode(m[0]) + (m[0] === 88 ? text(m.subarray(1)) : '')); queueMicrotask(() => b.onMessage(msg('A', []))); } };
+  const b = new ClipboardBridge(s, { toast() {}, t: (k) => k, onChange() {} });
+  const paste = (x) => b.fromPasteEvent({ files: [], getData: (k) => (k === 'text/plain' ? x : '') });
+  const step = async (f) => { acts.length = 0; await f(); return acts.join(); };
+  const here = (x) => navigator.clipboard.writeText(x);
+  const remoteFiles = async () => { b.onMessage(msg('L', [])); b.onMessage(msg('F', new TextEncoder().encode('[{"name":"a.txt","size":3,"dir":false}]'))); await tick(); };
+  const r = {};
+  local = null;
+  await remoteFiles();
+  r.unseen = await step(() => paste('viejo'));
+  await here('otro');
+  await remoteFiles();
+  b.away();
+  r.back = await step(() => b.syncFromLocal());
+  await here('nuevo');
+  r.copied = await step(() => b.syncFromLocal());
+  b.onMessage(msg('L', [48]));
+  b.away();
+  r.emptied = [await step(() => b.syncFromLocal()), await step(() => paste('nuevo'))];
+  s.token = null;
+  acts.length = 0;
+  const waiting = paste('tres').then(() => acts.push('V'));
+  await tick();
+  r.cut = acts.join();
+  s.token = 't2';
+  b.connected();
+  await waiting;
+  r.again = acts.join();
+  b.connected();
+  b.onMessage(msg('L', []));
+  r.first = await step(() => paste('tres'));
+  // the text the remote clipboard held goes again by itself, with its formatting, copied there too; a Ctrl+V right then, or
+  // pressed during the cut with a text sent before it, waits for it. Nothing after files, an image or an emptied clipboard
+  await here('cuatro');
+  await paste('cuatro');
+  s.token = null;
+  acts.length = 0;
+  const same = paste('cuatro').then(() => acts.push('V'));
+  await tick();
+  s.token = 't3';
+  b.connected();
+  await same;
+  r.same = acts.join();
+  b.onMessage(msg('L', [])); b.onMessage(msg('T', utf16('de allí'))); b.onMessage(msg('H', cfHtml('<b>de allí</b>')));
+  await tick();
+  r.there = await step(async () => { b.connected(); await paste('de allí'); acts.push('V'); });
+  await remoteFiles();
+  r.files = await step(() => b.connected());
+  b.onMessage(msg('L', [])); b.onMessage(msg('T', utf16('clave'))); b.onMessage(msg('L', [48]));
+  r.none = await step(() => b.connected());
+  check('clipboard: an old text never seen here not sent over what was copied over there; the remote clipboard emptied; a text pasted while connecting again',
+    JSON.stringify(r) === '{"unseen":"","back":"","copied":"Xnuevo","emptied":["","Xnuevo"],"cut":"","again":"Xtres,V","first":"Xtres","same":"Xcuatro,V","there":"H,V","files":"","none":""}', JSON.stringify(r));
+}
+
+// ten remote images at once: the newest converted, and one before it at most (before, all ten at the same time, on the page's
+// thread); one of 1 bit by colour 16 million pixels long read in less than 2 s (it took 3.5 s for 8 MB)
+{
+  const b = bridge(), made = [], c0 = globalThis.document.createElement;
+  globalThis.document.createElement = () => { const c = c0(); made.push(c); return c; };
+  const bits = (w, h, bpp, fill) => { const d = new Uint8Array(40 + (4 << bpp) + Math.ceil(w * bpp / 32) * 4 * h).fill(fill), v = new DataView(d.buffer); d.fill(0, 0, 40);
+    v.setUint32(0, 40, true); v.setInt32(4, w, true); v.setInt32(8, h, true); v.setUint16(12, 1, true); v.setUint16(14, bpp, true); return d; };
+  for (let i = 1; i <= 10; i++) b.onMessage(msg('I', bits(i, 1, 8, 0)));
+  await tick();
+  await tick();
+  const ten = made.map((x) => x.width);
+  const px = [], img0 = ctx.putImageData;
+  ctx.putImageData = (i) => px.push(i.data);
+  const two = bits(3, 1, 4, 0);                          // 4 bits: colours 1, 2 and 0 of the palette (blue, green, red, 0)
+  two.set([10, 20, 30, 0, 40, 50, 60, 0, 70, 80, 90, 0], 40);
+  two.set([0x12, 0x00], 40 + 64);
+  b.onMessage(msg('I', two));
+  await tick();
+  ctx.putImageData = img0;
+  const t0 = performance.now(), n = made.length;
+  b.onMessage(msg('I', bits(8192, 2048, 1, 0xaa)));
+  while (made.length === n && performance.now() - t0 < 20000) await tick();
+  const ms = performance.now() - t0;
+  globalThis.document.createElement = c0;
+  check('remote images: ten at once, the newest one converted (two at most); their palette\'s colours; one of 16 million 1-bit pixels soon',
+    ten.length >= 1 && ten.length <= 2 && ten.at(-1) === 10 && px[0]?.join() === '60,50,40,255,90,80,70,255,30,20,10,255' && ms < 2000, JSON.stringify({ ten, px: px[0]?.join(), ms: Math.round(ms) }));
+}
+
 // an image whose upload failed (network, quota) was never sent again: pasted again, it was taken for the one already on the
 // remote clipboard, and the remote Ctrl+V pasted the old content without a word
 {

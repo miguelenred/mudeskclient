@@ -20,7 +20,7 @@ final class WakeOnLan
     public static function mac(string $in): ?string
     {
         $hex = strtoupper((string)preg_replace('/[\s:.\-]/', '', $in));
-        return preg_match('/^[0-9A-F]{12}$/', $hex) ? implode(':', str_split($hex, 2)) : null;
+        return preg_match('/^[0-9A-F]{12}$/D', $hex) ? implode(':', str_split($hex, 2)) : null;
     }
 
     /**
@@ -33,7 +33,7 @@ final class WakeOnLan
         if ($in === '') {
             return [self::ALL, self::PORT];
         }
-        if (!preg_match('/^([0-9.]+)(?::([0-9]{1,5}))?$/', $in, $m) || filter_var($m[1], FILTER_VALIDATE_IP, FILTER_FLAG_IPV4) === false) {
+        if (!preg_match('/^([0-9.]+)(?::([0-9]{1,5}))?$/D', $in, $m) || filter_var($m[1], FILTER_VALIDATE_IP, FILTER_FLAG_IPV4) === false) {
             return null;
         }
         $port = isset($m[2]) ? (int)$m[2] : self::PORT;

@@ -7835,12 +7835,13 @@ check('WebSocket service: turned off in config.php while it runs, it ends once i
 // a local network's name or address, or a domain; HTTPS only; never the Host the page was asked with), its opening request (the page's check from
 // any Origin; the older transport told 501), the client's first packets read strictly, and its identifiers (one use, one
 // tunnel at a time, back within REJOIN of a close, gone with a sign-out, a password change or an administrator's end)
-$gAddr = static function (?string $pub, string $host, bool $https) use ($tmp): array {
+$gAddr = static function (?string $pub, string $host, bool $https, mixed $own = null) use ($tmp): array {
     $s0 = $_SERVER;
     $_SERVER['HTTP_HOST']   = $host;
     $_SERVER['HTTPS']       = $https ? 'on' : '';
     $_SERVER['REMOTE_ADDR'] = '203.0.113.5';
-    file_put_contents("$tmp/pub.php", '<?php return ["data_dir" => ' . var_export("$tmp/data", true) . ($pub !== null ? ', "public_url" => ' . var_export($pub, true) : '') . '];');
+    file_put_contents("$tmp/pub.php", '<?php return ["data_dir" => ' . var_export("$tmp/data", true) . ($pub !== null ? ', "public_url" => ' . var_export($pub, true) : '')
+        . ($own !== null ? ', "gateway_url" => ' . var_export($own, true) : '') . '];');
     MuDesk\Config::load("$tmp/pub.php");
     $a = MuDesk\RdGateway::address();
     MuDesk\Config::load("$tmp/config.php");
@@ -7855,6 +7856,13 @@ check('gateway address for the .rdp file: public_url only (its port when not 443
      $gAddr(null, '192.168.1.10', true), $gAddr(null, 'evil.test', true), $gAddr(null, 'mudesk.example.com', true), $gAddr(null, '', true)],
     [['mudesk.example.com', ''], ['mudesk.example.com:8443', ''], [null, 'https'], ['192.168.1.10', ''], ['mudesk.empresa.local', ''], ['[fd00::10]:8443', ''],
      [null, 'host'], [null, 'host'], [null, 'host'], [null, 'host']]);
+// gateway_url: the gateway on a port of its own, behind another web server than the page's (OpenLiteSpeed refuses RDG_OUT_DATA)
+check('gateway address: gateway_url instead of public_url when it is set (with it only, too); one not HTTPS, with a user, of another scheme, empty or no text: no address, never public_url\'s',
+    [$gAddr('https://mudesk.example.com/app', 'otro', true, 'https://MuDesk.Example.com:8443/'), $gAddr(null, 'otro', true, 'https://gw.example.com'),
+     $gAddr('https://mudesk.example.com', 'otro', true, 'http://mudesk.example.com:8443'), $gAddr('https://mudesk.example.com', 'otro', true, 'https://a@gw.example.com'),
+     $gAddr('https://mudesk.example.com', 'otro', true, 'gw.example.com:8443'), $gAddr('https://mudesk.example.com', 'otro', true, ''),
+     $gAddr('https://mudesk.example.com', 'otro', true, false), $gAddr('https://mudesk.example.com', 'otro', true, "https://gw.example.com\r\nx:s:y")],
+    [['mudesk.example.com:8443', ''], ['gw.example.com', ''], [null, 'https'], [null, 'host'], [null, 'host'], [null, 'host'], [null, 'host'], [null, 'host']]);
 // the pages' policy lets them check the gateway's path at that address (app.js probeRdg) while the gateway is on: 'self' is
 // the page's own host and port only (before, a page opened by another name was refused that check by its own policy)
 $gCsp = static function (?string $pub, bool $on) use ($tmp): string {
@@ -8198,7 +8206,7 @@ $gsRun = static function (int $sig) use ($gsRead, $gHello, $gTunnel, $gPkt, $gU1
     $srv  = stream_socket_server('tcp://127.0.0.1:0');
     $p    = proc_open([PHP_BINARY, '-d', 'display_errors=stderr', "$tmp/rdg-serve.php", "$app/src/bootstrap.php", substr((string)strrchr((string)stream_socket_get_name($srv, false), ':'), 1)],
         [0 => ['pipe', 'r'], 1 => ['file', $nul, 'w'], 2 => ['file', "$tmp/rdg-serve.err", 'w']], $pp, null, null, $wsWin ? ['bypass_shell' => true, 'create_process_group' => true] : []);
-    $s    = stream_socket_accept($srv, 10);
+    $s    = stream_socket_accept($srv, 60);          // (a PHP starting, on a computer at 100 % CPU)
     fclose($srv);
     $got  = '';
     fwrite($s, $gHello . $gTunnel($t['token']));

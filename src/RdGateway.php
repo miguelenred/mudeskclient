@@ -381,13 +381,15 @@ final class RdGateway
      * address of the local network, or a domain on the Internet), with its port when not 443. Never the address the page
      * was asked at: its Host is the browser's to say, and a file asked for with another one, signed with the organisation's
      * certificate, sent whoever opened it to that one's gateway. [that address, ''], or [null, why]: 'https' when it is not
-     * HTTPS (a Remote Desktop client reaches a gateway over TLS only), 'host' when there is none.
+     * HTTPS (a Remote Desktop client reaches a gateway over TLS only), 'host' when there is none. With config.php's
+     * gateway_url, that one instead: a web server that refuses these clients' method (OpenLiteSpeed: RDG_OUT_DATA, 400) has
+     * the gateway on a port of its own, behind another one. A wrong one is no address, never public_url's in its place.
      *
      * @return array{0: ?string, 1: string}
      */
     public static function address(): array
     {
-        $pub = Config::publicUrl();
+        $pub = Config::publicUrl(Config::get('gateway_url') !== null ? 'gateway_url' : 'public_url');
         if ($pub === null) {
             return [null, 'host'];
         }

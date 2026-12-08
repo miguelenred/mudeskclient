@@ -134,8 +134,8 @@ final class Http
 
     /**
      * The pages' policy: their own scripts, styles and requests only; images, frames and media from blob: too. With the
-     * gateway for native clients on, also the address its .rdp files give (RdGateway::address: public_url's host, checked
-     * there, with its port), where the page checks that its path reaches the WebSocket service (app.js probeRdg). 'self' is
+     * gateway for native clients on, also the address its .rdp files give (RdGateway::address: gateway_url's or public_url's
+     * host, checked there, with its port), where the page checks that its path reaches the WebSocket service (app.js probeRdg). 'self' is
      * this page's own host and port only: before, the page opened by another name (on the local network, say) was refused
      * that check by its own policy, and said the path did not reach the service. (An IPv6 address cannot be written in a
      * policy: left out, and the page does not check it, probeRdg.)

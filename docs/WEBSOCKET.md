@@ -232,7 +232,7 @@ websocket /mudesk/ws {
 
 3. Save and press *Graceful Restart* (or `sudo systemctl restart lshttpd`).
 
-It passes the `Host`, the client's address and `https` on by itself. Leave *Server Configuration → General Settings → Use Client IP in Header* as it comes, or on *Trusted IP Only*; never on *Yes*: any browser could then say it comes from whatever address it likes, for every page of the server (see [HOSTING](HOSTING.md)). The gateway for Remote Desktop Connection does not work behind OpenLiteSpeed: it refuses with a 400 the method those clients use (`RDG_OUT_DATA`), tested with FreeRDP 3 and OpenLiteSpeed 1.9.5. If you need it, put Apache, Nginx or IIS in front.
+It passes the `Host`, the client's address and `https` on by itself. Leave *Server Configuration → General Settings → Use Client IP in Header* as it comes, or on *Trusted IP Only*; never on *Yes*: any browser could then say it comes from whatever address it likes, for every page of the server (see [HOSTING](HOSTING.md)). The gateway for Remote Desktop Connection goes on a port of its own: [how](#the-gateway-with-openlitespeed).
 
 #### LiteSpeed Enterprise
 
@@ -252,7 +252,7 @@ The service, as in [section 2.3](#23-create-the-service), with your cPanel accou
 
 #### The gateway for Remote Desktop Connection
 
-Only if you turn it on ([RD-GATEWAY](RD-GATEWAY.md)), and in Apache, Nginx or IIS (the one for IIS is in [section 4.2](#42-iis-pass-ws-on-to-the-service)). Its path is always `/remoteDesktopGateway/` **at the site's root**, whatever the page's path, because Remote Desktop clients ask for that one. A second block like the first, in Apache:
+Only if you turn it on ([RD-GATEWAY](RD-GATEWAY.md)), and in Apache, Nginx or IIS (the one for IIS is in [section 4.2](#42-iis-pass-ws-on-to-the-service); with OpenLiteSpeed, [on a port of its own](#the-gateway-with-openlitespeed)). Its path is always `/remoteDesktopGateway/` **at the site's root**, whatever the page's path, because Remote Desktop clients ask for that one. A second block like the first, in Apache:
 
 ```apache
 <Location /remoteDesktopGateway/>
@@ -264,6 +264,60 @@ Only if you turn it on ([RD-GATEWAY](RD-GATEWAY.md)), and in Apache, Nginx or II
 ```
 
 In Nginx, the same `location` block as above with `location = /remoteDesktopGateway/ {` as its first line, and four more lines inside it: `proxy_buffering off;`, `proxy_request_buffering off;`, `client_max_body_size 0;` and `client_body_timeout 24h;` (Nginx ends a request body that sends nothing for 60 s by default: the older transport's, while the session is idle). The older transport of Windows 7 with RDP 8, 8 and 8.1 sends its packets as the body of a request that does not end, and takes the gateway's as an answer that does not either: without those lines (and Apache's `SetEnv`, which needs `mod_env`, on by default) the web server holds them back. Both were tested with each transport as Remote Desktop Connection opens it: Apache 2.4.58 and nginx 1.24. In Apache, the older transport also needs, in the virtual host (not inside `<Location>`, where Apache does not take it): `RequestReadTimeout header=20-40,MinRate=500 body=0` and, on its own line, `Timeout 1200`: Debian's default ends after 10 s a request body slower than 500 bytes a second, as the older transport's is, and Apache's `Timeout` (300 s on Debian, 60 s by default elsewhere) one that sends nothing for that long, as that of a session nobody is typing in may for 15 minutes. The first line takes the limit away from every page of the site, not only the gateway's: a request body sent a byte at a time then holds an Apache process for as long as it goes on (`Timeout` ends only one that sends nothing), and a few hundred of them leave the site without processes. So add them only if clients older than Windows 10 use the gateway (Windows 10 and later, and FreeRDP, use the WebSocket transport, which does not need them), or give the gateway a virtual host of its own (another name or port) with those lines. The Docker image and `deploy/lxc/install.sh` keep Debian's values unless told otherwise: `MUDESK_GATEWAY_OLDER_TRANSPORT=1` (Docker, Compose; `olderTransport: true` in the Helm chart) or `install.sh --older-transport` (given again at each update).
+
+##### The gateway with OpenLiteSpeed
+
+OpenLiteSpeed refuses with a 400 the method Remote Desktop clients use (`RDG_OUT_DATA`). The page stays in OpenLiteSpeed, and a small Nginx on the same server takes the gateway only, on a port of its own (8443 here):
+
+1. Install Nginx and remove its default site, which wants OpenLiteSpeed's port 80:
+
+```bash
+sudo apt install nginx
+sudo rm /etc/nginx/sites-enabled/default
+sudo nano /etc/nginx/conf.d/mudesk-gateway.conf
+```
+
+2. Paste this, with your domain and your site's certificate (the same one OpenLiteSpeed uses):
+
+```nginx
+server {
+    listen 8443 ssl;
+    server_name rdp.example.com;
+    ssl_certificate     /etc/letsencrypt/live/rdp.example.com/fullchain.pem;
+    ssl_certificate_key /etc/letsencrypt/live/rdp.example.com/privkey.pem;
+
+    location = /remoteDesktopGateway/ {
+        proxy_pass http://127.0.0.1:8091;
+        proxy_http_version 1.1;
+        proxy_set_header Upgrade $http_upgrade;
+        proxy_set_header Connection "upgrade";
+        proxy_set_header Host $http_host;
+        proxy_set_header X-Forwarded-For $proxy_add_x_forwarded_for;
+        proxy_set_header X-Forwarded-Proto $scheme;
+        proxy_read_timeout 24h;
+        proxy_send_timeout 24h;
+        proxy_buffering off;
+        proxy_request_buffering off;
+        client_max_body_size 0;
+        client_body_timeout 24h;
+    }
+    location / { return 404; }
+}
+```
+
+3. Start it, and let port 8443 in through the server's firewall:
+
+```bash
+sudo nginx -t && sudo systemctl restart nginx
+```
+
+4. In MuDeskClient's `config.php`, next to `public_url`, the address the .rdp files are to give:
+
+```php
+'gateway_url' => 'https://rdp.example.com:8443',
+```
+
+When the certificate is renewed, `sudo systemctl reload nginx`. The same works with any other web server that does not pass the gateway on.
 
 ### 2.5 Check that it works
 

@@ -262,7 +262,7 @@ function wsBadge() {
 
 /**
  * The gateway for native clients (S.rdg: on, its hours): whether its path, fixed at the root of the address its .rdp files
- * give (S.rdg_at: public_url's; another one than this page's when it was opened by another name, on the local network
+ * give (S.rdg_at: gateway_url's or public_url's; another one than this page's when it was opened by another name, on the local network
  * say: the page's policy allows it, Http::csp) by the protocol (/remoteDesktopGateway/), reaches the WebSocket service from
  * here, as the Remote Desktop client of this computer will reach it: the service answers the page's check there and closes.
  * Tried once.

@@ -48,6 +48,10 @@ return [
     // Connection gives it, with https://, in its .rdp files, and gives none without it (docs/RD-GATEWAY.md).
     // 'public_url' => 'https://mudesk.example.com',
 
+    // The address the .rdp files give for that gateway when it is not public_url's: with OpenLiteSpeed, which refuses those
+    // clients' requests, the gateway goes on a port of its own (docs/WEBSOCKET.md). Only its name and port are used.
+    // 'gateway_url' => 'https://mudesk.example.com:8443',
+
     // How short requests reach the running session: 'auto' (a Unix socket; on Windows a TCP port of this computer, with PHP's
     // sockets extension; the queue file when neither can be opened) or 'file' (always the queue file: restricted hostings).
     // 'ipc' => 'auto',

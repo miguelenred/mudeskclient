@@ -107,11 +107,11 @@ final class Config
     /**
      * The site's public address from 'public_url' (scheme, host, port and path of public/, no trailing slash), or null when
      * it is not set or not a plain http(s) address: then each request's own Host is used (a proxy that does not pass the
-     * public one on broke signing in with OpenID Connect or a passkey).
+     * public one on broke signing in with OpenID Connect or a passkey). $key: another address read the same way.
      */
-    public static function publicUrl(): ?array
+    public static function publicUrl(string $key = 'public_url'): ?array
     {
-        $u = self::get('public_url');
+        $u = self::get($key);
         $p = is_string($u) ? parse_url(rtrim($u, '/')) : false;
         if (!is_array($p) || !in_array($p['scheme'] ?? '', ['http', 'https'], true) || ($p['host'] ?? '') === ''
             || isset($p['user']) || isset($p['pass']) || isset($p['query']) || isset($p['fragment'])) {

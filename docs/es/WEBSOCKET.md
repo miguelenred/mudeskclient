@@ -232,7 +232,7 @@ websocket /mudesk/ws {
 
 3. Guarda y pulsa *Graceful Restart* (o `sudo systemctl restart lshttpd`).
 
-Él solo pasa el `Host`, la dirección del cliente y el `https`. Deja *Server Configuration → General Settings → Use Client IP in Header* como viene, o en *Trusted IP Only*; nunca en *Yes*: cualquier navegador podría decir que viene de la dirección que quisiera, en todas las páginas del servidor (ver [HOSTING](HOSTING.md)). La puerta de enlace para Conexión a Escritorio remoto no funciona detrás de OpenLiteSpeed: rechaza con un 400 el método que usan esos clientes (`RDG_OUT_DATA`), probado con FreeRDP 3 y OpenLiteSpeed 1.9.5. Si la necesitas, pon delante Apache, Nginx o IIS.
+Él solo pasa el `Host`, la dirección del cliente y el `https`. Deja *Server Configuration → General Settings → Use Client IP in Header* como viene, o en *Trusted IP Only*; nunca en *Yes*: cualquier navegador podría decir que viene de la dirección que quisiera, en todas las páginas del servidor (ver [HOSTING](HOSTING.md)). La puerta de enlace para Conexión a Escritorio remoto va en un puerto propio: [cómo](#la-puerta-de-enlace-con-openlitespeed).
 
 #### LiteSpeed Enterprise
 
@@ -252,7 +252,7 @@ El servicio, como en el [apartado 2.3](#23-crear-el-servicio), con el usuario de
 
 #### La puerta de enlace para Conexión a Escritorio remoto
 
-Solo si la activas ([RD-GATEWAY](RD-GATEWAY.md)), y en Apache, Nginx o IIS (la de IIS, en el [apartado 4.2](#42-iis-pasarle-ws-al-servicio)). Su ruta es siempre `/remoteDesktopGateway/` **en la raíz del sitio**, sea cual sea la ruta de la página, porque es la que piden los clientes de Escritorio remoto. Un segundo bloque como el primero, en Apache:
+Solo si la activas ([RD-GATEWAY](RD-GATEWAY.md)), y en Apache, Nginx o IIS (la de IIS, en el [apartado 4.2](#42-iis-pasarle-ws-al-servicio); con OpenLiteSpeed, [en un puerto propio](#la-puerta-de-enlace-con-openlitespeed)). Su ruta es siempre `/remoteDesktopGateway/` **en la raíz del sitio**, sea cual sea la ruta de la página, porque es la que piden los clientes de Escritorio remoto. Un segundo bloque como el primero, en Apache:
 
 ```apache
 <Location /remoteDesktopGateway/>
@@ -264,6 +264,60 @@ Solo si la activas ([RD-GATEWAY](RD-GATEWAY.md)), y en Apache, Nginx o IIS (la d
 ```
 
 En Nginx, el mismo bloque `location` de arriba con `location = /remoteDesktopGateway/ {` como primera línea, y cuatro líneas más dentro: `proxy_buffering off;`, `proxy_request_buffering off;`, `client_max_body_size 0;` y `client_body_timeout 24h;` (Nginx termina por defecto un cuerpo de petición que no manda nada en 60 s: el del transporte antiguo, mientras la sesión está quieta). El transporte antiguo de Windows 7 con RDP 8, 8 y 8.1 manda sus paquetes como el cuerpo de una petición que no termina, y recibe los de la puerta de enlace como una respuesta que tampoco: sin esas líneas (y el `SetEnv` de Apache, que necesita `mod_env`, activo de serie) el servidor web los retiene. Los dos se probaron con cada transporte tal como lo abre Conexión a Escritorio remoto: Apache 2.4.58 y nginx 1.24. En Apache, el transporte antiguo necesita además, en el host virtual (no dentro de `<Location>`, donde Apache no lo acepta): `RequestReadTimeout header=20-40,MinRate=500 body=0` y, en otra línea, `Timeout 1200`: el ritmo de serie de Debian termina a los 10 s un cuerpo de petición más lento que 500 bytes por segundo, como el del transporte antiguo, y el `Timeout` de Apache (300 s en Debian, 60 s de serie en los demás) uno que no manda nada durante ese tiempo, como puede pasar 15 minutos en una sesión en la que nadie escribe. La primera línea quita el límite a todas las páginas del sitio, no solo a la de la puerta de enlace: un cuerpo de petición enviado byte a byte ocupa entonces un proceso de Apache mientras siga llegando (`Timeout` solo termina uno que no manda nada), y unos cientos dejan el sitio sin procesos. Así que añádelas solo si usan la puerta de enlace clientes anteriores a Windows 10 (Windows 10 y posteriores, y FreeRDP, usan el transporte WebSocket, que no las necesita), o da a la puerta de enlace un host virtual propio (otro nombre u otro puerto) con esas líneas. La imagen Docker y `deploy/lxc/install.sh` mantienen los valores de Debian salvo que se les diga: `MUDESK_GATEWAY_OLDER_TRANSPORT=1` (Docker, Compose; `olderTransport: true` en el chart de Helm) o `install.sh --older-transport` (indicado de nuevo en cada actualización).
+
+##### La puerta de enlace con OpenLiteSpeed
+
+OpenLiteSpeed rechaza con un 400 el método que usan los clientes de Escritorio remoto (`RDG_OUT_DATA`). La página sigue en OpenLiteSpeed, y un Nginx pequeño en el mismo servidor atiende solo la puerta de enlace, en un puerto propio (aquí, el 8443):
+
+1. Instala Nginx y quita su sitio de serie, que quiere el puerto 80 de OpenLiteSpeed:
+
+```bash
+sudo apt install nginx
+sudo rm /etc/nginx/sites-enabled/default
+sudo nano /etc/nginx/conf.d/mudesk-gateway.conf
+```
+
+2. Pega esto, con tu dominio y el certificado de tu sitio (el mismo que usa OpenLiteSpeed):
+
+```nginx
+server {
+    listen 8443 ssl;
+    server_name rdp.ejemplo.com;
+    ssl_certificate     /etc/letsencrypt/live/rdp.ejemplo.com/fullchain.pem;
+    ssl_certificate_key /etc/letsencrypt/live/rdp.ejemplo.com/privkey.pem;
+
+    location = /remoteDesktopGateway/ {
+        proxy_pass http://127.0.0.1:8091;
+        proxy_http_version 1.1;
+        proxy_set_header Upgrade $http_upgrade;
+        proxy_set_header Connection "upgrade";
+        proxy_set_header Host $http_host;
+        proxy_set_header X-Forwarded-For $proxy_add_x_forwarded_for;
+        proxy_set_header X-Forwarded-Proto $scheme;
+        proxy_read_timeout 24h;
+        proxy_send_timeout 24h;
+        proxy_buffering off;
+        proxy_request_buffering off;
+        client_max_body_size 0;
+        client_body_timeout 24h;
+    }
+    location / { return 404; }
+}
+```
+
+3. Arráncalo, y abre el puerto 8443 en el cortafuegos del servidor:
+
+```bash
+sudo nginx -t && sudo systemctl restart nginx
+```
+
+4. En el `config.php` de MuDeskClient, junto a `public_url`, la dirección que deben llevar los archivos .rdp:
+
+```php
+'gateway_url' => 'https://rdp.ejemplo.com:8443',
+```
+
+Cuando se renueve el certificado, `sudo systemctl reload nginx`. Lo mismo sirve con cualquier otro servidor web que no deje pasar la puerta de enlace.
 
 ### 2.5 Comprobar que funciona
 

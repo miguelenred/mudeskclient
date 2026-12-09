@@ -322,6 +322,8 @@ jobs:
           bash deploy/macos/install.sh
           test "$(sudo sed -n 2p /opt/mudeskclient/app/data/setup-code.php)" = "$code"
           test "$(ws $site)" = 101
+      - name: The loopback addresses 127.0.0.2 and 127.0.0.3, which Linux and Windows have and macOS has not (the tests' connection broker sends sessions there)
+        run: for i in 2 3; do sudo ifconfig lo0 alias 127.0.0.$i up; done
       - name: Unit tests with Homebrew's PHP, no PHP warning, notice or deprecation
         run: |
           "$(brew --prefix)/opt/php/bin/php" -d error_reporting=-1 -d display_errors=1 -d log_errors=0 tests/run.php 2>&1 | tee php.log

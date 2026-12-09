@@ -227,8 +227,8 @@ final class Files
 
     /**
      * Moves or renames $from to $to (paths relative to the user's folder; the quota does not change): null when done, else
-     * the error key. The destination must not exist (a change of case only is a rename on Windows) and its folder must; a
-     * folder never goes into itself.
+     * the error key. The destination must not exist (a change of case only is a rename where the file system does not tell
+     * case: Windows, macOS) and its folder must; a folder never goes into itself.
      */
     public static function move(string $uid, string $from, string $to): ?string
     {
@@ -255,10 +255,27 @@ final class Files
         if (is_dir($src) && ($parent === $real || str_starts_with($parent . DIRECTORY_SEPARATOR, $real . DIRECTORY_SEPARATOR))) {
             return 'into_itself';
         }
-        if (file_exists($dst) && realpath($dst) !== $real) {   // the same file: only the case changes
+        if (file_exists($dst) && !self::sameEntry($src, $dst)) {   // the same file: only the case changes
             return 'exists';
         }
         return self::rename($uid, $src, $dst) ? null : 'move_failed';   // e.g. open in a remote session (Windows)
+    }
+
+    /**
+     * Whether $a and $b are one entry of a folder written two ways: another case where the file system does not tell case,
+     * or a short 8.3 name (Windows). Windows' realpath() gives the real name, macOS's does not: there, by the file's identity,
+     * and only for one with no other name (a hard link is another entry). Before (1.5.0), on a Mac a change of case was
+     * refused by the file manager, and from a remote session it was taken as a file replaced: its size given back to the
+     * quota, again and again.
+     */
+    public static function sameEntry(string $a, string $b): bool
+    {
+        if (($r = realpath($a)) !== false && $r === realpath($b)) {
+            return true;
+        }
+        [$x, $y] = [@lstat($a), @lstat($b)];
+        return $x !== false && $y !== false && $x['ino'] !== 0 && $x['ino'] === $y['ino'] && $x['dev'] === $y['dev']
+            && (($x['mode'] & 0170000) === 0040000 || $x['nlink'] === 1);
     }
 
     /**

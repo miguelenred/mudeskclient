@@ -110,15 +110,20 @@ final class Sessions
 
     /**
      * Where tmpSock() puts them: the system's temporary folder ($tmp), or /tmp when a socket's path there would be too long
-     * (a Unix socket's path has 107 bytes at most on Linux, 103 on macOS, whose temporary folder takes some 50). Before
-     * (1.5.0), it was cut short: the socket worked, but its file was left behind for good, its name not the one removed nor
+     * (a Unix socket's path has 107 bytes at most on Linux, 103 on macOS, whose temporary folder takes some 50) and /tmp can
+     * be written (open_basedir may leave it out: then as before). Never on Windows, whose sessions use TCP. Before (1.5.0),
+     * the path was cut short: the socket worked, but its file was left behind for good, its name not the one removed nor
      * the one looked for.
      */
     public static function sockDir(?string $tmp = null): string
     {
+        static $tmpOk = null;
         $tmp ??= sys_get_temp_dir();
-        $len = strlen($tmp . '/' . self::tmpPrefix() . str_repeat('0', 32) . '.sock');
-        return $len < (PHP_OS_FAMILY === 'Linux' ? 108 : 104) ? $tmp : '/tmp';
+        // (58: "/", the prefix's 20 bytes, a session's id, 32, and ".sock")
+        if (PHP_OS_FAMILY === 'Windows' || strlen($tmp) + 58 < (PHP_OS_FAMILY === 'Linux' ? 108 : 104)) {
+            return $tmp;
+        }
+        return ($tmpOk ??= @is_writable('/tmp')) ? '/tmp' : $tmp;
     }
 
     /** The start of this installation's names in the system's temporary folder. */

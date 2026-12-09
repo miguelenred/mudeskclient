@@ -2189,6 +2189,18 @@ $moves = [MuDesk\Files::move('fxtest', 'a/x.txt', 'Z/y.txt'), MuDesk\Files::move
 check('file manager: moved and renamed; never into itself, over something or out of the folder; a change of case is a rename', [$moves,
     is_file("$fr/Z/y.txt"), is_dir("$fr/Z/b2/c"), is_dir("$fr/a/b"), in_array('T.TXT', scandir($fr), true)],
     [[null, 'exists', 'into_itself', 'into_itself', 'invalid_path', 'invalid_path', 'not_found', 'not_found', null, null], true, true, false, true]);
+// one file under two names only when they are one entry (another case where the file system ignores it: Windows, macOS),
+// never a hard link, another entry (moved over it, the other name stays; given back to the quota, the room is not free)
+$seD = "$tmp/same";
+@mkdir($seD);
+file_put_contents("$seD/uno.txt", 'x');
+$seLink = @link("$seD/uno.txt", "$seD/dos.txt");
+$seCi   = is_file("$seD/UNO.TXT");
+check('shared folder: one file under two names only when they are one entry (another case where it is ignored), never a hard link',
+    [MuDesk\Files::sameEntry("$seD/uno.txt", "$seD/uno.txt"), !$seCi || MuDesk\Files::sameEntry("$seD/uno.txt", "$seD/UNO.TXT"),
+        $seLink && MuDesk\Files::sameEntry("$seD/uno.txt", "$seD/dos.txt"), MuDesk\Files::sameEntry("$seD/uno.txt", "$seD/tres.txt"), $seLink],
+    [true, true, false, false, true]);
+MuDesk\Files::remove($seD);
 mkdir("$fr/a/b10");
 mkdir("$fr/a/b9");
 file_put_contents("$fr/a/file.txt", 'f');
@@ -3643,8 +3655,9 @@ $goEmpty = static function () use ($goF): int {
     return $n;
 };
 $goSeen[] = [MuDesk\Files::freed($goU, $goEmpty), MuDesk\Files::freed($goU, $goEmpty), MuDesk\Files::quotaLeft($goU) - $goLeft];
-$goDeep = static function (string $top): string {                          // folders of 200 letters, past half the longest path
-    for ($p = $top; strlen($p) < intdiv(PHP_MAXPATHLEN, 2) + 100; $p .= '/' . str_repeat('d', 200)) {
+// folders of 50 letters, past half the longest path (1,024 bytes on macOS: with folders of 200, two of them fell short)
+$goDeep = static function (string $top): string {
+    for ($p = $top; strlen($p) < intdiv(PHP_MAXPATHLEN, 2) + 100; $p .= '/' . str_repeat('d', 50)) {
         @mkdir($p, 0700);
     }
     return dirname($p);
@@ -4160,7 +4173,9 @@ MuDesk\Files::removeAll('quotatest');
 MuDesk\Settings::save(['files_quota_mb' => 1]);
 $q  = new Rdpdr($client, 'aliastest', true, false, $dir);
 $put($q, '\Big.bin', 600000);
-$to = Text::toUtf16(PHP_OS_FAMILY === 'Windows' ? '\big.bin' : '\Big.bin') . "\0\0";   // (the same file: another case where names ignore it)
+// (the same file: another case where the file system ignores it, as on Windows and macOS; before, on a Mac, the quota given
+// back for it again and again)
+$to = Text::toUtf16(is_file(MuDesk\Files::root('aliastest') . '/big.bin') ? '\big.bin' : '\Big.bin') . "\0\0";
 $st($q, $dirp(0, 40, 0x00, $open('\Big.bin', 0x10000, 1, 0x40)));
 $rf = $fid();
 $ren = $st($q, $dirp($rf, 41, 0x06, pack('VV', 10, 6 + strlen($to)) . str_repeat("\0", 24) . "\1\0" . pack('V', strlen($to)) . $to));
@@ -4545,10 +4560,13 @@ for ($try = 0; $try < 3; $try++) {                                              
         $snd->onData("\0\0\0\0" . str_repeat("\x22", 1596));
     }
     $sndNow = [$sent(), round((float)$snd->tick(), 2)];
-    usleep(130000);
+    // (waited for in short sleeps, and late by the time of the tick itself: a sleep of 130 ms took over 185 on a Mac of the CI)
+    while (microtime(true) - $sndAt < 0.13) {
+        usleep(2000);
+    }
+    $sndLate = microtime(true) - $sndAt > 0.185;
     $snd->tick();
     $sndThen = $sent();
-    $sndLate = microtime(true) - $sndAt > 0.185;
     usleep(110000);
     $snd->tick();
     $sndLast = $sent();
@@ -11110,8 +11128,9 @@ if ($sockIn) {
     $rjSaid = [trim((string)fgets($rjPipes[1])), trim((string)fgets($rjPipes[1]))];   // the redirection, then the computer
     $rjShare = MuDesk\Sessions::share($rjSid, 'view');
     // (the guest's connection made here, as rdp.php?a=watch makes it: PHP's test server on Windows serves one request at a time)
-    $rjG    = MuDesk\Sessions::watch($rjSid, $rjShare['id']);
-    $rjSaid[] = trim((string)fgets($rjPipes[1]));                                   // connected again: where
+    // (none when the session did not get that far: a failure to tell, not a fatal error that ends every test)
+    $rjG    = $rjShare !== null ? MuDesk\Sessions::watch($rjSid, $rjShare['id']) : null;
+    $rjSaid[] = $rjShare !== null ? trim((string)fgets($rjPipes[1])) : null;        // connected again: where
     $wres($rjS);
     is_resource($rjG) && fclose($rjG);
     proc_close($rjP);
@@ -14736,7 +14755,7 @@ $kept   = [
     $mk(MuDesk\Config::dir("run/$liveS.json"), false), $mk(MuDesk\Config::dir("run/$liveS.mode"), true),   // running
     $mk(MuDesk\Config::dir('sessions/sess_reciente'), false), $mk(MuDesk\Config::dir("tmp/upload-$keepU.lock"), true),
     // another installation's on this server (a long data folder too): its own business, never taken for this one's
-    $mk(sys_get_temp_dir() . '/mudesk-0123456789ab-' . $deadS . '.sock', true),
+    $mk(MuDesk\Sessions::sockDir() . '/mudesk-0123456789ab-' . $deadS . '.sock', true),
     // the data a restore set aside and could not put back, or one cut off half way: never removed by itself
     $mk(MuDesk\Config::dir('tmp/restore-old-0123456789ab/users.json'), true),
 ];
@@ -14761,13 +14780,32 @@ MuDesk\Maintenance::maybe();                     // an hour not gone by: nothing
 $notYet = is_file(MuDesk\Config::dir('hosts/x.json.0a1b2c3d.tmp'));
 // (the temporary folder's names of this installation start with its own: another installation's differ)
 // a session's socket in the temporary folder only while its path fits a Unix socket's (107 bytes on Linux, 103 on macOS,
-// whose folder takes some 50), else in /tmp: before, macOS cut it short, and its file was left behind for good
+// whose folder takes some 50), else in /tmp (never on Windows, whose sessions use TCP): before, macOS cut it short, and its
+// file was left behind for good
+$sdFit = PHP_OS_FAMILY === 'Linux' ? 49 : 45;                                     // (the longest folder whose sockets fit)
 check('sessions: a socket of the temporary folder in /tmp when its path there is too long for one (macOS)',
-    [MuDesk\Sessions::sockDir('/var/tmp'), MuDesk\Sessions::sockDir('/' . str_repeat('x', 59)), strlen(MuDesk\Sessions::tmpSock($deadS)) < 104],
-    ['/var/tmp', '/tmp', true]);
+    [MuDesk\Sessions::sockDir('/' . str_repeat('x', $sdFit - 1)), MuDesk\Sessions::sockDir('/' . str_repeat('x', $sdFit)),
+        strlen(MuDesk\Sessions::tmpSock($deadS)) < 104],
+    ['/' . str_repeat('x', $sdFit - 1), PHP_OS_FAMILY === 'Windows' ? '/' . str_repeat('x', $sdFit) : '/tmp', true]);
+// ... and, with a temporary folder that long (made so with sys_temp_dir), the housekeeping finds there one that a session
+// that ended left (before, it looked for it in the long folder)
+$sdSeen = [['/tmp', false], ''];
+if (PHP_OS_FAMILY !== 'Windows') {
+    $sdLongTmp = "$tmp/" . str_repeat('t', 60);
+    @mkdir($sdLongTmp);
+    $sdP = proc_open([PHP_BINARY, '-d', "sys_temp_dir=$sdLongTmp", '-r', 'require $argv[1]; MuDesk\Config::load($argv[2]);'
+        . ' $f = MuDesk\Sessions::tmpSock(str_repeat("c", 32)); touch($f, time() - 86400); $at = dirname($f);'
+        . ' MuDesk\Maintenance::run(); clearstatcache(); echo json_encode([$at, file_exists($f)]);',
+        __DIR__ . '/../src/bootstrap.php', "$tmp/config.php"], [1 => ['pipe', 'w'], 2 => ['pipe', 'w']], $sdPipes);
+    $sdSeen = [json_decode((string)stream_get_contents($sdPipes[1]), true), trim((string)stream_get_contents($sdPipes[2]))];
+    proc_close($sdP);
+    @unlink('/tmp/' . MuDesk\Sessions::tmpPrefix() . str_repeat('c', 32) . '.sock');
+    @rmdir($sdLongTmp);
+}
+check('housekeeping: a dead session\'s socket of a temporary folder too long for one found in /tmp, where it is', $sdSeen, [['/tmp', false], '']);
 $tmpOwn = [str_starts_with(basename(MuDesk\Sessions::tmpSock($deadS)), MuDesk\Sessions::tmpPrefix()), MuDesk\Sessions::tmpPrefix() !== 'mudesk-0123456789ab-',
     (bool)preg_match('/^mudesk-[0-9a-f]{12}-$/', MuDesk\Sessions::tmpPrefix())];
-@unlink(sys_get_temp_dir() . '/mudesk-0123456789ab-' . $deadS . '.sock');
+@unlink(MuDesk\Sessions::sockDir() . '/mudesk-0123456789ab-' . $deadS . '.sock');
 check('housekeeping: unfinished writes, dead sessions (their files, folder and socket), expired web sessions and deleted users\' locks removed; a recent write, a user\'s file, a running session, another installation\'s socket kept; once an hour',
     [array_keys(array_filter($swept)), array_values($stayed), is_dir(MuDesk\Config::dir("tmp/$deadS")), $notYet, $tmpOwn, $legacyKept],
     [[], array_fill(0, count($kept), true), false, true, [true, true, true], true]);

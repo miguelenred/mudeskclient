@@ -991,8 +991,8 @@ final class Rdpdr implements Channel
                 }
                 $target = $this->local(Text::fromUtf16($r->bytes($nameLen)));
                 // the target may be the file itself under another name: another case (accents too: strcasecmp knows ASCII
-                // only) or its 8.3 short name; giving its size back made the quota endless
-                $same = $target !== null && file_exists($target) && realpath($target) === realpath($h['path']);
+                // only; on Windows and macOS) or its 8.3 short name; giving its size back made the quota endless
+                $same = $target !== null && file_exists($target) && Files::sameEntry($target, $h['path']);
                 if ($target === null || $this->isRoot($h['path'])) {
                     $status = self::ACCESS_DENIED;
                 } elseif (file_exists($target) && !$same && !$replace) {

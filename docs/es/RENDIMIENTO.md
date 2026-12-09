@@ -1,6 +1,6 @@
 # Rendimiento: ancho de banda, CPU y memoria por conexión
 
-[English](../PERFORMANCE.md)
+[English](../PERFORMANCE.md) · [miguelenred.es/mudeskclient](https://miguelenred.es/mudeskclient)
 
 Cuánto consume **una** conexión según el códec y la calidad de color, separando lo que gasta **PHP** (la pasarela, en el hosting) de lo que gasta **el navegador** (decodificar y componer la pantalla).
 

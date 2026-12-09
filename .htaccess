@@ -1,3 +1,4 @@
+# MuDeskClient - https://miguelenred.es/mudeskclient - Apache License 2.0
 # Only public/ is served when the whole project is copied under the web root.
 # Every other folder also has its own .htaccess that denies access.
 Options -Indexes

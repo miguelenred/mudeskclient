@@ -1,8 +1,8 @@
 # Changelog
 
-[Español](CHANGELOG.es.md)
+[Español](CHANGELOG.es.md) · [miguelenred.es/mudeskclient](https://miguelenred.es/mudeskclient)
 
-## 1.5.0 — 2026-12-08
+## 1.5.0 — 2026-12-09
 
 - **When updating from 1.4.0, take into account:**
   - over HTTPS everybody signs in again once (the session's cookie has another name);
@@ -22,9 +22,9 @@
   - with the installer for Debian and Ubuntu (or the Proxmox VE container), once updated, copy `/var/www/mudesk/deploy/lxc/install.sh` over the script you update with (`/root/mudesk-install.sh` in the container) and run it again: the earlier one does not bring the service's new settings;
   - with Docker, give the container 45 s to stop (`--stop-timeout 45`; `compose.yaml` and the Helm chart already do);
   - with Nginx and a git clone inside the web root, add `\.git` to the rule that denies the private folders ([HOSTING](docs/HOSTING.md)).
-- **Remote Desktop Connection through MuDeskClient** (off by default): MuDeskClient can be the Remote Desktop Gateway of the client installed on each computer. The user signs in to the page as always, second factor included, and the connection's button downloads an .rdp file of one use that goes through MuDeskClient to that computer, with no port 3389 open to the Internet. For Remote Desktop Connection 8.0 and later (tested with those of Server 2012 R2, the same as Windows 8.1's, and Server 2022, and FreeRDP 2 and 3); it needs the WebSocket service, `public_url` in `config.php` with HTTPS, and a certificate the computers trust. The files can be signed with your certificate. See [RD-GATEWAY](docs/RD-GATEWAY.md).
+- **Remote Desktop Connection through MuDeskClient** (off by default): MuDeskClient can be the Remote Desktop Gateway of the client installed on each computer. The user signs in to the page as always, second factor included, and the connection's button downloads an .rdp file of one use that goes through MuDeskClient to that computer, with no port 3389 open to the Internet. For Remote Desktop Connection 8.0 and later (tested with those of Server 2012 R2, the same as Windows 8.1's, and Server 2022, and FreeRDP 2 and 3; behind Apache, XAMPP, Nginx and IIS, and next to OpenLiteSpeed or LiteSpeed Enterprise on a port of its own); it needs the WebSocket service, `public_url` in `config.php` with HTTPS, and a certificate the computers trust. The files can be signed with your certificate. See [RD-GATEWAY](docs/RD-GATEWAY.md).
 - **The WebSocket service on Windows**, with IIS or XAMPP, as a Windows service with an account of its own and no privileges, installed with a double click on `tools\windows\INSTALL.cmd`: it finds the web server, installs the service, adds its rule and checks it; again, it updates or removes it. Its program is compiled there from its source (the release also brings it compiled). On every system it no longer has a fixed number of connections (it takes them while the server has memory), and administrators see whether it is in use. See [WEBSOCKET](docs/WEBSOCKET.md).
-- **MuDeskClient on a Mac:** `deploy/macos/install.sh` installs it with PHP and Apache from Homebrew, HTTPS and the WebSocket service, started with the Mac; tested on Macs with Apple's and Intel's processors. The WebSocket service behind OpenLiteSpeed, tested and in the manual; the gateway for Remote Desktop Connection next to it, on a port of its own (`gateway_url` in `config.php`).
+- **MuDeskClient on a Mac:** `deploy/macos/install.sh` installs it with PHP and Apache from Homebrew, HTTPS and the WebSocket service, started with the Mac; tested on Macs with Apple's and Intel's processors. The WebSocket service behind OpenLiteSpeed and LiteSpeed Enterprise, tested and in the manual; the gateway for Remote Desktop Connection next to them, on a port of its own (`gateway_url` in `config.php`).
 - **Faster:** with the WebSocket service on Linux, a key's round trip takes 35 % less and a picture of 200 KB 18 % less (40 MB without pause, 7 % slower: 27 MB/s); text scrolling, 22 % more frames a second, and the session's PHP takes 25 % less CPU for each KB it receives; ClearCodec decoded 3 to 8 times faster in the browser. How it was measured is in [PERFORMANCE](docs/PERFORMANCE.md).
 - **PHP 8.6**, tested as 8.1 to 8.5; the Docker image comes with it, for amd64 and **arm64** (Apple Silicon Macs, ARM servers, Raspberry Pi).
 - **Groups of users** (*Administration → Groups*): an administrator's connection can be given to groups; their members, by hand or from the groups the OpenID Connect provider gives at each sign-in.
@@ -53,6 +53,7 @@
   - an upload cut by the network could put a half file in the place of the old one; the shared folder's quota could be passed in several ways (each folder now counts 4 KB in it);
   - on Windows servers, names that end in a dot or a space are taken without them, as Windows does: with PHP 8.1 an upload to such a name could be written at the end of another of the user's own files, and since 8.4 it could not be uploaded, nor a backup from Linux with such a file restored;
   - with Apache and IIS, a git clone's `.git` folder is never served; the Docker image and the installer for Debian and Ubuntu keep the TLS key readable by root alone (with Docker, one of yours mounted writable too) and take privileges away from what does not need them.
+- **The project's address everywhere:** every document carries `miguelenred.es/mudeskclient` next to its language link, and the configuration files of the web server and git (`.htaccess`, `web.config`, `.gitignore`…), those a new data folder gets included, in their header, as the code already did; a test checks it.
 
 ## 1.4.0 — 2026-11-28
 

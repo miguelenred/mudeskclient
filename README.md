@@ -2,7 +2,7 @@
 
 Remote desktop (RDP) client that runs in the browser. The browser only uses HTML, CSS and JavaScript; a gateway written in plain PHP speaks RDP to the remote computers. Nothing has to be installed on the remote computers and no database is needed: all data is kept in JSON files.
 
-[Leer en español](README.es.md)
+[Leer en español](README.es.md) · [miguelenred.es/mudeskclient](https://miguelenred.es/mudeskclient)
 
 ## Screenshots
 
@@ -95,7 +95,7 @@ Each open session keeps one PHP request running and streams the screen through i
 - If the hosting forbids local Unix sockets set `'ipc' => 'file'` in `config.php`.
 - Turn on OPcache (PHP's code cache): each short request of the keyboard, the mouse and the frame acknowledgements then takes PHP about 5 ms instead of 15 (measured on Windows with PHP's built-in server).
 - Each open session counts as one PHP process, plus up to four short requests at a time while typing or moving the mouse (or while a remote program records from the microphone), and up to two more while one uses the camera or this computer's folder, or the session is recorded in the browser, plus one for each guest watching a shared session; check the hosting's process limit and keep *RDP sessions at once (all users)* (`max_sessions_total`, 20 by default; the guests watching count in it too) below it. When it is reached, the gateway says that the limit set by the administrator is reached, without connecting.
-- On a server of your own (Linux: a VPS, the Docker image, the installer for Debian and Ubuntu; Windows: IIS or XAMPP, as a Windows service) an optional WebSocket service of MuDeskClient's own carries the stream and the keyboard and mouse: less delay with them, no short requests while typing (fewer processes) and less CPU. The page tries it and uses it only when it answers, so without it everything works as always (how to turn it on and why: [WebSocket manual](docs/WEBSOCKET.md)).
+- On a server of your own (Linux: a VPS, the Docker image, the installer for Debian and Ubuntu; Windows: IIS or XAMPP, as a Windows service; macOS: `deploy/macos/install.sh`) an optional WebSocket service of MuDeskClient's own carries the stream and the keyboard and mouse: less delay with them, no short requests while typing (fewer processes) and less CPU. The page tries it and uses it only when it answers, so without it everything works as always (how to turn it on and why: [WebSocket manual](docs/WEBSOCKET.md)).
 
 ### Security notes
 
@@ -115,7 +115,7 @@ Each open session keeps one PHP request running and streams the screen through i
 | `trusted_proxies` | `[]` | Reverse proxy IPs whose `X-Forwarded-For` / `X-Forwarded-Proto` are trusted: only the exact addresses of your own proxies, never a range (anything that is not an IP address stops the site with a page that says so) |
 | `proxy_secret` | none | A long random text that those proxies (and the web server in front of the WebSocket service) send as the `X-MuDesk-Proxy` header: then `X-Forwarded-For` / `X-Forwarded-Proto` are believed only on requests that carry it. Set it where others sign in or run programs (a Remote Desktop server, say): any of their programs could connect as the proxy ([HOSTING](docs/HOSTING.md#web-server-notes)). Not in the Docker image or the LXC container: no one else signs in there, and their web server does not send it |
 | `public_url` | none | The site's public address (where `index.php` is, for example `https://rdp.example.com/mudesk`): signing in with OpenID Connect and passkeys use it instead of each request's `Host` header (behind a proxy that does not pass the public name on); the data folder's check uses its port (without it, 443 or 80: a site on another port is then checked by the browsers only); the gateway for the Remote Desktop client gives it in its .rdp files (with `https://`) |
-| `gateway_url` | none | The address those .rdp files give when the gateway is not at `public_url`'s name and port, for example `https://rdp.example.com:8443`: with OpenLiteSpeed it goes on a port of its own ([how](docs/WEBSOCKET.md#the-gateway-with-openlitespeed)) |
+| `gateway_url` | none | The address those .rdp files give when the gateway is not at `public_url`'s name and port, for example `https://rdp.example.com:8443`: with OpenLiteSpeed or LiteSpeed Enterprise it goes on a port of its own ([how](docs/WEBSOCKET.md#the-gateway-with-openlitespeed-or-litespeed-enterprise)) |
 | `ipc` | `auto` | How running sessions are reached: `auto` (a Unix socket; on Windows a TCP port of this computer, with PHP's `sockets` extension; the queue file if neither can be opened) or `file` (always the queue file) |
 | `drawing_orders` | `true` | Let the server send copy/fill commands, text from cached glyphs and use the bitmap cache instead of resending bitmaps (≈3 times less traffic in the xrdp test; with Windows 11, dragging a window goes from 150 to 60 KB/s and PHP CPU from 6.5 to 2.7 %). Validated with xrdp and Windows 11: identical picture and no leftovers on repaint |
 | `remoteapp_graphics` | `true` | RemoteApp with the graphics pipeline, as a desktop (each window on a surface of its own, H.264), with Windows 8.1 / Server 2012 R2 or later; `false`: bitmaps and drawing orders for every RemoteApp |

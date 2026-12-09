@@ -85,13 +85,15 @@ final class Config
         }
     }
 
-    /** Apache 2.2 and 2.4, LiteSpeed; the rewrite rule also covers OpenLiteSpeed: no access, no listing. */
-    public const DENY = "Options -Indexes\n<IfModule mod_authz_core.c>\n    Require all denied\n</IfModule>\n"
+    /** Apache 2.2 and 2.4, LiteSpeed; the rewrite rule also covers OpenLiteSpeed: no access, no listing. The same as data/.htaccess. */
+    public const DENY = "# MuDeskClient - https://miguelenred.es/mudeskclient - Apache License 2.0\n"
+        . "Options -Indexes\n<IfModule mod_authz_core.c>\n    Require all denied\n</IfModule>\n"
         . "<IfModule !mod_authz_core.c>\n    Order allow,deny\n    Deny from all\n</IfModule>\n"
         . "<IfModule mod_rewrite.c>\n    RewriteEngine On\n    RewriteRule ^ - [F]\n</IfModule>\n";
 
-    /** IIS: no file of the folder is served, no listing (core request filtering, no extra module needed). */
-    public const DENY_IIS = "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n<configuration>\n  <system.webServer>\n"
+    /** IIS: no file of the folder is served, no listing (core request filtering, no extra module needed). The same as data/web.config. */
+    public const DENY_IIS = "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n"
+        . "<!-- MuDeskClient - https://miguelenred.es/mudeskclient - Apache License 2.0 -->\n<configuration>\n  <system.webServer>\n"
         . "    <directoryBrowse enabled=\"false\" />\n    <security>\n      <requestFiltering>\n"
         . "        <fileExtensions allowUnlisted=\"false\" />\n      </requestFiltering>\n    </security>\n"
         . "  </system.webServer>\n</configuration>\n";

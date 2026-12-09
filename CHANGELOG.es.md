@@ -1,8 +1,8 @@
 # Historial de cambios
 
-[English](CHANGELOG.md)
+[English](CHANGELOG.md) · [miguelenred.es/mudeskclient](https://miguelenred.es/mudeskclient)
 
-## 1.5.0 — 2026-12-08
+## 1.5.0 — 2026-12-09
 
 - **Al actualizar desde la 1.4.0, ten en cuenta:**
   - por HTTPS, todos tienen que volver a entrar una vez (la cookie de la sesión tiene otro nombre);
@@ -22,9 +22,9 @@
   - con el instalador para Debian y Ubuntu (o el contenedor de Proxmox VE), una vez actualizado, copia `/var/www/mudesk/deploy/lxc/install.sh` sobre el script con el que actualizas (`/root/mudesk-install.sh` en el contenedor) y ejecútalo otra vez: el anterior no trae los ajustes nuevos del servicio;
   - con Docker, da al contenedor 45 s para pararse (`--stop-timeout 45`; `compose.yaml` y el chart de Helm ya lo hacen);
   - con Nginx y un clon de git dentro de la raíz web, añade `\.git` a la regla que niega las carpetas privadas ([HOSTING](docs/es/HOSTING.md)).
-- **Conexión a Escritorio remoto a través de MuDeskClient** (desactivado de serie): MuDeskClient puede ser la puerta de enlace de Escritorio remoto del cliente instalado en cada equipo. El usuario entra en la página como siempre, segundo factor incluido, y el botón de la conexión descarga un archivo .rdp de un solo uso que pasa por MuDeskClient hasta ese equipo, sin abrir el puerto 3389 a Internet. Para Conexión a Escritorio remoto 8.0 y posteriores (probado con las de Server 2012 R2, la misma que la de Windows 8.1, y Server 2022, y con FreeRDP 2 y 3); necesita el servicio WebSocket, `public_url` en `config.php` con HTTPS y un certificado en el que confíen los equipos. Los archivos se pueden firmar con tu certificado. Ver [RD-GATEWAY](docs/es/RD-GATEWAY.md).
+- **Conexión a Escritorio remoto a través de MuDeskClient** (desactivado de serie): MuDeskClient puede ser la puerta de enlace de Escritorio remoto del cliente instalado en cada equipo. El usuario entra en la página como siempre, segundo factor incluido, y el botón de la conexión descarga un archivo .rdp de un solo uso que pasa por MuDeskClient hasta ese equipo, sin abrir el puerto 3389 a Internet. Para Conexión a Escritorio remoto 8.0 y posteriores (probado con las de Server 2012 R2, la misma que la de Windows 8.1, y Server 2022, y con FreeRDP 2 y 3; detrás de Apache, XAMPP, Nginx e IIS, y junto a OpenLiteSpeed o LiteSpeed Enterprise en un puerto propio); necesita el servicio WebSocket, `public_url` en `config.php` con HTTPS y un certificado en el que confíen los equipos. Los archivos se pueden firmar con tu certificado. Ver [RD-GATEWAY](docs/es/RD-GATEWAY.md).
 - **El servicio WebSocket en Windows**, con IIS o XAMPP, como servicio de Windows con una cuenta propia y sin privilegios, instalado con un doble clic en `tools\windows\INSTALL.cmd`: encuentra el servidor web, instala el servicio, añade su regla y lo comprueba; otra vez, lo actualiza o lo quita. Su programa se compila allí a partir de su código (la versión publicada lo trae también compilado). En todos los sistemas deja de tener un número fijo de conexiones (las acepta mientras el servidor tenga memoria), y los administradores ven si se está usando. Ver [WEBSOCKET](docs/es/WEBSOCKET.md).
-- **MuDeskClient en un Mac:** `deploy/macos/install.sh` lo instala con PHP y Apache de Homebrew, HTTPS y el servicio WebSocket, y arranca con el Mac; probado en Mac con procesador de Apple y de Intel. El servicio WebSocket detrás de OpenLiteSpeed, probado y en el manual; junto a él, la puerta de enlace para Conexión a Escritorio remoto, en un puerto propio (`gateway_url` en `config.php`).
+- **MuDeskClient en un Mac:** `deploy/macos/install.sh` lo instala con PHP y Apache de Homebrew, HTTPS y el servicio WebSocket, y arranca con el Mac; probado en Mac con procesador de Apple y de Intel. El servicio WebSocket detrás de OpenLiteSpeed y LiteSpeed Enterprise, probado y en el manual; junto a ellos, la puerta de enlace para Conexión a Escritorio remoto, en un puerto propio (`gateway_url` en `config.php`).
 - **Más rápido:** con el servicio WebSocket en Linux, una tecla tarda un 35 % menos en ir y volver y una imagen de 200 KB un 18 % menos (40 MB sin pausa, un 7 % más lento: 27 MB/s); texto desplazándose, un 22 % más de imágenes por segundo, y el PHP de la sesión gasta un 25 % menos de CPU por cada KB que recibe; ClearCodec se decodifica de 3 a 8 veces más rápido en el navegador. Cómo se midió está en [RENDIMIENTO](docs/es/RENDIMIENTO.md).
 - **PHP 8.6**, probado como del 8.1 al 8.5; la imagen de Docker lo trae, para amd64 y **arm64** (Mac con procesador de Apple, servidores ARM, Raspberry Pi).
 - **Grupos de usuarios** (*Administración → Grupos*): una conexión del administrador se puede dar a grupos; sus miembros, a mano o por los grupos que da el proveedor de OpenID Connect en cada inicio de sesión.
@@ -53,6 +53,7 @@
   - una subida cortada por la red podía poner medio archivo en el lugar del antiguo; la cuota de la carpeta compartida se podía superar de varias formas (cada carpeta cuenta ahora 4 KB en ella);
   - en servidores Windows, los nombres que acaban en punto o espacio se toman sin ellos, como hace Windows: con PHP 8.1, una subida con un nombre así podía escribirse al final de otro archivo del propio usuario, y desde 8.4 no se podía subir, ni restaurar una copia de Linux con un archivo así;
   - con Apache e IIS, la carpeta `.git` de un clon de git no se sirve nunca; la imagen de Docker y el instalador para Debian y Ubuntu dejan la clave TLS legible solo por root (con Docker, también una tuya montada con escritura) y quitan privilegios a lo que no los necesita.
+- **La dirección del proyecto en todo:** cada documento lleva `miguelenred.es/mudeskclient` junto a su enlace de idioma, y los archivos de configuración del servidor web y de git (`.htaccess`, `web.config`, `.gitignore`…), también los que recibe una carpeta de datos nueva, en su cabecera, como ya hacía el código; una prueba lo comprueba.
 
 ## 1.4.0 — 2026-11-28
 

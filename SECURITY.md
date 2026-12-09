@@ -1,6 +1,6 @@
 # Security policy
 
-[Español](SECURITY.es.md)
+[Español](SECURITY.es.md) · [miguelenred.es/mudeskclient](https://miguelenred.es/mudeskclient)
 
 ## Reporting a vulnerability
 

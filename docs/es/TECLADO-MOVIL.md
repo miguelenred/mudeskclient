@@ -1,6 +1,6 @@
 # Teclado del móvil y Windows 11
 
-[English](../MOBILE-KEYBOARD.md)
+[English](../MOBILE-KEYBOARD.md) · [miguelenred.es/mudeskclient](https://miguelenred.es/mudeskclient)
 
 ## El problema
 

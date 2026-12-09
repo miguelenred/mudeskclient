@@ -389,6 +389,9 @@ check('drawing orders offered: DstBlt, PatBlt, ScrBlt, MemBlt, Mem3Blt, FastInde
 check('data .htaccess denies', file_get_contents("$tmp/data/.htaccess"), MuDesk\Config::DENY);
 check('data index.html', is_file("$tmp/data/index.html"), true);
 check('data web.config (IIS) denies', file_get_contents("$tmp/data/web.config"), MuDesk\Config::DENY_IIS);
+// the ones a new data folder gets are those of the project's own data folder (git may have given these CR LF line ends)
+check('data folder: .htaccess and web.config written as the project\'s own', array_map(static fn(string $f): string =>
+    str_replace("\r\n", "\n", (string)file_get_contents(__DIR__ . "/../data/$f")), ['.htaccess', 'web.config']), [MuDesk\Config::DENY, MuDesk\Config::DENY_IIS]);
 check('server key kept after migration', MuDesk\Crypto::appKey(), $old);
 check('server key file exits at once', str_starts_with((string)file_get_contents("$tmp/data/secret.php"), '<?php exit; ?>'), true);
 check('old key file removed', is_file("$tmp/data/secret.key"), false);
@@ -3128,7 +3131,8 @@ foreach (array_merge(glob(__DIR__ . '/../src/*.php'), glob(__DIR__ . '/../src/Rd
     }
 }
 check('requirements: no function of a PHP extension the gateway does not require', $extCalls, []);
-// every file of code names the project and its address in a comment (the header line of each one)
+// every file of code names the project and its address in a comment (the header line of each one); since 1.5.0 also the
+// web server's and git's configuration files, and every document next to its language link
 $noUrl = [];
 $codeDirs = ['src', 'src/Rdp', 'public', 'public/assets', 'tests', 'tests/fixtures', 'docker', '.github/workflows', 'tools', 'tools/windows', 'deploy/lxc',
     'deploy/macos', 'deploy/proxmox', 'deploy/helm/mudeskclient', 'deploy/helm/mudeskclient/templates'];
@@ -3141,6 +3145,21 @@ foreach ($codeDirs as $d) {
 }
 if (is_file(__DIR__ . '/../Dockerfile') && !str_contains((string)file_get_contents(__DIR__ . '/../Dockerfile'), 'miguelenred.es/mudeskclient')) {
     $noUrl[] = 'Dockerfile';
+}
+foreach (['.', 'data', 'deploy', 'docker', 'docs', 'public', 'public/assets', 'src', 'tests', 'tools'] as $d) {
+    foreach (['.htaccess', 'web.config', '.gitignore', '.gitattributes', '.dockerignore'] as $n) {
+        if (is_file(__DIR__ . "/../$d/$n") && !str_contains((string)file_get_contents(__DIR__ . "/../$d/$n"), 'miguelenred.es/mudeskclient')) {
+            $noUrl[] = "$d/$n";
+        }
+    }
+}
+foreach (['', 'docs/', 'docs/es/'] as $d) {
+    foreach (glob(__DIR__ . "/../$d*.md") ?: [] as $f) {
+        if (!preg_match('~^\[(English|Español|Read in English|Leer en español)\]\([^)\s]+\) · \[miguelenred\.es/mudeskclient\]\(https://miguelenred\.es/mudeskclient\)\r?$~mu',
+            (string)file_get_contents($f))) {
+            $noUrl[] = $d . basename($f);
+        }
+    }
 }
 check('every file of code carries the project\'s address (miguelenred.es/mudeskclient) in its header', $noUrl, []);
 // Docker Compose runs the image of this version (a tag that does not change), not "latest": a new version reached the

@@ -1,6 +1,6 @@
 # Política de seguridad
 
-[English](SECURITY.md)
+[English](SECURITY.md) · [miguelenred.es/mudeskclient](https://miguelenred.es/mudeskclient)
 
 ## Avisar de una vulnerabilidad
 

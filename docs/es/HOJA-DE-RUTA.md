@@ -1,6 +1,6 @@
 # Hoja de ruta y decisiones
 
-[English](../ROADMAP.md)
+[English](../ROADMAP.md) · [miguelenred.es/mudeskclient](https://miguelenred.es/mudeskclient)
 
 ## 1. Validación con Windows
 
@@ -85,7 +85,7 @@ Otras ideas: caché persistente de mapas de bits, copia de la auditoría a un se
 | Varias pantallas como ventanas separadas | El navegador permite una ventana por clic y solo Chromium expone las pantallas |
 | Un monitor remoto solo mientras su ventana está abierta | Si no, los programas se abren en una pantalla que nadie ve |
 | Órdenes de dibujo activadas por defecto | Validadas con xrdp y Windows 11: imagen idéntica, sin restos al repintar, 2,5 veces menos tráfico al mover ventanas |
-| Compresión descomprimida dos veces (pasarela y navegador) | La pasarela necesita el historial común para leer las PDU lentas; reenviar los bytes comprimidos mantiene pequeño también el tramo del navegador. Coste medido con Windows 11: 6–15 % de un núcleo con texto o ventanas y 35–52 % con animación a pantalla completa (con el canal gráfico, 0,4–2 %) |
+| Compresión descomprimida dos veces (pasarela y navegador) | La pasarela necesita el historial común para leer las PDU slow-path; reenviar los bytes comprimidos mantiene pequeño también el tramo del navegador. Coste medido con Windows 11: 6–15 % de un núcleo con texto o ventanas y 35–52 % con animación a pantalla completa (con el canal gráfico, 0,4–2 %) |
 | Toda respuesta de acceso fallido tarda 1 s (la de una IP bloqueada, al momento; con las cuentas de Windows activadas, 3 s); una que entra, al menos 1 s | Oculta qué paso falló y si el usuario existe (la comprobación bcrypt de la contraseña cabe en él; abrir la clave del usuario, solo tras la contraseña correcta, puede pasarlo en un servidor lento); con las cuentas de Windows activadas, todo nombre que no sea de un usuario local se comprueba en el dominio, cuya respuesta cabe en esos 3 s |
 | Las passkeys sustituyen a la contraseña solo con PRF | Las contraseñas RDP guardadas van cifradas con una clave que necesita un secreto del usuario: la contraseña o la salida PRF de la passkey |
 | Los navegadores conocidos se libran de los bloqueos por usuario y global, no del de IP | Un atacante no puede dejar fuera al dueño, y una sola IP sigue frenada |

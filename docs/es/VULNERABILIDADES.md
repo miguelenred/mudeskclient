@@ -1,6 +1,6 @@
 # Vulnerabilidades conocidas de los clientes RDP, las puertas de enlace y los servidores WebSocket, revisadas
 
-[English](../VULNERABILITIES.md)
+[English](../VULNERABILITIES.md) · [miguelenred.es/mudeskclient](https://miguelenred.es/mudeskclient)
 
 MuDeskClient implementa el protocolo de Escritorio remoto por sí mismo (la puerta de enlace en PHP; las imágenes, el sonido y los archivos en el navegador), así que los fallos encontrados con los años en otros clientes RDP podían estar también en él. En noviembre de 2026 se buscaron en su código, uno a uno, todos los publicados por fuentes oficiales: las vulnerabilidades de clientes RDP que recogen INCIBE-CERT, CISA, CERT-UA, Microsoft y la NVD, las investigaciones de las que salieron (*Reverse RDP* de Check Point, las de CyberArk) y todos los avisos de seguridad de FreeRDP (348, de 2020 a noviembre de 2026: FreeRDP es el cliente RDP de código abierto más usado, y sus avisos cubren todas las partes del protocolo). En diciembre de 2026 se hizo lo mismo con sus dos partes de servidor: su puerta de enlace de Escritorio remoto, frente a las 40 vulnerabilidades de la del propio Windows, y su servicio WebSocket, frente a las de los servidores WebSocket (ver sus secciones).
 

@@ -1,6 +1,6 @@
 # Manual de instalación
 
-[English](../INSTALL.md)
+[English](../INSTALL.md) · [miguelenred.es/mudeskclient](https://miguelenred.es/mudeskclient)
 
 Este manual explica cómo poner MuDeskClient en marcha **sin conocimientos de informática**, paso a paso, en un hosting o en un equipo de tu red local con Apache y PHP. Los problemas frecuentes están en el [apartado 11](#11-problemas-frecuentes).
 

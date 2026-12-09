@@ -1,6 +1,6 @@
 # Performance: bandwidth, CPU and memory per connection
 
-[Español](es/RENDIMIENTO.md)
+[Español](es/RENDIMIENTO.md) · [miguelenred.es/mudeskclient](https://miguelenred.es/mudeskclient)
 
 What **one** connection costs depending on the codec and colour quality, separating what **PHP** spends (the gateway, on the hosting) from what **the browser** spends (decoding and composing the screen).
 

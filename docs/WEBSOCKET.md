@@ -1,6 +1,6 @@
 # WebSocket: why to turn it on, and how
 
-[Español](es/WEBSOCKET.md)
+[Español](es/WEBSOCKET.md) · [miguelenred.es/mudeskclient](https://miguelenred.es/mudeskclient)
 
 MuDeskClient brings an optional WebSocket service of its own for Linux, Windows and macOS servers. With it, each session's stream and its keyboard and mouse go over one open connection instead of HTTP requests. The page tries it when it opens and uses it only when it answers; otherwise everything goes over HTTP as always, with the same functions. This manual explains why it is worth turning on and how to do it for each place MuDeskClient can be installed. The technical reference is in [HOSTING](HOSTING.md#websocket-optional).
 
@@ -30,16 +30,16 @@ MuDeskClient brings an optional WebSocket service of its own for Linux, Windows 
 
 If you already know which web server you have, here is what it needs. It is the same in all of them: the service running, and a rule that passes it the page's `ws` path.
 
-| Web server | Where it is set | The rule | Tested with a real session |
-|---|---|---|---|
-| **Apache** on Linux | The site's `<VirtualHost *:443>` | [Apache](#apache) | Apache 2.4.58 |
-| **XAMPP's Apache** on Windows | `INSTALL.cmd` does it by itself; by hand, `httpd.conf` | [Section 4](#4-windows-iis-or-xampp), [4.3 by hand](#43-xampp-pass-ws-on-to-the-service) | XAMPP's Apache 2.4 |
-| **Nginx** | The site's HTTPS `server` block | [Nginx](#nginx) | nginx 1.24 with PHP-FPM 8.3 |
-| **IIS** | `INSTALL.cmd` does it by itself; by hand, PowerShell | [Section 4](#4-windows-iis-or-xampp), [4.2 by hand](#42-iis-pass-ws-on-to-the-service) | IIS 10 (Windows Server 2022) |
-| **OpenLiteSpeed** | Its WebAdmin console or `vhconf.conf` | [OpenLiteSpeed](#openlitespeed) | OpenLiteSpeed 1.9.5 |
-| **LiteSpeed Enterprise** | The Apache virtual host it reads | [LiteSpeed Enterprise](#litespeed-enterprise) | Not tested: as its documentation says |
+| Web server | Where it is set | The rule | The gateway for Remote Desktop Connection | Tested |
+|---|---|---|---|---|
+| **Apache** on Linux | The site's `<VirtualHost *:443>` | [Apache](#apache) | [A second block](#the-gateway-for-remote-desktop-connection) in the same place | Apache 2.4.58 |
+| **XAMPP's Apache** on Windows | `INSTALL.cmd` does it by itself; by hand, `httpd.conf` | [Section 4](#4-windows-iis-or-xampp), [4.3 by hand](#43-xampp-pass-ws-on-to-the-service) | By hand, [in `httpd.conf`](#43-xampp-pass-ws-on-to-the-service) | XAMPP's Apache 2.4; the gateway, XAMPP 8.2.12 (Apache 2.4.58) |
+| **Nginx** | The site's HTTPS `server` block | [Nginx](#nginx) | [A second `location`](#the-gateway-for-remote-desktop-connection) in the same place | nginx 1.24 with PHP-FPM 8.3 |
+| **IIS** | `INSTALL.cmd` does it by itself; by hand, PowerShell | [Section 4](#4-windows-iis-or-xampp), [4.2 by hand](#42-iis-pass-ws-on-to-the-service) | By hand, [a rule on the site](#42-iis-pass-ws-on-to-the-service) | IIS 10 (Windows Server 2022) |
+| **OpenLiteSpeed** | Its WebAdmin console or `vhconf.conf` | [OpenLiteSpeed](#openlitespeed) | [A small Nginx, on a port of its own](#the-gateway-with-openlitespeed-or-litespeed-enterprise) | OpenLiteSpeed 1.9.5 |
+| **LiteSpeed Enterprise** | The Apache virtual host it reads | [LiteSpeed Enterprise](#litespeed-enterprise) | [A small Nginx, on a port of its own](#the-gateway-with-openlitespeed-or-litespeed-enterprise) | LiteSpeed Enterprise 6.3.8 |
 
-The gateway for Remote Desktop Connection has another rule, with a path of its own: [this one](#the-gateway-for-remote-desktop-connection), only if you turn it on.
+*Tested*: a session in the browser through the service (every screen update over it, none over HTTP) and, through the gateway, Remote Desktop Connection of Windows Server 2022 (its WebSocket transport) and of Windows 8.1 (the older one, as Windows Server 2012 R2's) up to the remote computer's sign-in screen. The gateway is only needed if you turn it on ([RD-GATEWAY](RD-GATEWAY.md)), and its path is its own.
 
 ## 1. Docker, Kubernetes, Proxmox VE and `install.sh`: already on
 
@@ -232,27 +232,27 @@ websocket /mudesk/ws {
 
 3. Save and press *Graceful Restart* (or `sudo systemctl restart lshttpd`).
 
-It passes the `Host`, the client's address and `https` on by itself. Leave *Server Configuration → General Settings → Use Client IP in Header* as it comes, or on *Trusted IP Only*; never on *Yes*: any browser could then say it comes from whatever address it likes, for every page of the server (see [HOSTING](HOSTING.md)). The gateway for Remote Desktop Connection goes on a port of its own: [how](#the-gateway-with-openlitespeed).
+It passes the `Host`, the client's address and `https` on by itself. Leave *Server Configuration → General Settings → Use Client IP in Header* as it comes, or on *Trusted IP Only*; never on *Yes*: any browser could then say it comes from whatever address it likes, for every page of the server (see [HOSTING](HOSTING.md)). The gateway for Remote Desktop Connection goes on a port of its own: [how](#the-gateway-with-openlitespeed-or-litespeed-enterprise).
 
 #### LiteSpeed Enterprise
 
-**Not tested:** this is what [its documentation](https://docs.litespeedtech.com/lsws/cp/cpanel/websocket-proxy/) says. It reads Apache's configuration, so the rule goes in the site's Apache virtual host, never in `.htaccess`:
+It reads Apache's configuration, so the rule goes in the site's Apache virtual host, never in `.htaccess`:
 
 ```apache
 ProxyPass /mudesk/ws ws://127.0.0.1:8091/ws
 ```
 
-On a server with cPanel (as root, with your cPanel user and your domain), that line goes in `/etc/apache2/conf.d/userdata/ssl/2_4/USER/DOMAIN/mudesk.conf`, and is applied with:
+Tested with LiteSpeed Enterprise 6.3.8 reading Apache's configuration on Ubuntu: a session over the service (every screen update over it, still connected after eight minutes untouched), and the bundled `.htaccess` files leave only `public/` reachable, as in Apache. If `index.php` downloads instead of opening, LiteSpeed has no PHP for Apache's configuration yet: set it up as its documentation says first. On a server with cPanel (not tried: this is what [its documentation](https://docs.litespeedtech.com/lsws/cp/cpanel/websocket-proxy/) says; as root, with your cPanel user and your domain), that line goes in `/etc/apache2/conf.d/userdata/ssl/2_4/USER/DOMAIN/mudesk.conf`, and is applied with:
 
 ```bash
 /scripts/buildhttpdconf && /usr/local/lsws/bin/lswsctrl restart
 ```
 
-The service, as in [section 2.3](#23-create-the-service), with your cPanel account's user and the command-line PHP of the same version as the web's. Check it with the `curl` of [section 2.5](#25-check-that-it-works): if it does not give 101, the sessions go on working over HTTP. On a shared hosting with LiteSpeed it cannot be done ([section 5](#5-shared-hosting)).
+The service, as in [section 2.3](#23-create-the-service), as the user PHP runs as ([section 2.2](#22-find-the-user-php-runs-as); with cPanel, your account's) and with the command-line PHP of the same version as the web's. Check it with the `curl` of [section 2.5](#25-check-that-it-works): if it does not give 101, the sessions go on working over HTTP. The gateway for Remote Desktop Connection goes on a port of its own, as with OpenLiteSpeed: [how](#the-gateway-with-openlitespeed-or-litespeed-enterprise). On a shared hosting with LiteSpeed it cannot be done ([section 5](#5-shared-hosting)).
 
 #### The gateway for Remote Desktop Connection
 
-Only if you turn it on ([RD-GATEWAY](RD-GATEWAY.md)), and in Apache, Nginx or IIS (the one for IIS is in [section 4.2](#42-iis-pass-ws-on-to-the-service); with OpenLiteSpeed, [on a port of its own](#the-gateway-with-openlitespeed)). Its path is always `/remoteDesktopGateway/` **at the site's root**, whatever the page's path, because Remote Desktop clients ask for that one. A second block like the first, in Apache:
+Only if you turn it on ([RD-GATEWAY](RD-GATEWAY.md)), and in Apache, Nginx or IIS (the one for IIS is in [section 4.2](#42-iis-pass-ws-on-to-the-service), XAMPP's in [4.3](#43-xampp-pass-ws-on-to-the-service); with OpenLiteSpeed or LiteSpeed Enterprise, [on a port of its own](#the-gateway-with-openlitespeed-or-litespeed-enterprise)). Its path is always `/remoteDesktopGateway/` **at the site's root**, whatever the page's path, because Remote Desktop clients ask for that one. A second block like the first, in Apache:
 
 ```apache
 <Location /remoteDesktopGateway/>
@@ -263,13 +263,13 @@ Only if you turn it on ([RD-GATEWAY](RD-GATEWAY.md)), and in Apache, Nginx or II
 </Location>
 ```
 
-In Nginx, the same `location` block as above with `location = /remoteDesktopGateway/ {` as its first line, and four more lines inside it: `proxy_buffering off;`, `proxy_request_buffering off;`, `client_max_body_size 0;` and `client_body_timeout 24h;` (Nginx ends a request body that sends nothing for 60 s by default: the older transport's, while the session is idle). The older transport of Windows 7 with RDP 8, 8 and 8.1 sends its packets as the body of a request that does not end, and takes the gateway's as an answer that does not either: without those lines (and Apache's `SetEnv`, which needs `mod_env`, on by default) the web server holds them back. Both were tested with each transport as Remote Desktop Connection opens it: Apache 2.4.58 and nginx 1.24. In Apache, the older transport also needs, in the virtual host (not inside `<Location>`, where Apache does not take it): `RequestReadTimeout header=20-40,MinRate=500 body=0` and, on its own line, `Timeout 1200`: Debian's default ends after 10 s a request body slower than 500 bytes a second, as the older transport's is, and Apache's `Timeout` (300 s on Debian, 60 s by default elsewhere) one that sends nothing for that long, as that of a session nobody is typing in may for 15 minutes. The first line takes the limit away from every page of the site, not only the gateway's: a request body sent a byte at a time then holds an Apache process for as long as it goes on (`Timeout` ends only one that sends nothing), and a few hundred of them leave the site without processes. So add them only if clients older than Windows 10 use the gateway (Windows 10 and later, and FreeRDP, use the WebSocket transport, which does not need them), or give the gateway a virtual host of its own (another name or port) with those lines. The Docker image and `deploy/lxc/install.sh` keep Debian's values unless told otherwise: `MUDESK_GATEWAY_OLDER_TRANSPORT=1` (Docker, Compose; `olderTransport: true` in the Helm chart) or `install.sh --older-transport` (given again at each update).
+In Nginx, the same `location` block as above with `location = /remoteDesktopGateway/ {` as its first line, and four more lines inside it: `proxy_buffering off;`, `proxy_request_buffering off;`, `client_max_body_size 0;` and `client_body_timeout 24h;` (Nginx ends a request body that sends nothing for 60 s by default: the older transport's, while the session is idle). The older transport of Windows 7 with RDP 8, Windows 8 and 8.1 sends its packets as the body of a request that does not end, and takes the gateway's as an answer that does not either: without those lines (and Apache's `SetEnv`, which needs `mod_env`, on by default) the web server holds them back. Both were tested with each transport, with Remote Desktop Connection of Windows Server 2022 and of Windows 8.1 up to the remote computer's sign-in screen: Apache 2.4.58 (on Linux, and XAMPP's on Windows) and nginx 1.24. In Apache, the older transport also needs, in the virtual host (not inside `<Location>`, where Apache does not take it): `RequestReadTimeout header=20-40,MinRate=500 body=0` and, on its own line, `Timeout 1200`: Debian's default ends after 10 s a request body slower than 500 bytes a second, as the older transport's is, and Apache's `Timeout` (300 s on Debian, 60 s by default elsewhere) one that sends nothing for that long, as that of a session nobody is typing in may for 15 minutes. The first line takes the limit away from every page of the site, not only the gateway's: a request body sent a byte at a time then holds an Apache process for as long as it goes on (`Timeout` ends only one that sends nothing), and a few hundred of them leave the site without processes. So add them only if clients older than Windows 10 use the gateway (Windows 10 and later, and FreeRDP, use the WebSocket transport, which does not need them), or give the gateway a virtual host of its own (another name or port) with those lines. The Docker image and `deploy/lxc/install.sh` keep Debian's values unless told otherwise: `MUDESK_GATEWAY_OLDER_TRANSPORT=1` (Docker, Compose; `olderTransport: true` in the Helm chart) or `install.sh --older-transport` (given again at each update).
 
-##### The gateway with OpenLiteSpeed
+##### The gateway with OpenLiteSpeed or LiteSpeed Enterprise
 
-OpenLiteSpeed refuses with a 400 the method Remote Desktop clients use (`RDG_OUT_DATA`). The page stays in OpenLiteSpeed, and a small Nginx on the same server takes the gateway only, on a port of its own (8443 here):
+OpenLiteSpeed and LiteSpeed Enterprise refuse with a 400 the methods Remote Desktop clients use (`RDG_OUT_DATA`, `RDG_IN_DATA`). The page stays in LiteSpeed, and a small Nginx on the same server takes the gateway only, on a port of its own (8443 here; 443 if LiteSpeed has another):
 
-1. Install Nginx and remove its default site, which wants OpenLiteSpeed's port 80:
+1. Install Nginx and remove its default site, which wants LiteSpeed's port 80:
 
 ```bash
 sudo apt install nginx
@@ -277,7 +277,7 @@ sudo rm /etc/nginx/sites-enabled/default
 sudo nano /etc/nginx/conf.d/mudesk-gateway.conf
 ```
 
-2. Paste this, with your domain and your site's certificate (the same one OpenLiteSpeed uses):
+2. Paste this, with your domain and your site's certificate (the same one LiteSpeed uses):
 
 ```nginx
 server {
@@ -317,7 +317,7 @@ sudo nginx -t && sudo systemctl restart nginx
 'gateway_url' => 'https://rdp.example.com:8443',
 ```
 
-When the certificate is renewed, `sudo systemctl reload nginx`. The same works with any other web server that does not pass the gateway on.
+When the certificate is renewed, `sudo systemctl reload nginx`. The same works with any other web server that does not pass the gateway on. Tested with OpenLiteSpeed 1.9.5 and LiteSpeed Enterprise 6.3.8, the gateway's Nginx on 443: Remote Desktop Connection of Windows Server 2022 and of Windows 8.1 reached the remote computer's sign-in screen through it (on a port other than 443: FreeRDP 3 next to OpenLiteSpeed, and Remote Desktop Connection through IIS and through XAMPP).
 
 ### 2.5 Check that it works
 
@@ -434,7 +434,7 @@ In `C:\xampp\apache\conf\httpd.conf`, remove the `#` in front of `LoadModule pro
 </Location>
 ```
 
-If MuDeskClient is opened over plain `http://` (only on `localhost`), leave the `RequestHeader` line out. For the gateway for Remote Desktop Connection, also the `/remoteDesktopGateway/` block of [section 2.4](#24-pass-ws-on-from-the-web-server). Restart Apache from the XAMPP panel.
+If MuDeskClient is opened over plain `http://` (only on `localhost`), leave the `RequestHeader` line out. For the gateway for Remote Desktop Connection ([RD-GATEWAY](RD-GATEWAY.md)), add at the end too the `/remoteDesktopGateway/` block of [the gateway's section](#the-gateway-for-remote-desktop-connection), with the line `RequestHeader` (the gateway needs HTTPS) and, only if clients older than Windows 10 use it, `Timeout 1200` on a line of its own after the block: XAMPP comes without `mod_reqtimeout`, so it needs no `RequestReadTimeout` line. If XAMPP's HTTPS is not on port 443, give `gateway_url` with its port in `config.php`. Tested with XAMPP 8.2.12 (Apache 2.4.58) on Windows Server 2022, on a port other than 443: Remote Desktop Connection of Windows Server 2022 and of Windows 8.1 reached the remote computer's sign-in screen through it. Restart Apache from the XAMPP panel.
 
 ### 4.4 Check, update and remove
 

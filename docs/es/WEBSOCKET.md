@@ -1,6 +1,6 @@
 # WebSocket: por qué activarlo y cómo
 
-[English](../WEBSOCKET.md)
+[English](../WEBSOCKET.md) · [miguelenred.es/mudeskclient](https://miguelenred.es/mudeskclient)
 
 MuDeskClient trae un servicio WebSocket propio y opcional para servidores con Linux, Windows y macOS. Con él, el flujo de cada sesión y su teclado y ratón van por una sola conexión abierta, en vez de por peticiones HTTP. La página lo prueba al abrirse y lo usa solo si responde; si no, todo va por HTTP como siempre, con las mismas funciones. Este manual explica por qué conviene activarlo y cómo hacerlo según dónde esté instalado MuDeskClient. La referencia técnica está en [HOSTING](HOSTING.md#websocket-opcional).
 
@@ -30,16 +30,16 @@ MuDeskClient trae un servicio WebSocket propio y opcional para servidores con Li
 
 Si ya sabes qué servidor web tienes, aquí está lo suyo. En todos es lo mismo: el servicio en marcha, y una regla que le pasa la ruta `ws` de la página.
 
-| Servidor web | Dónde se configura | La regla | Probado con una sesión de verdad |
-|---|---|---|---|
-| **Apache** en Linux | El `<VirtualHost *:443>` del sitio | [Apache](#apache) | Apache 2.4.58 |
-| **Apache de XAMPP** en Windows | `INSTALL.cmd` lo hace solo; a mano, `httpd.conf` | [Apartado 4](#4-windows-iis-o-xampp), [4.3 a mano](#43-xampp-pasarle-ws-al-servicio) | El Apache 2.4 de XAMPP |
-| **Nginx** | El bloque `server` con HTTPS del sitio | [Nginx](#nginx) | nginx 1.24 con PHP-FPM 8.3 |
-| **IIS** | `INSTALL.cmd` lo hace solo; a mano, PowerShell | [Apartado 4](#4-windows-iis-o-xampp), [4.2 a mano](#42-iis-pasarle-ws-al-servicio) | IIS 10 (Windows Server 2022) |
-| **OpenLiteSpeed** | Su consola WebAdmin o `vhconf.conf` | [OpenLiteSpeed](#openlitespeed) | OpenLiteSpeed 1.9.5 |
-| **LiteSpeed Enterprise** | El host virtual de Apache que él lee | [LiteSpeed Enterprise](#litespeed-enterprise) | Sin probar: según su documentación |
+| Servidor web | Dónde se configura | La regla | La puerta de enlace para Conexión a Escritorio remoto | Probado |
+|---|---|---|---|---|
+| **Apache** en Linux | El `<VirtualHost *:443>` del sitio | [Apache](#apache) | [Un segundo bloque](#la-puerta-de-enlace-para-conexión-a-escritorio-remoto) en el mismo sitio | Apache 2.4.58 |
+| **Apache de XAMPP** en Windows | `INSTALL.cmd` lo hace solo; a mano, `httpd.conf` | [Apartado 4](#4-windows-iis-o-xampp), [4.3 a mano](#43-xampp-pasarle-ws-al-servicio) | A mano, [en `httpd.conf`](#43-xampp-pasarle-ws-al-servicio) | El Apache 2.4 de XAMPP; la puerta de enlace, XAMPP 8.2.12 (Apache 2.4.58) |
+| **Nginx** | El bloque `server` con HTTPS del sitio | [Nginx](#nginx) | [Un segundo `location`](#la-puerta-de-enlace-para-conexión-a-escritorio-remoto) en el mismo sitio | nginx 1.24 con PHP-FPM 8.3 |
+| **IIS** | `INSTALL.cmd` lo hace solo; a mano, PowerShell | [Apartado 4](#4-windows-iis-o-xampp), [4.2 a mano](#42-iis-pasarle-ws-al-servicio) | A mano, [una regla en el sitio](#42-iis-pasarle-ws-al-servicio) | IIS 10 (Windows Server 2022) |
+| **OpenLiteSpeed** | Su consola WebAdmin o `vhconf.conf` | [OpenLiteSpeed](#openlitespeed) | [Un Nginx pequeño, en un puerto propio](#la-puerta-de-enlace-con-openlitespeed-o-litespeed-enterprise) | OpenLiteSpeed 1.9.5 |
+| **LiteSpeed Enterprise** | El host virtual de Apache que él lee | [LiteSpeed Enterprise](#litespeed-enterprise) | [Un Nginx pequeño, en un puerto propio](#la-puerta-de-enlace-con-openlitespeed-o-litespeed-enterprise) | LiteSpeed Enterprise 6.3.8 |
 
-La puerta de enlace para Conexión a Escritorio remoto lleva otra regla, con una ruta distinta: [la suya](#la-puerta-de-enlace-para-conexión-a-escritorio-remoto), solo si la activas.
+*Probado*: una sesión en el navegador a través del servicio (todas las actualizaciones de pantalla por él, ninguna por HTTP) y, a través de la puerta de enlace, Conexión a Escritorio remoto de Windows Server 2022 (su transporte WebSocket) y de Windows 8.1 (el antiguo, como el de Windows Server 2012 R2) hasta la pantalla de inicio de sesión del equipo remoto. La puerta de enlace solo hace falta si la activas ([RD-GATEWAY](RD-GATEWAY.md)), y su ruta es la suya.
 
 ## 1. Docker, Kubernetes, Proxmox VE e `install.sh`: ya viene activado
 
@@ -232,27 +232,27 @@ websocket /mudesk/ws {
 
 3. Guarda y pulsa *Graceful Restart* (o `sudo systemctl restart lshttpd`).
 
-Él solo pasa el `Host`, la dirección del cliente y el `https`. Deja *Server Configuration → General Settings → Use Client IP in Header* como viene, o en *Trusted IP Only*; nunca en *Yes*: cualquier navegador podría decir que viene de la dirección que quisiera, en todas las páginas del servidor (ver [HOSTING](HOSTING.md)). La puerta de enlace para Conexión a Escritorio remoto va en un puerto propio: [cómo](#la-puerta-de-enlace-con-openlitespeed).
+Él solo pasa el `Host`, la dirección del cliente y el `https`. Deja *Server Configuration → General Settings → Use Client IP in Header* como viene, o en *Trusted IP Only*; nunca en *Yes*: cualquier navegador podría decir que viene de la dirección que quisiera, en todas las páginas del servidor (ver [HOSTING](HOSTING.md)). La puerta de enlace para Conexión a Escritorio remoto va en un puerto propio: [cómo](#la-puerta-de-enlace-con-openlitespeed-o-litespeed-enterprise).
 
 #### LiteSpeed Enterprise
 
-**Sin probar:** esto es lo que dice [su documentación](https://docs.litespeedtech.com/lsws/cp/cpanel/websocket-proxy/). Lee la configuración de Apache, así que la regla va en el host virtual de Apache del sitio, nunca en `.htaccess`:
+Lee la configuración de Apache, así que la regla va en el host virtual de Apache del sitio, nunca en `.htaccess`:
 
 ```apache
 ProxyPass /mudesk/ws ws://127.0.0.1:8091/ws
 ```
 
-En un servidor con cPanel (como root, con tu usuario de cPanel y tu dominio), esa línea va en `/etc/apache2/conf.d/userdata/ssl/2_4/USUARIO/DOMINIO/mudesk.conf`, y se aplica con:
+Probado con LiteSpeed Enterprise 6.3.8 leyendo la configuración de Apache en Ubuntu: una sesión por el servicio (todas las actualizaciones de pantalla por él, aún conectada tras ocho minutos sin tocarla), y los `.htaccess` que trae el proyecto dejan accesible solo `public/`, como en Apache. Si `index.php` se descarga en vez de abrirse, LiteSpeed aún no tiene PHP para la configuración de Apache: configúralo antes como dice su documentación. En un servidor con cPanel (sin probar: esto es lo que dice [su documentación](https://docs.litespeedtech.com/lsws/cp/cpanel/websocket-proxy/); como root, con tu usuario de cPanel y tu dominio), esa línea va en `/etc/apache2/conf.d/userdata/ssl/2_4/USUARIO/DOMINIO/mudesk.conf`, y se aplica con:
 
 ```bash
 /scripts/buildhttpdconf && /usr/local/lsws/bin/lswsctrl restart
 ```
 
-El servicio, como en el [apartado 2.3](#23-crear-el-servicio), con el usuario de tu cuenta de cPanel y el PHP de línea de comandos de la misma versión que la web. Compruébalo con el `curl` del [apartado 2.5](#25-comprobar-que-funciona): si no da 101, las sesiones siguen funcionando por HTTP. En un hosting compartido con LiteSpeed no se puede ([apartado 5](#5-hosting-compartido)).
+El servicio, como en el [apartado 2.3](#23-crear-el-servicio), con el usuario con el que funciona PHP ([apartado 2.2](#22-saber-con-qué-usuario-funciona-php); con cPanel, el de tu cuenta) y el PHP de línea de comandos de la misma versión que la web. Compruébalo con el `curl` del [apartado 2.5](#25-comprobar-que-funciona): si no da 101, las sesiones siguen funcionando por HTTP. La puerta de enlace para Conexión a Escritorio remoto va en un puerto propio, como con OpenLiteSpeed: [cómo](#la-puerta-de-enlace-con-openlitespeed-o-litespeed-enterprise). En un hosting compartido con LiteSpeed no se puede ([apartado 5](#5-hosting-compartido)).
 
 #### La puerta de enlace para Conexión a Escritorio remoto
 
-Solo si la activas ([RD-GATEWAY](RD-GATEWAY.md)), y en Apache, Nginx o IIS (la de IIS, en el [apartado 4.2](#42-iis-pasarle-ws-al-servicio); con OpenLiteSpeed, [en un puerto propio](#la-puerta-de-enlace-con-openlitespeed)). Su ruta es siempre `/remoteDesktopGateway/` **en la raíz del sitio**, sea cual sea la ruta de la página, porque es la que piden los clientes de Escritorio remoto. Un segundo bloque como el primero, en Apache:
+Solo si la activas ([RD-GATEWAY](RD-GATEWAY.md)), y en Apache, Nginx o IIS (la de IIS, en el [apartado 4.2](#42-iis-pasarle-ws-al-servicio), la de XAMPP en el [4.3](#43-xampp-pasarle-ws-al-servicio); con OpenLiteSpeed o LiteSpeed Enterprise, [en un puerto propio](#la-puerta-de-enlace-con-openlitespeed-o-litespeed-enterprise)). Su ruta es siempre `/remoteDesktopGateway/` **en la raíz del sitio**, sea cual sea la ruta de la página, porque es la que piden los clientes de Escritorio remoto. Un segundo bloque como el primero, en Apache:
 
 ```apache
 <Location /remoteDesktopGateway/>
@@ -263,13 +263,13 @@ Solo si la activas ([RD-GATEWAY](RD-GATEWAY.md)), y en Apache, Nginx o IIS (la d
 </Location>
 ```
 
-En Nginx, el mismo bloque `location` de arriba con `location = /remoteDesktopGateway/ {` como primera línea, y cuatro líneas más dentro: `proxy_buffering off;`, `proxy_request_buffering off;`, `client_max_body_size 0;` y `client_body_timeout 24h;` (Nginx termina por defecto un cuerpo de petición que no manda nada en 60 s: el del transporte antiguo, mientras la sesión está quieta). El transporte antiguo de Windows 7 con RDP 8, 8 y 8.1 manda sus paquetes como el cuerpo de una petición que no termina, y recibe los de la puerta de enlace como una respuesta que tampoco: sin esas líneas (y el `SetEnv` de Apache, que necesita `mod_env`, activo de serie) el servidor web los retiene. Los dos se probaron con cada transporte tal como lo abre Conexión a Escritorio remoto: Apache 2.4.58 y nginx 1.24. En Apache, el transporte antiguo necesita además, en el host virtual (no dentro de `<Location>`, donde Apache no lo acepta): `RequestReadTimeout header=20-40,MinRate=500 body=0` y, en otra línea, `Timeout 1200`: el ritmo de serie de Debian termina a los 10 s un cuerpo de petición más lento que 500 bytes por segundo, como el del transporte antiguo, y el `Timeout` de Apache (300 s en Debian, 60 s de serie en los demás) uno que no manda nada durante ese tiempo, como puede pasar 15 minutos en una sesión en la que nadie escribe. La primera línea quita el límite a todas las páginas del sitio, no solo a la de la puerta de enlace: un cuerpo de petición enviado byte a byte ocupa entonces un proceso de Apache mientras siga llegando (`Timeout` solo termina uno que no manda nada), y unos cientos dejan el sitio sin procesos. Así que añádelas solo si usan la puerta de enlace clientes anteriores a Windows 10 (Windows 10 y posteriores, y FreeRDP, usan el transporte WebSocket, que no las necesita), o da a la puerta de enlace un host virtual propio (otro nombre u otro puerto) con esas líneas. La imagen Docker y `deploy/lxc/install.sh` mantienen los valores de Debian salvo que se les diga: `MUDESK_GATEWAY_OLDER_TRANSPORT=1` (Docker, Compose; `olderTransport: true` en el chart de Helm) o `install.sh --older-transport` (indicado de nuevo en cada actualización).
+En Nginx, el mismo bloque `location` de arriba con `location = /remoteDesktopGateway/ {` como primera línea, y cuatro líneas más dentro: `proxy_buffering off;`, `proxy_request_buffering off;`, `client_max_body_size 0;` y `client_body_timeout 24h;` (Nginx termina por defecto un cuerpo de petición que no manda nada en 60 s: el del transporte antiguo, mientras la sesión está quieta). El transporte antiguo de Windows 7 con RDP 8, Windows 8 y 8.1 manda sus paquetes como el cuerpo de una petición que no termina, y recibe los de la puerta de enlace como una respuesta que tampoco: sin esas líneas (y el `SetEnv` de Apache, que necesita `mod_env`, activo de serie) el servidor web los retiene. Los dos se probaron con cada transporte, con Conexión a Escritorio remoto de Windows Server 2022 y de Windows 8.1 hasta la pantalla de inicio de sesión del equipo remoto: Apache 2.4.58 (en Linux, y el de XAMPP en Windows) y nginx 1.24. En Apache, el transporte antiguo necesita además, en el host virtual (no dentro de `<Location>`, donde Apache no lo acepta): `RequestReadTimeout header=20-40,MinRate=500 body=0` y, en otra línea, `Timeout 1200`: el ritmo de serie de Debian termina a los 10 s un cuerpo de petición más lento que 500 bytes por segundo, como el del transporte antiguo, y el `Timeout` de Apache (300 s en Debian, 60 s de serie en los demás) uno que no manda nada durante ese tiempo, como puede pasar 15 minutos en una sesión en la que nadie escribe. La primera línea quita el límite a todas las páginas del sitio, no solo a la de la puerta de enlace: un cuerpo de petición enviado byte a byte ocupa entonces un proceso de Apache mientras siga llegando (`Timeout` solo termina uno que no manda nada), y unos cientos dejan el sitio sin procesos. Así que añádelas solo si usan la puerta de enlace clientes anteriores a Windows 10 (Windows 10 y posteriores, y FreeRDP, usan el transporte WebSocket, que no las necesita), o da a la puerta de enlace un host virtual propio (otro nombre u otro puerto) con esas líneas. La imagen Docker y `deploy/lxc/install.sh` mantienen los valores de Debian salvo que se les diga: `MUDESK_GATEWAY_OLDER_TRANSPORT=1` (Docker, Compose; `olderTransport: true` en el chart de Helm) o `install.sh --older-transport` (indicado de nuevo en cada actualización).
 
-##### La puerta de enlace con OpenLiteSpeed
+##### La puerta de enlace con OpenLiteSpeed o LiteSpeed Enterprise
 
-OpenLiteSpeed rechaza con un 400 el método que usan los clientes de Escritorio remoto (`RDG_OUT_DATA`). La página sigue en OpenLiteSpeed, y un Nginx pequeño en el mismo servidor atiende solo la puerta de enlace, en un puerto propio (aquí, el 8443):
+OpenLiteSpeed y LiteSpeed Enterprise rechazan con un 400 los métodos que usan los clientes de Escritorio remoto (`RDG_OUT_DATA`, `RDG_IN_DATA`). La página sigue en LiteSpeed, y un Nginx pequeño en el mismo servidor atiende solo la puerta de enlace, en un puerto propio (aquí, el 8443; el 443 si LiteSpeed tiene otro):
 
-1. Instala Nginx y quita su sitio de serie, que quiere el puerto 80 de OpenLiteSpeed:
+1. Instala Nginx y quita su sitio de serie, que quiere el puerto 80 de LiteSpeed:
 
 ```bash
 sudo apt install nginx
@@ -277,7 +277,7 @@ sudo rm /etc/nginx/sites-enabled/default
 sudo nano /etc/nginx/conf.d/mudesk-gateway.conf
 ```
 
-2. Pega esto, con tu dominio y el certificado de tu sitio (el mismo que usa OpenLiteSpeed):
+2. Pega esto, con tu dominio y el certificado de tu sitio (el mismo que usa LiteSpeed):
 
 ```nginx
 server {
@@ -317,7 +317,7 @@ sudo nginx -t && sudo systemctl restart nginx
 'gateway_url' => 'https://rdp.ejemplo.com:8443',
 ```
 
-Cuando se renueve el certificado, `sudo systemctl reload nginx`. Lo mismo sirve con cualquier otro servidor web que no deje pasar la puerta de enlace.
+Cuando se renueve el certificado, `sudo systemctl reload nginx`. Lo mismo sirve con cualquier otro servidor web que no deje pasar la puerta de enlace. Probado con OpenLiteSpeed 1.9.5 y LiteSpeed Enterprise 6.3.8, el Nginx de la puerta de enlace en el 443: Conexión a Escritorio remoto de Windows Server 2022 y de Windows 8.1 llegaron a través de él a la pantalla de inicio de sesión del equipo remoto (en un puerto distinto del 443: FreeRDP 3 junto a OpenLiteSpeed, y Conexión a Escritorio remoto a través de IIS y de XAMPP).
 
 ### 2.5 Comprobar que funciona
 
@@ -434,7 +434,7 @@ En `C:\xampp\apache\conf\httpd.conf`, quita el `#` delante de `LoadModule proxy_
 </Location>
 ```
 
-Si MuDeskClient se abre por `http://` sin más (solo en `localhost`), quita la línea `RequestHeader`. Para la puerta de enlace para Conexión a Escritorio remoto, también el bloque `/remoteDesktopGateway/` del [apartado 2.4](#24-pasarle-ws-desde-el-servidor-web). Reinicia Apache desde el panel de XAMPP.
+Si MuDeskClient se abre por `http://` sin más (solo en `localhost`), quita la línea `RequestHeader`. Para la puerta de enlace para Conexión a Escritorio remoto ([RD-GATEWAY](RD-GATEWAY.md)), añade también al final el bloque `/remoteDesktopGateway/` del [apartado de la puerta de enlace](#la-puerta-de-enlace-para-conexión-a-escritorio-remoto), con la línea `RequestHeader` (la puerta de enlace necesita HTTPS) y, solo si la usan clientes anteriores a Windows 10, `Timeout 1200` en una línea propia después del bloque: XAMPP viene sin `mod_reqtimeout`, así que no necesita la línea `RequestReadTimeout`. Si el HTTPS de XAMPP no está en el puerto 443, indica `gateway_url` con su puerto en `config.php`. Probado con XAMPP 8.2.12 (Apache 2.4.58) en Windows Server 2022, en un puerto distinto del 443: Conexión a Escritorio remoto de Windows Server 2022 y de Windows 8.1 llegaron a través de él a la pantalla de inicio de sesión del equipo remoto. Reinicia Apache desde el panel de XAMPP.
 
 ### 4.4 Comprobar, actualizar y quitar
 

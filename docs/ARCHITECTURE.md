@@ -1,6 +1,6 @@
 # Architecture
 
-[Español](es/ARQUITECTURA.md)
+[Español](es/ARQUITECTURA.md) · [miguelenred.es/mudeskclient](https://miguelenred.es/mudeskclient)
 
 ## In brief: how it works
 
@@ -27,12 +27,12 @@ All of it is plain PHP (with only the OpenSSL and session extensions PHP comes w
 ```
 Browser                                     Web server (PHP)                          Remote computer
 ┌──────────────────────────┐   HTTPS   ┌──────────────────────────────┐   TCP/TLS  ┌───────────────┐
-│ app.js (UI)              │◀────────▶│ api.php   users, connections │            │               │
+│ app.js (UI)              │◀────────▶│ api.php   users, connections  │            │               │
 │ session.js (input, view) │           │ files.php shared folder      │            │  Windows /    │
 │ stream-worker.js ────────┼──────────▶│ rdp.php?a=stream  ───────────┼──────────▶│  RDP server   │
-│   gfx.js / orders.js     │◀── frames ┤   (one long request = 1 RDP │◀──────────┤  3389         │
+│   gfx.js / orders.js     │◀── frames ┤   (one long request = 1 RDP  │◀──────────┤  3389         │
 │ audio.js, mic.js, clip…  │           │    session, src/Rdp/*)       │            │               │
-│        input ────────────┼──────────▶│ rdp.php?a=send (short, IPC) │            └───────────────┘
+│        input ────────────┼──────────▶│ rdp.php?a=send (short, IPC)  │            └───────────────┘
 └──────────────────────────┘           └──────────────────────────────┘
 ```
 
@@ -120,7 +120,7 @@ Keyboard, mouse, clipboard and resize messages go through **short POST requests*
 
 ### The optional WebSocket service
 
-On a server of your own (Linux: a VPS, the Docker image, `deploy/lxc/install.sh`; Windows: IIS or XAMPP) the stream and the input can go through one WebSocket instead (`tools/ws-server.php`; how to set it up in [HOSTING](HOSTING.md#websocket-optional)). Nothing else changes: each session is still `rdp.php` itself, with the same checks, frames and messages, so a session is the same with the WebSocket or without it.
+On a server of your own (Linux: a VPS, the Docker image, `deploy/lxc/install.sh`; Windows: IIS or XAMPP; macOS: `deploy/macos/install.sh`) the stream and the input can go through one WebSocket instead (`tools/ws-server.php`; how to set it up in [HOSTING](HOSTING.md#websocket-optional)). Nothing else changes: each session is still `rdp.php` itself, with the same checks, frames and messages, so a session is the same with the WebSocket or without it.
 
 - The service listens on 127.0.0.1 only (`websocket_listen`, port 8091 by default), behind the web server, which passes `<public>/ws` to it with the site's `Host`, `X-Forwarded-For` and `X-Forwarded-Proto`. A connection whose `Origin` is not the site's own (that scheme and `Host`) is refused (403) before anything else is read, so another site's page cannot use the user's cookie through it.
 - The page tries it once when it opens (`state` gives its path, `ws`, unless `config.php` has `'websocket' => false`) and uses it when it opens within 2 s; otherwise, also for a session whose WebSocket does not open, HTTP as always. Guests, the replay of recordings, the shared folder's files, the page's goodbye (message 5) and the rest of the page stay on HTTP.

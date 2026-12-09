@@ -1,6 +1,6 @@
 # Known vulnerabilities of RDP clients, gateways and WebSocket servers, checked
 
-[Español](es/VULNERABILIDADES.md)
+[Español](es/VULNERABILIDADES.md) · [miguelenred.es/mudeskclient](https://miguelenred.es/mudeskclient)
 
 MuDeskClient implements the Remote Desktop Protocol itself (the gateway in PHP, the pictures, sound and files in the browser), so the faults found over the years in other RDP clients could be in it too. In November 2026 every one published by official sources was looked for in its code, one by one: the vulnerabilities of RDP clients that INCIBE-CERT, CISA, CERT-UA, Microsoft and the NVD list, the research behind them (Check Point's *Reverse RDP*, CyberArk's), and all of FreeRDP's security advisories (348, from 2020 to November 2026: FreeRDP is the most used open-source RDP client, and its advisories cover every part of the protocol). In December 2026 the same was done for its two server parts: its Remote Desktop Gateway, against the 40 vulnerabilities of Windows' own, and its WebSocket service, against those of WebSocket servers (see their sections).
 

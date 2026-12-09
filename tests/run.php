@@ -1362,9 +1362,12 @@ for ($i = 0; $i < 100 && proc_get_status($iproc)['running']; $i++) {
 }
 proc_close($iproc);
 @unlink($ifile);
-file_put_contents($ifile, '"x"');
-$iStr = MuDesk\Sessions::info($isid);
-unlink($ifile);
+// (one that is not an object: another session's file, out of the writer's way however late it stops; in WSL it once
+// removed this one after the wait above)
+$isid2 = bin2hex(random_bytes(16));
+file_put_contents("$tmp/data/run/$isid2.json", '"x"');
+$iStr = MuDesk\Sessions::info($isid2);
+unlink("$tmp/data/run/$isid2.json");
 check('sessions: a registration removed while it is read is none, without a warning (both seen meanwhile); one that is not an object is none',
     [$iWarn, isset($iSeen['null'], $iSeen['{"uid":"u"}']), $iStr], [0, true, null]);
 // limits of a user and of all the users together (each session holds a PHP worker); requests at the same time can not both

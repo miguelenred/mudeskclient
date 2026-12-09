@@ -2,7 +2,7 @@
 
 [Español](CHANGELOG.es.md) · [miguelenred.es/mudeskclient](https://miguelenred.es/mudeskclient)
 
-## 1.5.0 — 2026-12-09
+## 1.5.0 — 2026-12-10
 
 - **When updating from 1.4.0, take into account:**
   - over HTTPS everybody signs in again once (the session's cookie has another name);
@@ -41,7 +41,7 @@
 - **New settings:** *Sharpest picture up to this % of server use* (85 by default); in `config.php`, `proxy_secret` (only your proxy is believed about the client's address), `record_user_max_mb` and `remoteapp_graphics`.
 - **Two MuDeskClient on one domain** no longer sign each other out: each has its own cookies. Over HTTPS, only its own host name can set them (before, a page of another name under the same domain could).
 - **Data:** users, settings, connections and keys are on the disk before they replace the old file (a power cut could leave them empty); backups read each file under its lock, and a restore keeps the audit it replaces (`audit-replaced-…`, in the data folder); the audit's chain survives a power cut or a full disk.
-- **Fixed:** nearly every connection whose desktop follows the window opened two RDP sessions, one after the other; pasting a large image ended the session; behind IIS's proxy (ARR), every client had the proxy's address; `health.php` answered an error 500, not its 503, when the settings could not be read.
+- **Fixed:** nearly every connection whose desktop follows the window opened two RDP sessions, one after the other; pasting a large image ended the session; behind IIS's proxy (ARR), every client had the proxy's address; `health.php` answered an error 500, not its 503, when the settings could not be read; on macOS, the file manager refused to rename a file changing only its case, an IPv6 address written with its zone (`fe80::1%8`) was taken as one (the lock after wrong passwords counted every link-local computer of the network as one), and the sockets of sessions were left behind when the temporary folder's path was long (now in `/tmp`).
 - **From several security audits, hostile remote computers and gateways:** one could keep a PHP process of the server after its session was closed (a few such sessions left the website with none), take the browser to about 1 GB of memory (now some 40 MB with a 1920×1080 desktop) or stop the picture for minutes with a few hundred bytes; a gateway's packets are limited in number too.
 - **From several security audits, sign-in and accounts:**
   - a user disabled in MuDeskClient could come back as a new one by writing their Windows name another way (an accent, full-width letters, invisible characters), with *Create the user* on;
@@ -50,7 +50,7 @@
   - an administrator's password reset could be undone by a change the user had begun before;
   - users' data keys are wrapped with 600,000 rounds of PBKDF2 (400,000 before; each at its next sign-in).
 - **From several security audits, files and data:**
-  - an upload cut by the network could put a half file in the place of the old one; the shared folder's quota could be passed in several ways (each folder now counts 4 KB in it);
+  - an upload cut by the network could put a half file in the place of the old one; the shared folder's quota could be passed in several ways (each folder now counts 4 KB in it), on macOS servers also by renaming a file from the remote session changing only its case (taken as another file replaced, its size given back each time);
   - on Windows servers, names that end in a dot or a space are taken without them, as Windows does: with PHP 8.1 an upload to such a name could be written at the end of another of the user's own files, and since 8.4 it could not be uploaded, nor a backup from Linux with such a file restored;
   - with Apache and IIS, a git clone's `.git` folder is never served; the Docker image and the installer for Debian and Ubuntu keep the TLS key readable by root alone (with Docker, one of yours mounted writable too) and take privileges away from what does not need them.
 - **The project's address everywhere:** every document carries `miguelenred.es/mudeskclient` next to its language link, and the configuration files of the web server and git (`.htaccess`, `web.config`, `.gitignore`…), those a new data folder gets included, in their header, as the code already did; a test checks it.

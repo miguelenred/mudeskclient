@@ -2,7 +2,7 @@
 
 [English](CHANGELOG.md) · [miguelenred.es/mudeskclient](https://miguelenred.es/mudeskclient)
 
-## 1.5.0 — 2026-12-09
+## 1.5.0 — 2026-12-10
 
 - **Al actualizar desde la 1.4.0, ten en cuenta:**
   - por HTTPS, todos tienen que volver a entrar una vez (la cookie de la sesión tiene otro nombre);
@@ -41,7 +41,7 @@
 - **Ajustes nuevos:** *Imagen más nítida hasta este % de uso del servidor* (85 de serie); en `config.php`, `proxy_secret` (solo se cree a tu proxy sobre la dirección del cliente), `record_user_max_mb` y `remoteapp_graphics`.
 - **Dos MuDeskClient en el mismo dominio** ya no se sacan uno a otro de la sesión: cada uno tiene sus cookies. Por HTTPS, solo las puede poner su propio nombre de host (antes, también una página de otro nombre del mismo dominio).
 - **Datos:** los usuarios, los ajustes, las conexiones y las claves están en el disco antes de sustituir al archivo antiguo (un corte de luz podía dejarlos vacíos); las copias de seguridad leen cada archivo con su bloqueo, y al restaurar una se guarda la auditoría que sustituye (`audit-replaced-…`, en la carpeta de datos); la cadena de la auditoría sobrevive a un corte de luz o a un disco lleno.
-- **Corregido:** casi todas las conexiones cuyo escritorio sigue a la ventana abrían dos sesiones RDP, una detrás de otra; pegar una imagen grande terminaba la sesión; detrás del proxy de IIS (ARR), todos los clientes tenían la dirección del proxy; `health.php` respondía un error 500, no su 503, cuando no se podían leer los ajustes.
+- **Corregido:** casi todas las conexiones cuyo escritorio sigue a la ventana abrían dos sesiones RDP, una detrás de otra; pegar una imagen grande terminaba la sesión; detrás del proxy de IIS (ARR), todos los clientes tenían la dirección del proxy; `health.php` respondía un error 500, no su 503, cuando no se podían leer los ajustes; en macOS, el gestor de archivos no dejaba renombrar un archivo cambiando solo sus mayúsculas, una dirección IPv6 escrita con su zona (`fe80::1%8`) se tomaba como tal (el bloqueo tras contraseñas erróneas contaba como uno todos los equipos link-local de la red), y los sockets de las sesiones se quedaban olvidados cuando la ruta de la carpeta temporal era larga (ahora van en `/tmp`).
 - **De varias auditorías de seguridad, equipos remotos y puertas de enlace maliciosos:** uno podía retener un proceso PHP del servidor después de cerrada su sesión (unas cuantas sesiones así dejaban la web sin ninguno), llevar el navegador a cerca de 1 GB de memoria (ahora, unos 40 MB con un escritorio de 1920×1080) o parar la imagen varios minutos con unos cientos de bytes; los paquetes de una puerta de enlace tienen también un tope de número.
 - **De varias auditorías de seguridad, inicio de sesión y cuentas:**
   - un usuario desactivado en MuDeskClient podía volver como uno nuevo escribiendo su nombre de Windows de otra forma (un acento, letras de ancho completo, caracteres invisibles), con *Crear el usuario* activado;
@@ -50,7 +50,7 @@
   - un cambio que el usuario hubiera empezado antes podía deshacer la contraseña puesta por un administrador;
   - las claves de datos de los usuarios se envuelven con 600.000 vueltas de PBKDF2 (400.000 antes; cada una en su siguiente inicio de sesión).
 - **De varias auditorías de seguridad, archivos y datos:**
-  - una subida cortada por la red podía poner medio archivo en el lugar del antiguo; la cuota de la carpeta compartida se podía superar de varias formas (cada carpeta cuenta ahora 4 KB en ella);
+  - una subida cortada por la red podía poner medio archivo en el lugar del antiguo; la cuota de la carpeta compartida se podía superar de varias formas (cada carpeta cuenta ahora 4 KB en ella), en servidores macOS también renombrando un archivo desde la sesión remota cambiando solo sus mayúsculas (se tomaba como otro archivo sustituido y se devolvía su tamaño cada vez);
   - en servidores Windows, los nombres que acaban en punto o espacio se toman sin ellos, como hace Windows: con PHP 8.1, una subida con un nombre así podía escribirse al final de otro archivo del propio usuario, y desde 8.4 no se podía subir, ni restaurar una copia de Linux con un archivo así;
   - con Apache e IIS, la carpeta `.git` de un clon de git no se sirve nunca; la imagen de Docker y el instalador para Debian y Ubuntu dejan la clave TLS legible solo por root (con Docker, también una tuya montada con escritura) y quitan privilegios a lo que no los necesita.
 - **La dirección del proyecto en todo:** cada documento lleva `miguelenred.es/mudeskclient` junto a su enlace de idioma, y los archivos de configuración del servidor web y de git (`.htaccess`, `web.config`, `.gitignore`…), también los que recibe una carpeta de datos nueva, en su cabecera, como ya hacía el código; una prueba lo comprueba.

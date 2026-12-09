@@ -8,8 +8,8 @@
 # (an index of every platform: the same line builds the image for amd64 and for arm64, see .github/workflows/docker.yml)
 FROM php:8.6-apache@sha256:17e914da4f48db2a395f3a9e69206cd311b2d8dfdebc802477a31a69a246ecff
 
+# (OPcache is built into PHP since 8.5, on by default: nothing to enable. Enabling it, as with PHP 8.4, stopped the build)
 RUN docker-php-ext-install pcntl \
- && docker-php-ext-enable opcache \
  && a2enmod ssl headers setenvif mime proxy proxy_http proxy_wstunnel \
  && a2dissite 000-default \
  && sed -i 's/^Listen 80$//' /etc/apache2/ports.conf \

@@ -70,6 +70,8 @@ jobs:
           docker exec mudesk test ! -e /var/www/mudesk/config.php
           docker exec mudesk test ! -e /var/www/mudesk/tests
           docker exec mudesk sh -c 'test "$(stat -c %U /var/www/mudesk/data)" = www-data'
+          # (OPcache, built into PHP since 8.5, on: its pages kept compiled)
+          docker exec mudesk php -r 'exit(extension_loaded("Zend OPcache") && ini_get("opcache.enable") === "1" ? 0 : 1);'
           docker logs mudesk 2>&1 | grep -c 'self-signed certificate made' > /dev/null
       - name: Its health (health.php from inside) becomes healthy; Apache's processes at once from MUDESK_WORKERS, 256 when missing or out of range; a request's body at Debian's pace, at any pace with the gateway's older transport on
         run: |
@@ -219,6 +221,9 @@ jobs:
       - name: Nginx with PHP-FPM and the manual's rules answers with the setup screen, keeps the private folders out of reach and passes /ws on to the WebSocket service, only for the site's own pages
         run: |
           sudo apt-get update -q && sudo apt-get install -qy nginx php-fpm php-cli php-mbstring
+          # the manual's PHP-FPM step (docs/HOSTING.md): its pool comes with 5 children, some 3 sessions; the sessions + 10
+          sudo sed -i 's/^pm.max_children = .*/pm.max_children = 16/' /etc/php/*/fpm/pool.d/www.conf
+          sudo systemctl restart "$(basename "$(ls /run/php/php*.*-fpm.sock | head -1)" .sock)"
           sudo mkdir -p /srv/site
           sudo cp -r . /srv/site/mudesk
           sudo chown -R www-data /srv/site/mudesk/data
@@ -242,7 +247,7 @@ jobs:
           for f in data/web-check.txt src/bootstrap.php tools/ws-server.php config.sample.php README.md; do test "$(curl -sk -o /dev/null -w '%{http_code}' $site/mudesk/$f)" = 403; done
           test "$(ws $site)" = 101
           test "$(ws https://evil.example)" = 403
-      - name: An answer sent as rdp.php sends a session's (bursts, then a mark every half second) arrives as it is written, six at once
+      - name: An answer sent as rdp.php sends a session's (bursts, then a mark every half second) arrives as it is written, six at once (from their first bytes; a new PHP-FPM child takes a few seconds)
         run: |
           sudo tee /srv/site/stream.php > /dev/null <<'PHP'
           <?php
@@ -262,9 +267,10 @@ jobs:
               c = ssl._create_unverified_context().wrap_socket(socket.create_connection(('127.0.0.1', 8443)), server_hostname='localhost')
               c.settimeout(10)
               c.sendall(b'GET /stream.php HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n')
-              last, gap, tail = time.time(), 0, b''
+              last, gap, tail = None, 0, b''
               while d := c.recv(65536):
-                  gap, last, tail = max(gap, time.time() - last), time.time(), (tail + d)[-20:]
+                  now = time.time()
+                  gap, last, tail = (gap if last is None else max(gap, now - last)), now, (tail + d)[-20:]
               out[n] = (round(gap, 1), b'END' in tail)
           t = [threading.Thread(target=read, args=(i,)) for i in range(6)]
           [x.start() for x in t]

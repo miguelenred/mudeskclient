@@ -121,10 +121,27 @@ final class Audit
         return $mine <= self::ANON_IP && $all <= self::ANON_ALL;
     }
 
+    /**
+     * A day's file open to be read, or false; $stat: its fstat(). Only a file: before (1.5.0), on Linux a folder in its
+     * place opened too, and reading it gave a PHP notice (on Windows it does not open).
+     *
+     * @return resource|false
+     */
+    private static function open(string $file, ?array &$stat = null)
+    {
+        $h    = @fopen($file, 'rb');
+        $stat = $h === false ? null : (fstat($h) ?: null);
+        if ($h !== false && (($stat['mode'] ?? 0) & 0170000) !== 0100000) {
+            fclose($h);
+            return false;
+        }
+        return $h;
+    }
+
     /** Non-empty lines of a day file as number (from 1) => line, up to $size bytes (all with -1), one at a time. */
     private static function lines(string $file, int $size = -1): \Generator
     {
-        $h = @fopen($file, 'rb');
+        $h = self::open($file);
         if ($h === false) {
             return;
         }
@@ -145,11 +162,11 @@ final class Audit
     private static function backwards(string $file, bool $numbered = true): \Generator
     {
         $n = $numbered ? self::count($file) : 0;
-        $h = @fopen($file, 'rb');
+        $h = self::open($file, $st);
         if ($h === false) {
             return;
         }
-        $pos  = (int)fstat($h)['size'];
+        $pos  = (int)$st['size'];
         $tail = '';
         while ($pos > 0) {
             $len  = min(1048576, $pos);
@@ -176,7 +193,7 @@ final class Audit
      */
     private static function count(string $file): int
     {
-        $h = @fopen($file, 'rb');
+        $h = self::open($file);
         if ($h === false) {
             return 0;
         }
@@ -234,11 +251,11 @@ final class Audit
     private static function lastWritten(string $dir, string $last, bool $trusted, bool &$cut): string
     {
         $file = ($d = self::days()[0] ?? null) === null ? null : "$dir/$d.jsonl";
-        $h    = $file === null ? false : @fopen($file, 'rb');
+        $h    = $file === null ? false : self::open($file, $st);
         if ($h === false) {
             return $last;
         }
-        $size = (int)fstat($h)['size'];
+        $size = (int)$st['size'];
         fseek($h, max(0, $size - 64));
         $end = (string)fread($h, 64);
         fclose($h);
@@ -291,6 +308,9 @@ final class Audit
     private static function migrate(string $dir): void
     {
         foreach (glob($dir . '/[0-9][0-9][0-9][0-9]-[0-9][0-9].jsonl') ?: [] as $f) {
+            if (!is_file($f)) {
+                continue;                           // (a folder by that name: on Linux, reading it gave a notice)
+            }
             $days = [];
             foreach (file($f, FILE_IGNORE_NEW_LINES | FILE_SKIP_EMPTY_LINES) ?: [] as $l) {
                 // its day from the line's time only when that is a day; else the month's first. Before, it was taken as it

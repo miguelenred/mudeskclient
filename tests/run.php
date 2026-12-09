@@ -524,13 +524,26 @@ $alBefore = [MuDesk\Audit::verify()['problems'], file_get_contents("$tmp/data/au
 rename($day, "$day.aside");
 mkdir($day);
 $elog = ini_set('error_log', "$tmp/audit-errors.log");
+// (and the folder read as no file, without a PHP notice: on Linux it opens, and reading it gave one, whether shown or
+// logged; Windows does not open it. Before 1.5.0's CI on Linux, the log's last line and a search read it)
+$alNotices = [];
+set_error_handler(static function (int $no, string $msg) use (&$alNotices): bool {
+    if (error_reporting() & $no) {
+        $alNotices[] = $msg;
+    }
+    return true;
+});
 MuDesk\Audit::log('lost_line', [], 'u7', true);
+MuDesk\Audit::search(['from' => date('Y-m-d'), 'to' => date('Y-m-d')]);
+MuDesk\Audit::verify();
+restore_error_handler();
 ini_set('error_log', (string)$elog);
 rmdir($day);
 rename("$day.aside", $day);
 check('audit: a line that cannot be written leaves the log as it was (.last not moved), said in the server\'s log',
     [MuDesk\Audit::verify()['problems'], file_get_contents("$tmp/data/audit/.last"), str_contains((string)@file_get_contents("$tmp/audit-errors.log"), 'lost_line')],
     [...$alBefore, true]);
+check('audit: a folder in a day\'s place is no file to read, without a PHP notice', $alNotices, []);
 MuDesk\Settings::save(['audit_retention_days' => 30]);
 MuDesk\Audit::purge();
 check('audit: old days purged and the purge recorded', [is_file("$tmp/data/audit/2020-01-05.jsonl"), MuDesk\Audit::search(['event' => 'audit_purge'])['total']], [false, 1]);

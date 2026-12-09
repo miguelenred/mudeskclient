@@ -6540,14 +6540,14 @@ check('Standard RDP Security: a server in the clear pinned apart (a lowered leve
 // (each one's port with how TLS went there forgotten: taken at random, it may be one a test server with TLS had earlier in
 // the run, and a computer seen with TLS is refused when it offers Standard RDP Security, rdp_downgrade; a recording's test
 // failed so once on Linux, the server's connection closed after its X.224 answer)
-$xpPort = static function (int $port): int {
+$legacyPort = static function (int $port): int {
     Transport::tlsForget("127.0.0.1:$port");
     Transport::tlsForget("xp.test:$port");
     return $port;
 };
-$legacy = static function (string $mode, int $method, int $level, string $cert, string $security = 'auto', ?string $tlsBefore = null) use ($cnf, $xpPort): array {
+$legacy = static function (string $mode, int $method, int $level, string $cert, string $security = 'auto', ?string $tlsBefore = null) use ($cnf, $legacyPort): array {
     $p = proc_open([PHP_BINARY, __DIR__ . '/fixtures/legacy_server.php', $mode, (string)$method, (string)$level, $cert, $cnf], [1 => ['pipe', 'w'], 2 => ['file', PHP_OS_FAMILY === 'Windows' ? 'NUL' : '/dev/null', 'w']], $pp);
-    $port = $xpPort((int)trim((string)fgets($pp[1])));
+    $port = $legacyPort((int)trim((string)fgets($pp[1])));
     $tlsBefore !== null && Transport::tlsWorked("xp.test:$port", $tlsBefore);   // (how TLS went there before)
     $got = [];
     $c = new Client(['host' => 'xp.test', 'ip' => '127.0.0.1', 'port' => $port, 'user' => 'ana', 'domain' => '', 'password' => 'Clave-XP-1',
@@ -7343,7 +7343,7 @@ MuDesk\Connections::delete($wu['id'], $vc['id']);
         }
         return $k;
     };
-    $wsRun = static function (array $phpArgs, string $mode = 'browser') use ($app, $tmp, $nul, $cnf, $wu, $wsid, $wcsrf, $wsSend, $wsNext, $wsKids, $wsWin, $wsMac, $wsBacks, $wsDirect): array {
+    $wsRun = static function (array $phpArgs, string $mode = 'browser') use ($app, $tmp, $nul, $cnf, $wu, $wsid, $wcsrf, $wsSend, $wsNext, $wsKids, $wsWin, $wsMac, $wsBacks, $wsDirect, $legacyPort): array {
         $free = stream_socket_server('tcp://127.0.0.1:0');
         $port = (int)substr((string)strrchr((string)stream_socket_get_name($free, false), ':'), 1);
         fclose($free);
@@ -7422,7 +7422,7 @@ MuDesk\Connections::delete($wu['id'], $vc['id']);
             $lpPort = (int)($lpLines()[0] ?? 0);
             $lpPort === 0 && $wsWin && usleep(25000);
         }
-        $conn  = MuDesk\Connections::save($wu['id'], ['host' => '127.0.0.1', 'port' => $xpPort($lpPort), 'security' => 'auto', 'user' => 'ana',
+        $conn  = MuDesk\Connections::save($wu['id'], ['host' => '127.0.0.1', 'port' => $legacyPort($lpPort), 'security' => 'auto', 'user' => 'ana',
             'clipboard' => false, 'drive' => false, 'printer' => false, 'audio' => false], null);
         $sid   = bin2hex(random_bytes(16));
         [$ws, $status, $key] = $open('https://mudesk.test');
@@ -13673,9 +13673,9 @@ foreach ([$mrAdmin, $mrPolicy, $mrOther, $mrLive] as $mrId) {
 
 // ... and the page told when the hosting's cut comes (renew_in: the limit seen, less the time this process has run), only
 // while the administrator has rdp_renew on: a whole session (Standard RDP Security, the test server as Windows XP)
-$rnConnected = static function (?string $endAs = null) use ($cnf, $nul, $wu, $wreq, $xpPort): array {   // the status that says "connected"
+$rnConnected = static function (?string $endAs = null) use ($cnf, $nul, $wu, $wreq, $legacyPort): array {   // the status that says "connected"
     $srv  = proc_open([PHP_BINARY, __DIR__ . '/fixtures/legacy_server.php', 'xp', '2', '2', 'proprietary', $cnf], [1 => ['pipe', 'w'], 2 => ['file', $nul, 'w']], $pipes);
-    $conn = MuDesk\Connections::save($wu['id'], ['host' => '127.0.0.1', 'port' => $xpPort((int)trim((string)fgets($pipes[1]))), 'security' => 'auto', 'user' => 'ana',
+    $conn = MuDesk\Connections::save($wu['id'], ['host' => '127.0.0.1', 'port' => $legacyPort((int)trim((string)fgets($pipes[1]))), 'security' => 'auto', 'user' => 'ana',
         'clipboard' => false, 'drive' => false, 'printer' => false, 'audio' => false], null);
     $sid  = bin2hex(random_bytes(16));
     $s    = $wreq('rdp.php?a=stream', json_encode(['c' => $conn['id'], 'sid' => $sid, 'w' => 800, 'h' => 600, 'password' => 'Clave-XP-1']));
@@ -13738,9 +13738,9 @@ check('session: one replaced by its browser connecting again ends as a normal en
 // ends it, and so do the 12 hours of the web session that opened it (before, the session went on: for the 12 hours, for as
 // long as its browser asked nothing more). Meanwhile, an administrator's recording takes the place of the user's own, and
 // only an administrator stops it (before, answered as started, and the user's went on, theirs to stop)
-$hbRun = static function (array $who, array $conn, callable $once) use ($cnf, $nul, $wport, $xpPort): array {   // [what $once gave, how it ended, seconds]
+$hbRun = static function (array $who, array $conn, callable $once) use ($cnf, $nul, $wport, $legacyPort): array {   // [what $once gave, how it ended, seconds]
     $srv  = proc_open([PHP_BINARY, __DIR__ . '/fixtures/legacy_server.php', 'twice', '2', '2', 'proprietary', $cnf], [1 => ['pipe', 'w'], 2 => ['file', $nul, 'w']], $pipes);
-    $conn = $conn + ['host' => '127.0.0.1', 'port' => $xpPort((int)trim((string)fgets($pipes[1]))), 'security' => 'auto', 'user' => 'ana',
+    $conn = $conn + ['host' => '127.0.0.1', 'port' => $legacyPort((int)trim((string)fgets($pipes[1]))), 'security' => 'auto', 'user' => 'ana',
         'clipboard' => false, 'drive' => false, 'printer' => false, 'audio' => false];
     $conn = isset($conn['given']) ? MuDesk\Connections::saveManaged($conn, [$conn['given']]) : MuDesk\Connections::save($conn['uid'], $conn, null);
     $sid  = bin2hex(random_bytes(16));
@@ -14002,7 +14002,7 @@ MuDesk\Sessions::cleanup($hdSid);
 MuDesk\Settings::save(['max_sessions_total' => $hdTotal]);
 MuDesk\Connections::delete($wu['id'], $hdConn['id']);
 $hdSrv  = proc_open([PHP_BINARY, __DIR__ . '/fixtures/legacy_server.php', 'xp', '2', '2', 'proprietary', $cnf], [1 => ['pipe', 'w'], 2 => ['file', $nul, 'w']], $hdPipes);
-$hdConn = MuDesk\Connections::save($wu['id'], ['host' => '127.0.0.1', 'port' => $xpPort((int)trim((string)fgets($hdPipes[1]))), 'security' => 'auto', 'user' => 'ana',
+$hdConn = MuDesk\Connections::save($wu['id'], ['host' => '127.0.0.1', 'port' => $legacyPort((int)trim((string)fgets($hdPipes[1]))), 'security' => 'auto', 'user' => 'ana',
     'clipboard' => false, 'drive' => false, 'printer' => false, 'audio' => false], null);
 $hdBusy = bin2hex(random_bytes(16));
 MuDesk\Sessions::register($hdBusy, ['uid' => 'hd-other', 'token' => 't']);
@@ -14056,8 +14056,8 @@ check('the sharpest picture asked for with no room on the server: the session at
 // microphone (a whole packet of 882 bytes; the rest waits for the next)
 $rsSrv  = proc_open([PHP_BINARY, __DIR__ . '/fixtures/legacy_server.php', 'twicemic', '2', '2', 'proprietary', $cnf], [1 => ['pipe', 'w'], 2 => ['file', $nul, 'w']], $rsPipes);
 $rsPort = (int)trim((string)fgets($rsPipes[1]));
-Transport::tlsWorked("127.0.0.1:$rsPort", 'TLSv1.2');                   // (as a test server with TLS there earlier leaves it: see $xpPort)
-$rsPort = $xpPort($rsPort);
+Transport::tlsWorked("127.0.0.1:$rsPort", 'TLSv1.2');                   // (as a test server with TLS there earlier leaves it: see $legacyPort)
+$rsPort = $legacyPort($rsPort);
 $rsConn = MuDesk\Connections::save($wu['id'], ['host' => '127.0.0.1', 'port' => $rsPort, 'security' => 'auto', 'user' => 'ana',
     'clipboard' => false, 'drive' => false, 'printer' => false, 'audio' => false, 'mic' => true, 'record' => true], null, true, true);
 is_array($rsConn) || print("recording test connection: $rsConn\n");

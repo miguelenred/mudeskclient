@@ -2190,15 +2190,17 @@ check('file manager: moved and renamed; never into itself, over something or out
     is_file("$fr/Z/y.txt"), is_dir("$fr/Z/b2/c"), is_dir("$fr/a/b"), in_array('T.TXT', scandir($fr), true)],
     [[null, 'exists', 'into_itself', 'into_itself', 'invalid_path', 'invalid_path', 'not_found', 'not_found', null, null], true, true, false, true]);
 // one file under two names only when they are one entry (another case where the file system ignores it: Windows, macOS),
-// never a hard link, another entry (moved over it, the other name stays; given back to the quota, the room is not free)
+// never a hard link, another entry (moved over it, the other name stays; given back to the quota, the room is not free).
+// (One with a hard link is not taken for itself in another case on macOS either: refused, as an existing file)
 $seD = "$tmp/same";
 @mkdir($seD);
 file_put_contents("$seD/uno.txt", 'x');
-$seLink = @link("$seD/uno.txt", "$seD/dos.txt");
+file_put_contents("$seD/dos.txt", 'y');
+$seLink = @link("$seD/dos.txt", "$seD/cuatro.txt");
 $seCi   = is_file("$seD/UNO.TXT");
 check('shared folder: one file under two names only when they are one entry (another case where it is ignored), never a hard link',
     [MuDesk\Files::sameEntry("$seD/uno.txt", "$seD/uno.txt"), !$seCi || MuDesk\Files::sameEntry("$seD/uno.txt", "$seD/UNO.TXT"),
-        $seLink && MuDesk\Files::sameEntry("$seD/uno.txt", "$seD/dos.txt"), MuDesk\Files::sameEntry("$seD/uno.txt", "$seD/tres.txt"), $seLink],
+        $seLink && MuDesk\Files::sameEntry("$seD/dos.txt", "$seD/cuatro.txt"), MuDesk\Files::sameEntry("$seD/uno.txt", "$seD/tres.txt"), $seLink],
     [true, true, false, false, true]);
 MuDesk\Files::remove($seD);
 mkdir("$fr/a/b10");

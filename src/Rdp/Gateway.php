@@ -4,7 +4,7 @@ declare(strict_types=1);
 
 namespace MuDesk\Rdp;
 
-use MuDesk\{Secret, Text};
+use MuDesk\{Access, Secret, Text};
 
 /**
  * Remote Desktop Gateway (MS-TSGU, HTTP transport), in plain PHP: TLS to the gateway, the user signed in over HTTP (Kerberos
@@ -183,7 +183,7 @@ final class Gateway
      */
     private static function connect(string $gwHost, string $ip, int $port): array
     {
-        $byName = @inet_pton($gwHost) === false;
+        $byName = Access::pton($gwHost) === false;
         $key    = self::tlsKey($gwHost, $port);
         $seen   = Transport::tlsSeen($key);
         for ($legacy = $seen === 'legacy'; ; $legacy = true) {

@@ -15,10 +15,14 @@ final class Access
         return $allowNames && (bool)preg_match('~^(\*\.)?([a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?\.)*[a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?$~D', $rule);
     }
 
-    /** inet_pton() of a text someone wrote: false too for one with a NUL in it (there it throws: such a host was answered 500). */
+    /**
+     * inet_pton() of a text someone wrote: false too for one with a NUL in it (there it throws: such a host was answered 500),
+     * and for one with a zone (fe80::1%8), as on Linux and Windows: macOS's took it (1.5.0), and counted a link-local address
+     * by its /64 there, every computer of the network as one.
+     */
     public static function pton(string $ip): string|false
     {
-        return str_contains($ip, "\0") ? false : @inet_pton($ip);
+        return strpbrk($ip, "\0%") !== false ? false : @inet_pton($ip);
     }
 
     /** @return array{0:string,1:int}|null packed network and prefix length */

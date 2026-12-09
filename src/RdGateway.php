@@ -451,7 +451,7 @@ final class RdGateway
      */
     public static function addrKey(string $ip): string
     {
-        $b = @inet_pton($ip);
+        $b = Access::pton($ip);
         if ($b !== false && strlen($b) === 16 && substr($b, 0, 12) === str_repeat("\0", 10) . "\xff\xff") {
             return (string)inet_ntop(substr($b, 12));   // (an IPv4 address written as IPv6, as a dual-stack proxy may: before,
         }                                            // every one of them was one same /64, and one client refused them all)
@@ -743,7 +743,7 @@ final class RdGateway
         }
         $ip  = (string)($ctx['ip'] ?? '');
         // the client's address and agent, as a request's (the audit says them, as for any other request)
-        $_SERVER['REMOTE_ADDR']     = @inet_pton($ip) !== false ? $ip : '0.0.0.0';
+        $_SERVER['REMOTE_ADDR']     = Access::pton($ip) !== false ? $ip : '0.0.0.0';
         $_SERVER['HTTP_USER_AGENT'] = substr((string)($ctx['agent'] ?? ''), 0, 400);
         unset($_SERVER['HTTP_X_FORWARDED_FOR']);
         $sid = bin2hex(random_bytes(16));

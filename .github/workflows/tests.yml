@@ -294,6 +294,8 @@ jobs:
       matrix:
         runner: [macos-latest, macos-15-intel]
     runs-on: ${{ matrix.runner }}
+    # (the tests take some 10 minutes on Linux: one held for good ends here, not after GitHub's 6 hours)
+    timeout-minutes: 45
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       - name: deploy/macos/install.sh answers over HTTPS with the setup screen, serves only public/, its WebSocket service behind /ws; run again, it keeps the data

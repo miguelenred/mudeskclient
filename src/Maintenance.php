@@ -91,7 +91,7 @@ final class Maintenance
         }
         // (only this installation's: another one's on the same server are its own business)
         $own = '/^' . preg_quote(Sessions::tmpPrefix(), '/') . '([a-f0-9]{32})\.sock$/';
-        foreach (glob(sys_get_temp_dir() . '/' . Sessions::tmpPrefix() . '*.sock') ?: [] as $f) {
+        foreach (glob(Sessions::sockDir() . '/' . Sessions::tmpPrefix() . '*.sock') ?: [] as $f) {
             if (preg_match($own, basename($f), $m)) {
                 $sids[$m[1]] = true;
             }

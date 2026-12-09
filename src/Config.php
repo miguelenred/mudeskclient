@@ -54,7 +54,7 @@ final class Config
         // proxy's address, for the sign-in locks and the allow-list of clients
         $proxies = [];
         foreach ((array)self::$c['trusted_proxies'] as $p) {
-            $b = is_string($p) ? @inet_pton(trim($p, " []")) : false;
+            $b = is_string($p) ? Access::pton(trim($p, " []")) : false;
             if ($b === false) {
                 error_log('MuDeskClient: config.php, trusted_proxies: ' . (is_string($p) ? $p : gettype($p)) . ' is not an IP address (ranges and names are not taken)');
                 $bad('config_proxies');

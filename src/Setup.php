@@ -51,7 +51,7 @@ final class Setup
         $local = in_array($_SERVER['REMOTE_ADDR'] ?? '', ['127.0.0.1', '::1'], true);
         $add('https', Http::isHttps() ? 'ok' : ($local ? 'warn' : 'fail'), '');
         $proxies = (array)Config::get('trusted_proxies');
-        $add('proxy', !empty($_SERVER['HTTP_X_FORWARDED_FOR']) && !in_array(self::canon((string)($_SERVER['REMOTE_ADDR'] ?? '')), $proxies, true) ? 'warn' : 'ok',
+        $add('proxy', !empty($_SERVER['HTTP_X_FORWARDED_FOR']) && !in_array(Http::canon((string)($_SERVER['REMOTE_ADDR'] ?? '')), $proxies, true) ? 'warn' : 'ok',
             (string)($_SERVER['REMOTE_ADDR'] ?? ''));
         $add('input', self::input(), '');
         $opcache = function_exists('opcache_get_status') && is_array($o = @opcache_get_status(false)) && !empty($o['opcache_enabled']);
@@ -180,11 +180,5 @@ final class Setup
         }
         $n = (int)$v;
         return match (strtolower(substr($v, -1))) { 'g' => $n << 30, 'm' => $n << 20, 'k' => $n << 10, default => $n };
-    }
-
-    private static function canon(string $ip): string
-    {
-        $b = @inet_pton($ip);
-        return $b === false ? $ip : (string)inet_ntop($b);
     }
 }

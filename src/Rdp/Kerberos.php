@@ -90,7 +90,7 @@ final class Kerberos
         $labels = explode('.', $host);
         // none for an address, localhost, or a local account (the domain ".", or the computer's own name: a domain account
         // of the same name would be asked, and a wrong password counted against it)
-        if ($host === '' || $local || @inet_pton(trim($host, '[]')) !== false || $host === 'localhost'
+        if ($host === '' || $local || Access::pton(trim($host, '[]')) !== false || $host === 'localhost'
             || ($domain !== '' && !str_contains($domain, '.') && $domain === $labels[0])) {
             return [];
         }

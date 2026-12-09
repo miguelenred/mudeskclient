@@ -105,7 +105,20 @@ final class Sessions
      */
     public static function tmpSock(string $sid): string
     {
-        return sys_get_temp_dir() . '/' . self::tmpPrefix() . $sid . '.sock';
+        return self::sockDir() . '/' . self::tmpPrefix() . $sid . '.sock';
+    }
+
+    /**
+     * Where tmpSock() puts them: the system's temporary folder ($tmp), or /tmp when a socket's path there would be too long
+     * (a Unix socket's path has 107 bytes at most on Linux, 103 on macOS, whose temporary folder takes some 50). Before
+     * (1.5.0), it was cut short: the socket worked, but its file was left behind for good, its name not the one removed nor
+     * the one looked for.
+     */
+    public static function sockDir(?string $tmp = null): string
+    {
+        $tmp ??= sys_get_temp_dir();
+        $len = strlen($tmp . '/' . self::tmpPrefix() . str_repeat('0', 32) . '.sock');
+        return $len < (PHP_OS_FAMILY === 'Linux' ? 108 : 104) ? $tmp : '/tmp';
     }
 
     /** The start of this installation's names in the system's temporary folder. */

@@ -48,7 +48,7 @@ final class Http
             // (what is further left was sent by the client itself)
             foreach (array_reverse(explode(',', $xff)) as $fwd) {
                 $fwd = self::bareAddr($fwd);
-                if (@inet_pton($fwd) === false) {
+                if (Access::pton($fwd) === false) {
                     break;
                 }
                 $ip = $fwd;
@@ -126,9 +126,9 @@ final class Http
     }
 
     /** An IP address as PHP writes it (IPv6 in lower case and shortened); anything else as it is. */
-    private static function canon(string $ip): string
+    public static function canon(string $ip): string
     {
-        $b = @inet_pton($ip);
+        $b = Access::pton($ip);
         return $b === false ? $ip : (string)inet_ntop($b);
     }
 

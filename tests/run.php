@@ -737,6 +737,12 @@ $_SERVER['REMOTE_ADDR'] = '127.0.0.1';
 check('sign-in locks: an IPv6 address counted by its /64, an IPv4 written as IPv6 as that IPv4', [$v6Lock, MuDesk\Auth::addressKey('2001:DB8:1:2:3:4:5:6'),
     MuDesk\Auth::addressKey('::ffff:192.0.2.7'), MuDesk\Auth::addressKey('192.0.2.7'), MuDesk\Auth::addressKey('fe80::1%8')],
     [['invalid', 'invalid', 'invalid', 'invalid', 'invalid', 'locked_ip', 'invalid'], '2001:db8:1:2::/64', '192.0.2.7', '192.0.2.7', 'fe80::1%8']);
+// an address with a zone (fe80::1%8) is no IPv6 address on any system, as on Linux and Windows: macOS's inet_pton() took it
+// (1.5.0), and counted a link-local address there by its /64, every computer of the network as one
+check('addresses: one with a zone not taken as an IPv6 address, as on Linux and Windows (macOS took it)',
+    [MuDesk\Access::pton('fe80::1%8'), MuDesk\Access::pton("fe80::1\0"), MuDesk\RdGateway::addrKey('fe80::1%8'), MuDesk\Http::canon('FE80::1%8'),
+        bin2hex((string)MuDesk\Access::pton('fe80::1'))],
+    [false, false, 'fe80::1%8', 'FE80::1%8', 'fe800000000000000000000000000001']);
 // a data key that the right password cannot open (a damaged users file): the user signs in with a new one, and the loss of
 // the saved RDP passwords is in the audit and the log (it was done in silence)
 $pk_ = 'Key-lost-' . bin2hex(random_bytes(6));
@@ -1866,22 +1872,24 @@ $pair = static function () {
 [$smallIn, $smallOut] = $pair();
 [$deadIn, $deadOut]   = $pair();
 $skp('conns')->setValue($sk, [$bigIn, $smallIn, $deadIn]);
-$bigMsg = pack('V', 0) . "\x04" . str_repeat('A', 40000);   // (within any socket buffer: nothing reads it meanwhile)
+// (each piece within any socket's buffer, macOS's 8 KB too: nothing reads it meanwhile. Before, 20,000 bytes waited there
+// for good)
+$bigMsg = pack('V', 0) . "\x04" . str_repeat('A', 12000);
 $frame  = static fn(string $m): string => pack('V', strlen($m)) . $m;
-fwrite($bigOut, substr($frame($bigMsg), 0, 20000));
+fwrite($bigOut, substr($frame($bigMsg), 0, 6000));
 fwrite($smallOut, $frame(pack('V', 1) . "\x01mouse"));
 fclose($smallOut);
 fwrite($deadOut, substr($frame(pack('V', 2) . "\x01lost"), 0, 6));   // a sender that died halfway
 fclose($deadOut);
 usleep(50000);
 $got = $sk->read();
-fwrite($bigOut, substr($frame($bigMsg), 20000));
+fwrite($bigOut, substr($frame($bigMsg), 6000));
 fclose($bigOut);
 usleep(50000);
 $got = array_merge($got, $sk->read());
 check('sessions: messages arriving in pieces at the same time are not mixed (socket mode)',
     [array_map(static fn(string $m): string => strlen($m) > 20 ? substr($m, 0, 2) . strlen($m) : $m, $got), strlen($skp('pending')->getValue($sk))],
-    [["\x04A40001", "\x01mouse"], 0]);
+    [["\x04A12001", "\x01mouse"], 0]);
 // input sent again by the page (refused by the hosting, or its answer lost: see session.js #send): a copy of one already
 // taken is left out; one waited for (those after it held, under 0.5 s) taken in its place and in order, once; one given up
 // (0.5 s with those after it waiting) left out when it comes late
@@ -14752,6 +14760,11 @@ $mk(MuDesk\Config::dir('hosts/x.json.0a1b2c3d.tmp'), true);
 MuDesk\Maintenance::maybe();                     // an hour not gone by: nothing
 $notYet = is_file(MuDesk\Config::dir('hosts/x.json.0a1b2c3d.tmp'));
 // (the temporary folder's names of this installation start with its own: another installation's differ)
+// a session's socket in the temporary folder only while its path fits a Unix socket's (107 bytes on Linux, 103 on macOS,
+// whose folder takes some 50), else in /tmp: before, macOS cut it short, and its file was left behind for good
+check('sessions: a socket of the temporary folder in /tmp when its path there is too long for one (macOS)',
+    [MuDesk\Sessions::sockDir('/var/tmp'), MuDesk\Sessions::sockDir('/' . str_repeat('x', 59)), strlen(MuDesk\Sessions::tmpSock($deadS)) < 104],
+    ['/var/tmp', '/tmp', true]);
 $tmpOwn = [str_starts_with(basename(MuDesk\Sessions::tmpSock($deadS)), MuDesk\Sessions::tmpPrefix()), MuDesk\Sessions::tmpPrefix() !== 'mudesk-0123456789ab-',
     (bool)preg_match('/^mudesk-[0-9a-f]{12}-$/', MuDesk\Sessions::tmpPrefix())];
 @unlink(sys_get_temp_dir() . '/mudesk-0123456789ab-' . $deadS . '.sock');

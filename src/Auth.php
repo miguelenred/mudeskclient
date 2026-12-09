@@ -217,7 +217,7 @@ final class Auth
             return true;
         }
         $keys = [$key => self::NEW_SESSIONS];
-        if (str_ends_with($key, '/64') && ($b = @inet_pton(substr($key, 0, -3))) !== false) {
+        if (str_ends_with($key, '/64') && ($b = Access::pton(substr($key, 0, -3))) !== false) {
             $keys[inet_ntop(substr($b, 0, 6) . str_repeat("\0", 10)) . '/48'] = 4 * self::NEW_SESSIONS;
         }
         // the counts this one goes in (each address's, or all of them together past NEW_SESSIONS_ADDRESSES), or null if one is full
@@ -275,7 +275,7 @@ final class Auth
     public static function addressKey(?string $ip = null): string
     {
         $ip ??= Http::clientIp();
-        $b  = @inet_pton($ip);
+        $b  = Access::pton($ip);
         if ($b === false || strlen($b) !== 16) {
             return $ip;
         }

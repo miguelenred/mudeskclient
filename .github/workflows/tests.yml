@@ -79,17 +79,21 @@ jobs:
           test "$(docker inspect -f '{{.State.Health.Status}}' mudesk)" = healthy
           docker logs mudesk 2>&1 | grep -c 'up to 256 Apache processes at once' > /dev/null
           docker run -d --name mudesk-w300 -e MUDESK_WORKERS=300 -e MUDESK_GATEWAY_OLDER_TRANSPORT=1 -p 8444:443 mudesk
-          # a body that stops coming: ended by Apache after 10 s (400 or 408); with the older transport on, still waited for
-          slow() { (printf 'POST /health.php HTTP/1.1\r\nHost: localhost\r\nContent-Length: 1000\r\n\r\nab'; sleep "$2") \
-            | timeout "$(($2 + 2))" openssl s_client -quiet -connect "localhost:$1" 2> /dev/null | head -1 || true; }
-          slow 8443 20 | grep -cE '^HTTP/1\.1 40[08]' > /dev/null
+          # a body that stops coming: Apache ends it 10 s on and closes the connection; with the older transport on, still
+          # waited for. Counted: the seconds until the connection closes (the client's own limit, 2 s past its sleep, when it
+          # never does); not the answer, PHP's 200 either way, sent once the body is over or ended
+          slow() { local t; t=$(date +%s); (printf 'POST /health.php HTTP/1.1\r\nHost: localhost\r\nContent-Length: 1000\r\n\r\nab'; sleep "$2") \
+            | { timeout "$(($2 + 2))" openssl s_client -quiet -connect "localhost:$1" > /dev/null 2>&1 || true; echo $(($(date +%s) - t)); }; }
+          s=$(slow 8443 20)
+          test "$s" -ge 8
+          test "$s" -le 18
           docker run -d --name mudesk-w5 -e MUDESK_WORKERS=5 -p 8445:443 mudesk
           for p in 8444 8445; do for i in $(seq 1 30); do curl -sk -o /dev/null https://localhost:$p/ && break; sleep 1; done; done
           curl -sk https://localhost:8444/ | grep -c '<title>MuDeskClient</title>' > /dev/null
           curl -sk https://localhost:8445/ | grep -c '<title>MuDeskClient</title>' > /dev/null
           docker logs mudesk-w300 2>&1 | grep -c 'up to 300 Apache processes at once' > /dev/null
           docker logs mudesk-w300 2>&1 | grep -c "the gateway's older transport on" > /dev/null
-          test -z "$(slow 8444 15)"
+          test "$(slow 8444 15)" -ge 15
           docker logs mudesk-w5 2>&1 | grep -c 'MUDESK_WORKERS must be from 10 to 20000; 256 taken' > /dev/null
           docker rm -f mudesk-w300 mudesk-w5
       - name: The WebSocket service answers through Apache (/ws), only to the site's own pages; config.php's websocket => false turns it off

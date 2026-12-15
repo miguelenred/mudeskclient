@@ -114,7 +114,7 @@ final class Status
 
     /**
      * For a monitor: null while the gateway works (its data folder written to, its users and settings read), else what does
-     * not ('data', 'store'). Nothing of the installation is told.
+     * not ('data', 'data_exposed', 'store'). Nothing of the installation is told.
      */
     public static function problem(): ?string
     {

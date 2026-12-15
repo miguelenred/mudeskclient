@@ -13,7 +13,7 @@ Gracias por ayudar. Respeta estas normas:
 7. **Seguridad.** Nunca subas secretos, nombres de equipos reales ni datos personales.
 8. **Cabecera de los archivos.** Todo archivo de código (PHP, JavaScript, CSS, Python, C#, PowerShell, scripts de shell, YAML, el Dockerfile) empieza con la línea `MuDeskClient - https://miguelenred.es/mudeskclient - Apache License 2.0` como comentario. También los archivos de configuración del servidor web y de git (`.htaccess`, `web.config` tras su declaración XML, `.gitignore`, `.gitattributes`, `.dockerignore`), y cada documento lleva `miguelenred.es/mudeskclient` junto a su enlace de idioma; `tests/run.php` lo comprueba.
 
-Miguel Sánchez es el autor: la idea del proyecto es suya, organiza el trabajo y fija la forma de trabajar (las normas de arriba son suyas). Le ayuda la inteligencia artificial. Ver *Autoría y forma de trabajo* en el [README](README.es.md).
+Miguel Sánchez es el autor: la idea del proyecto es suya, organiza el trabajo y fija la forma de trabajar (las normas de arriba son suyas). Ver *Autoría y forma de trabajo* en el [README](README.es.md).
 
 Las contribuciones se aceptan con la licencia Apache 2.0, como el resto del proyecto (sección 5 de la [LICENSE](LICENSE)).
 

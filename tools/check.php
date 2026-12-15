@@ -2,53 +2,217 @@
 // MuDeskClient - https://miguelenred.es/mudeskclient - Apache License 2.0
 declare(strict_types=1);
 /*
- * MuDeskClient - diagnóstico del hosting.
- * 1) Cambia TOKEN (16 caracteres o más).  2) Súbelo a public/ y ábrelo en el navegador.  3) BORRA el fichero al terminar.
- * Sin sintaxis de PHP 8: en un PHP antiguo también se abre y avisa de la versión.
+ * MuDeskClient - hosting diagnostics.
+ * 1) Copy it into public/ and change TOKEN in the copy (16 characters or more, no accents or spaces).  2) Open it in the
+ * browser.  3) DELETE the file when done.
+ * No PHP 8 syntax: an old PHP opens it too and says its version is too old. Its texts in Spanish or English, the first of
+ * the two in the browser's languages, as the application picks them (src/I18n.php accept()).
  */
-const TOKEN = 'CAMBIAR';
-const MEMORIA = 128 << 20;      // memory_limit mínimo: exportar la auditoría (hasta 20 000 filas) y buscar en muchos días
-const CADUCA = 86400;           // segundos desde que se subió o se cambió: después no hace nada (por si se olvida borrarlo)
-const TOKEN_MIN = 16;           // caracteres del token como mínimo: lo elige quien copia el fichero y no hay límite de intentos
+const TOKEN = 'CHANGE-ME';
+const MIN_MEMORY = 128 << 20;   // lowest memory_limit: exporting the audit log (up to 20,000 rows) and searching many days
+const LIFETIME = 86400;         // seconds since it was uploaded or changed: after that it does nothing (in case it is not deleted)
+const TOKEN_MIN = 16;           // least characters of the token: whoever copies the file picks it, and tries are not limited
 
-// caducado (subido o cambiado hace más de un día), con el token sin cambiar o con uno corto (antes, cualquiera: sin límite
-// de intentos, uno corto se adivinaba): ninguna prueba ni ningún formulario
-$subido = max((int)@filemtime(__FILE__), (int)@filectime(__FILE__));   // (un FTP que conserva la fecha: la de creación)
-$malo   = TOKEN === 'CAMBIAR' || strlen(TOKEN) < TOKEN_MIN;
-if (time() - $subido > CADUCA || $malo) {
-    http_response_code($malo ? 403 : 410);
-    header('Content-Type: text/plain; charset=utf-8');
-    header('Cache-Control: no-store');
-    exit($malo ? 'Cambia TOKEN en este fichero por uno de ' . TOKEN_MIN . " caracteres o más para usarlo, y bórralo al terminar.\n"
-        : "Este diagnóstico se subió hace más de un día y ya no funciona: bórralo del servidor (súbelo de nuevo si lo necesitas).\n");
+// every text a person sees, in both languages; the script's ones (js_*) go to the page in its language
+const TEXTS = [
+    'token_unset'         => ['en' => 'Change TOKEN in this file to one of {min} characters or more (letters, digits and signs, without accents or spaces) to use it, and delete it when done.',
+                              'es' => 'Cambia TOKEN en este fichero por uno de {min} caracteres o más (letras, números y signos, sin tildes, eñes ni espacios) para usarlo, y bórralo al terminar.'],
+    'expired'             => ['en' => 'This diagnostics file was uploaded more than a day ago, or its date is ahead of this server\'s clock, and it no longer works: delete it from the server (upload it again if you need it).',
+                              'es' => 'Este diagnóstico se subió hace más de un día, o su fecha va por delante del reloj de este servidor, y ya no funciona: bórralo del servidor (súbelo de nuevo si lo necesitas).'],
+    'own_name'            => ['en' => 'Open this file by its own address, with nothing after its name.', 'es' => 'Abre este fichero por su propia dirección, sin nada detrás de su nombre.'],
+    'bad_token'           => ['en' => 'Invalid or unchanged token', 'es' => 'Token no válido o sin cambiar'],
+    'warn_php'            => ['en' => 'PHP {version}: MuDeskClient needs PHP 8.1, 8.2, 8.3, 8.4, 8.5 or 8.6 (tested with all of them). Change the version in the hosting control panel.',
+                              'es' => 'PHP {version}: MuDeskClient necesita PHP 8.1, 8.2, 8.3, 8.4, 8.5 u 8.6 (probado con todas ellas). Cambia la versión en el panel del hosting.'],
+    'warn_display_errors' => ['en' => 'display_errors is on: a PHP error would show anyone paths and internal data of the server. Turn it off (display_errors = Off) in the hosting control panel, php.ini or .user.ini.',
+                              'es' => 'display_errors está activo: un error de PHP mostraría a cualquiera rutas y datos internos del servidor. Desactívalo (display_errors = Off) en el panel del hosting, php.ini o .user.ini.'],
+    'warn_memory'         => ['en' => 'memory_limit = {value}: exporting the audit log (up to 20,000 rows) and searching many days may run out of memory. Set it to 128M at least.',
+                              'es' => 'memory_limit = {value}: la exportación de la auditoría (hasta 20 000 filas) y las búsquedas en muchos días pueden quedarse sin memoria. Ponlo al menos en 128M.'],
+    'data_missing'        => ['en' => 'The data folder is not found (data_dir in config.php, or data/ next to public/): upload the application first and open it once',
+                              'es' => 'No se encuentra la carpeta de datos (data_dir de config.php, o data/ junto a public/): sube antes la aplicación y ábrela una vez'],
+    'data_unwritable'     => ['en' => 'PHP cannot write in the data folder', 'es' => 'PHP no puede escribir en la carpeta de datos'],
+    'rdp_bad_target'      => ['en' => 'Invalid host or port', 'es' => 'Host o puerto no válido'],
+    'rdp_no_address'      => ['en' => 'No address found for that name (DNS)', 'es' => 'No se encuentra la dirección de ese nombre (DNS)'],
+    'rdp_denied'          => ['en' => 'Address not allowed: {addresses} (this server itself, link-local or cloud metadata; the application does not connect to it either)',
+                              'es' => 'Dirección no permitida: {addresses} (este mismo servidor, enlace local o metadatos de la nube; la aplicación tampoco se conecta a ella)'],
+    'rdp_tcp_hint'        => ['en' => 'Check that the computer is on, the address and the port (the one that computer uses: 3389 unless it was changed), and that no firewall blocks it: the Windows one on the remote computer, the one of the router or the company network, and the hosting one, which sometimes does not let connections out to other ports (ask the provider).',
+                              'es' => 'Comprueba que el equipo está encendido, la dirección y el puerto (el que use ese equipo: 3389 si no se cambió), y que ningún cortafuegos lo bloquea: el de Windows en el equipo remoto, el del router o la red de la empresa, y el del hosting, que a veces no deja salir a otros puertos (pregunta al proveedor).'],
+    'rdp_not_rdp'         => ['en' => 'The answer is not RDP', 'es' => 'La respuesta no es RDP'],
+    'rdp_classic_only'    => ['en' => 'No negotiation: classic RDP security only', 'es' => 'Sin negociación: solo seguridad RDP clásica'],
+    'rdp_refused'         => ['en' => 'Negotiation refused: {reason}', 'es' => 'Negociación rechazada: {reason}'],
+    'neg_tls_required'    => ['en' => 'TLS required', 'es' => 'TLS obligatorio'],
+    'neg_tls_not_allowed' => ['en' => 'TLS not allowed', 'es' => 'TLS no permitido'],
+    'neg_no_certificate'  => ['en' => 'no certificate', 'es' => 'sin certificado'],
+    'neg_nla_required'    => ['en' => 'NLA required', 'es' => 'NLA obligatorio'],
+    'neg_tls_user_auth'   => ['en' => 'TLS with user authentication', 'es' => 'TLS con autenticación de usuario'],
+    'proto_classic'       => ['en' => 'classic RDP', 'es' => 'RDP clásico'],
+    'proto_nla_extended'  => ['en' => 'extended NLA', 'es' => 'NLA extendido'],
+    'tls_failed'          => ['en' => 'TLS failed: {message}', 'es' => 'Fallo TLS: {message}'],
+    'cert_unreadable'     => ['en' => 'its certificate could not be read', 'es' => 'no se pudo leer su certificado'],
+    'rdp_slow'            => ['en' => 'The remote computer did not give its whole answer within 10 s', 'es' => 'El equipo remoto no dio su respuesta entera en 10 s'],
+    'title'               => ['en' => 'MuDeskClient · diagnostics', 'es' => 'MuDeskClient · diagnóstico'],
+    'heading'             => ['en' => 'MuDeskClient · hosting diagnostics', 'es' => 'MuDeskClient · diagnóstico del hosting'],
+    'token_placeholder'   => ['en' => 'TOKEN in the file', 'es' => 'TOKEN del fichero'],
+    'env_legend'          => ['en' => 'PHP environment', 'es' => 'Entorno PHP'],
+    'rdp_legend'          => ['en' => 'Outgoing RDP connection', 'es' => 'Conexión RDP saliente'],
+    'rdp_host'            => ['en' => 'IP or domain of the computer', 'es' => 'IP o dominio del equipo'],
+    'stream_legend'       => ['en' => 'Long request (streaming)', 'es' => 'Petición larga (streaming)'],
+    'seconds'             => ['en' => 'seconds', 'es' => 'segundos'],
+    'ping_legend'         => ['en' => 'Round-trip latency', 'es' => 'Latencia ida y vuelta'],
+    'ping_measure'        => ['en' => 'Measure (20 requests)', 'es' => 'Medir (20 peticiones)'],
+    'data_legend'         => ['en' => 'Data folder reachable from the web', 'es' => 'Carpeta de datos accesible desde la web'],
+    'processes_legend'    => ['en' => 'PHP processes at once', 'es' => 'Procesos PHP a la vez'],
+    'processes_requests'  => ['en' => 'requests of 1 s at once', 'es' => 'peticiones de 1 s a la vez'],
+    'check'               => ['en' => 'Check', 'es' => 'Comprobar'],
+    'test'                => ['en' => 'Test', 'es' => 'Probar'],
+    'start'               => ['en' => 'Start', 'es' => 'Iniciar'],
+    'stop'                => ['en' => 'Stop', 'es' => 'Parar'],
+    'measure'             => ['en' => 'Measure', 'es' => 'Medir'],
+    'js_no_answer'        => ['en' => 'no answer', 'es' => 'sin respuesta'],
+    'js_data_open'        => ['en' => 'The data folder can be downloaded from the web ({urls}): anyone could read users, connections and the audit log. The server does not apply its .htaccess / web.config: move it out of the web root (data_dir in config.php) or deny access with the rules in docs/HOSTING.md.',
+                              'es' => 'La carpeta de datos se puede descargar desde la web ({urls}): cualquiera podría leer usuarios, conexiones y la auditoría. El servidor no aplica sus .htaccess / web.config: sácala de la raíz web (data_dir en config.php) o niega el acceso con las reglas de docs/es/HOSTING.md.'],
+    'js_data_folder'      => ['en' => 'Data folder: {folder}', 'es' => 'Carpeta de datos: {folder}'],
+    'js_data_inside'      => ['en' => 'It is inside the web root: only its .htaccess / web.config protect it', 'es' => 'Está dentro de la raíz web: solo la protegen sus .htaccess / web.config'],
+    'js_data_outside'     => ['en' => 'Its real path is outside the web root (it is tried beside this page all the same: a link may bring it in)', 'es' => 'Su ruta real está fuera de la raíz web (se prueba igualmente junto a esta página: un enlace podría meterla)'],
+    'js_downloaded'       => ['en' => 'DOWNLOADED', 'es' => 'DESCARGADO'],
+    'js_protected'        => ['en' => 'protected', 'es' => 'protegido'],
+    'js_data_bad'         => ['en' => 'BAD: the test file was downloaded', 'es' => 'MAL: el fichero de prueba se descargó'],
+    'js_data_ok'          => ['en' => 'OK: the test file could not be downloaded', 'es' => 'OK: el fichero de prueba no se pudo descargar'],
+    'js_sending'          => ['en' => 'Sending {n} requests of 1 s at once…', 'es' => 'Lanzando {n} peticiones de 1 s a la vez…'],
+    'js_refused_none'     => ['en' => 'The server refuses PHP requests (HTTP {codes}) past {max} at once: not enough even for one RDP session, which needs up to 5 at once (its own and those of the keyboard and mouse). Ask the hosting for more entry processes.',
+                              'es' => 'El servidor rechaza peticiones PHP (HTTP {codes}) al pasar de {max} a la vez: no alcanza ni para una sesión RDP, que necesita hasta 5 a la vez (la suya y las del teclado y el ratón). Pide al hosting más procesos de entrada (entry processes).'],
+    'js_refused_keep'     => ['en' => 'The server refuses PHP requests (HTTP {codes}) past {max} at once: set “RDP sessions at once” (max_sessions_total, in Administration → Settings) to {keep} at most. Each RDP session needs up to 5 requests at once (its own and those of the keyboard and mouse), and those the server refuses wait to be sent again.',
+                              'es' => 'El servidor rechaza peticiones PHP (HTTP {codes}) al pasar de {max} a la vez: pon «Sesiones RDP a la vez» (max_sessions_total, en Administración → Ajustes) como mucho en {keep}. Cada sesión RDP necesita hasta 5 peticiones a la vez (la suya y las del teclado y el ratón), y las que el servidor rechaza esperan a reintentarse.'],
+    'js_refused_result'   => ['en' => 'Requests at once: {max} of {n}; refused without running: {refused} (HTTP {codes})',
+                              'es' => 'Peticiones a la vez: {max} de {n}; rechazadas sin ejecutarse: {refused} (HTTP {codes})'],
+    'js_not_enough'       => ['en' => 'Not enough for MuDeskClient.', 'es' => 'No alcanza para MuDeskClient.'],
+    'js_keep_at_most'     => ['en' => 'max_sessions_total: {keep} at most.', 'es' => 'max_sessions_total: como mucho {keep}.'],
+    'js_request'          => ['en' => 'request', 'es' => 'petición'],
+    'js_requests'         => ['en' => 'requests', 'es' => 'peticiones'],
+    'js_served_none'      => ['en' => 'The server only serves {max} PHP {requests} at once: not enough even for one RDP session, which takes a PHP process while it lasts, because the keyboard, the mouse and the web need others free. Ask the hosting for more PHP processes (for example pm.max_children in PHP-FPM).',
+                              'es' => 'El servidor solo atiende {max} {requests} PHP a la vez: no alcanza ni para una sesión RDP, que ocupa un proceso PHP mientras dura, porque el teclado, el ratón y la web necesitan otros libres. Pide al hosting más procesos PHP (por ejemplo pm.max_children de PHP-FPM).'],
+    'js_served_keep'      => ['en' => 'The server serves {max} PHP requests at once: set “RDP sessions at once” (max_sessions_total, in Administration → Settings) below that, to {keep} at most. Each RDP session takes a PHP process while it lasts, and the keyboard, the mouse and the web need some free.',
+                              'es' => 'El servidor atiende {max} peticiones PHP a la vez: pon «Sesiones RDP a la vez» (max_sessions_total, en Administración → Ajustes) por debajo, como mucho en {keep}. Cada sesión RDP ocupa un proceso PHP mientras dura, y el teclado, el ratón y la web necesitan alguno libre.'],
+    'js_served_result'    => ['en' => 'Requests at once: {max} of {n} (distinct processes: {pids}, {protocol})',
+                              'es' => 'Peticiones a la vez: {max} de {n} (procesos distintos: {pids}, {protocol})'],
+    'js_or_more'          => ['en' => '{max} or more', 'es' => '{max} o más'],
+    'js_all_at_once'      => ['en' => 'All at once: repeat with more requests to find the limit.', 'es' => 'Todas a la vez: repite con más peticiones para encontrar el límite.'],
+    'js_http1_limit'      => ['en' => 'Over HTTP/1.1 the browser opens no more than 6 connections to the server: more cannot be measured from here.',
+                              'es' => 'Con HTTP/1.1 el navegador no abre más de 6 conexiones al servidor: desde aquí no se puede medir más.'],
+    'js_stay_below'       => ['en' => 'max_sessions_total must stay below the number of PHP processes the server takes.',
+                              'es' => 'max_sessions_total debe quedar por debajo del número de procesos PHP que admita el servidor.'],
+    'js_ping_result'      => ['en' => 'Average: {avg} ms · Max: {max} ms', 'es' => 'Media: {avg} ms · Máx: {max} ms'],
+    'js_connecting'       => ['en' => 'Connecting…', 'es' => 'Conectando…'],
+    'js_stream_running'   => ['en' => 'Running: {s} s of {target} s', 'es' => 'En curso: {s} s de {target} s'],
+    'js_stream_lag'       => ['en' => 'Max. buffering delay: {lag} ms', 'es' => 'Retraso máx. por búfer: {lag} ms'],
+    'js_stream_ok'        => ['en' => 'OK: it lasted {s} s of {target} s', 'es' => 'OK: aguantó {s} s de {target} s'],
+    'js_stream_cut'       => ['en' => 'CUT after {s} s of {target} s', 'es' => 'CORTADA a los {s} s de {target} s'],
+    'js_stream_stopped'   => ['en' => 'Stopped after {s} s', 'es' => 'Parada a los {s} s'],
+    'js_stream_error'     => ['en' => 'Error: {message} (after {s} s)', 'es' => 'Error: {message} (a los {s} s)'],
+];
+
+// expired (uploaded or changed more than a day ago), or with the token unchanged or a short one (before, any: with no
+// limit of tries, a short one could be guessed): no test and no form
+// (a date ahead of the clock, kept by an FTP client: before, it never expired. A token of other characters than ASCII's
+// letters, digits and signs: a browser cannot send it in a header, so it never worked, and nothing said why)
+$uploaded = max((int)@filemtime(__FILE__), (int)@filectime(__FILE__));   // (an FTP client that keeps the date: the creation one)
+$bad      = TOKEN === 'CHANGE-ME' || strlen(TOKEN) < TOKEN_MIN || !preg_match('/^[\x21-\x7e]+$/D', TOKEN);
+header('Vary: Accept-Language');                  // (each answer in the browser's language)
+header('Cache-Control: no-store');
+header('X-Content-Type-Options: nosniff');
+header('Content-Type: text/plain; charset=utf-8');   // (the page and the JSON answers say their own)
+if (time() - $uploaded > LIFETIME || $uploaded > time() + 300 || $bad) {
+    http_response_code($bad ? 403 : 410);
+    exit(t($bad ? 'token_unset' : 'expired', ['min' => TOKEN_MIN]) . "\n");
+}
+// opened by its own name only: with more after it (check.php/x, check.php/), the page's relative addresses lead elsewhere,
+// and the data folder's test asked for other files than the folder's (before, it said OK while the folder could be
+// downloaded)
+$path = rawurldecode((string)strtok((string)($_SERVER['REQUEST_URI'] ?? ''), '?'));
+if ($path !== '' && strcasecmp(substr($path, -strlen(basename(__FILE__)) - 1), '/' . basename(__FILE__)) !== 0) {
+    http_response_code(404);
+    exit(t('own_name') . "\n");
 }
 
 if (isset($_GET['a'])) {
-    if ($malo || !hash_equals(TOKEN, (string)($_SERVER['HTTP_X_TOKEN'] ?? ''))) {
+    if ($bad || !hash_equals(TOKEN, (string)($_SERVER['HTTP_X_TOKEN'] ?? ''))) {
         http_response_code(403);
-        exit('Token no válido o sin cambiar');
+        exit(t('bad_token'));
     }
-    switch ($_GET['a']) {
-        case 'env':       env();       break;
-        case 'rdp':       rdp();       break;
-        case 'stream':    stream();    break;
-        case 'ping':      echo 'ok';   break;
-        case 'datos':     datos();     break;
-        case 'datos_fin': datosFin();  break;
-        case 'espera':    espera();    break;
-        default:          http_response_code(400);
+    switch (arg('a')) {
+        case 'env':      env();      break;
+        case 'rdp':      rdp();      break;
+        case 'stream':   stream();   break;
+        case 'ping':     echo 'ok';  break;
+        case 'data':     data();     break;
+        case 'data_end': dataEnd();  break;
+        case 'wait':     wait();     break;
+        default:         http_response_code(400);
     }
     exit;
 }
 
+/**
+ * The page's language: the first of 'es' and 'en' in the browser's Accept-Language, else 'en', as the application picks it
+ * (src/I18n.php accept(): this file goes alone, without it). The header only picks one of the two and is never shown.
+ */
+function lang(): string
+{
+    static $lang = null;
+    if ($lang === null) {
+        $lang = 'en';
+        foreach (explode(',', (string)($_SERVER['HTTP_ACCEPT_LANGUAGE'] ?? '')) as $l) {
+            $l = strtolower(substr(trim($l), 0, 2));
+            if ($l === 'es' || $l === 'en') {
+                $lang = $l;
+                break;
+            }
+        }
+    }
+    return $lang;
+}
+
+/** A text in the page's language, its {placeholders} filled in. */
+function t(string $key, array $vars = []): string
+{
+    $pairs = [];
+    foreach ($vars as $k => $v) {
+        $pairs['{' . $k . '}'] = (string)$v;
+    }
+    return strtr(TEXTS[$key][lang()], $pairs);
+}
+
+/** A text for the HTML page, escaped. */
+function h(string $key): string
+{
+    return htmlspecialchars(t($key), ENT_QUOTES, 'UTF-8');
+}
+
+/** The script's texts (js_*, without that prefix) in the page's language, as JSON with nothing that could end its script block. */
+function scriptTexts(): string
+{
+    $js = [];
+    foreach (TEXTS as $key => $text) {
+        if (strncmp($key, 'js_', 3) === 0) {
+            $js[substr($key, 3)] = $text[lang()];
+        }
+    }
+    return (string)json_encode($js, JSON_HEX_TAG | JSON_HEX_AMP | JSON_HEX_APOS | JSON_HEX_QUOT | JSON_UNESCAPED_SLASHES | JSON_UNESCAPED_UNICODE);
+}
+
+/** $d as the answer (a text that is not UTF-8 replaced: before, it gave an empty answer) */
 function json(array $d): void
 {
     header('Content-Type: application/json; charset=utf-8');
-    header('Cache-Control: no-store');
-    echo json_encode($d, JSON_PRETTY_PRINT | JSON_UNESCAPED_SLASHES | JSON_UNESCAPED_UNICODE);
+    echo json_encode($d, JSON_PRETTY_PRINT | JSON_UNESCAPED_SLASHES | JSON_UNESCAPED_UNICODE | (defined('JSON_INVALID_UTF8_SUBSTITUTE') ? JSON_INVALID_UTF8_SUBSTITUTE : 0));
 }
 
-/** Valor de php.ini en bytes ('128M', '1G', '-1'...). */
+/** A request's parameter as text, '' when there is none or it is not text (a list, h[]=: before, PHP's warning with this file's path) */
+function arg(string $k): string
+{
+    return isset($_GET[$k]) && is_string($_GET[$k]) ? $_GET[$k] : '';
+}
+
+/** A php.ini value in bytes ('128M', '1G', '-1'...). */
 function bytes(string $v): int
 {
     $n = (int)$v;
@@ -56,28 +220,28 @@ function bytes(string $v): int
     return $u === 'g' ? $n << 30 : ($u === 'm' ? $n << 20 : ($u === 'k' ? $n << 10 : $n));
 }
 
-/** Ruta con barras normales, terminada en barra (y en minúsculas en Windows), para comparar carpetas. */
-function carpeta(string $p): string
+/** A path with forward slashes and a trailing one (lower case on Windows), to compare folders. */
+function normDir(string $p): string
 {
     $p = rtrim(str_replace('\\', '/', $p), '/') . '/';
     return DIRECTORY_SEPARATOR === '\\' ? strtolower($p) : $p;
 }
 
-/** Avisos del entorno: versión de PHP, display_errors, memory_limit. */
-function avisos(): array
+/** Warnings about the environment: PHP version, display_errors, memory_limit. */
+function warnings(): array
 {
-    $a = [];
+    $w = [];
     if (PHP_VERSION_ID < 80100 || PHP_VERSION_ID >= 80700) {
-        $a[] = 'PHP ' . PHP_VERSION . ': MuDeskClient necesita PHP 8.1, 8.2, 8.3, 8.4, 8.5 u 8.6 (probado con todas ellas). Cambia la versión en el panel del hosting.';
+        $w[] = t('warn_php', ['version' => PHP_VERSION]);
     }
     if (!in_array(strtolower(trim((string)ini_get('display_errors'))), ['', '0', 'off', 'false', 'no', 'none'], true)) {
-        $a[] = 'display_errors está activo: un error de PHP mostraría a cualquiera rutas y datos internos del servidor. Desactívalo (display_errors = Off) en el panel del hosting, php.ini o .user.ini.';
+        $w[] = t('warn_display_errors');
     }
     $mem = bytes((string)ini_get('memory_limit'));
-    if ($mem !== -1 && $mem < MEMORIA) {
-        $a[] = 'memory_limit = ' . ini_get('memory_limit') . ': la exportación de la auditoría (hasta 20 000 filas) y las búsquedas en muchos días pueden quedarse sin memoria. Ponlo al menos en 128M.';
+    if ($mem !== -1 && $mem < MIN_MEMORY) {
+        $w[] = t('warn_memory', ['value' => ini_get('memory_limit')]);
     }
-    return $a;
+    return $w;
 }
 
 function env(): void
@@ -97,15 +261,15 @@ function env(): void
         @unlink($sock);
     }
     json([
-        'avisos'              => avisos(),
+        'warnings'            => warnings(),
         'php'                 => PHP_VERSION,
-        'php_8_1_o_superior'  => PHP_VERSION_ID >= 80100,
+        'php_8_1_or_later'    => PHP_VERSION_ID >= 80100,
         'sapi'                => PHP_SAPI,
-        'servidor'            => $_SERVER['SERVER_SOFTWARE'] ?? '',
-        'so'                  => PHP_OS_FAMILY,
+        'server'              => $_SERVER['SERVER_SOFTWARE'] ?? '',
+        'os'                  => PHP_OS_FAMILY,
         'openssl'             => $ssl ? OPENSSL_VERSION_TEXT : false,
         'aes_256_gcm'         => $ssl && in_array('aes-256-gcm', openssl_get_cipher_methods(), true),
-        'funciones'           => $fn,
+        'functions'           => $fn,
         'max_execution_time'  => ini_get('max_execution_time'),
         'set_time_limit_ok'   => $fn['set_time_limit'] && set_time_limit(0),
         'output_buffering'    => ini_get('output_buffering'),
@@ -114,13 +278,13 @@ function env(): void
         'display_errors'      => ini_get('display_errors'),
         'post_max_size'       => ini_get('post_max_size'),
         'upload_max_filesize' => ini_get('upload_max_filesize'),
-        'tmp_escribible'      => is_writable(sys_get_temp_dir()),
-        'dir_escribible'      => is_writable(__DIR__),
+        'tmp_writable'        => is_writable(sys_get_temp_dir()),
+        'dir_writable'        => is_writable(__DIR__),
         'unix_socket'         => $unix,
     ]);
 }
 
-/** Carpeta de datos de la aplicación: la de config.php (data_dir) o data/ junto a public/; null si aún no existe. */
+/** The application's data folder: config.php's data_dir, or data/ next to public/; null while it does not exist. */
 function dataDir(): ?string
 {
     $root = dirname(__DIR__);
@@ -129,52 +293,63 @@ function dataDir(): ?string
     return is_dir($dir) ? (realpath($dir) ?: $dir) : null;
 }
 
-/** Deja en la carpeta de datos un fichero de prueba con un contenido al azar: el navegador intenta descargarlo. */
-function datos(): void
+/** Leaves a test file with random content in the data folder: the browser tries to download it. */
+function data(): void
 {
     $dir = dataDir();
     if ($dir === null) {
-        json(['error' => 'No se encuentra la carpeta de datos (data_dir de config.php, o data/ junto a public/): sube antes la aplicación y ábrela una vez']);
+        json(['error' => t('data_missing')]);
         return;
     }
-    foreach (glob($dir . '/mudesk-check-*.txt') ?: [] as $f) {      // restos de una prueba que no terminó
+    foreach (glob($dir . '/mudesk-check-*.txt') ?: [] as $f) {      // left by a test that did not finish
         @unlink($f);
     }
     $name  = 'mudesk-check-' . bin2hex(random_bytes(8)) . '.txt';
     $token = bin2hex(random_bytes(16));
     if (@file_put_contents("$dir/$name", $token) === false) {
-        json(['carpeta' => $dir, 'error' => 'PHP no puede escribir en la carpeta de datos']);
+        json(['folder' => $dir, 'error' => t('data_unwritable')]);
         return;
     }
     $doc    = realpath((string)($_SERVER['DOCUMENT_ROOT'] ?? '')) ?: '';
-    $inside = $doc !== '' && strpos(carpeta($dir), carpeta($doc)) === 0;
-    json(['carpeta' => $dir, 'dentro_de_la_raiz_web' => $inside, 'fichero' => $name, 'contenido' => $token,
-          'url' => $inside ? substr(carpeta($dir), strlen(carpeta($doc)) - 1) . $name : null]);
+    $inside = $doc !== '' && strpos(normDir($dir), normDir($doc)) === 0;
+    json(['folder' => $dir, 'inside_web_root' => $inside, 'file' => $name, 'content' => $token,
+          'url' => $inside ? substr(normDir($dir), strlen(normDir($doc)) - 1) . $name : null]);
 }
 
-function datosFin(): void
+function dataEnd(): void
 {
-    $name = (string)($_GET['f'] ?? '');
+    $name = arg('f');
     $dir  = dataDir();
-    if ($dir !== null && preg_match('/^mudesk-check-[0-9a-f]{16}\.txt$/', $name)) {
+    if ($dir !== null && preg_match('/^mudesk-check-[0-9a-f]{16}\.txt$/D', $name)) {
         @unlink("$dir/$name");
     }
     echo 'ok';
 }
 
-/** Petición que espera: el navegador lanza varias a la vez y cuenta cuántas atiende el servidor al mismo tiempo. */
-function espera(): void
+/** A request that waits: the browser sends several at once and counts how many the server serves at the same time. */
+function wait(): void
 {
     $ms = max(100, min(5000, (int)($_GET['ms'] ?? 1000)));
     $t  = microtime(true);
     usleep($ms * 1000);
-    json(['inicio' => $t, 'fin' => microtime(true), 'pid' => function_exists('getmypid') ? getmypid() : 0, 'protocolo' => $_SERVER['SERVER_PROTOCOL'] ?? '']);
+    json(['start' => $t, 'end' => microtime(true), 'pid' => function_exists('getmypid') ? getmypid() : 0, 'protocol' => $_SERVER['SERVER_PROTOCOL'] ?? '']);
 }
 
-function readn($s, int $n): string
+/**
+ * Up to $n bytes of $s: those that came by $until (microtime), none more than 5 s after the one before. A server that
+ * sends them one by one, each within those 5 s, holds the test no longer (before, until PHP's max_execution_time ended it
+ * with a fatal error)
+ */
+function readn($s, int $n, float $until): string
 {
     $b = '';
-    while (strlen($b) < $n && !feof($s)) {
+    while (strlen($b) < $n && !feof($s) && ($left = $until - microtime(true)) > 0) {
+        $r    = array($s);
+        $w    = $e = null;
+        $wait = min($left, 5.0);
+        if (!@stream_select($r, $w, $e, (int)$wait, (int)(($wait - (int)$wait) * 1000000))) {
+            break;
+        }
         $c = fread($s, $n - strlen($b));
         if ($c === false || $c === '') {
             break;
@@ -184,8 +359,8 @@ function readn($s, int $n): string
     return $b;
 }
 
-/** Direcciones IPv4 e IPv6 de un nombre ([] si no tiene o no es un nombre). */
-function direcciones(string $name): array
+/** The IPv4 and IPv6 addresses of a name ([] when it has none or is not a name). */
+function addresses(string $name): array
 {
     if (!preg_match('~^[a-z0-9.-]+$~', $name)) {
         return [];
@@ -200,11 +375,11 @@ function direcciones(string $name): array
 }
 
 /**
- * Si es una dirección a la que la aplicación no se conecta con todos los equipos permitidos (Access::unsafe y Access::own):
- * este mismo servidor (loopback, 0.0.0.0/8, :: y sus propias direcciones), enlace local (169.254.0.0/16 con los metadatos de la nube, fe80::/10) y los metadatos
- * de otras nubes (100.100.100.200, fd00:ec2::254), también como IPv4 dentro de IPv6.
+ * Whether it is an address the application does not connect to with every computer allowed (Access::unsafe and Access::own):
+ * this server itself (loopback, 0.0.0.0/8, :: and its own addresses), link-local (169.254.0.0/16 with the cloud metadata, fe80::/10) and
+ * other clouds' metadata (100.100.100.200, fd00:ec2::254), also as IPv4 inside IPv6.
  */
-function inseguro(string $ip): bool
+function unsafe(string $ip): bool
 {
     $b = (string)@inet_pton($ip);
     $p = substr($b, 0, 12);
@@ -214,7 +389,7 @@ function inseguro(string $ip): bool
     if ($b === inet_pton('fd00:ec2::254')) {
         return true;
     }
-    if (in_array($b, propias(), true)) {          // las direcciones de este servidor (Access::own): se quedan en él, como 127.0.0.1
+    if (in_array($b, own(), true)) {              // this server's addresses (Access::own): they stay in it, as 127.0.0.1 does
         return true;
     }
     if (strlen($b) === 4) {
@@ -223,19 +398,19 @@ function inseguro(string $ip): bool
     return strlen($b) !== 16 || ltrim($b, "\0") === '' || ltrim($b, "\0") === "\1" || ($b[0] === "\xfe" && (ord($b[1]) & 0xc0) === 0x80);
 }
 
-/** Las direcciones de este servidor (sus interfaces de red y la de la petición), en binario e IPv4 dentro de IPv6 como IPv4. */
-function propias(): array
+/** This server's addresses (its network interfaces' and the request's), in binary, IPv4 inside IPv6 as IPv4. */
+function own(): array
 {
-    static $propias = null;
-    if ($propias === null) {
-        $propias = array();
-        $todas   = array((string)(isset($_SERVER['SERVER_ADDR']) ? $_SERVER['SERVER_ADDR'] : ''));
+    static $own = null;
+    if ($own === null) {
+        $own = array();
+        $all = array((string)(isset($_SERVER['SERVER_ADDR']) ? $_SERVER['SERVER_ADDR'] : ''));
         foreach (function_exists('net_get_interfaces') ? (@net_get_interfaces() ?: array()) : array() as $if) {
             foreach (isset($if['unicast']) ? (array)$if['unicast'] : array() as $u) {
-                $todas[] = (string)(isset($u['address']) ? $u['address'] : '');
+                $all[] = (string)(isset($u['address']) ? $u['address'] : '');
             }
         }
-        foreach ($todas as $a) {
+        foreach ($all as $a) {
             $b = @inet_pton($a);
             if ($b === false) {
                 continue;
@@ -244,36 +419,38 @@ function propias(): array
             if (strlen($b) === 16 && ($p === "\0\0\0\0\0\0\0\0\0\0\xff\xff" || $p === "\0\x64\xff\x9b\0\0\0\0\0\0\0\0" || $p === str_repeat("\0", 12))) {
                 $b = substr($b, 12);
             }
-            $propias[] = $b;
+            $own[] = $b;
         }
     }
-    return $propias;
+    return $own;
 }
 
 function rdp(): void
 {
-    $host = trim((string)($_GET['h'] ?? ''));
-    $port = (int)($_GET['p'] ?? 3389);
-    $r    = ['host' => $host, 'puerto' => $port];
-    if ($host === '' || $port < 1 || $port > 65535) {
-        json($r + ['error' => 'Host o puerto no válido']);
+    $host = trim(arg('h'));
+    $port = isset($_GET['p']) ? (int)arg('p') : 3389;
+    $r    = ['host' => $host, 'port' => $port];
+    // (a name or an address, nothing else: before, any text went to PHP's error log as it came, and whoever had the token
+    // could write lines of their own in it with a new line in the host)
+    if (!preg_match('/^\[?[A-Za-z0-9._:-]{1,253}\]?$/D', $host) || $port < 1 || $port > 65535) {   // (no zone: link-local is refused)
+        json($r + ['error' => t('rdp_bad_target')]);
         return;
     }
-    // la dirección, comprobada como la comprueba la aplicación con todos los equipos permitidos (lo predeterminado), y la
-    // misma la que se usa (un DNS que cambiara entre comprobar y conectar no lleva a otra). Antes cualquier destino: quien
-    // tuviera el token podía sondear desde el hosting este mismo servidor y los metadatos de la nube. Cada prueba queda
-    // en el registro de errores de PHP, con quién la pidió
+    // the address checked as the application checks it with every computer allowed (the default), and the same one used
+    // (a DNS that changed between checking and connecting does not lead to another). Before, any target: whoever had the
+    // token could probe this very server and the cloud metadata from the hosting. Each test is written in PHP's error log,
+    // with who asked for it
     $name = strtolower(trim($host, ' []'));
-    $ips  = @inet_pton($name) !== false ? [$name] : direcciones($name);
-    $deny = array_values(array_filter($ips, 'inseguro'));
-    error_log("MuDeskClient check.php: prueba de RDP saliente a $host:$port pedida desde " . ($_SERVER['REMOTE_ADDR'] ?? '?')
-        . ($ips === [] ? ' (nombre no encontrado)' : ($deny !== [] ? ' (rechazada: ' . implode(', ', $deny) . ')' : '')));
+    $ips  = @inet_pton($name) !== false ? [$name] : addresses($name);
+    $deny = array_values(array_filter($ips, 'unsafe'));
+    error_log("MuDeskClient check.php: outgoing RDP test to $host:$port asked from " . ($_SERVER['REMOTE_ADDR'] ?? '?')
+        . ($ips === [] ? ' (name not found)' : ($deny !== [] ? ' (refused: ' . implode(', ', $deny) . ')' : '')));
     if ($ips === []) {
-        json($r + ['error' => 'No se encuentra la dirección de ese nombre (DNS)']);
+        json($r + ['error' => t('rdp_no_address')]);
         return;
     }
     if ($deny !== []) {
-        json($r + ['error' => 'Dirección no permitida: ' . implode(', ', $deny) . ' (este mismo servidor, enlace local o metadatos de la nube; la aplicación tampoco se conecta a ella)']);
+        json($r + ['error' => t('rdp_denied', ['addresses' => implode(', ', $deny)])]);
         return;
     }
     $ssl = ['verify_peer' => false, 'verify_peer_name' => false, 'capture_peer_cert' => true];
@@ -281,9 +458,7 @@ function rdp(): void
     $t   = microtime(true);
     $s   = @stream_socket_client('tcp://' . (strpos($ips[0], ':') !== false ? "[$ips[0]]" : $ips[0]) . ":$port", $en, $es, 5, STREAM_CLIENT_CONNECT, $ctx);
     if (!$s) {
-        json($r + ['error' => "TCP: $es ($en)", 'pista' => 'Comprueba que el equipo está encendido, la dirección y el puerto (el que use ese equipo: 3389 si no se cambió), '
-            . 'y que ningún cortafuegos lo bloquea: el de Windows en el equipo remoto, el del router o la red de la empresa, '
-            . 'y el del hosting, que a veces no deja salir a otros puertos (pregunta al proveedor).']);
+        json($r + ['error' => "TCP: $es ($en)", 'hint' => t('rdp_tcp_hint')]);
         return;
     }
     $r['tcp_ms'] = round((microtime(true) - $t) * 1000, 1);
@@ -291,26 +466,32 @@ function rdp(): void
 
     // X.224 Connection Request + RDP_NEG_REQ (TLS | NLA)
     fwrite($s, "\x03\x00\x00\x13\x0e\xe0\x00\x00\x00\x00\x00\x01\x00\x08\x00\x03\x00\x00\x00");
-    $resp = readn($s, 19);
+    $until = microtime(true) + 10;
+    $resp  = readn($s, 19, $until);
+    if (strlen($resp) < 19 && microtime(true) >= $until) {
+        fclose($s);
+        json($r + ['error' => t('rdp_slow')]);
+        return;
+    }
     if (strlen($resp) < 11 || $resp[0] !== "\x03" || $resp[5] !== "\xd0") {
         fclose($s);
-        json($r + ['error' => 'La respuesta no es RDP']);
+        json($r + ['error' => t('rdp_not_rdp')]);
         return;
     }
     if (strlen($resp) < 19) {
         fclose($s);
-        json($r + ['error' => 'Sin negociación: solo seguridad RDP clásica']);
+        json($r + ['error' => t('rdp_classic_only')]);
         return;
     }
     $type = ord($resp[11]);
     $val  = unpack('V', $resp, 15)[1];
     if ($type === 3) {
-        $fail = [1 => 'TLS obligatorio', 2 => 'TLS no permitido', 3 => 'sin certificado', 5 => 'NLA obligatorio', 6 => 'TLS con autenticación de usuario'];
+        $fail = [1 => t('neg_tls_required'), 2 => t('neg_tls_not_allowed'), 3 => t('neg_no_certificate'), 5 => t('neg_nla_required'), 6 => t('neg_tls_user_auth')];
         fclose($s);
-        json($r + ['error' => 'Negociación rechazada: ' . ($fail[$val] ?? $val)]);
+        json($r + ['error' => t('rdp_refused', ['reason' => $fail[$val] ?? $val])]);
         return;
     }
-    $r['protocolo'] = [0 => 'RDP clásico', 1 => 'TLS', 2 => 'NLA (CredSSP)', 8 => 'NLA extendido'][$val] ?? $val;
+    $r['protocol'] = [0 => t('proto_classic'), 1 => 'TLS', 2 => 'NLA (CredSSP)', 8 => t('proto_nla_extended')][$val] ?? $val;
 
     if ($val !== 0) {
         $m = STREAM_CRYPTO_METHOD_TLSv1_0_CLIENT | STREAM_CRYPTO_METHOD_TLSv1_1_CLIENT | STREAM_CRYPTO_METHOD_TLSv1_2_CLIENT
@@ -321,13 +502,15 @@ function rdp(): void
             $c           = stream_get_meta_data($s)['crypto'] ?? [];
             $r['tls']    = trim(($c['protocol'] ?? '') . ' ' . ($c['cipher_name'] ?? ''));
             $cert        = stream_context_get_params($s)['options']['ssl']['peer_certificate'] ?? null;
-            if ($cert) {
-                $x                     = openssl_x509_parse($cert);
-                $r['certificado_cn']   = $x['subject']['CN'] ?? '';
-                $r['certificado_hasta'] = date('Y-m-d', $x['validTo_time_t']);
+            $x           = $cert ? openssl_x509_parse($cert) : false;
+            if (is_array($x) && isset($x['validTo_time_t'])) {
+                $r['certificate_cn']      = $x['subject']['CN'] ?? '';
+                $r['certificate_expires'] = date('Y-m-d', (int)$x['validTo_time_t']);
+            } elseif ($cert) {                        // (before, PHP's warning and today as its end)
+                $r['certificate'] = t('cert_unreadable');
             }
         } else {
-            $r['error'] = 'Fallo TLS: ' . (error_get_last()['message'] ?? '');
+            $r['error'] = t('tls_failed', ['message' => error_get_last()['message'] ?? '']);
         }
     }
     fclose($s);
@@ -366,117 +549,118 @@ function stream(): void
         usleep(2000000);
     } while ($e < $secs * 1000);
 }
+// the page: its own script and style only (with this nonce), nothing else loaded, never in a frame
+$nonce = base64_encode(random_bytes(16));
+header("Content-Security-Policy: default-src 'none'; script-src 'nonce-$nonce'; style-src 'nonce-$nonce'; connect-src 'self'; base-uri 'none'; form-action 'none'; frame-ancestors 'none'");
+header('X-Frame-Options: DENY');
+header('Referrer-Policy: no-referrer');
+header('Content-Type: text/html; charset=utf-8');
 ?><!doctype html>
-<html lang="es">
+<html lang="<?= lang() ?>">
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width,initial-scale=1">
-<title>MuDeskClient · diagnóstico</title>
-<style>
+<title><?= h('title') ?></title>
+<style nonce="<?= $nonce ?>">
 body{font:14px system-ui,sans-serif;max-width:860px;margin:2rem auto;padding:0 1rem;color:#222}
 fieldset{border:1px solid #ccc;border-radius:6px;margin:0 0 1rem;padding:.8rem}
 input{padding:.35rem;margin:.2rem .4rem .2rem 0}
 button{padding:.4rem .8rem;margin:.2rem .4rem .2rem 0;cursor:pointer}
 pre{background:#111;color:#cfc;padding:1rem;border-radius:6px;white-space:pre-wrap;min-height:6rem}
-#avisos{color:#b00020;font-weight:600;padding-left:1.2rem}
-#avisos:empty{display:none}
+#warnings{color:#b00020;font-weight:600;padding-left:1.2rem}
+#warnings:empty{display:none}
 </style>
 </head>
 <body>
-<h1>MuDeskClient · diagnóstico del hosting</h1>
-<fieldset><legend>Token</legend><input id="tok" type="password" placeholder="TOKEN del fichero"></fieldset>
-<fieldset><legend>1. Entorno PHP</legend><button data-t="env">Comprobar</button></fieldset>
-<fieldset><legend>2. Conexión RDP saliente</legend>
-<input id="h" placeholder="IP o dominio del equipo"><input id="p" value="3389" size="6">
-<button data-t="rdp">Probar</button></fieldset>
-<fieldset><legend>3. Petición larga (streaming)</legend>
-<input id="s" value="600" size="6"> segundos
-<button data-t="stream">Iniciar</button><button data-t="stop">Parar</button></fieldset>
-<fieldset><legend>4. Latencia ida y vuelta</legend><button data-t="ping">Medir (20 peticiones)</button></fieldset>
-<fieldset><legend>5. Carpeta de datos accesible desde la web</legend><button data-t="datos">Comprobar</button></fieldset>
-<fieldset><legend>6. Procesos PHP a la vez</legend>
-<input id="n" value="20" size="4"> peticiones de 1 s a la vez
-<button data-t="procesos">Medir</button></fieldset>
-<ul id="avisos"></ul>
+<h1><?= h('heading') ?></h1>
+<fieldset><legend>Token</legend><input id="tok" type="password" placeholder="<?= h('token_placeholder') ?>"></fieldset>
+<fieldset><legend>1. <?= h('env_legend') ?></legend><button data-t="env"><?= h('check') ?></button></fieldset>
+<fieldset><legend>2. <?= h('rdp_legend') ?></legend>
+<input id="h" placeholder="<?= h('rdp_host') ?>"><input id="p" value="3389" size="6">
+<button data-t="rdp"><?= h('test') ?></button></fieldset>
+<fieldset><legend>3. <?= h('stream_legend') ?></legend>
+<input id="s" value="600" size="6"> <?= h('seconds') ?> <button data-t="stream"><?= h('start') ?></button><button data-t="stop"><?= h('stop') ?></button></fieldset>
+<fieldset><legend>4. <?= h('ping_legend') ?></legend><button data-t="ping"><?= h('ping_measure') ?></button></fieldset>
+<fieldset><legend>5. <?= h('data_legend') ?></legend><button data-t="data"><?= h('check') ?></button></fieldset>
+<fieldset><legend>6. <?= h('processes_legend') ?></legend>
+<input id="n" value="20" size="4"> <?= h('processes_requests') ?> <button data-t="processes"><?= h('measure') ?></button></fieldset>
+<ul id="warnings"></ul>
 <pre id="out"></pre>
-<script>
+<script type="application/json" id="texts"><?= scriptTexts() ?></script>
+<script nonce="<?= $nonce ?>">
 'use strict';
 const $ = id => document.getElementById(id), out = $('out');
+const T = JSON.parse($('texts').textContent);   // the texts in the language the server picked
+const txt = (key, v = {}) => T[key].replace(/\{(\w+)\}/g, (m, k) => v[k]);
 let ctrl = null;
 const req = (a, q = '', sig) => fetch(`?a=${a}${q}`, {headers: {'X-Token': $('tok').value}, cache: 'no-store', signal: sig});
 const show = t => { out.textContent = t; };
 const get = async (a, q) => { const r = await req(a, q); if (!r.ok) throw new Error(`HTTP ${r.status}: ${await r.text()}`); return r.json(); };
-const avisos = {};
-const warn = (test, list) => {                  // los avisos de cada prueba sustituyen a los de su vez anterior
-  avisos[test] = list;
-  $('avisos').replaceChildren(...Object.values(avisos).flat().map(t => Object.assign(document.createElement('li'), {textContent: t})));
+const warnings = {};
+const warn = (test, list) => {                  // each test's warnings replace those of its previous run
+  warnings[test] = list;
+  $('warnings').replaceChildren(...Object.values(warnings).flat().map(t => Object.assign(document.createElement('li'), {textContent: t})));
 };
 
 const tests = {
   async env() {
     const t = await (await req('env')).text();
-    try { warn('env', JSON.parse(t).avisos); } catch {}
+    try { warn('env', JSON.parse(t).warnings); } catch {}
     show(t);
   },
-  async datos() {
-    const d = await get('datos');
-    if (d.error) { warn('datos', []); return show(`${d.carpeta ? d.carpeta + '\n' : ''}${d.error}`); }
-    const urls = [...new Set(['../data/' + d.fichero, 'data/' + d.fichero, d.url].filter(Boolean).map(u => new URL(u, location.href).href))];
+  async data() {
+    const d = await get('data');
+    if (d.error) { warn('data', []); return show(`${d.folder ? d.folder + '\n' : ''}${d.error}`); }
+    const urls = [...new Set(['../data/' + d.file, 'data/' + d.file, d.url].filter(Boolean).map(u => new URL(u, location.href).href))];
     const res = await Promise.all(urls.map(u => fetch(u, {cache: 'no-store', credentials: 'omit'})
-      .then(async r => [u, r.status, r.ok && (await r.text()) === d.contenido], () => [u, 'sin respuesta', false])));
-    await req('datos_fin', `&f=${d.fichero}`);
+      .then(async r => [u, r.status, r.ok && (await r.text()) === d.content], () => [u, txt('no_answer'), false])));
+    await req('data_end', `&f=${d.file}`);
     const open = res.filter(r => r[2]).map(r => r[0]);
-    warn('datos', open.length ? [`La carpeta de datos se puede descargar desde la web (${open.join(', ')}): cualquiera podría leer usuarios, conexiones y la auditoría. El servidor no aplica sus .htaccess / web.config: sácala de la raíz web (data_dir en config.php) o niega el acceso con las reglas de docs/es/HOSTING.md.`] : []);
-    show(`Carpeta de datos: ${d.carpeta}\n${d.dentro_de_la_raiz_web ? 'Está dentro de la raíz web: solo la protegen sus .htaccess / web.config' : 'Está fuera de la raíz web'}\n\n`
-      + res.map(([u, s, ok]) => `${ok ? 'DESCARGADO' : 'protegido '} ${s}  ${u}`).join('\n')
-      + `\n\n${open.length ? 'MAL: el fichero de prueba se descargó' : 'OK: el fichero de prueba no se pudo descargar'}`);
+    warn('data', open.length ? [txt('data_open', {urls: open.join(', ')})] : []);
+    show(`${txt('data_folder', {folder: d.folder})}\n${txt(d.inside_web_root ? 'data_inside' : 'data_outside')}\n\n`
+      + res.map(([u, s, ok]) => `${txt(ok ? 'downloaded' : 'protected').padEnd(10)} ${s}  ${u}`).join('\n')
+      + `\n\n${txt(open.length ? 'data_bad' : 'data_ok')}`);
   },
-  async procesos() {
+  async processes() {
     const n = Math.max(2, Math.min(64, +$('n').value || 20));
-    show(`Lanzando ${n} peticiones de 1 s a la vez…`);
-    // las que el servidor rechaza sin ejecutarlas (508: el límite de procesos de entrada de CloudLinux; 503, 429), que no
-    // esperan turno: el límite es el de las que atendió a la vez (antes, la prueba acababa en error, sin cifra)
+    show(txt('sending', {n}));
+    // those the server refuses without running them (508: CloudLinux's limit of entry processes; 503, 429), which do not
+    // wait their turn: the limit is that of the ones it served at once (before, the test ended in an error, with no figure)
     const all = await Promise.all(Array.from({length: n}, async () => {
-      const x = await req('espera', '&ms=1000');
-      if ([429, 503, 508].includes(x.status)) return {rechazada: x.status};
+      const x = await req('wait', '&ms=1000');
+      if ([429, 503, 508].includes(x.status)) return {refused: x.status};
       if (!x.ok) throw new Error(`HTTP ${x.status}: ${await x.text()}`);
       return x.json();
     }));
-    const r = all.filter(x => !x.rechazada), codes = [...new Set(all.filter(x => x.rechazada).map(x => x.rechazada))].join(', ');
-    let cur = 0, max = 0;                           // las que el servidor atendió a la vez (con su reloj)
-    for (const [, d] of r.flatMap(x => [[x.inicio, 1], [x.fin, -1]]).sort((a, b) => a[0] - b[0] || a[1] - b[1])) max = Math.max(max, cur += d);
+    const r = all.filter(x => !x.refused), codes = [...new Set(all.filter(x => x.refused).map(x => x.refused))].join(', ');
+    let cur = 0, max = 0;                           // those the server served at once (by its clock)
+    for (const [, d] of r.flatMap(x => [[x.start, 1], [x.end, -1]]).sort((a, b) => a[0] - b[0] || a[1] - b[1])) max = Math.max(max, cur += d);
     if (codes) {
-      // cada sesión RDP necesita hasta 5 a la vez: la suya y hasta 4 del teclado y el ratón (docs/es/HOSTING.md, Capacidad)
+      // each RDP session needs up to 5 at once: its own and up to 4 of the keyboard and mouse (docs/HOSTING.md, Capacity)
       const keep = Math.floor(max / 5);
-      warn('procesos', [keep < 1
-        ? `El servidor rechaza peticiones PHP (HTTP ${codes}) al pasar de ${max} a la vez: no alcanza ni para una sesión RDP, que necesita hasta 5 a la vez (la suya y las del teclado y el ratón). Pide al hosting más procesos de entrada (entry processes).`
-        : `El servidor rechaza peticiones PHP (HTTP ${codes}) al pasar de ${max} a la vez: pon «Sesiones RDP a la vez» (max_sessions_total, en Administración → Ajustes) como mucho en ${keep}. Cada sesión RDP necesita hasta 5 peticiones a la vez (la suya y las del teclado y el ratón), y las que el servidor rechaza esperan a reintentarse.`]);
-      show(`Peticiones a la vez: ${max} de ${n}; rechazadas sin ejecutarse: ${all.length - r.length} (HTTP ${codes})\n`
-        + (keep < 1 ? 'No alcanza para MuDeskClient.' : `max_sessions_total: como mucho ${keep}.`));
+      warn('processes', [txt(keep < 1 ? 'refused_none' : 'refused_keep', {codes, max, keep})]);
+      show(`${txt('refused_result', {max, n, refused: all.length - r.length, codes})}\n${keep < 1 ? txt('not_enough') : txt('keep_at_most', {keep})}`);
       return;
     }
-    const h1 = r.some(x => /^HTTP\/1/.test(x.protocolo)), limited = max >= n || (h1 && max >= 6);
-    const keep = max - 2;                           // cada sesión ocupa un proceso; el teclado, el ratón y la web necesitan alguno libre
-    warn('procesos', limited ? [] : [keep < 1
-      ? `El servidor solo atiende ${max} ${max === 1 ? 'petición' : 'peticiones'} PHP a la vez: no alcanza ni para una sesión RDP, que ocupa un proceso PHP mientras dura, porque el teclado, el ratón y la web necesitan otros libres. Pide al hosting más procesos PHP (por ejemplo pm.max_children de PHP-FPM).`
-      : `El servidor atiende ${max} peticiones PHP a la vez: pon «Sesiones RDP a la vez» (max_sessions_total, en Administración → Ajustes) por debajo, como mucho en ${keep}. Cada sesión RDP ocupa un proceso PHP mientras dura, y el teclado, el ratón y la web necesitan alguno libre.`]);
-    show(`Peticiones a la vez: ${max}${limited ? ' o más' : ''} de ${n} (procesos distintos: ${new Set(r.map(x => x.pid)).size}, ${r[0].protocolo})\n`
-      + (limited ? (max >= n ? 'Todas a la vez: repite con más peticiones para encontrar el límite.' : 'Con HTTP/1.1 el navegador no abre más de 6 conexiones al servidor: desde aquí no se puede medir más.')
-        + `\nmax_sessions_total debe quedar por debajo del número de procesos PHP que admita el servidor.` : keep < 1 ? 'No alcanza para MuDeskClient.' : `max_sessions_total: como mucho ${keep}.`));
+    const h1 = r.some(x => /^HTTP\/1/.test(x.protocol)), limited = max >= n || (h1 && max >= 6);
+    const keep = max - 2;                           // each session takes a process; the keyboard, the mouse and the web need some free
+    warn('processes', limited ? [] : [keep < 1 ? txt('served_none', {max, requests: txt(max === 1 ? 'request' : 'requests')}) : txt('served_keep', {max, keep})]);
+    show(`${txt('served_result', {max: limited ? txt('or_more', {max}) : max, n, pids: new Set(r.map(x => x.pid)).size, protocol: r[0].protocol})}\n`
+      + (limited ? `${txt(max >= n ? 'all_at_once' : 'http1_limit')}\n${txt('stay_below')}` : keep < 1 ? txt('not_enough') : txt('keep_at_most', {keep})));
   },
   async rdp() { show(await (await req('rdp', `&h=${encodeURIComponent($('h').value)}&p=${+$('p').value}`)).text()); },
   async ping() {
     const t = [];
     for (let i = 0; i < 20; i++) { const a = performance.now(); await (await req('ping')).text(); t.push(performance.now() - a); }
-    show(`Media: ${(t.reduce((x, y) => x + y) / t.length).toFixed(1)} ms · Máx: ${Math.max(...t).toFixed(1)} ms`);
+    show(txt('ping_result', {avg: (t.reduce((x, y) => x + y) / t.length).toFixed(1), max: Math.max(...t).toFixed(1)}));
   },
-  stop() { ctrl?.abort(); },
+  async stop() { ctrl?.abort(); },
   async stream() {
     ctrl?.abort();
     ctrl = new AbortController();
     const target = +$('s').value, dec = new TextDecoder();
     let buf = '', srv0 = null, cli0 = 0, last = 0, maxLag = 0;
-    show('Conectando…');
+    show(txt('connecting'));
     try {
       const r = await req('stream', `&s=${target}`, ctrl.signal);
       if (!r.ok) return show(`HTTP ${r.status}: ${await r.text()}`);
@@ -492,13 +676,13 @@ const tests = {
           if (srv0 === null) { srv0 = srv; cli0 = now; }
           last = srv;
           maxLag = Math.max(maxLag, (now - cli0) - (srv - srv0));
-          show(`En curso: ${(srv / 1000).toFixed(0)} s de ${target} s\nRetraso máx. por búfer: ${maxLag.toFixed(0)} ms`);
+          show(`${txt('stream_running', {s: (srv / 1000).toFixed(0), target})}\n${txt('stream_lag', {lag: maxLag.toFixed(0)})}`);
         }
       }
       const ok = last >= target * 1000;
-      show(`${ok ? 'OK: aguantó' : 'CORTADA a los'} ${(last / 1000).toFixed(0)} s de ${target} s\nRetraso máx. por búfer: ${maxLag.toFixed(0)} ms`);
+      show(`${txt(ok ? 'stream_ok' : 'stream_cut', {s: (last / 1000).toFixed(0), target})}\n${txt('stream_lag', {lag: maxLag.toFixed(0)})}`);
     } catch (e) {
-      show(e.name === 'AbortError' ? `Parada a los ${(last / 1000).toFixed(0)} s` : `Error: ${e.message} (a los ${(last / 1000).toFixed(0)} s)`);
+      show(e.name === 'AbortError' ? txt('stream_stopped', {s: (last / 1000).toFixed(0)}) : txt('stream_error', {message: e.message, s: (last / 1000).toFixed(0)}));
     }
   }
 };

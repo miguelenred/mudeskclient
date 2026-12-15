@@ -13,7 +13,7 @@ MuDeskClient brings an optional WebSocket service of its own for Linux, Windows 
 - **Request time limits do not cut long sessions:** the session is not a request of the web server, so limits such as PHP-FPM's `request_terminate_timeout` do not apply to it.
 - **The end of a session is noticed at once** when the browser leaves (its connection closes), without waiting for the next write.
 - **What does not change:** the picture comes the same (the same functions and the same pictures a second); guests, the *Shared folder* and playing recordings still go over HTTP.
-- **Security:** the service listens on `127.0.0.1` only (no port is opened to the outside), takes connections only from the site's own pages (their `Origin`; any other gets a 403) and starts a session only for a browser with a valid web session. It has no number of connections of its own: it takes them while the server has memory for them ([section 2.3](#23-create-the-service), [section 4](#4-windows-iis-or-xampp)), 60 of them from one address in each of its processes (each counts its own: once it runs several, one address can have more); past that, those sessions go over HTTP. On Windows it runs as an account of its own, which may change only the `data` folder. It trusts what reaches its port from this computer (the web server gives it the browser's address): run it on a server where only its administrators sign in (see *Known limits* in [SECURITY](../SECURITY.md)).
+- **Security:** the service listens on `127.0.0.1` only (no port is opened to the outside), takes connections only from the site's own pages (their `Origin`; any other gets a 403) and starts a session only for a browser with a valid web session. On Linux and Windows it has no number of connections of its own: it takes them while the server has memory for them ([section 2.3](#23-create-the-service), [section 4](#4-windows-iis-or-xampp)), 60 of them from one address in each of its processes (each counts its own: once it runs several, one address can have more); past that, those sessions go over HTTP. On Windows it runs as an account of its own, which may change only the `data` folder. It trusts what reaches its port from this computer (the web server gives it the browser's address): run it on a server where only its administrators sign in (see *Known limits* in [SECURITY](../SECURITY.md)).
 
 ## Which case is yours
 
@@ -36,8 +36,8 @@ If you already know which web server you have, here is what it needs. It is the 
 | **XAMPP's Apache** on Windows | `INSTALL.cmd` does it by itself; by hand, `httpd.conf` | [Section 4](#4-windows-iis-or-xampp), [4.3 by hand](#43-xampp-pass-ws-on-to-the-service) | By hand, [in `httpd.conf`](#43-xampp-pass-ws-on-to-the-service) | XAMPP's Apache 2.4; the gateway, XAMPP 8.2.12 (Apache 2.4.58) |
 | **Nginx** | The site's HTTPS `server` block | [Nginx](#nginx) | [A second `location`](#the-gateway-for-remote-desktop-connection) in the same place | nginx 1.24 with PHP-FPM 8.3 |
 | **IIS** | `INSTALL.cmd` does it by itself; by hand, PowerShell | [Section 4](#4-windows-iis-or-xampp), [4.2 by hand](#42-iis-pass-ws-on-to-the-service) | By hand, [a rule on the site](#42-iis-pass-ws-on-to-the-service) | IIS 10 (Windows Server 2022) |
-| **OpenLiteSpeed** | Its WebAdmin console or `vhconf.conf` | [OpenLiteSpeed](#openlitespeed) | [A small Nginx, on a port of its own](#the-gateway-with-openlitespeed-or-litespeed-enterprise) | OpenLiteSpeed 1.9.5 |
-| **LiteSpeed Enterprise** | The Apache virtual host it reads | [LiteSpeed Enterprise](#litespeed-enterprise) | [A small Nginx, on a port of its own](#the-gateway-with-openlitespeed-or-litespeed-enterprise) | LiteSpeed Enterprise 6.3.8 |
+| **OpenLiteSpeed** | Its WebAdmin console or `vhconf.conf` | [OpenLiteSpeed](#openlitespeed) | [The service itself, on a port of its own (`gateway_tls`)](#the-gateway-with-openlitespeed-or-litespeed-enterprise) | OpenLiteSpeed 1.9.5 |
+| **LiteSpeed Enterprise** | The Apache virtual host it reads | [LiteSpeed Enterprise](#litespeed-enterprise) | [The service itself, on a port of its own (`gateway_tls`)](#the-gateway-with-openlitespeed-or-litespeed-enterprise) | LiteSpeed Enterprise 6.3.8 |
 
 *Tested*: a session in the browser through the service (every screen update over it, none over HTTP) and, through the gateway, Remote Desktop Connection of Windows Server 2022 (its WebSocket transport) and of Windows 8.1 (the older one, as Windows Server 2012 R2's) up to the remote computer's sign-in screen. The gateway is only needed if you turn it on ([RD-GATEWAY](RD-GATEWAY.md)), and its path is its own.
 
@@ -267,57 +267,58 @@ In Nginx, the same `location` block as above with `location = /remoteDesktopGate
 
 ##### The gateway with OpenLiteSpeed or LiteSpeed Enterprise
 
-OpenLiteSpeed and LiteSpeed Enterprise refuse with a 400 the methods Remote Desktop clients use (`RDG_OUT_DATA`, `RDG_IN_DATA`). The page stays in LiteSpeed, and a small Nginx on the same server takes the gateway only, on a port of its own (8443 here; 443 if LiteSpeed has another):
+OpenLiteSpeed and LiteSpeed Enterprise refuse with a 400 the methods Remote Desktop clients use (`RDG_OUT_DATA`, `RDG_IN_DATA`), before any of their settings is looked at. So the WebSocket service takes the gateway itself, over HTTPS on a port of its own (8443 here) with the site's certificate, and LiteSpeed keeps the page; no other web server is needed. The .rdp files then give the page's name with that port, by themselves:
 
-1. Install Nginx and remove its default site, which wants LiteSpeed's port 80:
-
-```bash
-sudo apt install nginx
-sudo rm /etc/nginx/sites-enabled/default
-sudo nano /etc/nginx/conf.d/mudesk-gateway.conf
-```
-
-2. Paste this, with your domain and your site's certificate (the same one LiteSpeed uses):
-
-```nginx
-server {
-    listen 8443 ssl;
-    server_name rdp.example.com;
-    ssl_certificate     /etc/letsencrypt/live/rdp.example.com/fullchain.pem;
-    ssl_certificate_key /etc/letsencrypt/live/rdp.example.com/privkey.pem;
-
-    location = /remoteDesktopGateway/ {
-        proxy_pass http://127.0.0.1:8091;
-        proxy_http_version 1.1;
-        proxy_set_header Upgrade $http_upgrade;
-        proxy_set_header Connection "upgrade";
-        proxy_set_header Host $http_host;
-        proxy_set_header X-Forwarded-For $proxy_add_x_forwarded_for;
-        proxy_set_header X-Forwarded-Proto $scheme;
-        proxy_read_timeout 24h;
-        proxy_send_timeout 24h;
-        proxy_buffering off;
-        proxy_request_buffering off;
-        client_max_body_size 0;
-        client_body_timeout 24h;
-    }
-    location / { return 404; }
-}
-```
-
-3. Start it, and let port 8443 in through the server's firewall:
+1. The service must read the site's certificate and its key, which only root can read. A copy of both in one file, which only root and the service read (not the site's PHP), made again at each renewal. As root, a group for it and a script certbot runs after each renewal (the executable files of that folder, once for each certificate it renews, with `RENEWED_LINEAGE` set to its folder: [its documentation](https://eff-certbot.readthedocs.io/en/stable/using.html#renewing-certificates)):
 
 ```bash
-sudo nginx -t && sudo systemctl restart nginx
+sudo groupadd --system mudesk-gateway
+sudo mkdir -p /etc/letsencrypt/renewal-hooks/deploy
+sudo nano /etc/letsencrypt/renewal-hooks/deploy/mudesk-gateway.sh
 ```
 
-4. In MuDeskClient's `config.php`, next to `public_url`, the address the .rdp files are to give:
+2. Paste this, with your domain in its second line:
+
+```sh
+#!/bin/sh
+[ "$RENEWED_LINEAGE" = /etc/letsencrypt/live/rdp.example.com ] || exit 0
+set -e
+umask 027
+mkdir -p /etc/mudesk-gateway
+cat "$RENEWED_LINEAGE/fullchain.pem" "$RENEWED_LINEAGE/privkey.pem" > /etc/mudesk-gateway/new.pem
+chgrp -R mudesk-gateway /etc/mudesk-gateway
+mv -f /etc/mudesk-gateway/new.pem /etc/mudesk-gateway/gateway.pem
+```
+
+3. Make it executable and run it once now, with your domain:
+
+```bash
+sudo chmod 755 /etc/letsencrypt/renewal-hooks/deploy/mudesk-gateway.sh
+sudo RENEWED_LINEAGE=/etc/letsencrypt/live/rdp.example.com /etc/letsencrypt/renewal-hooks/deploy/mudesk-gateway.sh
+```
+
+4. In the service's file ([OpenLiteSpeed's](#openlitespeed), or [section 2.3](#23-create-the-service)'s with LiteSpeed Enterprise), under `[Service]`, this line, which gives that group to the service only:
+
+```ini
+SupplementaryGroups=mudesk-gateway
+```
+
+5. In MuDeskClient's `config.php` (its key is in the same file):
 
 ```php
-'gateway_url' => 'https://rdp.example.com:8443',
+'gateway_tls' => ['cert' => '/etc/mudesk-gateway/gateway.pem', 'listen' => '0.0.0.0:8443'],
 ```
 
-When the certificate is renewed, `sudo systemctl reload nginx`. The same works with any other web server that does not pass the gateway on. Tested with OpenLiteSpeed 1.9.5 and LiteSpeed Enterprise 6.3.8, the gateway's Nginx on 443: Remote Desktop Connection of Windows Server 2022 and of Windows 8.1 reached the remote computer's sign-in screen through it (on a port other than 443: FreeRDP 3 next to OpenLiteSpeed, and Remote Desktop Connection through IIS and through XAMPP).
+6. Restart the service, and let port 8443 in through the server's firewall:
+
+```bash
+sudo systemctl daemon-reload && sudo systemctl restart mudesk-ws
+journalctl -u mudesk-ws -n 5
+```
+
+It must show `MuDeskClient gateway: HTTPS on 0.0.0.0:8443, to the WebSocket service at 127.0.0.1:8091`; if it says it cannot read the certificate, check steps 3 and 4. The port must be above 1023 (the service has no privileges to take a lower one) and not LiteSpeed's. The certificate is read again at each connection: a renewed one is used at once, with nothing restarted. With another tool than certbot, have it write the same file after each renewal. If you already put a small Nginx in front of the gateway with `gateway_url` (as MuDeskClient 1.5.0's guide said), it goes on working; `gateway_url`, when set, is the address the files give.
+
+Tested with 1.6.0 on OpenLiteSpeed 1.9.5 and on LiteSpeed Enterprise 6.3.8 (with an Apache configuration, as cPanel gives it), each in WSL with PHP 8.3, the steps above as written and the service as `nobody` with that group (through `setpriv`; the CI runs them under systemd): LiteSpeed itself still answered 400 to `RDG_OUT_DATA`; the page gave the .rdp file with its own name on port 8443, unsigned; FreeRDP 3 went through that port up to the session on Windows Server 2022; and a certificate renewed with the script was served from the next connection, the service's process the same. Remote Desktop Connection of Windows Server 2022 and of Windows 8.1 through that port: in [RD-GATEWAY](RD-GATEWAY.md#a-self-signed-certificate).
 
 ### 2.5 Check that it works
 
@@ -354,7 +355,7 @@ It finds the web server and its PHP by itself, turns on PHP's `sockets` extensio
 
 The rest of this section is what it does, in detail, and how to do it by hand.
 
-On Windows the service runs as a real Windows service, **MuDeskClient WebSocket**: it starts with Windows, Windows starts it again if it fails, and stopping it ends the open sessions as if their browser left. Its program is small and its source is in the project (`tools/windows/MuDeskClientWebSocket.cs`): the installer compiles it with the C# compiler of the .NET Framework that Windows already has, so nothing is downloaded. It runs as an account of its own (`NT SERVICE\MuDeskClientWebSocket`), which may read the application and PHP and change only the `data` folder. Tested on Windows Server 2022 with IIS and on Windows 11 with XAMPP's Apache.
+On Windows the service runs as a real Windows service, **MuDeskClient WebSocket**: it starts with Windows, Windows starts it again if it fails, and stopping it ends the open sessions as if their browser left. Its program is small and its source is in the project (`tools/windows/MuDeskClientWebSocket.cs`): the installer compiles it with the C# compiler of the .NET Framework that Windows already has, so nothing is downloaded. It runs as an account of its own (`NT SERVICE\MuDeskClientWebSocket`), which may read the application and PHP and change only the `data` folder. Tested as a service on Windows Server 2022 with IIS and with XAMPP's Apache, and in a console on Windows 11 with XAMPP's Apache.
 
 It has no number of connections of its own: it takes them while the computer has memory for them. PHP for Windows waits on 256 sockets at most at once (a limit fixed when PHP is built: no setting of `php.ini` changes it, and it cannot be raised without building PHP itself), so the service runs several PHPs, each with about a hundred connections, and starts another when those it has are filling up (64 PHPs at most, and stops one that had none for five minutes). Each of those PHPs keeps the memory of its connections under its own `memory_limit`: many slow connections at once slow down, they never make it fail. While the computer has less than 256 MB (or 5 %) of its commit limit left, or less than 64 MB (or 2 %) of its memory free, the larger in each case, new connections are refused as busy and those pages work over HTTP. Tested with 250 connections at once.
 
@@ -416,7 +417,7 @@ Windows 8.1's client sends its packets as one chunked request body, which IIS's 
 Set-WebConfigurationProperty -PSPath $ah -Location 'Default Web Site/remoteDesktopGateway' -Filter system.webServer/security/requestFiltering/requestLimits -Name maxAllowedContentLength -Value ([uint32]4294967295)
 ```
 
-Even so, ARR holds the first 10 bytes of the gateway's answer for some 10 s, so those clients take longer to connect than through Apache or nginx: Windows 8.1's sent its second connection 21 to 36 s after its first (the gateway waits up to 60 s for it). Windows 10 and later, and FreeRDP, use the WebSocket transport, which needs none of this. IIS's limit of 120 s for a connection with nothing on it (`connectionTimeout`) cuts neither transport: Remote Desktop Connection sends the gateway a keep-alive every minute (seen with those of Windows Server 2012 R2 and 2022, each left alone for over six minutes).
+Even so, ARR holds the first 10 bytes of the gateway's answer for some 10 s, so those clients take longer to connect than through Apache or nginx: Windows 8.1's sent its second connection 21 to 36 s after its first (the gateway waits up to 60 s for it; measured with 1.5.0, IIS 10 with ARR on Windows Server 2022 and the client of Windows Server 2012 R2, which is Windows 8.1's). Windows 10 and later, and FreeRDP, use the WebSocket transport, which needs none of this. IIS's limit of 120 s for a connection with nothing on it (`connectionTimeout`) cuts neither transport: Remote Desktop Connection sends the gateway a keep-alive every minute (seen with those of Windows Server 2012 R2 and 2022, each left alone for over six minutes).
 
 A server with Windows' own **Remote Desktop Gateway** role cannot have it: that role takes the path for itself, before IIS.
 

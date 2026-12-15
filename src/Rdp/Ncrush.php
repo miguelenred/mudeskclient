@@ -137,7 +137,10 @@ final class Ncrush
         $nbits = 0;
         [$c0, $c1, $c2, $c3] = $this->cache;
         while (true) {
-            if ($nbits < 32) {                              // 32 more bits (zeros past the end): enough for a literal
+            // 32 more bits: enough for a literal. Past the block, zeros: they never make the end code (its last bit is 1),
+            // so a block cut short goes on as copies until the history overflows, refused (before, a check that the end
+            // was not read from them, which could not happen, was made after each block)
+            if ($nbits < 32) {
                 $bits  |= ($w[$wi++] ?? 0) << $nbits;
                 $nbits += 32;
             }
@@ -207,9 +210,6 @@ final class Ncrush
             } else {                                        // overlapping: the last $off bytes repeat
                 $h .= substr(str_repeat(substr($h, $from, $off), intdiv($len, $off) + 1), 0, $len);
             }
-        }
-        if (($wi - 1) * 32 - $nbits > $n * 8) {             // the end marker was read from the zero padding
-            throw new ProtocolException('NCRUSH: truncated block', 'protocol');
         }
         if (strlen($h) > self::SIZE) {                      // literals past the history's end: the browser refuses them too
             throw new ProtocolException('NCRUSH: history overflow', 'protocol');

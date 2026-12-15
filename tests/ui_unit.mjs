@@ -3589,29 +3589,39 @@ await settle();
 {
   // the hosting diagnostics (tools/check.php), PHP processes at once: requests the server refuses without running them (508:
   // CloudLinux's limit of entry processes; 503, 429) are its limit, and a session needs up to 5 at once: max_sessions_total
-  // at most a fifth of those served at once (before, the check ended in an error, with no figure); none refused: as before
+  // at most a fifth of those served at once (before, the check ended in an error, with no figure); none refused: as before.
+  // Its texts are those the server passes in the page's language (its table's js_* entries): Spanish, and English
   const vm = await import('node:vm');
   const fs = await import('node:fs');
   const page = fs.readFileSync(new URL('../tools/check.php', import.meta.url), 'utf8');
-  const code = page.slice(page.indexOf('<script>') + 8, page.lastIndexOf('</script>')) + '\nglobalThis.checks = tests;';
-  const run = async (served, other = 508) => {
-    const els = {}, el = (id) => (els[id] ??= { id, value: id === 'n' ? '20' : '', textContent: '', items: [], replaceChildren(...c) { this.items = c.map((x) => x.textContent); } });
+  const code = page.slice(page.indexOf('>', page.indexOf('<script nonce=')) + 1, page.lastIndexOf('</script>')) + '\nglobalThis.checks = tests;';
+  const texts = (lang) => JSON.stringify(Object.fromEntries([...page.matchAll(/'js_(\w+)'\s*=>\s*\['en'\s*=>\s*'((?:[^'\\]|\\.)*)',\s*'es'\s*=>\s*'((?:[^'\\]|\\.)*)'\]/g)]
+    .map(([, key, en, es]) => [key, (lang === 'es' ? es : en).replace(/\\(['\\])/g, '$1')])));
+  const run = async (served, other = 508, lang = 'es') => {
+    const els = { texts: { textContent: texts(lang) } };
+    const el = (id) => (els[id] ??= { id, value: id === 'n' ? '20' : '', textContent: '', items: [], replaceChildren(...c) { this.items = c.map((x) => x.textContent); } });
     let asked = 0;
     const fetch = async () => {
       const i = asked++;
-      if (i < served) return { ok: true, status: 200, json: async () => ({ inicio: 0, fin: 1, pid: i, protocolo: 'HTTP/2.0' }) };
+      if (i < served) return { ok: true, status: 200, json: async () => ({ start: 0, end: 1, pid: i, protocol: 'HTTP/2.0' }) };
       return { ok: false, status: other, text: async () => 'busy' };
     };
-    const ctx = { document: { getElementById: el, querySelectorAll: () => [], createElement: () => ({}) }, fetch, performance, TextDecoder, AbortController };
+    const stop = { dataset: { t: 'stop' } };                         // (its button: a click wired as the others')
+    const ctx = { document: { getElementById: el, querySelectorAll: () => [stop], createElement: () => ({}) }, fetch, performance, TextDecoder, AbortController };
     vm.runInNewContext(code, ctx);
-    const error = await ctx.checks.procesos().then(() => '', (e) => e.message);
-    return [els.avisos?.items.join(' | ') ?? '', els.out.textContent, error];
+    const error = await ctx.checks.processes().then(() => '', (e) => e.message);
+    let stopped = '';
+    try { await stop.onclick(); } catch (e) { stopped = e.message; }
+    return [els.warnings?.items.join(' | ') ?? '', els.out.textContent, error, stopped];
   };
-  const [w12, o12] = await run(12), [w3] = await run(3, 503), [w20, o20] = await run(20), [, , e500] = await run(12, 500);
-  check('hosting diagnostics: PHP processes at once, refused ones (508, 503) taken as the limit, max_sessions_total a fifth of those served; none refused, as before; another error said',
+  const [w12, o12, , stopped] = await run(12), [w3] = await run(3, 503), [w20, o20] = await run(20), [, , e500] = await run(12, 500);
+  const [enW12, enO12] = await run(12, 508, 'en'), [enW20, enO20] = await run(20, 508, 'en');
+  check('hosting diagnostics: PHP processes at once, refused ones (508, 503) taken as the limit, max_sessions_total a fifth of those served; none refused, as before; another error said; in English when the server picks it; its Stop button with no error (before, its click threw: stop() gave no promise)',
     w12.includes('(HTTP 508) al pasar de 12 a la vez') && w12.includes('como mucho en 2') && o12.includes('rechazadas sin ejecutarse: 8 (HTTP 508)')
       && w3.includes('(HTTP 503) al pasar de 3 a la vez') && w3.includes('no alcanza ni para una sesión') && w20 === '' && o20.includes('Todas a la vez')
-      && e500.startsWith('HTTP 500'), JSON.stringify({ w12, o12, w3, w20, o20, e500 }));
+      && e500.startsWith('HTTP 500') && enW12.includes('(HTTP 508) past 12 at once') && enW12.includes('to 2 at most')
+      && enO12.includes('refused without running: 8 (HTTP 508)') && enW20 === '' && enO20.includes('All at once') && stopped === '',
+    JSON.stringify({ w12, o12, w3, w20, o20, e500, enW12, enO12, enW20, enO20, stopped }));
 }
 
 {

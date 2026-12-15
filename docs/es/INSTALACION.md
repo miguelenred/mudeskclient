@@ -104,9 +104,9 @@ Abre **`https://tu-dominio/mudesk/data/web-check.txt`**. Debe salir un error **4
 
 Algunos hostings **no dejan salir conexiones** a otros puertos, entre ellos el de Escritorio remoto. El botón **Probar** del primer arranque ([3.4](#34-primer-arranque)) ya lo dice; para comprobarlo antes del primer arranque, o más adelante:
 
-1. Abre `mudesk/tools/check.php` con el editor del Administrador de archivos y cambia `CAMBIAR` en la línea `const TOKEN = 'CAMBIAR';` por un secreto tuyo de 16 caracteres o más.
+1. Abre `mudesk/tools/check.php` con el editor del Administrador de archivos y cambia `CHANGE-ME` en la línea `const TOKEN = 'CHANGE-ME';` por un secreto tuyo de 16 caracteres o más.
 2. Copia ese archivo a la carpeta `mudesk/public/`.
-3. Abre `https://tu-dominio/mudesk/public/check.php`, escribe tu secreto en *Token* y, en *Conexión RDP saliente*, la dirección de tu equipo remoto y **su puerto** (3389 si no se cambió; si tu equipo usa otro, escribe ese). Pulsa **Probar**.
+3. Abre `https://tu-dominio/mudesk/public/check.php` (en español o en inglés, el primero de los dos en los idiomas de tu navegador, como la aplicación), escribe tu secreto en *Token* y, en *Conexión RDP saliente*, la dirección de tu equipo remoto y **su puerto** (3389 si no se cambió; si tu equipo usa otro, escribe ese). Pulsa **Probar**.
 4. Si dice que no puede conectar, revisa el [apartado 7, cortafuegos](#7-cortafuegos-que-hay-que-dejar-pasar).
 5. **Borra `public/check.php` al terminar.** Funciona durante un día desde que se copió, y mientras está allí la administración lo dice en rojo.
 

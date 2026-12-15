@@ -31,7 +31,7 @@ GFX=avc BPP=32 NOORDERS=1 node tests/bench.mjs equipo 3389 usuario clave anim 15
 
 (`COMPRESS`: 0 nada, 1 MPPC, 2 NCRUSH, 3 XCRUSH; sin `NOORDERS` se activan las órdenes de dibujo; `GFX=1` canal gráfico, `GFX=avc` con H.264. Las cargas escriben en el cuadro «Ejecutar» de una sesión de Windows en español.)
 
-## Resultados
+## Resultados (1.0.0)
 
 ### Reposo (escritorio quieto, 10 s)
 
@@ -116,7 +116,7 @@ Las cargas no son exactamente repetibles (la consola lista a distinta velocidad 
 
 La opción **Gráficos: Automático** (la predeterminada) elige así: canal gráfico (con H.264 si el navegador lo decodifica) cuando el inicio de sesión NLA indica Windows 8.1 / Server 2012 R2 o posterior (o es de Kerberos, que no indica versión: un Windows de un dominio), y mapas de bits con la calidad de color de la conexión en los demás casos. Una conexión RemoteApp elige igual, cada ventana en una superficie propia; `'remoteapp_graphics' => false` en `config.php` deja mapas de bits y órdenes de dibujo para todos los RemoteApp.
 
-## Otras medidas (segunda revisión)
+## Otras medidas (segunda revisión, 1.0.0)
 
 | Qué | Antes | Después |
 |---|---:|---:|
@@ -132,7 +132,7 @@ La opción **Gráficos: Automático** (la predeterminada) elige así: canal grá
 
 Si los rectángulos cubren al menos la mitad de su caja, el progresivo se decodifica igual que antes (una sola caja). La unidad compartida lee el contador de cuota del usuario en vez de sumar la carpeta.
 
-## Tercera revisión: latencia de la imagen y de la entrada
+## Tercera revisión (1.0.0): latencia de la imagen y de la entrada
 
 Medido en este equipo (el envío del navegador, sobre dobles del navegador con un reloj virtual: cada petición a la pasarela tarda 200 ms ± 30 %, un movimiento del ratón cada 16 ms, 30 fotogramas/s).
 
@@ -215,7 +215,7 @@ Límite conocido: una ráfaga de cientos de desplazamientos a pantalla completa 
 
 ## Micrófono
 
-Medido en el equipo de pruebas (Windows 11 Pro, Edge con su micrófono simulado, 30 s de *Configuración → Sonido → Probar el micrófono*) cuando la página solo enviaba PCM de 16 bits. Ahora envía IMA ADPCM, mono, si el servidor lo ofrece, como hace Windows 11 (unos 11 KB/s de subida a los 22 kHz que eligió, medido en directo); el PCM de abajo solo va a un servidor que no lo ofrezca:
+Medido en el equipo de pruebas para la 1.0.0 (Windows 11 Pro, Edge con su micrófono simulado, 30 s de *Configuración → Sonido → Probar el micrófono*) cuando la página solo enviaba PCM de 16 bits. Desde la 1.5.0 envía IMA ADPCM, mono, si el servidor lo ofrece, como hace Windows 11 (unos 11 KB/s de subida a los 22 kHz que eligió, medido en directo); el PCM de abajo solo va a un servidor que no lo ofrezca:
 
 | Qué | Medido |
 |---|---|
@@ -230,7 +230,7 @@ La página remuestrea en un audio worklet (con un filtro paso bajo de 4.º orden
 
 ## Cámara y una carpeta de este equipo (1.1)
 
-Medido en el equipo de pruebas (Windows 11 Pro), a través del servidor de desarrollo en el mismo equipo, cuando las imágenes de la cámara solo eran JPEG. Ahora son H.264 donde el navegador lo codifica (WebCodecs: alrededor de 1 KB por imagen a 640 × 480, medido en directo con una cámara simulada), y el JPEG de abajo en los demás:
+Medido en el equipo de pruebas (Windows 11 Pro), a través del servidor de desarrollo en el mismo equipo, cuando las imágenes de la cámara solo eran JPEG. Desde la 1.5.0 son H.264 donde el navegador lo codifica (WebCodecs: alrededor de 1 KB por imagen a 640 × 480, medido en directo con una cámara simulada), y el JPEG de abajo en los demás:
 
 | Qué | Medido |
 |---|---|

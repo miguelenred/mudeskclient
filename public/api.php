@@ -482,7 +482,7 @@ switch ($action) {
             Http::fail('outside_hours', 403);
         }
         // the gateway's address as clients reach it (RdGateway::address): HTTPS only
-        [$gw, $why] = RdGateway::address();
+        [$gw, $why, $fixed] = RdGateway::address();
         if ($gw === null) {
             Http::fail($why === 'https' ? 'rdg_https' : 'rdg_host', 400);
         }
@@ -490,7 +490,7 @@ switch ($action) {
         $t     = RdGateway::issue($u, $conn, Auth::wid(), Http::clientIp());
         $lines = RdGateway::rdpLines($conn, $gw, $t['token']);
         try {
-            $lines = MuDesk\RdpSign::withSettings($lines);   // signed with the administrator's certificate, when there is one
+            $lines = RdGateway::signedIf($lines, $fixed);   // (with the administrator's certificate, and an address they fixed)
         } catch (RuntimeException) {
             Audit::log('rdg_sign_failed', ['conn' => $conn['name']], null, false);   // (the file goes unsigned: Windows warns as for any)
         }

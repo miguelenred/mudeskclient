@@ -1,0 +1,346 @@
+<?php
+// MuDeskClient - https://miguelenred.es/mudeskclient - Apache License 2.0
+declare(strict_types=1);
+/*
+ * The gateway for Remote Desktop Connection over HTTPS on a port of its own, for web servers that refuse its requests:
+ * OpenLiteSpeed and LiteSpeed answer 400 to any method not in their own list (RDG_OUT_DATA and RDG_IN_DATA among them)
+ * before any of their settings is looked at, so the web server cannot pass them on. With config.php's gateway_tls the
+ * WebSocket service (tools/ws-server.php, Linux and macOS) starts this itself, and again if it ends:
+ *   php tools/ws-tls.php
+ * It takes TLS on gateway_tls's address (0.0.0.0:8443 when not given) with the site's certificate, reads each request's
+ * head (the gateway's path only), and passes it to the WebSocket service as the web server in front of it would: the
+ * client's own forwarding headers dropped (this is the first proxy: they are its word), X-Forwarded-For with the client's
+ * address, X-Forwarded-Proto https and, with proxy_secret, X-MuDesk-Proxy. Then it relays the bytes both ways, and the
+ * service does everything else as for any web server in front (RdGateway: the identifier, the tunnel, the audit). A
+ * connection carries one request, or two: the older transport's sign-in (answered by the service, which then reads the
+ * same connection's next request), and the one after it, whose head is passed on the same way (before 1.6.0 was
+ * released, it went as it came: its own X-Forwarded-For believed, any path of the service reached).
+ * A process of its own that never copies itself: a TLS connection's state lives in one process only (a copy that closed
+ * it would send the client its end; the service copies itself for its sessions and tunnels). The certificate's files are
+ * read at each connection: a renewed certificate is used from the next one on, with nothing restarted.
+ */
+use MuDesk\{Config, Http, RdGateway, WebSocket};
+
+if (PHP_SAPI !== 'cli') {
+    exit;
+}
+ini_set('display_errors', 'stderr');
+require_once __DIR__ . '/../src/bootstrap.php';
+
+const HEAD_MAX = 8192;          // bytes of a request's head (the service's own limit: see ws-server.php HANDSHAKE_MAX)
+const OPEN_TIME = 10;           // seconds for the TLS handshake and the head together (the service's HANDSHAKE_TIME)
+const PRE_PER_IP = 10;          // connections of one address (an IPv6 one: its /64) not past their head yet, at once
+const MAX_CONNS = 240;          // connections at once (each two descriptors: select() sees 1024)
+const PRE_MAX = 120;            // of them not past their head yet: the rest of the room is for tunnels
+const READ_MAX = 262144;        // bytes read from one side in one turn
+const HIGH = 1 << 20;           // bytes waiting for one side past which the other is not read
+const CLOSE_TIME = 5;           // seconds a closing client has to take its last bytes and close
+const DRAIN_MAX = 262144;       // bytes a closing client may still send, read and dropped (see 'closing')
+// the bytes all connections hold at once: 64 MB, less when its memory_limit leaves less (WebSocket::buffers). Past half of
+// it, a connection holding more than its share is not read until it gave some away, the others go on; at it, none is (as
+// the service: see ws-server.php BUFFERS). A client that takes nothing is the service's to let go (RDG_WRITE_STALL): it
+// is the one the bytes wait for, here as there
+define('BUFFERS', min(64 << 20, WebSocket::buffers((string)ini_get('memory_limit'), memory_get_usage())));
+
+$tls = RdGateway::tls();
+if ($tls === null) {
+    fwrite(STDERR, "MuDeskClient gateway: no gateway_tls in config.php (or not whole: 'cert', and 'listen' an address and port)\n");
+    exit(1);
+}
+foreach (array_unique([$tls['cert'], $tls['key']]) as $f) {
+    if (!is_file($f) || !is_readable($f)) {
+        fwrite(STDERR, "MuDeskClient gateway: cannot read $f (gateway_tls; the WebSocket service's user must be able to read it)\n");
+        exit(1);
+    }
+}
+// the service on this computer: where it listens on every address, its loopback one (its X-Forwarded-For is believed only
+// from this computer: see WebSocket::server)
+$ws   = (string)(Config::get('websocket_listen') ?: '127.0.0.1:8091');
+$back = (string)preg_replace(['/^0\.0\.0\.0:/', '/^\[::\]:/'], ['127.0.0.1:', '[::1]:'], $ws);
+if (!preg_match('/^(?:127\.\d{1,3}\.\d{1,3}\.\d{1,3}|\[::1\]):\d{1,5}$/D', $back)) {
+    fwrite(STDERR, "MuDeskClient gateway: websocket_listen ($ws) is not on this computer's loopback or every address: the service would not believe the clients' addresses\n");
+    exit(1);
+}
+$ctx = stream_context_create([
+    'socket' => ['tcp_nodelay' => true, 'backlog' => 128],
+    'ssl'    => ['local_cert' => $tls['cert'], 'local_pk' => $tls['key'], 'verify_peer' => false, 'disable_compression' => true,
+                 'honor_cipher_order' => true, 'ciphers' => 'HIGH:!aNULL:!MD5', 'reneg_limit' => 0],
+]);
+$srv = @stream_socket_server('tcp://' . $tls['listen'], $en, $es, STREAM_SERVER_BIND | STREAM_SERVER_LISTEN, $ctx);
+if ($srv === false) {
+    fwrite(STDERR, "MuDeskClient gateway: cannot listen on {$tls['listen']} ($es)\n");
+    exit(1);
+}
+stream_set_blocking($srv, false);
+fwrite(STDERR, "MuDeskClient gateway: HTTPS on {$tls['listen']}, to the WebSocket service at $back\n");
+
+$stop = false;
+if (function_exists('pcntl_async_signals')) {
+    pcntl_async_signals(true);
+    pcntl_signal(SIGTERM, static function () use (&$stop): void { $stop = true; });
+    pcntl_signal(SIGINT, static function () use (&$stop): void { $stop = true; });
+}
+// started by the service (--parent): its end of this one's standard input closes when it ends, however it ends
+$parent = in_array('--parent', $argv ?? [], true) ? STDIN : null;
+$parent !== null && stream_set_blocking($parent, false);
+/** @var array<int, array> by the client socket's id */
+$conns = [];
+
+/** The address of a peer as PHP names it ("host:port", "[v6]:port"); an IPv4 one seen through IPv6 ("[::]"), as IPv4 */
+function addrOf(string $peer): string
+{
+    $a = Http::bareAddr($peer);
+    return preg_match('/^::ffff:(\d{1,3}(?:\.\d{1,3}){3})$/Di', $a, $m) ? $m[1] : $a;
+}
+
+/** Up to $max bytes of $s now ('' none yet), or false: its end */
+function take(mixed $s, int $max): string|false
+{
+    $d = @fread($s, $max);
+    if ($d === false || ($d === '' && feof($s))) {
+        return false;
+    }
+    return $d;
+}
+
+function drop(array &$c): void
+{
+    is_resource($c['c']) && @fclose($c['c']);
+    is_resource($c['b']) && @fclose($c['b']);
+    [$c['c'], $c['b'], $c['st']] = [null, null, 'gone'];
+}
+
+/**
+ * The bytes of the request whose head (as passed on) is $head that come before another request on the same connection:
+ * the older transport's sign-in (RDG_IN_DATA with a body of a byte at most), read as the service reads it
+ * (RdGateway::handshake, 'rdg-in-auth'); null: the rest of the connection is the tunnel's
+ */
+function signIn(string $head): ?int
+{
+    $g = RdGateway::handshake(substr($head, 0, -4), '127.0.0.1:0', true);
+    return $g !== null && $g[0] === 'rdg-in-auth' ? $g[3]['length'] : null;
+}
+
+/**
+ * The client's bytes held in $c['buf'] to the service: a tunnel's as they are ($c['again'] null); after a sign-in, its
+ * body's ($c['again'] bytes), then the next request's head passed on as the first was (its path the gateway's only, the
+ * client's forwarding headers dropped). One sign-in a connection: a second one refused (the service closes it)
+ */
+function pass(array &$c): void
+{
+    if ($c['again'] === null) {
+        $c['toB'] .= $c['buf'];
+        $c['buf']  = '';
+        return;
+    }
+    $n           = min($c['again'], strlen($c['buf']));
+    $c['toB']   .= substr($c['buf'], 0, $n);
+    $c['buf']    = (string)substr($c['buf'], $n);
+    $c['again'] -= $n;
+    if ($c['again'] > 0) {
+        return;
+    }
+    if (($end = strpos($c['buf'], "\r\n\r\n")) !== false && $end <= HEAD_MAX) {
+        [$head, $status] = RdGateway::proxyHead(substr($c['buf'], 0, $end), $c['ip']);
+        if ($head === null || signIn($head) !== null) {
+            refuse($c, $head === null ? $status : '400 Bad Request');
+            return;
+        }
+        $c['toB']  .= $head . substr($c['buf'], $end + 4);
+        [$c['buf'], $c['again']] = ['', null];
+    } elseif (strlen($c['buf']) > HEAD_MAX) {
+        refuse($c, '431 Request Header Fields Too Large');
+    }
+}
+
+/** A refusal answered as an HTTP status (after what the service answered before it), then closed */
+function refuse(array &$c, string $status): void
+{
+    $c['toC'] .= "HTTP/1.1 $status\r\nConnection: close\r\nContent-Length: 0\r\n\r\n";
+    [$c['st'], $c['closeAt']] = ['closing', microtime(true)];
+    is_resource($c['b']) && @fclose($c['b']);
+    $c['b'] = null;
+}
+
+while (!$stop || $conns !== []) {
+    $now  = microtime(true);
+    // (full: its port not looked at, the next ones left waiting there; looked at and not taken, each turn would be one
+    // without pause, the CPU at 100 % for as long as they waited)
+    $r    = $stop || count($conns) >= MAX_CONNS ? [] : [$srv];
+    $w    = [];
+    $parent !== null && !$stop && $r[] = $parent;
+    [$total, $holds] = [0, []];
+    foreach ($conns as $k => $c) {
+        $total += $holds[$k] = strlen($c['toB']) + strlen($c['toC']) + strlen($c['buf']);
+    }
+    $share = $total < intdiv(BUFFERS, 2) ? PHP_INT_MAX : intdiv(BUFFERS, 2 * max(1, count($conns)));
+    $may   = [];                                      // (the connections that may be read this turn)
+    foreach ($conns as $k => $c) {
+        $may[$k] = $total < BUFFERS && $holds[$k] < $share;
+        $room    = $may[$k];
+        switch ($c['st']) {
+            case 'shake':
+            case 'head':
+                $r[] = $c['c'];
+                break;
+            case 'connect':
+                $w[] = $c['b'];
+                break;
+            case 'relay':
+                $room && strlen($c['toB']) < HIGH && $r[] = $c['c'];
+                $room && strlen($c['toC']) < HIGH && $r[] = $c['b'];
+                $c['toB'] !== '' && $w[] = $c['b'];
+                $c['toC'] !== '' && $w[] = $c['c'];
+                break;
+            case 'flushB':
+                $c['toB'] !== '' && $w[] = $c['b'];
+                break;
+            case 'closing':
+                $c['toC'] !== '' && $w[] = $c['c'];
+                $r[] = $c['c'];
+                break;
+        }
+    }
+    $e = null;
+    ($r !== [] || $w !== []) ? @stream_select($r, $w, $e, 0, 200000) : usleep(200000);
+    $rs = array_flip(array_map('get_resource_id', $r));
+    $ws = array_flip(array_map('get_resource_id', $w));
+    if ($parent !== null && isset($rs[get_resource_id($parent)]) && take($parent, 512) === false) {
+        $stop = true;                                 // (the service that started it ended)
+    }
+    if (!$stop && isset($rs[get_resource_id($srv)])) {
+        $pre = [];
+        foreach ($conns as $o) {
+            in_array($o['st'], ['shake', 'head', 'connect'], true) && $pre[$o['key']] = ($pre[$o['key']] ?? 0) + 1;
+        }
+        while (count($conns) < MAX_CONNS && ($s = @stream_socket_accept($srv, 0, $peer)) !== false) {
+            $ip  = addrOf((string)$peer);
+            $key = RdGateway::addrKey($ip);
+            if (($pre[$key] ?? 0) >= PRE_PER_IP || array_sum($pre) >= PRE_MAX) {
+                fclose($s);                           // (too many of its own, or of everybody, still opening)
+                continue;
+            }
+            $pre[$key] = ($pre[$key] ?? 0) + 1;
+            stream_set_blocking($s, false);
+            stream_set_read_buffer($s, 0);
+            $conns[get_resource_id($s)] = ['c' => $s, 'b' => null, 'st' => 'shake', 'ip' => $ip, 'key' => $key, 'since' => $now, 'buf' => '',
+                'toB' => '', 'toC' => '', 'closeAt' => 0.0, 'drained' => 0, 'again' => null];
+        }
+    }
+    foreach ($conns as $id => &$c) {
+        $room = ($may[$id] ?? false) && $total < BUFFERS;
+        if ($c['st'] === 'shake' && isset($rs[get_resource_id($c['c'])])) {
+            $ok = @stream_socket_enable_crypto($c['c'], true, STREAM_CRYPTO_METHOD_TLSv1_2_SERVER | STREAM_CRYPTO_METHOD_TLSv1_3_SERVER);
+            if ($ok === false) {
+                drop($c);
+            } elseif ($ok === true) {
+                $c['st'] = 'head';
+            }
+        }
+        if ($c['st'] === 'head') {
+            // (no more than HEAD_MAX + 1 bytes: past that, fread() would be given 0 bytes to read, an error that ends the
+            // process)
+            $d = '';
+            for ($i = 0; $i < 4 && strlen($c['buf']) <= HEAD_MAX && ($d = take($c['c'], HEAD_MAX + 1 - strlen($c['buf']))) !== false && $d !== ''; $i++) {
+                $c['buf'] .= $d;
+            }
+            if ($d === false) {
+                drop($c);
+            } elseif (($end = strpos($c['buf'], "\r\n\r\n")) !== false && $end <= HEAD_MAX) {
+                [$head, $status] = RdGateway::proxyHead(substr($c['buf'], 0, $end), $c['ip']);
+                if ($head === null) {
+                    refuse($c, $status);
+                } else {
+                    [$c['toB'], $c['buf'], $c['again']] = [$head, (string)substr($c['buf'], $end + 4), signIn($head)];
+                    pass($c);                         // (what came with it: the tunnel's, or a sign-in's next request)
+                }
+                if ($c['st'] === 'head') {
+                    $b = @stream_socket_client("tcp://$back", $en, $es, 0, STREAM_CLIENT_CONNECT | STREAM_CLIENT_ASYNC_CONNECT,
+                        stream_context_create(['socket' => ['tcp_nodelay' => true]]));
+                    if ($b === false) {
+                        refuse($c, '503 Service Unavailable');
+                    } else {
+                        stream_set_blocking($b, false);
+                        stream_set_read_buffer($b, 0);
+                        [$c['b'], $c['st']] = [$b, 'connect'];
+                    }
+                }
+            } elseif (strlen($c['buf']) > HEAD_MAX) {
+                refuse($c, '431 Request Header Fields Too Large');
+            }
+        }
+        if (in_array($c['st'], ['shake', 'head', 'connect'], true) && $now - $c['since'] > OPEN_TIME) {
+            drop($c);
+        }
+        if ($c['st'] === 'connect' && isset($ws[get_resource_id($c['b'])])) {
+            if (@stream_socket_get_name($c['b'], true) === false) {
+                refuse($c, '503 Service Unavailable');
+            } else {
+                $c['st'] = 'relay';
+            }
+        }
+        if ($c['st'] === 'relay') {
+            // the client's bytes (TLS: each read one record at most. What OpenSSL still holds of it, and of the head's,
+            // select() sees: PHP moves it to the stream's buffer and counts it as ready, from PHP 8.1 to 8.6)
+            if ($room && strlen($c['toB']) < HIGH && isset($rs[get_resource_id($c['c'])])) {
+                $got = 0;
+                while ($got < READ_MAX && strlen($c['toB']) < HIGH && $total < BUFFERS && ($d = take($c['c'], 65536)) !== false && $d !== '') {
+                    if ($c['again'] === null) {
+                        $c['toB'] .= $d;
+                    } else {
+                        $c['buf'] .= $d;              // (a sign-in's: its next request's head, read whole first)
+                    }
+                    $got   += strlen($d);
+                    $total += strlen($d);
+                }
+                $c['again'] !== null && pass($c);
+                if ($d === false) {
+                    [$c['st'], $c['closeAt']] = ['flushB', $now];
+                }
+            }
+            if ($c['st'] === 'relay' && $room && strlen($c['toC']) < HIGH && $total < BUFFERS && isset($rs[get_resource_id($c['b'])])) {
+                $d = take($c['b'], min(READ_MAX, BUFFERS - $total));
+                if ($d === false) {
+                    [$c['st'], $c['closeAt']] = ['closing', $now];
+                    @fclose($c['b']);
+                    $c['b'] = null;
+                } else {
+                    $c['toC'] .= $d;
+                    $total    += strlen($d);
+                }
+            }
+        }
+        if (($c['st'] === 'relay' || $c['st'] === 'flushB') && $c['toB'] !== '' && is_resource($c['b'])) {
+            $n = @fwrite($c['b'], $c['toB']);
+            $n === false ? drop($c) : $c['toB'] = (string)substr($c['toB'], $n);
+        }
+        if ($c['st'] === 'flushB' && ($c['toB'] === '' || $c['b'] === null || $now - $c['closeAt'] > CLOSE_TIME)) {
+            drop($c);                                 // (the client ended: the service is told by the close)
+        }
+        if (($c['st'] === 'relay' || $c['st'] === 'closing') && $c['toC'] !== '' && is_resource($c['c'])) {
+            $n = @fwrite($c['c'], $c['toC']);
+            $n === false ? drop($c) : $c['toC'] = (string)substr($c['toC'], $n);
+        }
+        // a closing connection: its last bytes sent, what the client still sends is read and dropped until it closes too
+        // (or CLOSE_TIME, or DRAIN_MAX bytes), as the service does. Closed with bytes unread, the system would reset the
+        // connection, and the client could lose what it was sent last: a refusal's answer, the tunnel's end
+        if ($c['st'] === 'closing' && isset($rs[get_resource_id($c['c'])])) {
+            $d = take($c['c'], 65536);
+            ($d === false || ($c['drained'] += strlen($d)) > DRAIN_MAX) && drop($c);
+        }
+        if ($c['st'] === 'closing' && $now - $c['closeAt'] > CLOSE_TIME) {
+            drop($c);
+        }
+        if ($c['st'] === 'gone') {
+            unset($conns[$id]);
+        }
+    }
+    unset($c);
+    if ($stop) {
+        foreach ($conns as &$c) {
+            drop($c);
+        }
+        unset($c);
+        $conns = [];
+    }
+}

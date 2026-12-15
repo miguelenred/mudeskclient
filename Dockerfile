@@ -2,7 +2,7 @@
 # An image to try MuDeskClient with one command: Apache and PHP 8.6 with HTTPS (the certificate mounted in /etc/mudesk/tls,
 # or a self-signed one made at the first start), only public/ served, the data in the volume /var/www/mudesk/data; pcntl
 # for the WebSocket service (tools/ws-server.php), which then makes each session a copy of itself, its code shared.
-#   docker run -d --name mudesk -p 8443:443 -v mudesk-data:/var/www/mudesk/data ghcr.io/miguelenred/mudeskclient
+#   docker run -d --name mudesk --stop-timeout 45 -p 8443:443 -v mudesk-data:/var/www/mudesk/data ghcr.io/miguelenred/mudeskclient
 # then open https://localhost:8443 and type the setup code: docker exec mudesk cat /var/www/mudesk/data/setup-code.php
 # (the base by its digest, not only its tag: the image built is the one checked; .github/dependabot.yml proposes each new one)
 # (an index of every platform: the same line builds the image for amd64 and for arm64, see .github/workflows/docker.yml)

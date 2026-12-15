@@ -358,6 +358,12 @@ check('ZGFX: oversized segment refused', attempt(() => new Zgfx().decompress(hex
     out.length === 0 && grew < 1 << 24 && attempt(() => new Zgfx().decompress(big)) === 'ZGFX: 134217728 bytes'
     && attempt(() => new Zgfx().decompress(past)) === 'ZGFX: segment too long', JSON.stringify({ len: out.length, grew }));
 }
+// a last byte (the padding bits) over the segment's other bits leaves a negative count of bits to read: nothing is read
+// (an unsigned count wraps round and reads on past the data, CVE-2023-40181). Data 20 with 9 bits of padding, 00 with 255
+{
+  const got = ['e0242009', 'e02400ff'].map((m) => { let n = -1; return attempt(() => { n = new Zgfx().decompress(hex(m)).length; }) || n; }).join();
+  check('ZGFX: padding over the bits of the segment decodes nothing', got === '0,0', got);
+}
 
 // NSCodec plane and H.264 SPS that end early end with an error instead of looping forever
 let r = await inWorker((m) => { const s = new Uint8Array(21); s[0] = 5; s[16] = 1; s[20] = 0x10; m.nscDecode(s, 16, 1); });
@@ -373,6 +379,15 @@ check('H.264: SPS cut short', r === 'threw: SPS: bad Exp-Golomb code', r);
 const band = Buffer.alloc(14 + 11 + 2 * 200);
 band.writeUInt32LE(11 + 2 * 200, 6); band.writeUInt16LE(199, 16); band.writeUInt16LE(65535, 20);
 check('ClearCodec: band of 65536 rows refused', attempt(() => new ClearCodec().decode(new Uint8Array(band), 8, 8)) === 'ClearCodec: bad band height');
+// ... a residual run of 0xffffffff (its 32-bit length, read unsigned) fills the rest of the rectangle and stops there: the
+// run after it is not read (a run counted past the pixels wrote past them, CVE-2024-32039). 2 pixels, then that run
+{
+  const res = [0x30, 0x20, 0x10, 0x02, 0x60, 0x50, 0x40, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0x90, 0x80, 0x70, 0x05];
+  let px = null;
+  const err = attempt(() => { px = new ClearCodec().decode(Uint8Array.from([0, 0, res.length, 0, 0, 0, ...Array(8).fill(0), ...res]), 8, 8).px; });
+  check('ClearCodec: residual run of 0xffffffff fills the rest of the rectangle only', err === '' && px.length === 64 && px[0] === 0xff302010
+    && px[1] === 0xff302010 && px.subarray(2).every((v) => v === 0xff605040), err || [...new Set(px)].map((v) => v.toString(16)).join());
+}
 
 // pieces starting right of the destination rectangle are left out (they threw RangeError): a RemoteFX tile, a ClearCodec subcodec
 const ts = Buffer.alloc(46);
@@ -397,6 +412,18 @@ check('ClearCodec: subcodec not within the rectangle left out', new ClearCodec()
 const tq = Buffer.from(ts);
 tq.writeUInt16LE(0, 36); tq[33] = 1;                                                 // the tile at column 0, with quantizer 1 of 1
 check('RemoteFX: quantizer index past the list', attempt(() => new RfxDecoder().decode(new Uint8Array(tq), 64, 64)) === 'RemoteFX: bad quantizer index');
+// a tile at column 1023 (x 65472) in a region rectangle there, on a destination 64 wide and 1,100 high: neither decoded
+// nor drawn (x past 16 bits, GHSA-f6v9-vx5q-vjpf; not bounded by the width, it would land in row 1023 of the destination)
+{
+  const rg = Buffer.alloc(23);                     // region block: 1 rectangle (65472, 0) 64 x 64
+  rg.writeUInt16LE(0xccc6, 0); rg.writeUInt32LE(23, 2); rg.writeUInt16LE(1, 9); rg.writeUInt16LE(65472, 11); rg.writeUInt16LE(64, 15); rg.writeUInt16LE(64, 17);
+  const t1023 = Buffer.from(ts);
+  t1023.writeUInt16LE(1023, 36);
+  const rfx = new RfxDecoder();
+  let px = null;
+  const err = attempt(() => { px = rfx.decode(new Uint8Array(Buffer.concat([rg, t1023])), 64, 1100); });
+  check('RemoteFX: tile at column 1023 not drawn', err === '' && rfx.work === 0 && px.every((v) => v === 0), `${err} work ${rfx.work} drawn ${px?.filter((v) => v).length}`);
+}
 
 // RemoteFX progressive
 /** RFX_PROGRESSIVE_REGION: rectangles [x, y, w, h], quantizers (5 bytes each), progressive quantizers (16), flags, tile blocks */
@@ -453,6 +480,16 @@ pd.decode(1, region([[0, 0, 64, 64]], q6, p1, 0, [tile(0xccc6, 0, 0, 0, Array(10
 pd.decode(1, region([[0, 0, 64, 64]], q6, p1, 0, [tile(0xccc7, 0, 0, 0, [0xff, 16, 0, 16, 0, ...Array(8).fill(0), ...Array(16).fill(0), ...Array(16).fill(0xff)])]), 64, 64);
 const changed = [...pd.surfaces.get(1).get(0).current[0].keys()].filter((j) => pd.surfaces.get(1).get(0).current[0][j]);
 check('progressive: plain upgrade pass', changed.length === 64 && changed[0] === 4032, `${changed[0]}..${changed.at(-1)}`);
+// ... and that upgrade pass for a tile with no first pass is left out: nothing drawn, the tile's coefficients zero (it
+// upgraded memory never written, showing what was there, CVE-2026-109242)
+{
+  const pu = new ProgressiveDecoder();
+  let bx = null;
+  const err = attempt(() => { bx = pu.decode(1, region([[0, 0, 64, 64]], q6, p1, 0, [tile(0xccc7, 0, 0, 0, [0xff, 16, 0, 16, 0, ...Array(8).fill(0), ...Array(16).fill(0), ...Array(16).fill(0xff)])]), 64, 64); });
+  const st = pu.surfaces.get(1)?.get(0);
+  check('progressive: upgrade pass without a first pass left out', err === '' && bx.length === 1 && bx[0].px.every((v) => v === 0) && bx[0].parts.length === 0
+    && st?.bitPos === null && st.current.every((c) => c.every((v) => v === 0)), err);
+}
 // rectangles in opposite corners of 1920x1080 give a box each, opaque (written without blending), not one box of the whole
 // screen (8 MB, almost all transparent); rectangles that fill their bounding box still give that one box
 const boxes = (rects, tiles) => JSON.stringify(new ProgressiveDecoder().decode(1, region(rects, q6, [], 1, tiles), 1920, 1080)
@@ -583,6 +620,13 @@ badClear.writeUInt32LE(13, 10); badClear.writeUInt16LE(8, 18); badClear.writeUIn
 let ops = [];
 attempt(() => new GfxPipeline((o) => ops.push(o.op)).onData(msg(create(1), w2s(1, 8, badClear), end(5))));
 check('a faulty PDU does not drop the rest of the message', ops.join() === 'create,log,end', ops.join());
+// a ZGFX payload of no output (E0 20 00) and one of 7 bytes (an end of frame cut short): nothing, and no error; each PDU
+// needs its 8-byte header (an empty output was a NULL buffer, GHSA-2c9x-4gr7-hrwx)
+{
+  const seen = [], g = new GfxPipeline((o) => seen.push(o.op));
+  const err = [hex('E02000'), hex('E004 0c00 0000 0800 00')].map((m) => attempt(() => g.onData(m))).join('|');
+  check('GFX: a payload of 0 or 7 bytes gives nothing', new Zgfx().decompress(hex('E02000')).length === 0 && err === '|' && seen.length === 0, `${err} ${seen}`);
+}
 
 // uncompressed pixels (B, G, R, A, read a word at a time): alpha kept on an ARGB surface, 255 on the others; data shorter
 // than its rectangle (4 bytes a pixel, as MS-RDPEGFX says) refused (before, a message of a few bytes had the whole

@@ -64,7 +64,7 @@ ingress:
     nginx.ingress.kubernetes.io/proxy-request-buffering: "off"
     nginx.ingress.kubernetes.io/proxy-body-size: 8m
   # the gateway for Remote Desktop Connection (/remoteDesktopGateway/, used only when it is turned on): an Ingress of its
-  # own, with the annotations above and these over them. Its older transport (Windows 7 with RDP 8, 8, 8.1) sends its
+  # own, with the annotations above and these over them. Its older transport (Windows 7 with RDP 8 or 8.1, Windows 8 and 8.1) sends its
   # packets as a request's body that lasts the whole session: no size limit (before, 8m: refused at once, 413). ingress-nginx
   # also ends a body that sends nothing for its ConfigMap's client-body-timeout (60 s): for those clients, raise it there
   # (client-body-timeout: "86400"); it has no annotation of its own

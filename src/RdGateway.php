@@ -5,7 +5,7 @@ declare(strict_types=1);
 namespace MuDesk;
 
 /**
- * MuDeskClient as a Remote Desktop Gateway for the native Remote Desktop clients (Windows' own, Windows App, FreeRDP): the
+ * MuDeskClient as a Remote Desktop Gateway for the native Remote Desktop clients (Windows' own, FreeRDP): the
  * HTTP transport of MS-TSGU over a WebSocket, with a pluggable-authentication cookie (PAA). The user, signed in to the
  * page (its second factors, its passkeys), downloads an .rdp file for an administrator's connection; the file carries an
  * identifier of one use. The client opens a WebSocket to <the site>/remoteDesktopGateway/ (the web server passes it to the
@@ -377,28 +377,132 @@ final class RdGateway
     // ------------------------------------------------------------------ the .rdp file
 
     /**
-     * The gateway's address as native clients reach it, for its .rdp file: config.php's public_url only (a name or an
-     * address of the local network, or a domain on the Internet), with its port when not 443. Never the address the page
-     * was asked at: its Host is the browser's to say, and a file asked for with another one, signed with the organisation's
-     * certificate, sent whoever opened it to that one's gateway. [that address, ''], or [null, why]: 'https' when it is not
-     * HTTPS (a Remote Desktop client reaches a gateway over TLS only), 'host' when there is none. With config.php's
-     * gateway_url, that one instead: a web server that refuses these clients' method (OpenLiteSpeed: RDG_OUT_DATA, 400) has
-     * the gateway on a port of its own, behind another one. A wrong one is no address, never public_url's in its place.
+     * The gateway's address as native clients reach it, for its .rdp files, with its port when not 443:
+     *  - config.php's gateway_url (the gateway behind another web server than the page's) or else public_url: that one,
+     *    fixed by the administrator, so a file with it may be signed with the organisation's certificate (RdpSign);
+     *  - without them, exactly the address the page was opened at: its name as the user typed it (with or without www) and
+     *    its port, as its Host says (behind a proxy, the one it passes on unchanged, as the WebSocket service needs it too).
+     *    The user's own browser says it, so a file with it is never signed (one asked for with another Host, signed, would
+     *    send whoever opened it to that one's gateway). Before 1.6.0 there was none without public_url.
+     *  - with gateway_tls (see tls(): OpenLiteSpeed and LiteSpeed, which refuse these clients' requests), that name on
+     *    gateway_tls's port, where the WebSocket service itself takes them over HTTPS (gateway_url still before it); the
+     *    page's own name only when the page came over HTTPS too, as without it (its file carries an identifier).
+     * [that address, '', fixed by the administrator], or [null, why, false]: 'https' when it is not HTTPS (a Remote Desktop
+     * client reaches a gateway over TLS only), 'host' when there is none or it is not one. A wrong gateway_url is no
+     * address, never public_url's or the page's in its place.
      *
-     * @return array{0: ?string, 1: string}
+     * @return array{0: ?string, 1: string, 2: bool}
      */
     public static function address(): array
     {
-        $pub = Config::publicUrl(Config::get('gateway_url') !== null ? 'gateway_url' : 'public_url');
-        if ($pub === null) {
-            return [null, 'host'];
+        $tls  = self::tls();
+        $conf = Config::get('gateway_url') !== null ? 'gateway_url' : (Config::get('public_url') !== null ? 'public_url' : null);
+        if ($conf !== null) {
+            $pub = Config::publicUrl($conf);
+            if ($pub === null) {
+                return [null, 'host', false];
+            }
+            [$https, $at] = [str_starts_with($pub['origin'], 'https://'), (string)substr($pub['origin'], (int)strpos($pub['origin'], '://') + 3)];
+        } else {
+            [$https, $at] = [Http::isHttps(), (string)($_SERVER['HTTP_HOST'] ?? '')];
         }
-        [$https, $at] = [str_starts_with($pub['origin'], 'https://'), (string)substr($pub['origin'], (int)strpos($pub['origin'], '://') + 3)];
-        $at = (string)preg_replace('~:443$~', '', strtolower($at));
-        if (!preg_match('/^(?:[a-z0-9](?:[a-z0-9.-]{0,252})|\[[0-9a-f:.]{2,45}\])(?::([1-9]\d{0,4}))?$/D', $at, $m) || (int)($m[1] ?? 1) > 65535) {
-            return [null, 'host'];
+        $hp = self::hostPort(strtolower($at));
+        if ($hp === null) {
+            return [null, 'host', false];
         }
-        return $https ? [$at, ''] : [null, 'https'];
+        [$name, $port] = $hp;
+        if ($tls !== null && $conf !== 'gateway_url') {
+            // (that name, on the port where TLS is the service's. Before 1.6.0 was released, a page opened over http://
+            // gave its file too, its identifier in the clear)
+            [$https, $port] = [$https || $conf !== null, $tls['port']];
+        }
+        return $https ? [$name . ($port !== null && $port !== 443 ? ":$port" : ''), '', $conf !== null] : [null, 'https', false];
+    }
+
+    /**
+     * $at, a host as an address gives it (lower case: "name", "name:port", "[v6]", "[v6]:port"), as [its name or its
+     * bracketed address, its port or null]; null when it is none: a name's labels of 1 to 63 letters, digits and hyphens
+     * (not at their ends), a dot after the last as typed, 253 characters at most; an IPv6 address PHP takes as one; one
+     * port, 1 to 65535. (Before 1.6.0 was released, "host:443:443" gave "host:443", and "a..b" or "[::::]" were taken.)
+     *
+     * @return ?array{0: string, 1: ?int}
+     */
+    private static function hostPort(string $at): ?array
+    {
+        if (strlen($at) > 261 || !preg_match('/^((?:[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?\.)*[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?\.?|\[[0-9a-f:.]{2,45}\])(?::([1-9]\d{0,4}))?$/D', $at, $m)
+            || ($m[1][0] === '[' ? filter_var(substr($m[1], 1, -1), FILTER_VALIDATE_IP, FILTER_FLAG_IPV6) === false : strlen(rtrim($m[1], '.')) > 253)
+            || (int)($m[2] ?? 1) > 65535) {
+            return null;
+        }
+        return [$m[1], isset($m[2]) ? (int)$m[2] : null];
+    }
+
+    /**
+     * The lines of an .rdp file signed with the administrator's certificate (RdpSign), when there is one and the gateway's
+     * address in them is one the administrator fixed ($fixed: see address()); else as they are. The page's own address is
+     * its browser's to say: a signed file asked for with another Host would send whoever opened it to that one's gateway
+     * under the organisation's name. Throws as RdpSign::sign does.
+     */
+    public static function signedIf(array $lines, bool $fixed): array
+    {
+        return $fixed ? RdpSign::withSettings($lines) : $lines;
+    }
+
+    /**
+     * config.php's gateway_tls: the WebSocket service takes the native clients itself, over HTTPS on a port of its own
+     * (tools/ws-tls.php), for web servers that refuse their requests (OpenLiteSpeed and LiteSpeed answer 400 to any method
+     * not in their own list, RDG_OUT_DATA among them, before any of their settings is looked at). ['cert' => the
+     * certificate's file (its chain after it), 'key' => its private key's (the certificate's own file when it holds both),
+     * 'listen' => the address and port, '0.0.0.0:8443' when not given, 'port' => that port]; null when not set, or not
+     * whole (no certificate, a listening address that is not one).
+     *
+     * @return ?array{cert: string, key: string, listen: string, port: int}
+     */
+    public static function tls(): ?array
+    {
+        $t = Config::get('gateway_tls');
+        [$cert, $key, $listen] = is_array($t) ? [$t['cert'] ?? '', $t['key'] ?? '', $t['listen'] ?? '0.0.0.0:8443'] : ['', '', ''];
+        if (!is_string($cert) || $cert === '' || !is_string($key) || !is_string($listen)
+            || !preg_match('/^(?:\d{1,3}(?:\.\d{1,3}){3}|\[[0-9A-Fa-f:.]{2,45}\]):([1-9]\d{0,4})$/D', $listen, $m) || (int)$m[1] > 65535) {
+            return null;
+        }
+        return ['cert' => $cert, 'key' => $key !== '' ? $key : $cert, 'listen' => $listen, 'port' => (int)$m[1]];
+    }
+
+    /**
+     * (tools/ws-tls.php) The head of a request for the gateway ($head: without its blank line) from $ip, as the WebSocket
+     * service takes it from a web server in front: the client's own forwarding headers dropped (that port is the first
+     * proxy: what they say is the client's word, however they are written), X-Forwarded-For with $ip, X-Forwarded-Proto
+     * https and, with proxy_secret, X-MuDesk-Proxy added. [that head, ''] or [null, the HTTP status it is refused with]:
+     * 404 when it is not the gateway's path, 400 when it is no request's head (a line folded onto the one before, one that
+     * is no header, a control character, more than 60 lines). The service reads the rest strictly itself (handshake()).
+     *
+     * @return array{0: ?string, 1: string}
+     */
+    public static function proxyHead(string $head, string $ip): array
+    {
+        $lines = explode("\r\n", $head);
+        $first = (string)array_shift($lines);
+        if (!preg_match('~^[A-Z_]{3,16} (/\S{0,2000}) HTTP/1\.1$~D', $first, $m)
+            || strcasecmp((string)(parse_url($m[1], PHP_URL_PATH) ?: ''), self::PATH) !== 0) {
+            return [null, '404 Not Found'];
+        }
+        if (count($lines) > 60) {
+            return [null, '400 Bad Request'];
+        }
+        $keep = [];
+        foreach ($lines as $l) {
+            if ($l === '' || $l[0] === ' ' || $l[0] === "\t" || !str_contains($l, ':') || preg_match('/[\x00-\x08\x0A-\x1F\x7F]/', $l)) {
+                return [null, '400 Bad Request'];
+            }
+            $k = strtolower(trim(substr($l, 0, (int)strpos($l, ':'))));
+            if (!in_array($k, ['x-forwarded-for', 'x-forwarded-proto', 'x-forwarded-host', 'forwarded', 'x-real-ip', 'x-mudesk-proxy'], true)) {
+                $keep[] = $l;
+            }
+        }
+        $secret = (string)Config::get('proxy_secret');
+        array_push($keep, "X-Forwarded-For: $ip", 'X-Forwarded-Proto: https', ...($secret !== '' ? ["X-MuDesk-Proxy: $secret"] : []));
+        return [$first . "\r\n" . implode("\r\n", $keep) . "\r\n\r\n", ''];
     }
 
     /**
@@ -510,8 +614,8 @@ final class RdGateway
      *  - 'rdg': a native client's (RDG_OUT_DATA with a WebSocket upgrade and no body), when the gateway is on ($on);
      *  - 'probe': the site's page asking whether this path reaches the service (a browser's GET, with its Origin): closed at
      *    once, nothing done with it. From any Origin: the page checks the address its .rdp files give (RdGateway::address),
-     *    which is another one than its own when it was opened by another name (on the local network, the public_url's
-     *    domain); what it learns, that the path answers, is what any client learns by asking;
+     *    which is another one than its own when the administrator fixed it (gateway_url, public_url) or on gateway_tls's
+     *    port; what it learns, that the path answers, is what any client learns by asking;
      *  - 'rdg-out', 'rdg-in-auth', 'rdg-in': the older transport of two connections (see twoConnections), with a 4th element;
      *  - false: refused, the answer an HTTP refusal (the client is told, never left without an answer).
      */

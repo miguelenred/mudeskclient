@@ -64,6 +64,9 @@ const no = new Ncrush();
 check('NCRUSH: literal then end of stream', no.decompress(Uint8Array.of(0xc4, 0xff, 0x05, 0x00), 0x22).join() === '0');
 no.pos = 65540;
 check('NCRUSH: history overflow', attempt(() => no.decompress(Uint8Array.of(0xc4, 0xff, 0x05, 0x00), 0x22)) === 'NCRUSH: history overflow');
+// a block under 4 bytes (the first 32 bits it reads) refused: taken, its missing bytes read as zeros made the block above,
+// whose bytes were never sent (a read before the size check, CVE-2024-32459). 0, 1 and 3 of its bytes
+check('NCRUSH: block under 4 bytes refused', [0, 1, 3].every((n) => attempt(() => new Ncrush().decompress(Uint8Array.of(0xc4, 0xff, 0x05).subarray(0, n), 0x22)) === 'NCRUSH: short block'));
 
 // XCRUSH: the level-2 flags count without level-2 compression too (MS-RDPBCGR 3.1.8.2.1): flushed, its MPPC history starts
 // again, as the compressor's did (a copy from before the flush gave the old bytes). Level 1 not compressed; MPPC literals

@@ -181,6 +181,18 @@ final class WebSocket
     }
 
     /**
+     * The bytes the connections of a process may hold at once (the service's, tools/ws-server.php, and the gateway's HTTPS
+     * port's, tools/ws-tls.php) for a memory_limit $limit (as php.ini writes it) of which $used is taken: a third of what it
+     * leaves (the copies made as the bytes move need the rest), 8 MB at least; no limit: 1 GB.
+     */
+    public static function buffers(string $limit, int $used): int
+    {
+        $l = trim($limit);
+        $n = (int)$l * match (strtoupper(substr($l, -1))) { 'G' => 1 << 30, 'M' => 1 << 20, 'K' => 1 << 10, default => 1 };
+        return $n <= 0 ? 1 << 30 : max(8 << 20, intdiv($n - $used - (16 << 20), 3));
+    }
+
+    /**
      * In a session's process of the service (a copy of it, or tools/ws-session.php), before rdp.php: told to end by the
      * service (SIGTERM: its browser left and it did not end, or the service stops; SIGINT and SIGUSR1 as well; on Windows
      * Ctrl+Break, sent by the spawner), it ends as a session that fails does, through rdp.php's own end: audited, its files

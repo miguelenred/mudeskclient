@@ -1,7 +1,8 @@
 <?php
 // MuDeskClient - https://miguelenred.es/mudeskclient - Apache License 2.0
-// For a monitor: {"status":"ok"} (200) while the gateway works, {"status":"error","problem":"data"|"store"} (503) when its data
-// folder cannot be written or its users or settings cannot be read. Nothing else of the installation is told; the allowed
+// For a monitor: {"status":"ok"} (200) while the gateway works, {"status":"error","problem":"data"|"store"} (503) when its
+// data folder cannot be written or its users or settings cannot be read; as every entry point, {"error":"data_exposed"}
+// (503) while its data folder can be downloaded (Http::guard). Nothing else of the installation is told; the allowed
 // clients apply (list the monitor's address when they are a list).
 declare(strict_types=1);
 

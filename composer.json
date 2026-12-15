@@ -1,6 +1,6 @@
 {
     "name": "miguelenred/mudeskclient",
-    "description": "Remote Desktop (RDP) client in the browser, written in PHP with no dependencies: it runs on ordinary shared hosting, with no WebSockets or background processes.",
+    "description": "Remote Desktop (RDP) client in the browser, written in PHP with no dependencies: it runs on ordinary shared hosting, with no WebSockets or background processes needed (an optional WebSocket service speeds it up).",
     "type": "project",
     "keywords": [
         "rdp",

@@ -31,7 +31,7 @@ GFX=avc BPP=32 NOORDERS=1 node tests/bench.mjs host 3389 user password anim 15
 
 (`COMPRESS`: 0 none, 1 MPPC, 2 NCRUSH, 3 XCRUSH; without `NOORDERS` drawing orders are on; `GFX=1` graphics pipeline, `GFX=avc` with H.264. The workloads type into the Run dialog of a Spanish Windows session.)
 
-## Results
+## Results (1.0.0)
 
 ### Idle (still desktop, 10 s)
 
@@ -116,7 +116,7 @@ The workloads are not exactly repeatable (the console lists at a different speed
 
 The **Graphics: Automatic** option (the default) chooses this way: graphics pipeline (with H.264 when the browser decodes it) when the NLA sign-in reports Windows 8.1 / Server 2012 R2 or later (or is Kerberos's, which reports no version: a Windows of a domain), and bitmaps at the connection colour depth otherwise. A RemoteApp connection chooses the same way, each window on a surface of its own; `'remoteapp_graphics' => false` in `config.php` keeps bitmaps and drawing orders for every RemoteApp.
 
-## Other measurements (second review)
+## Other measurements (second review, 1.0.0)
 
 | What | Before | After |
 |---|---:|---:|
@@ -132,7 +132,7 @@ The **Graphics: Automatic** option (the default) chooses this way: graphics pipe
 
 When the rectangles cover at least half of their bounding box, progressive decoding is unchanged (one box). The shared drive reads the per-user quota counter instead of adding up the folder.
 
-## Third review: latency of the picture and the input
+## Third review (1.0.0): latency of the picture and the input
 
 Measured on this computer (the browser's sending on browser doubles with a virtual clock: each request to the gateway takes 200 ms ± 30 %, a mouse move every 16 ms, 30 frames/s).
 
@@ -215,7 +215,7 @@ Known limit: a burst of hundreds of full-screen scrolls from an old server (ScrB
 
 ## Microphone
 
-Measured on the test computer (Windows 11 Pro, Edge with its simulated microphone, 30 s of *Settings → Sound → Test your microphone*) when the page sent 16-bit PCM only. It now sends IMA ADPCM, mono, when the server offers it, as Windows 11 does (about 11 KB/s upwards at the 22 kHz it chose, measured live); the PCM below goes only to a server that does not:
+Measured on the test computer for 1.0.0 (Windows 11 Pro, Edge with its simulated microphone, 30 s of *Settings → Sound → Test your microphone*) when the page sent 16-bit PCM only. Since 1.5.0 it sends IMA ADPCM, mono, when the server offers it, as Windows 11 does (about 11 KB/s upwards at the 22 kHz it chose, measured live); the PCM below goes only to a server that does not:
 
 | What | Measured |
 |---|---|
@@ -230,7 +230,7 @@ The page resamples in an audio worklet (a 4th-order low-pass filter first when t
 
 ## Camera and a folder of this computer (1.1)
 
-Measured on the test computer (Windows 11 Pro), through the dev server on the same computer, when the camera's pictures were JPEG only. They are now H.264 where the browser encodes it (WebCodecs: about 1 KB a picture at 640 × 480, measured live with a simulated camera), and the JPEG below elsewhere:
+Measured on the test computer (Windows 11 Pro), through the dev server on the same computer, when the camera's pictures were JPEG only. Since 1.5.0 they are H.264 where the browser encodes it (WebCodecs: about 1 KB a picture at 640 × 480, measured live with a simulated camera), and the JPEG below elsewhere:
 
 | What | Measured |
 |---|---|

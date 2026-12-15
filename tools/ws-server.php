@@ -78,6 +78,7 @@ const PAIRS_MAX = 64;                // (the gateway's older transport) IN chann
 const PAIR_SAY = 2.0;                // seconds one has to say whose it is
 const UNPROVED_MAX = 16;            // (--shard) connections at once not past their service's challenge
 const MEM_RESERVE = 64 << 20;        // (Linux) bytes of memory (or 2 % of it, the larger) below which new connections are busy
+const TLS_RETRY = 10;                // (Linux, macOS) seconds before the gateway's HTTPS port's process is started again (see tlsTurn)
 
 if (Config::get('websocket') === false) {          // (turned off: ended as done, so that what starts it does not again)
     fwrite(STDERR, "MuDeskClient WebSocket: off (config.php: websocket => false)\n");
@@ -169,7 +170,7 @@ if ($shard) {
 // Past half of it, a connection holding more than its share is not read until it gave some away (the others go on); at it,
 // none is, and a read takes no more than is left. Before, many slow browsers at once could take the service past its
 // memory_limit: a fatal error, which ended all its sessions at once.
-define('BUFFERS', buffersFor((string)ini_get('memory_limit'), memory_get_usage()));
+define('BUFFERS', WebSocket::buffers((string)ini_get('memory_limit'), memory_get_usage()));
 // Each session a copy of this process (pcntl_fork) where PHP has it: the code, compiled here once at the start, is shared
 // with every session (some 5 to 8 MB a session less than a PHP started for each, as Apache's processes share it through
 // OPcache); else tools/ws-session.php, a PHP started for it. Code changed since (an update without a restart): a PHP
@@ -309,6 +310,10 @@ foreach (glob(Config::dir('run') . '/rdgpair-*') ?: [] as $f) {
 $workers = [];
 $up      = null;                                    // (Linux, in a worker) its pipe to the first process
 $upSaid  = -1;                                      // (in a worker) the count it last told the first
+// (Linux and macOS, the first process) the gateway's HTTPS port, config.php's gateway_tls: see tlsTurn
+$tlsFront = ['proc' => null, 'in' => null, 'conf' => '', 'endAt' => null, 'at' => 0, 'fails' => 0];
+WINDOWS && \MuDesk\RdGateway::tls() !== null && !$shard
+    && fwrite(STDERR, "MuDeskClient gateway: gateway_tls is for Linux and macOS (OpenLiteSpeed and LiteSpeed): on Windows the web server takes the gateway\n");
 
 // stopped (systemd, a new install): every session's standard input closed, as when its browser goes, so that each ends
 // as over HTTP (audited, its files removed); then this process ends (143: stopped, not done, so it is started again; 0 when
@@ -471,14 +476,6 @@ function memoryShort(int $now): bool
     $at  = $now;
     $mem = WebSocket::memory();
     return $short = $mem !== null && $mem[1] < max(MEM_RESERVE, intdiv($mem[0], 50));
-}
-
-/** BUFFERS for a memory_limit $limit (as php.ini writes it) of which $used is taken: see BUFFERS. No limit: 1 GB. */
-function buffersFor(string $limit, int $used): int
-{
-    $l = trim($limit);
-    $n = (int)$l * match (strtoupper(substr($l, -1))) { 'G' => 1 << 30, 'M' => 1 << 20, 'K' => 1 << 10, default => 1 };
-    return $n <= 0 ? 1 << 30 : max(8 << 20, intdiv($n - $used - (16 << 20), 3));
 }
 
 /** The bytes connection $c holds in this process (see BUFFERS). */
@@ -1067,7 +1064,11 @@ function gatewayDenied(string $ip, string $why, ?array $rec): void
  */
 function forgetService(mixed $keep = null): void
 {
-    global $srv, $back, $conns, $workers, $up, $pairSrv, $pairs;
+    global $srv, $back, $conns, $workers, $up, $pairSrv, $pairs, $tlsFront;
+    // (the gateway's HTTPS port's pipe: held here, it would not end when the first process does. Its handle let go without
+    // waiting for it, which is not this copy's)
+    is_resource($tlsFront['in']) && fclose($tlsFront['in']);
+    $tlsFront = ['proc' => null, 'in' => null, 'conf' => '', 'endAt' => null, 'at' => PHP_INT_MAX, 'fails' => 0];
     if (function_exists('pcntl_signal')) {
         pcntl_signal(SIGTERM, SIG_DFL);               // (stopped as any process: the service's way of stopping is not its own)
         pcntl_signal(SIGINT, SIG_DFL);
@@ -1120,7 +1121,12 @@ function forgetService(mixed $keep = null): void
  */
 function startPhp(string $mem, ?array &$pipes): mixed
 {
-    $spec = [0 => ['pipe', 'r'], 1 => ['pipe', 'w'], 2 => STDERR];
+    return startBare([PHP_BINARY, ...PHP_INI, '-d', "memory_limit=$mem", __DIR__ . '/ws-session.php'], [0 => ['pipe', 'r'], 1 => ['pipe', 'w'], 2 => STDERR], $pipes);
+}
+
+/** A program started with $spec (proc_open's), holding none of this process's sockets and files (see startPhp), or false. */
+function startBare(array $cmd, array $spec, ?array &$pipes): mixed
+{
     $null = fopen('/dev/null', 'r');
     $fds  = is_dir('/proc/self/fd') ? '/proc/self/fd' : '/dev/fd';
     clearstatcache();
@@ -1130,9 +1136,53 @@ function startPhp(string $mem, ?array &$pipes): mixed
             $spec[(int)$n] = $null;
         }
     }
-    $proc = proc_open([PHP_BINARY, ...PHP_INI, '-d', "memory_limit=$mem", __DIR__ . '/ws-session.php'], $spec, $pipes);
+    $proc = proc_open($cmd, $spec, $pipes);
     is_resource($null) && fclose($null);
     return $proc;
+}
+
+/**
+ * (Linux and macOS, the first process) The gateway over HTTPS on a port of its own, config.php's gateway_tls (see
+ * tools/ws-tls.php: OpenLiteSpeed and LiteSpeed refuse the native clients' requests), looked at once a second: started
+ * with the service; started again after it ended (its reason in the service's log, as its own message says it), TLS_RETRY
+ * seconds later, twice as long each time it ends again within a minute (5 minutes at most: a certificate it cannot read is
+ * said that often, not every 10 s); stopped and started again when gateway_tls changes, stopped when it goes or the
+ * service stops (killed 5 s after being told). It holds none of the service's sockets (startBare), and ends by itself when
+ * the service ends however it ends: its standard input is this process's pipe, closed then (a copy of the service closes
+ * its own: forgetService).
+ */
+function tlsTurn(int $now): void
+{
+    global $tlsFront, $stopping;
+    $want = $stopping ? null : \MuDesk\RdGateway::tls();
+    $conf = $want === null ? '' : (string)json_encode($want);
+    $f    = &$tlsFront;
+    if ($f['proc'] !== null) {
+        $st = proc_get_status($f['proc']);
+        if ($st['running'] && $f['endAt'] === null && $conf !== $f['conf']) {
+            proc_terminate($f['proc']);
+            $f['endAt'] = $now;
+        } elseif ($st['running'] && $f['endAt'] !== null && $now - $f['endAt'] > 5) {
+            proc_terminate($f['proc'], 9);
+        }
+        if (!$st['running']) {
+            is_resource($f['in']) && fclose($f['in']);
+            proc_close($f['proc']);
+            $told  = $f['endAt'] !== null;
+            $fails = $told || $now - $f['at'] > 60 ? 0 : $f['fails'] + 1;
+            $f = ['proc' => null, 'in' => null, 'conf' => '', 'endAt' => null, 'at' => $told ? 0 : $now, 'fails' => $fails];
+        }
+        return;
+    }
+    if ($conf !== '' && $now - $f['at'] >= min(300, TLS_RETRY << min($f['fails'], 5))) {
+        $proc = startBare([PHP_BINARY, ...PHP_INI, __DIR__ . '/ws-tls.php', '--parent'], [0 => ['pipe', 'r'], 1 => STDERR, 2 => STDERR], $pipes);
+        if (!is_resource($proc)) {
+            fwrite(STDERR, "MuDeskClient gateway: its HTTPS port's process could not be started (gateway_tls)\n");
+            $f['at'] = $now;
+            return;
+        }
+        $f = ['proc' => $proc, 'in' => $pipes[0], 'conf' => $conf, 'endAt' => null, 'at' => $now, 'fails' => $f['fails']];
+    }
 }
 
 /**
@@ -1413,6 +1463,7 @@ for (;;) {
     if ($now !== $freshSeen) {
         $freshSeen = $now;
         freshFiles();
+        !WINDOWS && !$shard && $up === null && tlsTurn($now);   // (the first process: see tlsTurn)
     }
     if ($stopAt === null && $up === null && $now !== $cfgSeen) {
         $cfgSeen = $now;
@@ -1447,6 +1498,7 @@ for (;;) {
         foreach (array_keys($workers) as $pid) {
             posix_kill($pid, SIGKILL);
         }
+        $tlsFront['proc'] !== null && proc_terminate($tlsFront['proc']);   // (it ends with its connections at once)
         exit($stopCode);
     }
     // (Linux) full: it stops listening, the system gives the new connections to its other processes, until it has room again

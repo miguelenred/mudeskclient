@@ -6,6 +6,27 @@ if (PHP_SAPI !== 'cli' && PHP_SAPI !== 'phpdbg') {
     exit;
 }
 // Unit tests: php tests/run.php
+// The data folder config.php names (else the project's own), as it is before anything loads it: loading the code makes
+// its folders and protective files there (Config::load), and children of the tests load it too. Whatever of them was not
+// there is removed at the end, emptied folders only (before 1.6.0, a copy without config.php was left with them and a
+// secret.php of a child's: see the end)
+$ownData = (static function (): string {
+    $c = is_file(__DIR__ . '/../config.php') ? (array)(require __DIR__ . '/../config.php') : [];
+    return is_string($c['data_dir'] ?? null) ? $c['data_dir'] : dirname(__DIR__) . '/data';
+})();
+$ownList = static fn(): array => is_dir($ownData) ? array_values(array_diff(scandir($ownData) ?: [], ['.', '..'])) : [];   // (its own level)
+$ownWas  = is_dir($ownData);
+$ownHad  = $ownList();
+$ownTidy = static function () use ($ownData, $ownWas, $ownHad): void {
+    foreach (['index.html', 'web-check.txt', '.htaccess', 'web.config'] as $f) {
+        in_array($f, $ownHad, true) || @unlink("$ownData/$f");
+    }
+    foreach (['connections', 'hosts', 'audit', 'run', 'sessions', 'files', 'tmp'] as $d) {
+        in_array($d, $ownHad, true) || @rmdir("$ownData/$d");
+    }
+    $ownWas || @rmdir($ownData);
+};
+register_shutdown_function($ownTidy);
 require __DIR__ . '/../src/bootstrap.php';
 require __DIR__ . '/fixtures/krb_fixture.php';
 
@@ -284,9 +305,15 @@ try {
 } catch (MuDesk\Rdp\ProtocolException $e) {
     $ncBad = $e->getMessage();
 }
-check('NCRUSH: every offset class and length symbol, through one lookup each; a bad length refused',
-    [strlen($ncOut), md5($ncOut), bin2hex(substr($ncOut, 32773, 7)), bin2hex(substr($ncOut, -4)), $ncBad],
-    [35342, 'cdee3045fc69aae703f9dca2db674ed6', bin2hex("A\xE9NCR\0\0"), '5b5b5b5b', 'NCRUSH: bad length']);
+try {
+    (new MuDesk\Rdp\Ncrush())->decompress($ncBlock($ncS('LEC', ord('x')) . $ncS('LEC', ord('y'))), 0xA2);   // (no end code)
+    $ncCut = 'not refused';
+} catch (MuDesk\Rdp\ProtocolException $e) {
+    $ncCut = $e->getMessage();
+}
+check('NCRUSH: every offset class and length symbol, through one lookup each; a bad length refused; a block without its end code refused (the zeros past it never make one)',
+    [strlen($ncOut), md5($ncOut), bin2hex(substr($ncOut, 32773, 7)), bin2hex(substr($ncOut, -4)), $ncBad, $ncCut],
+    [35342, 'cdee3045fc69aae703f9dca2db674ed6', bin2hex("A\xE9NCR\0\0"), '5b5b5b5b', 'NCRUSH: bad length', 'NCRUSH: history overflow']);
 try {
     (new MuDesk\Rdp\Bulk())->decompress('xx', 0x24);
     check('unknown bulk compression type refused', false, true);
@@ -3193,13 +3220,22 @@ foreach (['.', 'data', 'deploy', 'docker', 'docs', 'public', 'public/assets', 's
 }
 foreach (['', 'docs/', 'docs/es/'] as $d) {
     foreach (glob(__DIR__ . "/../$d*.md") ?: [] as $f) {
-        if (!preg_match('~^\[(English|Español|Read in English|Leer en español)\]\([^)\s]+\) · \[miguelenred\.es/mudeskclient\]\(https://miguelenred\.es/mudeskclient\)\r?$~mu',
+        if (!preg_match('~^\[(English|Español|Read in English|Leer en español)\]\([^)\s]+\) · \[miguelenred\.es/mudeskclient\]\(https://miguelenred\.es/mudeskclient\)(?: · \[[^]\n]+\]\(https://github\.com/miguelenred/mudeskclient/releases/latest\))?\r?$~mu',
             (string)file_get_contents($f))) {
             $noUrl[] = $d . basename($f);
         }
     }
 }
 check('every file of code carries the project\'s address (miguelenred.es/mudeskclient) in its header', $noUrl, []);
+// since 1.6.0 both READMEs link the latest release next to their language link
+$latest = [];
+foreach (['README.md', 'README.es.md'] as $f) {
+    if (!preg_match('~^\[(Read in English|Leer en español)\]\([^)\s]+\) · \[miguelenred\.es/mudeskclient\]\(https://miguelenred\.es/mudeskclient\) · \[[^]\n]+\]\(https://github\.com/miguelenred/mudeskclient/releases/latest\)\r?$~mu',
+        (string)file_get_contents(__DIR__ . "/../$f"))) {
+        $latest[] = $f;
+    }
+}
+check('README: a link to the latest release next to the language link', $latest, []);
 // Docker Compose runs the image of this version (a tag that does not change), not "latest": a new version reached the
 // server without anyone asking for it (and not the code that was checked)
 if (is_file(__DIR__ . '/../compose.yaml')) {
@@ -7305,7 +7341,7 @@ MuDesk\Connections::delete($wu['id'], $vc['id']);
         return $out;
     };
     @mkdir("$app/tools");
-    foreach (['ws-server.php', 'ws-session.php'] as $f) {
+    foreach (['ws-server.php', 'ws-session.php', 'ws-tls.php'] as $f) {
         copy(__DIR__ . "/../tools/$f", "$app/tools/$f");
     }
     $wsExact = static function ($s, int $n): string {
@@ -7315,10 +7351,12 @@ MuDesk\Connections::delete($wu['id'], $vc['id']);
         }
         return $b;
     };
-    $wsSend = static function ($s, int $op, string $p): void {             // a browser's frame: masked
+    // a browser's frame: masked. Its length in 64 bits past 65 535 bytes (RFC 6455 5.2: before, in 16, 70 000 bytes were
+    // sent as 4 464, the rest read as frames of chance, and 1 time in 400 one waited for bytes that never came: 1008, not 1002)
+    $wsSend = static function ($s, int $op, string $p): void {
         $mask = random_bytes(4);
         $n    = strlen($p);
-        fwrite($s, chr(0x80 | $op) . ($n < 126 ? chr(0x80 | $n) : chr(0xFE) . pack('n', $n)) . $mask . ($p ^ substr(str_repeat($mask, intdiv($n + 3, 4)), 0, $n)));
+        fwrite($s, chr(0x80 | $op) . ($n < 126 ? chr(0x80 | $n) : ($n < 65536 ? chr(0xFE) . pack('n', $n) : chr(0xFF) . pack('J', $n))) . $mask . ($p ^ substr(str_repeat($mask, intdiv($n + 3, 4)), 0, $n)));
     };
     $wsNext = static function ($s) use ($wsExact): ?array {               // the service's next frame [opcode, payload], or null at the end
         $h = $wsExact($s, 2);
@@ -7571,8 +7609,10 @@ MuDesk\Connections::delete($wu['id'], $vc['id']);
         $wsCopy ? $wsRun([], 'held') : 'no pcntl here', $wsCopy ? [...$wsHeld, [], 1, 1, 'input 001e011e events 2', true, true, [], [8, 1008], [8, 1002]] : 'no pcntl here');
 
     // the service on a port of its own, $args given ($patch: constants of a copy of it changed, to reach a limit at once;
-    // $stdin: what it reads first): [its process, its pipes, the port of config.php, its first line]
-    $wsStart = static function (array $args = [], array $patch = [], ?string $stdin = null, array $php = ['-d', 'memory_limit=-1']) use ($app, $nul, $tmp, $wsWin): array {
+    // $stdin: what it reads first; $conf: more of config.php's, kept there until $wsEnd): [its process, its pipes, the port
+    // of config.php, its first line]
+    $wsKept  = null;                                                        // (config.php as it was, while $conf is there)
+    $wsStart = static function (array $args = [], array $patch = [], ?string $stdin = null, array $php = ['-d', 'memory_limit=-1'], array $conf = []) use ($app, $nul, $tmp, $wsWin, &$wsKept): array {
         $script = "$app/tools/ws-server.php";
         if ($patch !== []) {
             $src = (string)file_get_contents($script);
@@ -7586,21 +7626,23 @@ MuDesk\Connections::delete($wu['id'], $vc['id']);
         $port = (int)substr((string)strrchr((string)stream_socket_get_name($free, false), ':'), 1);
         fclose($free);
         $cfg0 = (string)file_get_contents("$app/config.php");
-        file_put_contents("$app/config.php", '<?php return ["data_dir" => ' . var_export("$tmp/data", true) . ', "confirm_new_certificates" => false, "websocket_listen" => "127.0.0.1:' . $port . '"];');
+        file_put_contents("$app/config.php", '<?php return ' . var_export(['data_dir' => "$tmp/data", 'confirm_new_certificates' => false, 'websocket_listen' => "127.0.0.1:$port"] + $conf, true) . ';');
         $p = proc_open([PHP_BINARY, ...$php, $script, ...$args], [0 => ['pipe', 'r'], 1 => ['file', $nul, 'w'], 2 => ['pipe', 'w']], $pp,
             null, null, $wsWin ? ['bypass_shell' => true, 'create_process_group' => true] : []);
         $stdin !== null && fwrite($pp[0], $stdin);
         $line = trim((string)fgets($pp[2]));
-        file_put_contents("$app/config.php", $cfg0);
+        $conf === [] ? file_put_contents("$app/config.php", $cfg0) : $wsKept = $cfg0;
         return [$p, $pp, $port, $line];
     };
-    $wsEnd = static function ($p, array $pp) use ($app): void {
+    $wsEnd = static function ($p, array $pp) use ($app, &$wsKept): void {
         proc_terminate($p);
         foreach ($pp as $h) {
             is_resource($h) && fclose($h);
         }
         proc_close($p);
         @unlink("$app/tools/ws-server-test.php");
+        $wsKept !== null && file_put_contents("$app/config.php", $wsKept);
+        $wsKept = null;
     };
     // an opening to port $port as a page's ($skip: bytes that come first, read and given back, after $say is sent): [socket,
     // status, those bytes]
@@ -7902,54 +7944,124 @@ file_put_contents("$app/config.php", $wsCfgKeep);
 check('WebSocket service: turned off in config.php while it runs, it ends once its sessions did, as done (exit code 0); config.php changed but on, or for a wrong one: it goes on',
     [$toOn, $toSt['running'] ? 'still running' : $toSt['exitcode'], $toSaid], [true, 0, 'MuDeskClient WebSocket: turned off in config.php (websocket => false): it ends once its sessions did']);
 
-// MuDeskClient as a Remote Desktop Gateway for native clients (RdGateway): its address for the .rdp file (public_url only:
-// a local network's name or address, or a domain; HTTPS only; never the Host the page was asked with), its opening request (the page's check from
-// any Origin; the older transport told 501), the client's first packets read strictly, and its identifiers (one use, one
-// tunnel at a time, back within REJOIN of a close, gone with a sign-out, a password change or an administrator's end)
-$gAddr = static function (?string $pub, string $host, bool $https, mixed $own = null) use ($tmp): array {
+// MuDeskClient as a Remote Desktop Gateway for native clients (RdGateway): its address for the .rdp file (gateway_url's or
+// public_url's, fixed by the administrator; else exactly the page's, as its Host says, never signed; with gateway_tls that
+// name on its port; HTTPS only), its opening request (the page's check from any Origin; the older transport told 501), the
+// client's first packets read strictly, and its identifiers (one use, one tunnel at a time, back within REJOIN of a close,
+// gone with a sign-out, a password change or an administrator's end)
+$gAddr = static function (?string $pub, string $host, bool $https, mixed $own = null, mixed $tls = null) use ($tmp): array {
     $s0 = $_SERVER;
     $_SERVER['HTTP_HOST']   = $host;
     $_SERVER['HTTPS']       = $https ? 'on' : '';
     $_SERVER['REMOTE_ADDR'] = '203.0.113.5';
     file_put_contents("$tmp/pub.php", '<?php return ["data_dir" => ' . var_export("$tmp/data", true) . ($pub !== null ? ', "public_url" => ' . var_export($pub, true) : '')
-        . ($own !== null ? ', "gateway_url" => ' . var_export($own, true) : '') . '];');
+        . ($own !== null ? ', "gateway_url" => ' . var_export($own, true) : '') . ($tls !== null ? ', "gateway_tls" => ' . var_export($tls, true) : '') . '];');
     MuDesk\Config::load("$tmp/pub.php");
     $a = MuDesk\RdGateway::address();
     MuDesk\Config::load("$tmp/config.php");
     $_SERVER = $s0;
     return $a;
 };
-// (before, without public_url the page's own Host was taken: the browser's to say, so a file asked for with another one,
-// signed with the organisation's certificate, sent whoever opened it to that one's gateway)
-check('gateway address for the .rdp file: public_url only (its port when not 443; a local network\'s name or address, IPv6 too, or a domain); HTTPS only; never the Host the page was asked with',
+check('gateway address for the .rdp file: public_url\'s, fixed by the administrator (its port when not 443; a local network\'s name or address, IPv6 too, or a domain), whatever Host the page was asked with; HTTPS only',
     [$gAddr('https://MuDesk.Example.com', 'otro', false), $gAddr('https://mudesk.example.com:8443/app', 'otro', false), $gAddr('http://mudesk.example.com', 'otro', true),
-     $gAddr('https://192.168.1.10', 'otro', true), $gAddr('https://mudesk.empresa.local:443', 'otro', true), $gAddr('https://[fd00::10]:8443', 'otro', true),
-     $gAddr(null, '192.168.1.10', true), $gAddr(null, 'evil.test', true), $gAddr(null, 'mudesk.example.com', true), $gAddr(null, '', true)],
-    [['mudesk.example.com', ''], ['mudesk.example.com:8443', ''], [null, 'https'], ['192.168.1.10', ''], ['mudesk.empresa.local', ''], ['[fd00::10]:8443', ''],
-     [null, 'host'], [null, 'host'], [null, 'host'], [null, 'host']]);
-// gateway_url: the gateway on a port of its own, behind another web server than the page's (OpenLiteSpeed refuses RDG_OUT_DATA)
-check('gateway address: gateway_url instead of public_url when it is set (with it only, too); one not HTTPS, with a user, of another scheme, empty or no text: no address, never public_url\'s',
+     $gAddr('https://192.168.1.10', 'otro', true), $gAddr('https://mudesk.empresa.local:443', 'otro', true), $gAddr('https://[fd00::10]:8443', 'otro', true)],
+    [['mudesk.example.com', '', true], ['mudesk.example.com:8443', '', true], [null, 'https', false], ['192.168.1.10', '', true], ['mudesk.empresa.local', '', true],
+     ['[fd00::10]:8443', '', true]]);
+// (before 1.6.0, without public_url there was none: now the page's own, as the user typed it, but never signed, see signedIf)
+// (and before 1.6.0 was released, "host:443:443" gave "host:443", and "a..b" or "[::::]" were taken)
+check('gateway address without public_url: exactly the page\'s (its name as typed, with or without www, its port when not 443, in lower case), not fixed; not HTTPS, or a Host that is no name or address (CR LF, a space, a user, a port past 65535, two ports, an empty label, a hyphen at a label\'s end, an IPv6 one that is none, too long, none): none',
+    [$gAddr(null, 'MuDesk.Example.com', true), $gAddr(null, 'www.example.com', true), $gAddr(null, 'example.com', true), $gAddr(null, 'example.com:8443', true),
+     $gAddr(null, 'example.com:443', true), $gAddr(null, '192.168.1.10', true), $gAddr(null, '[fd00::10]:9443', true), $gAddr(null, 'mudesk.example.com', false),
+     $gAddr(null, '', true), $gAddr(null, "evil.test\r\nx:s:y", true), $gAddr(null, 'a b', true), $gAddr(null, 'ana@example.com', true),
+     $gAddr(null, 'example.com:99999', true), $gAddr(null, str_repeat('a', 254), true), $gAddr(null, 'example.com.', true), $gAddr(null, 'xn--mudsk-esa.example', true),
+     $gAddr(null, 'example.com:443:443', true), $gAddr(null, 'a..example.com', true), $gAddr(null, '-a.example.com', true), $gAddr(null, 'a-.example.com', true),
+     $gAddr(null, '[::::]', true), $gAddr(null, '[fd00::10', true), $gAddr(null, str_repeat('a.', 127) . 'aa', true)],
+    [['mudesk.example.com', '', false], ['www.example.com', '', false], ['example.com', '', false], ['example.com:8443', '', false], ['example.com', '', false],
+     ['192.168.1.10', '', false], ['[fd00::10]:9443', '', false], [null, 'https', false], [null, 'host', false], [null, 'host', false], [null, 'host', false],
+     [null, 'host', false], [null, 'host', false], [null, 'host', false], ['example.com.', '', false], ['xn--mudsk-esa.example', '', false],
+     [null, 'host', false], [null, 'host', false], [null, 'host', false], [null, 'host', false], [null, 'host', false], [null, 'host', false], [null, 'host', false]]);
+// gateway_url: the gateway on a port of its own, behind another web server than the page's
+check('gateway address: gateway_url instead of public_url when it is set (with it only, too), fixed; one not HTTPS, with a user, of another scheme, empty or no text: no address, never public_url\'s or the page\'s',
     [$gAddr('https://mudesk.example.com/app', 'otro', true, 'https://MuDesk.Example.com:8443/'), $gAddr(null, 'otro', true, 'https://gw.example.com'),
      $gAddr('https://mudesk.example.com', 'otro', true, 'http://mudesk.example.com:8443'), $gAddr('https://mudesk.example.com', 'otro', true, 'https://a@gw.example.com'),
      $gAddr('https://mudesk.example.com', 'otro', true, 'gw.example.com:8443'), $gAddr('https://mudesk.example.com', 'otro', true, ''),
-     $gAddr('https://mudesk.example.com', 'otro', true, false), $gAddr('https://mudesk.example.com', 'otro', true, "https://gw.example.com\r\nx:s:y")],
-    [['mudesk.example.com:8443', ''], ['gw.example.com', ''], [null, 'https'], [null, 'host'], [null, 'host'], [null, 'host'], [null, 'host'], [null, 'host']]);
+     $gAddr('https://mudesk.example.com', 'otro', true, false), $gAddr('https://mudesk.example.com', 'otro', true, "https://gw.example.com\r\nx:s:y"),
+     $gAddr(null, 'mudesk.example.com', true, '')],
+    [['mudesk.example.com:8443', '', true], ['gw.example.com', '', true], [null, 'https', false], [null, 'host', false], [null, 'host', false], [null, 'host', false],
+     [null, 'host', false], [null, 'host', false], [null, 'host', false]]);
+// gateway_tls (OpenLiteSpeed, LiteSpeed): the page's name, or public_url's, on the port where the WebSocket service takes TLS
+// itself; the page's own only when the page came over HTTPS too (before 1.6.0 was released, a page over http:// gave its
+// file, its identifier in the clear); public_url's whatever it is, as without gateway_tls; gateway_url still before it
+$gTls = ['cert' => '/etc/ssl/site.pem'];
+check('gateway address with gateway_tls: the page\'s name (or public_url\'s, then fixed) on its port, 8443 when not given (443: none written); the page\'s over HTTPS only, and a Host that is none refused before its port is changed; gateway_url before it',
+    [$gAddr(null, 'www.example.com', true, null, $gTls), $gAddr(null, 'Example.com:9443', false, null, $gTls), $gAddr('https://mudesk.example.com', 'otro', true, null, $gTls),
+     $gAddr('https://mudesk.example.com', 'otro', true, 'https://gw.example.com:9443', $gTls), $gAddr(null, 'example.com', true, null, $gTls + ['listen' => '0.0.0.0:443']),
+     $gAddr(null, 'example.com', true, null, $gTls + ['listen' => '[::]:8444']), $gAddr(null, '[fd00::10]:443', true, null, $gTls),
+     $gAddr(null, 'example.com', true, null, ['cert' => '']), $gAddr('http://mudesk.example.com', 'otro', false, null, $gTls),
+     $gAddr(null, 'example.com:99999', true, null, $gTls), $gAddr(null, 'example.com:443:443', true, null, $gTls)],
+    [['www.example.com:8443', '', false], [null, 'https', false], ['mudesk.example.com:8443', '', true], ['gw.example.com:9443', '', true],
+     ['example.com', '', false], ['example.com:8444', '', false], ['[fd00::10]:8443', '', false], ['example.com', '', false], ['mudesk.example.com:8443', '', true],
+     [null, 'host', false], [null, 'host', false]]);
+$gTlsOf = static function (mixed $t) use ($tmp): ?array {
+    file_put_contents("$tmp/pub.php", '<?php return ["data_dir" => ' . var_export("$tmp/data", true) . ', "gateway_tls" => ' . var_export($t, true) . '];');
+    MuDesk\Config::load("$tmp/pub.php");
+    $r = MuDesk\RdGateway::tls();
+    MuDesk\Config::load("$tmp/config.php");
+    return $r;
+};
+check('gateway_tls read: its certificate (its own file for the key when none is given), its address and port (0.0.0.0:8443 when not given, IPv6 in brackets); no certificate, or an address that is no address and port: none',
+    [$gTlsOf(['cert' => '/c.pem']), $gTlsOf(['cert' => '/c.pem', 'key' => '/k.pem', 'listen' => '[::]:9443']), $gTlsOf(['cert' => '/c.pem', 'key' => '']),
+     $gTlsOf(null), $gTlsOf(['cert' => '']), $gTlsOf(['key' => '/k.pem']), $gTlsOf(['cert' => ['/c.pem']]), $gTlsOf('yes'), $gTlsOf(['cert' => '/c.pem', 'listen' => '0.0.0.0']),
+     $gTlsOf(['cert' => '/c.pem', 'listen' => 'example.com:8443']), $gTlsOf(['cert' => '/c.pem', 'listen' => ':8443']), $gTlsOf(['cert' => '/c.pem', 'listen' => '0.0.0.0:70000']),
+     $gTlsOf(['cert' => '/c.pem', 'listen' => "0.0.0.0:8443\n"])],
+    [['cert' => '/c.pem', 'key' => '/c.pem', 'listen' => '0.0.0.0:8443', 'port' => 8443], ['cert' => '/c.pem', 'key' => '/k.pem', 'listen' => '[::]:9443', 'port' => 9443],
+     ['cert' => '/c.pem', 'key' => '/c.pem', 'listen' => '0.0.0.0:8443', 'port' => 8443], null, null, null, null, null, null, null, null, null, null]);
+// the head of a native client's request as tools/ws-tls.php passes it to the WebSocket service: its own forwarding headers
+// dropped however they are written (that port is the first proxy: what they say is the client's word), ours added after
+// the rest; another path, or what is no request's head, refused before the service sees it
+$gPh = static function (string $head, string $secret = '') use ($tmp): array {
+    file_put_contents("$tmp/pub.php", '<?php return ["data_dir" => ' . var_export("$tmp/data", true) . ', "proxy_secret" => ' . var_export($secret, true) . '];');
+    MuDesk\Config::load("$tmp/pub.php");
+    $r = MuDesk\RdGateway::proxyHead($head, '192.0.2.7');
+    MuDesk\Config::load("$tmp/config.php");
+    return $r;
+};
+$gPhReq = "RDG_OUT_DATA /remoteDesktopGateway/ HTTP/1.1\r\nHost: gw.example.com:8443\r\nx-forwarded-for: 198.51.100.1\r\nUpgrade: websocket\r\nX-Forwarded-For : 198.51.100.2\r\n"
+    . "FORWARDED: for=198.51.100.3\r\nX-Real-IP: 198.51.100.4\r\nX-MuDesk-Proxy: wrong\r\nX-Forwarded-Proto: http\r\nX-Forwarded-Host: evil.test\r\nX-Forwarded-For\t: 198.51.100.5\r\nConnection: Upgrade";
+$gPhOk = "RDG_OUT_DATA /remoteDesktopGateway/ HTTP/1.1\r\nHost: gw.example.com:8443\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nX-Forwarded-For: 192.0.2.7\r\nX-Forwarded-Proto: https\r\n";
+check('gateway over HTTPS of its own (gateway_tls): the head passed on without the client\'s forwarding headers (any case, spaces, tabs), ours after the rest (proxy_secret\'s too); another path 404; a folded line, no header, a control character, past 60 lines: 400',
+    [$gPh($gPhReq), $gPh($gPhReq, 's3cret-proxy'), $gPh("GET /remoteDesktopGateway/?x=1 HTTP/1.1\r\nHost: a"), $gPh("GET /REMOTEDESKTOPGATEWAY/ HTTP/1.1\r\nHost: a")[1],
+     $gPh("GET /mudesk/ws HTTP/1.1\r\nHost: a"), $gPh("GET /remoteDesktopGateway/x HTTP/1.1\r\nHost: a"), $gPh("get /remoteDesktopGateway/ HTTP/1.1\r\nHost: a"),
+     $gPh("GET /remoteDesktopGateway/ HTTP/1.0\r\nHost: a"), $gPh("GET /remoteDesktopGateway/ HTTP/1.1\r\nHost: a\r\n x-forwarded-for: 198.51.100.9"),
+     $gPh("GET /remoteDesktopGateway/ HTTP/1.1\r\nHost: a\r\nno header"), $gPh("GET /remoteDesktopGateway/ HTTP/1.1\r\nHost: a\x01b"),
+     $gPh("GET /remoteDesktopGateway/ HTTP/1.1\r\nHost: a\r\n\r\nX-Forwarded-For: 198.51.100.9"),
+     $gPh("GET /remoteDesktopGateway/ HTTP/1.1" . str_repeat("\r\nX-A: 1", 61)), $gPh("GET /remoteDesktopGateway/ HTTP/1.1" . str_repeat("\r\nX-A: 1", 60))[1]],
+    [[$gPhOk . "\r\n", ''], [$gPhOk . "X-MuDesk-Proxy: s3cret-proxy\r\n\r\n", ''],
+     ["GET /remoteDesktopGateway/?x=1 HTTP/1.1\r\nHost: a\r\nX-Forwarded-For: 192.0.2.7\r\nX-Forwarded-Proto: https\r\n\r\n", ''], '',
+     [null, '404 Not Found'], [null, '404 Not Found'], [null, '404 Not Found'], [null, '404 Not Found'], [null, '400 Bad Request'], [null, '400 Bad Request'],
+     [null, '400 Bad Request'], [null, '400 Bad Request'], [null, '400 Bad Request'], '']);
 // the pages' policy lets them check the gateway's path at that address (app.js probeRdg) while the gateway is on: 'self' is
 // the page's own host and port only (before, a page opened by another name was refused that check by its own policy)
-$gCsp = static function (?string $pub, bool $on) use ($tmp): string {
-    $was = MuDesk\Settings::get('rdg_enabled');
+$gCsp = static function (?string $pub, bool $on, string $host = '', bool $https = false, mixed $tls = null) use ($tmp): string {
+    [$was, $s0] = [MuDesk\Settings::get('rdg_enabled'), $_SERVER];
     MuDesk\Settings::save(['rdg_enabled' => $on]);
-    file_put_contents("$tmp/pub.php", '<?php return ["data_dir" => ' . var_export("$tmp/data", true) . ($pub !== null ? ', "public_url" => ' . var_export($pub, true) : '') . '];');
+    [$_SERVER['HTTP_HOST'], $_SERVER['HTTPS']] = [$host, $https ? 'on' : ''];
+    file_put_contents("$tmp/pub.php", '<?php return ["data_dir" => ' . var_export("$tmp/data", true) . ($pub !== null ? ', "public_url" => ' . var_export($pub, true) : '')
+        . ($tls !== null ? ', "gateway_tls" => ' . var_export($tls, true) : '') . '];');
     MuDesk\Config::load("$tmp/pub.php");
     $csp = MuDesk\Http::csp();
     MuDesk\Config::load("$tmp/config.php");
     MuDesk\Settings::save(['rdg_enabled' => $was]);
+    $_SERVER = $s0;
     return preg_match('/connect-src ([^;]*);/', $csp, $m) ? $m[1] : '';
 };
-check('pages\' policy: with the gateway on, the address of its .rdp files (with its port) allowed for the page\'s check of its path; off, without HTTPS, without public_url or IPv6: its own only',
+check('pages\' policy: with the gateway on, the address of its .rdp files (with its port) allowed for the page\'s check of its path (public_url\'s, the page\'s own, gateway_tls\'s port); off, without HTTPS, IPv6, or a Host that is no name: its own only',
     [$gCsp('https://MuDesk.Example.com', true), $gCsp('https://mudesk.example.com:8443/app', true), $gCsp('https://192.168.1.10', true), $gCsp('https://mudesk.example.com', false),
-     $gCsp('http://mudesk.example.com', true), $gCsp(null, true), $gCsp('https://[fd00::10]:8443', true)],
-    ["'self' wss://mudesk.example.com", "'self' wss://mudesk.example.com:8443", "'self' wss://192.168.1.10", "'self'", "'self'", "'self'", "'self'"]);
+     $gCsp('http://mudesk.example.com', true), $gCsp(null, true), $gCsp('https://[fd00::10]:8443', true), $gCsp(null, true, 'www.example.com', true),
+     $gCsp(null, true, 'www.example.com', false), $gCsp(null, true, 'Example.com', true, ['cert' => '/c.pem']), $gCsp(null, true, 'evil.test; script-src *', true),
+     $gCsp(null, true, "evil.test\r\nX-A: b", true)],
+    ["'self' wss://mudesk.example.com", "'self' wss://mudesk.example.com:8443", "'self' wss://192.168.1.10", "'self'", "'self'", "'self'", "'self'",
+     "'self' wss://www.example.com", "'self'", "'self' wss://example.com:8443", "'self'", "'self'"]);
 
 $gHs = static function (string $verb, array $extra = [], bool $on = true): array {   // [kind, status of the answer]
     $h = "$verb /remoteDesktopGateway/ HTTP/1.1\r\nHost: gw.test\r\nConnection: Upgrade\r\nUpgrade: websocket\r\nSec-WebSocket-Version: 13\r\nSec-WebSocket-Key: "
@@ -8049,9 +8161,11 @@ $gEcho  = stream_socket_server('tcp://127.0.0.1:0');
 $gEPort = (int)substr((string)strrchr((string)stream_socket_get_name($gEcho, false), ':'), 1);
 $gM     = MuDesk\Connections::saveManaged(['name' => 'Puesto', 'host' => '127.0.0.1', 'port' => $gEPort, 'rdg' => true, 'clipboard' => false, 'drive' => true, 'printer' => false], [$wu['id']]);
 $gConn  = MuDesk\Connections::get($wu['id'], $gM['id']);
-// a client: [its socket, what came and is not a whole frame yet, packets' bytes not whole yet]
-$gOpen = static function (int $port, string $token, string $xff = '203.0.113.50', bool $apart = false) use ($gHello, $gTunnel, $wsSend): object {
-    $c = (object)['s' => stream_socket_client("tcp://127.0.0.1:$port", $en, $es, 5), 'raw' => '', 'got' => '', 'status' => 0];
+// a client: [its socket, what came and is not a whole frame yet, packets' bytes not whole yet] ($tls: over TLS, as to the
+// gateway's own HTTPS port, gateway_tls)
+$gOpen = static function (int $port, string $token, string $xff = '203.0.113.50', bool $apart = false, bool $tls = false) use ($gHello, $gTunnel, $wsSend): object {
+    $c = (object)['s' => stream_socket_client(($tls ? 'tls' : 'tcp') . "://127.0.0.1:$port", $en, $es, 5, STREAM_CLIENT_CONNECT,
+        stream_context_create(['ssl' => ['verify_peer' => false, 'verify_peer_name' => false]])), 'raw' => '', 'got' => '', 'status' => 0];
     fwrite($c->s, "RDG_OUT_DATA /remoteDesktopGateway/ HTTP/1.1\r\nHost: gw.test\r\nConnection: Upgrade\r\nUpgrade: websocket\r\nSec-WebSocket-Version: 13\r\nSec-WebSocket-Key: "
         . base64_encode(random_bytes(16)) . "\r\nUser-Agent: MS-RDGateway/1.0\r\nRDG-Auth-Scheme: PAA\r\nContent-Length: 0\r\nX-Forwarded-For: $xff\r\n\r\n");
     $head = '';
@@ -8350,8 +8464,11 @@ $gbFrom = time();
 $gbTok  = MuDesk\RdGateway::issue($gUser, $gConn, 'wid-blocked', '198.51.100.7')['token'];
 $gbRes  = [$gbRun(str_repeat('A', 43)), $gbRun($gbTok), MuDesk\Store::read('run/rdg-fails')['203.0.113.82']['n'] ?? null];
 check('gateway: an address refused for its guesses refused a made-up identifier, not a good one; only guesses counted',
+    // (its address's rows only: those of the test before, in the same second, were taken too, on a fast computer: 1.5.0's CI on
+    // macOS, without pcntl and so without the tests between them, failed once with its identifier_unknown)
     [...$gbRes, array_column(array_filter(MuDesk\Audit::search(['event' => 'rdg_denied'], 0, 1000)['rows'],
-        static fn($r) => strtotime((string)($r['t'] ?? 'now')) >= $gbFrom && in_array($r['reason'] ?? '', ['too_many_refused', 'identifier_unknown'], true)), 'reason')],
+        static fn($r) => strtotime((string)($r['t'] ?? 'now')) >= $gbFrom && ($r['ip'] ?? '') === '203.0.113.82'
+            && in_array($r['reason'] ?? '', ['too_many_refused', 'identifier_unknown'], true)), 'reason')],
     [['00000000', '800759F8'], ['00000000', '00000000'], 20, ['too_many_refused']]);
 // before its tunnel, a client's frames through the WebSocket service: RDG_PRE_FRAMES at most (a megabyte of empty frames and
 // pings, closed with 1008), its socket not read past twice PRE_MAX meanwhile. Before, without end: each read and answered,
@@ -8763,8 +8880,10 @@ check('client address behind trusted proxies: the right-most hop that is not one
 unset($tpArr);
 // the WebSocket service's request: a cookie named twice taken as PHP takes it for the web server's requests, the first one
 // (before, the last: a cookie a sibling site planted after the page's own was taken there and not here)
-$wlP = proc_open([PHP_BINARY, '-r', 'require $argv[1]; $in = fopen("php://memory", "r"); MuDesk\WebSocket::asRequest(["HTTP_COOKIE" => "a=first; b=x; a=second"], "", $in); echo $_COOKIE["a"], "|", $_COOKIE["b"];',
-    __DIR__ . '/../src/bootstrap.php'], [1 => ['pipe', 'w'], 2 => ['pipe', 'w']], $wlPipes);
+// (with the tests' own data folder: before 1.6.0 that of config.php, where its session left a secret.php)
+$wlP = proc_open([PHP_BINARY, '-r', 'require $argv[1]; MuDesk\Config::load($argv[2]); $in = fopen("php://memory", "r");'
+    . ' MuDesk\WebSocket::asRequest(["HTTP_COOKIE" => "a=first; b=x; a=second"], "", $in); echo $_COOKIE["a"], "|", $_COOKIE["b"];',
+    __DIR__ . '/../src/bootstrap.php', "$tmp/config.php"], [1 => ['pipe', 'w'], 2 => ['pipe', 'w']], $wlPipes);
 $wlOut = (string)stream_get_contents($wlPipes[1]);
 fclose($wlPipes[1]);
 fclose($wlPipes[2]);
@@ -9365,6 +9484,438 @@ check('.rdp signing with the administrator\'s certificate: its key kept encrypte
     [str_contains(json_encode($sgStored), 'PRIVATE KEY'), array_keys($sgView ?? []), str_starts_with((string)end($sgSigned), 'signature:s:'),
      MuDesk\RdpSign::withSettings($sgLines) === $sgLines, MuDesk\Settings::view()['rdg_sign']],
     [false, ['subject', 'issuer', 'until', 'sha1'], true, true, null]);
+// ... and only with an address the administrator fixed (gateway_url, public_url): with the page's own, as its Host says it
+// (RdGateway::address), unsigned. A signed file asked for with another Host would send whoever opened it to that one's
+// gateway under the organisation's name
+MuDesk\Settings::signingCertificate($sgLoaded);
+$sgFixed = MuDesk\RdGateway::signedIf($sgLines, true);
+check('.rdp signing only with an address the administrator fixed: the page\'s own, as its Host says it, never signed',
+    [MuDesk\RdGateway::signedIf($sgLines, false) === $sgLines, str_starts_with((string)end($sgFixed), 'signature:s:')], [true, true]);
+MuDesk\Settings::signingCertificate(null);
+
+// The gateway over HTTPS on a port of its own (config.php's gateway_tls, for OpenLiteSpeed and LiteSpeed: they refuse the
+// native clients' requests), tools/ws-tls.php started by the WebSocket service (Linux and macOS): a whole tunnel through
+// it, 2 MB of the computer's read late by its client; the client's own X-Forwarded-For not believed (the address audited
+// is the one it came from); a request after the first on its connection never read; another path 404, a head past 8 KB
+// 431 (its answer kept while the client goes on sending), a folded one 400; none of the service's sockets held; started
+// again TLS_RETRY seconds after it ended, on another port when gateway_tls changes, gone when it goes, and with the service
+// however it ends; a certificate it cannot read said. On Linux (other loopback addresses than 127.0.0.1, /proc): more
+// connections not past their head than PRE_PER_IP from one address, or PRE_MAX from all, closed at once; at MAX_CONNS the
+// next one waits, its CPU idle meanwhile; no TLS and no head within OPEN_TIME: closed (here 2, 3, 4 and 6 s)
+if (!$wsWin) {
+    [$tlsCrt, $tlsKey] = $sgCert($sgKeyOpt, 30);
+    file_put_contents("$tmp/gw-tls.crt", $tlsCrt);
+    file_put_contents("$tmp/gw-tls.key", $tlsKey);
+    chmod("$tmp/gw-tls.key", 0600);
+    $tlsLinux = PHP_OS_FAMILY === 'Linux';
+    $tlsFree  = static function (): int {
+        $s = stream_socket_server('tcp://127.0.0.1:0');
+        $p = (int)substr((string)strrchr((string)stream_socket_get_name($s, false), ':'), 1);
+        fclose($s);
+        return $p;
+    };
+    $tlsCtx  = static fn(string $from = '') => stream_context_create(['ssl' => ['verify_peer' => false, 'verify_peer_name' => false]]
+        + ($from !== '' ? ['socket' => ['bindto' => "$from:0"]] : []));
+    $tlsUp   = static function (int $p, int $wait = 2) use ($tlsCtx): bool {       // whether port $p takes TLS now
+        $s = @stream_socket_client("tls://127.0.0.1:$p", $en, $es, $wait, STREAM_CLIENT_CONNECT, $tlsCtx());
+        $s !== false && fclose($s);
+        return $s !== false;
+    };
+    $tlsWait = static function (callable $until, float $secs): bool {               // whether $until() came true within $secs
+        for ($end = microtime(true) + $secs; !($ok = (bool)$until()) && microtime(true) < $end; usleep(100000)) {
+        }
+        return $ok;
+    };
+    // the answer to request $req over TLS: its head ($all: all that comes within 3 s, until the end)
+    $tlsAsk  = static function (int $p, string $req, bool $all = false) use ($tlsCtx): string {
+        $s = @stream_socket_client("tls://127.0.0.1:$p", $en, $es, 5, STREAM_CLIENT_CONNECT, $tlsCtx());
+        if ($s === false) {
+            return 'no connection';
+        }
+        stream_set_timeout($s, $all ? 3 : 10);
+        @fwrite($s, $req);
+        $got = '';
+        while (($all || !str_contains($got, "\r\n\r\n")) && ($d = @fread($s, 8192)) !== false && $d !== '') {
+            $got .= $d;
+        }
+        fclose($s);
+        return $got;
+    };
+    $tlsScript = [realpath("$app/tools") . '/ws-tls.php', "$app/tools/ws-tls.php"];
+    $tlsPid    = static function () use ($tlsLinux, $tlsScript): int {              // the front's process (0: none)
+        if ($tlsLinux) {
+            foreach (glob('/proc/[0-9]*/cmdline') ?: [] as $f) {
+                if (array_intersect($tlsScript, explode("\0", (string)@file_get_contents($f))) !== []) {
+                    return (int)basename(dirname($f));
+                }
+            }
+            return 0;
+        }
+        $p = proc_open(['ps', 'ax', '-o', 'pid=,args='], [1 => ['pipe', 'w'], 2 => ['file', '/dev/null', 'w']], $pp);
+        $o = (string)stream_get_contents($pp[1]);
+        proc_close($p);
+        foreach (explode("\n", $o) as $l) {
+            if (str_contains($l, $tlsScript[0]) || str_contains($l, $tlsScript[1])) {
+                return (int)trim($l);
+            }
+        }
+        return 0;
+    };
+    // (a copy of the front whose limits are reached at once)
+    $tlsSrc = (string)file_get_contents("$app/tools/ws-tls.php");
+    file_put_contents("$app/tools/ws-tls.php", (string)preg_replace(['/^const OPEN_TIME = [^;]+;/m', '/^const PRE_PER_IP = [^;]+;/m', '/^const PRE_MAX = [^;]+;/m',
+        '/^const MAX_CONNS = [^;]+;/m'], ['const OPEN_TIME = 6;', 'const PRE_PER_IP = 2;', 'const PRE_MAX = 3;', 'const MAX_CONNS = 4;'], $tlsSrc, 1));
+    $tlsOf   = static fn(int $p, string $cert = ''): array => ['cert' => $cert !== '' ? $cert : "$tmp/gw-tls.crt", 'key' => "$tmp/gw-tls.key", 'listen' => "127.0.0.1:$p"];
+    $tlsPort = $tlsFree();
+    [$tsP, $tsPipes, $tsWs] = $wsStart([], ['TLS_RETRY' => 1], null, ['-d', 'memory_limit=-1'], ['gateway_tls' => $tlsOf($tlsPort)]);
+    stream_set_blocking($tsPipes[2], false);
+    // config.php changed while the service runs (a file of its own: the service sees it as changed whatever its size)
+    $tlsConf = static function (?array $tls) use ($app, $tmp, $tsWs): void {
+        file_put_contents("$app/config.php.new", '<?php return ' . var_export(['data_dir' => "$tmp/data", 'confirm_new_certificates' => false,
+            'websocket_listen' => "127.0.0.1:$tsWs"] + ($tls !== null ? ['gateway_tls' => $tls] : []), true) . ';');
+        rename("$app/config.php.new", "$app/config.php");
+    };
+    $tlsRes = ['up' => $tlsWait(static fn(): bool => $tlsUp($tlsPort), 15)];
+    // its descriptors: none of the service's sockets, its own listening one only (once the checks above are gone)
+    $tlsFront = $tlsPid();
+    $tlsRes['sockets'] = !$tlsLinux || $tlsWait(static fn(): bool => $tlsFront > 0
+        && count(array_filter(glob("/proc/$tlsFront/fd/*") ?: [], static fn(string $f): bool => str_starts_with((string)@readlink($f), 'socket:'))) === 1, 3);
+    // a whole tunnel; 2 MB from the computer while its client reads nothing for a second, then all of it, in order (its
+    // user and connection as they are now: tests above changed the user's password)
+    $tlsFrom = time();
+    MuDesk\Settings::save(['rdg_enabled' => true]);
+    $tlsM = MuDesk\Connections::saveManaged(['name' => 'Puesto TLS', 'host' => '127.0.0.1', 'port' => $gEPort, 'rdg' => true, 'clipboard' => false, 'drive' => false,
+        'printer' => false], [$wu['id']]);
+    $t = MuDesk\RdGateway::issue(MuDesk\Users::get($wu['id']), MuDesk\Connections::get($wu['id'], $tlsM['id']), 'wid-tls', '198.51.100.7');
+    $c = $gOpen($tlsPort, $t['token'], '203.0.113.50', false, true);
+    $a = $gRead($c, 2);
+    $tlsRes['open'] = [$c->status, array_column($a, 0), array_map($gHr, $a)];
+    $wsSend($c->s, 2, $gPkt(6, pack('vv', 0, 0)));
+    $gRead($c);
+    $wsSend($c->s, 2, $gPkt(8, pack('CCvv', 1, 0, $gEPort, 3) . pack('v', strlen($gU16('127.0.0.1'))) . $gU16('127.0.0.1')));
+    $peer = @stream_socket_accept($gEcho, 10);
+    $a = $gRead($c);
+    $tlsRes['channel'] = [$a[0][0] ?? null, $gHr($a[0] ?? [])];
+    if ($peer !== false) {
+        $wsSend($c->s, 2, $gPkt(10, pack('v', 11) . 'hello world'));
+        stream_set_timeout($peer, 5);
+        $tlsRes['computer'] = fread($peer, 100);
+        $big = random_bytes(2 << 20);
+        stream_set_blocking($peer, false);
+        [$sent, $got, $t0] = [0, '', microtime(true)];
+        while (strlen($got) < strlen($big) && microtime(true) - $t0 < 30) {
+            $sent < strlen($big) && ($n = @fwrite($peer, substr($big, $sent, 65536))) !== false && $sent += $n;
+            if (microtime(true) - $t0 < 1) {
+                usleep(10000);
+                continue;
+            }
+            foreach ($gRead($c, 1000, 0.05) as $pk) {
+                $pk[0] === 10 && $got .= substr($pk[1], 2);
+            }
+        }
+        $tlsRes['late'] = [strlen($got), $got === $big];
+        $wsSend($c->s, 2, $gPkt(0x10, pack('V', 0)));
+        $tlsRes['close'] = array_column($gRead($c), 0);
+        fclose($peer);
+    }
+    fclose($c->s);
+    // an identifier never issued, with an X-Forwarded-For of the client's own: refused, audited with the address it came from
+    $c = $gOpen($tlsPort, rtrim(strtr(base64_encode(random_bytes(32)), '+/', '-_'), '='), '203.0.113.77', false, true);
+    $tlsRes['unknown'] = array_map($gHr, $gRead($c, 2));
+    fclose($c->s);
+    // a request after the first on the same connection (the page's check, answered and closed): never read
+    $k = base64_encode(random_bytes(16));
+    $two = $tlsAsk($tlsPort, "GET /remoteDesktopGateway/ HTTP/1.1\r\nHost: gw.test\r\nOrigin: https://gw.test\r\nConnection: Upgrade\r\nUpgrade: websocket\r\n"
+        . "Sec-WebSocket-Version: 13\r\nSec-WebSocket-Key: $k\r\n\r\nRDG_OUT_DATA /remoteDesktopGateway/ HTTP/1.1\r\nHost: gw.test\r\nConnection: Upgrade\r\n"
+        . "Upgrade: websocket\r\nSec-WebSocket-Version: 13\r\nSec-WebSocket-Key: $k\r\nX-Forwarded-For: 203.0.113.88\r\nContent-Length: 0\r\n\r\n", true);
+    $tlsRes['pipelined'] = [substr_count($two, 'HTTP/1.1 '), (int)substr($two, 9, 3)];
+    $tlsRes['refused'] = [
+        substr($tlsAsk($tlsPort, "GET / HTTP/1.1\r\nHost: gw.test\r\n\r\n"), 0, 22),
+        substr($tlsAsk($tlsPort, "GET /mudesk/ws HTTP/1.1\r\nHost: gw.test\r\n\r\n"), 0, 22),
+        substr($tlsAsk($tlsPort, "RDG_OUT_DATA /remoteDesktopGateway/ HTTP/1.1\r\nHost: gw.test\r\nX-A: " . str_repeat('a', 9000) . "\r\n\r\n"), 0, 12),
+        substr($tlsAsk($tlsPort, "RDG_OUT_DATA /remoteDesktopGateway/ HTTP/1.1\r\nHost: gw.test\r\nX-A: " . str_repeat('a', 200000)), 0, 12),
+        substr($tlsAsk($tlsPort, "RDG_OUT_DATA /remoteDesktopGateway/ HTTP/1.1\r\nHost: gw.test\r\nX-A: 1\r\n folded\r\n\r\n"), 0, 24),
+    ];
+    // its certificate renewed (its files written anew): served from the next connection on, nothing started again
+    $tlsCert = static function (int $p) use ($tlsCtx): string {                    // the SHA-256 of the certificate port $p serves
+        $ctx = $tlsCtx();
+        stream_context_set_option($ctx, 'ssl', 'capture_peer_cert', true);
+        $s = @stream_socket_client("tls://127.0.0.1:$p", $en, $es, 5, STREAM_CLIENT_CONNECT, $ctx);
+        $x = $s === false ? null : (stream_context_get_params($s)['options']['ssl']['peer_certificate'] ?? null);
+        $s !== false && fclose($s);
+        return $x === null ? '' : (string)openssl_x509_fingerprint($x, 'sha256');
+    };
+    $tlsWas = $tlsCert($tlsPort);
+    [$tlsCrt2, $tlsKey2] = $sgCert($sgKeyOpt, 30);
+    file_put_contents("$tmp/gw-tls.crt", $tlsCrt2);
+    file_put_contents("$tmp/gw-tls.key", $tlsKey2);
+    $tlsRes['renewed'] = [$tlsWas === openssl_x509_fingerprint($tlsCrt, 'sha256'), $tlsCert($tlsPort) === openssl_x509_fingerprint($tlsCrt2, 'sha256'), $tlsPid() === $tlsFront];
+    usleep(500000);
+    $rows = array_filter(MuDesk\Audit::search(['event' => 'rdg_'], 0, 1000)['rows'], static fn($r) => strtotime((string)($r['t'] ?? 'now')) >= $tlsFrom);
+    $tlsRes['audited'] = [array_values(array_unique(array_column($rows, 'ip'))), in_array('rdg_start', array_column($rows, 'event'), true),
+        in_array('identifier_unknown', array_column($rows, 'reason'), true)];
+    // the limits (Linux: 127.0.0.2 and 127.0.0.3 are this computer's too)
+    $lim = 'no other loopback addresses here';
+    if ($tlsLinux) {
+        $raw   = static fn(string $from) => @stream_socket_client("tcp://127.0.0.1:$tlsPort", $en, $es, 2, STREAM_CLIENT_CONNECT, $tlsCtx($from));
+        $ended = static function ($s, float $secs): bool|string {                   // whether the front closed $s within $secs
+            if ($s === false) {
+                return 'not connected';                                             // (the front not there: its checks fail)
+            }
+            $r = [$s];
+            $w = $e = null;
+            return @stream_select($r, $w, $e, (int)$secs, (int)(fmod($secs, 1) * 1e6)) > 0 && in_array(@fread($s, 1), ['', false], true);
+        };
+        $cpu = static function (int $pid): int {                                    // its CPU time so far, in ticks
+            $st = (string)@file_get_contents("/proc/$pid/stat");
+            $f  = explode(' ', substr($st, (int)strrpos($st, ')') + 2));
+            return (int)($f[11] ?? 0) + (int)($f[12] ?? 0);
+        };
+        $lim = [];
+        $t0  = microtime(true);
+        [$a1, $a2] = [$raw('127.0.0.1'), $raw('127.0.0.1')];
+        usleep(300000);
+        $lim['one_address'] = $ended($raw('127.0.0.1'), 1.0);                        // a third of 127.0.0.1's: closed at once
+        $b1 = $raw('127.0.0.2');
+        usleep(300000);
+        $lim['all'] = $ended($raw('127.0.0.2'), 1.0);                                // a fourth of all: closed at once
+        $lim['kept'] = [$ended($a1, 0.1), $ended($b1, 0.1)];
+        $shut = static fn($s) => is_resource($s) && fclose($s);                     // (one the front did not take: false)
+        $shut($a2);
+        $shut($b1);
+        usleep(300000);
+        // one past its head (the tunnel's handshake answered: its request awaited for PRE_TIME), and three not: MAX_CONNS
+        $rc = $gOpen($tlsPort, 'x', '203.0.113.50', true, true);
+        $lim['relay'] = [$rc->status, array_column($gRead($rc, 1, 5.0), 0)];
+        [$b2, $b3] = [$raw('127.0.0.2'), $raw('127.0.0.3')];
+        usleep(300000);
+        $was = $cpu($tlsFront);
+        $lim['full'] = $tlsUp($tlsPort, 1);                                          // waits, not taken
+        $lim['idle'] = $cpu($tlsFront) - $was < 30;
+        $shut($b3);
+        $lim['room'] = $tlsWait(static fn(): bool => $tlsUp($tlsPort), 3.0);
+        // 127.0.0.1's first connection, with no TLS yet: closed OPEN_TIME after it came
+        $lim['open_time'] = $ended($a1, max(0.1, 9.0 - (microtime(true) - $t0))) && ($el = microtime(true) - $t0) > 5.5 && $el < 9.0;
+        $shut($rc->s);
+        $shut($b2);
+    }
+    $tlsRes['limits'] = $lim;
+    // killed: started again (TLS_RETRY, here 1 s: twice that, ended within a minute), another process
+    $tlsFront > 0 && posix_kill($tlsFront, 9);                                      // (never 0: its whole process group)
+    $tlsRes['restarted'] = [$tlsWait(static fn(): bool => !$tlsUp($tlsPort, 1), 5), $tlsWait(static fn(): bool => $tlsUp($tlsPort), 10), $tlsPid() !== $tlsFront];
+    // gateway_tls on another port: there now, the first gone; gateway_tls gone: none; a certificate it cannot read: said
+    $tlsPort2 = $tlsFree();
+    $tlsConf($tlsOf($tlsPort2));
+    $tlsRes['moved'] = [$tlsWait(static fn(): bool => $tlsUp($tlsPort2), 10), !$tlsUp($tlsPort, 1)];
+    $tlsConf(null);
+    $tlsRes['removed'] = [$tlsWait(static fn(): bool => !$tlsUp($tlsPort2, 1) && $tlsPid() === 0, 10)];
+    $tlsSaid = (string)stream_get_contents($tsPipes[2]);
+    $tlsConf($tlsOf($tlsPort, "$tmp/no-such.crt"));
+    $tlsWait(static function () use ($tsPipes, &$tlsSaid): bool {
+        $tlsSaid .= (string)stream_get_contents($tsPipes[2]);
+        return str_contains($tlsSaid, 'no-such.crt');
+    }, 10);
+    $tlsRes['unreadable'] = str_contains($tlsSaid, "MuDeskClient gateway: cannot read $tmp/no-such.crt (gateway_tls; the WebSocket service's user must be able to read it)");
+    // the service killed (SIGKILL): the front ends by itself
+    $tlsConf($tlsOf($tlsPort));
+    $tlsWait(static fn(): bool => $tlsUp($tlsPort), 10);
+    posix_kill((int)proc_get_status($tsP)['pid'], 9);
+    $tlsRes['with_service'] = $tlsWait(static fn(): bool => !$tlsUp($tlsPort, 1) && $tlsPid() === 0, 5);
+    $wsEnd($tsP, $tsPipes);
+    MuDesk\Connections::deleteManaged($tlsM['id']);
+    file_put_contents("$app/tools/ws-tls.php", $tlsSrc);
+    check('gateway over HTTPS of its own (gateway_tls), its process started by the WebSocket service: a whole tunnel and 2 MB read late; the client\'s own X-Forwarded-For not believed; one request a connection; 404, 431 (kept while the client sends), 400; its limits; started again, moved, stopped, with the service',
+        $tlsRes, ['up' => true, 'sockets' => true, 'open' => [101, [2, 5], ['00000000', '00000000']], 'channel' => [9, '00000000'], 'computer' => 'hello world',
+            'late' => [2 << 20, true], 'close' => [0x11], 'unknown' => ['00000000', '800759F8'], 'pipelined' => [1, 101],
+            'refused' => ['HTTP/1.1 404 Not Found', 'HTTP/1.1 404 Not Found', 'HTTP/1.1 431', 'HTTP/1.1 431', 'HTTP/1.1 400 Bad Request'],
+            'renewed' => [true, true, true], 'audited' => [['127.0.0.1'], true, true],
+            'limits' => $tlsLinux ? ['one_address' => true, 'all' => true, 'kept' => [false, false], 'relay' => [101, [2]], 'full' => false, 'idle' => true, 'room' => true,
+                'open_time' => true] : 'no other loopback addresses here',
+            'restarted' => [true, true, true], 'moved' => [true, true], 'removed' => [true], 'unreadable' => true, 'with_service' => true]);
+    // The front alone (started as the service starts it, --parent), before a plain server that plays the service at
+    // websocket_listen's port: what each side gets, byte for byte. The head passed on as the service takes it, and the
+    // bytes that came with it in its TLS record past the first 8 KB read at once (OpenSSL holds them: PHP's select() sees
+    // them); 3 MB of the service's read late by the client, all of them, in order; the service's last bytes and
+    // its close (the client's end once it closes too, CLOSE_TIME at most); the client's last 200 KB and its close; no
+    // service: 503; its parent gone (its standard input closed): it ends
+    $fbPort  = $tlsFree();
+    $tlsKeep = (string)file_get_contents("$app/config.php");
+    file_put_contents("$app/config.php", '<?php return ' . var_export(['data_dir' => "$tmp/data", 'websocket_listen' => "127.0.0.1:$fbPort",
+        'gateway_tls' => $tlsOf($tlsPort)], true) . ';');
+    $fp = proc_open([PHP_BINARY, '-d', 'memory_limit=40M', "$app/tools/ws-tls.php", '--parent'], [0 => ['pipe', 'r'], 1 => ['file', $nul, 'w'], 2 => ['file', "$tmp/ws-tls.log", 'w']], $fpp);
+    $fb = stream_socket_server("tcp://127.0.0.1:$fbPort");       // (after it: a socket open when it starts is its too, as the service's are not)
+    $fr = ['up' => $tlsWait(static fn(): bool => $tlsUp($tlsPort), 10)];
+    $fbRead = static function ($s, int $want, float $secs): string {                // up to $want bytes of $s within $secs (or its end)
+        $got = '';
+        for ($end = microtime(true) + $secs; strlen($got) < $want && microtime(true) < $end;) {
+            $r = [$s];
+            $w = $e = null;
+            if (@stream_select($r, $w, $e, 0, 100000) > 0) {
+                $d = @fread($s, 65536);
+                if ($d === false || ($d === '' && feof($s))) {
+                    break;
+                }
+                $got .= $d;
+            }
+        }
+        return $got;
+    };
+    $cl   = stream_socket_client("tls://127.0.0.1:$tlsPort", $en, $es, 5, STREAM_CLIENT_CONNECT, $tlsCtx());
+    $body = random_bytes(12000);
+    fwrite($cl, "RDG_IN_DATA /remoteDesktopGateway/ HTTP/1.1\r\nHost: gw.test\r\nx-forwarded-for: 198.51.100.9\r\nContent-Length: 12000\r\n\r\n$body");
+    $bk   = stream_socket_accept($fb, 5);
+    $want = "RDG_IN_DATA /remoteDesktopGateway/ HTTP/1.1\r\nHost: gw.test\r\nContent-Length: 12000\r\nX-Forwarded-For: 127.0.0.1\r\nX-Forwarded-Proto: https\r\n\r\n$body";
+    $fbHead = "RDG_OUT_DATA /remoteDesktopGateway/ HTTP/1.1\r\nHost: gw.test\r\nX-Forwarded-For: 127.0.0.1\r\nX-Forwarded-Proto: https\r\n\r\n";
+    $fr['passed'] = $bk === false ? 'not passed on' : $fbRead($bk, strlen($want), 3.0) === $want;
+    stream_set_blocking($bk, false);
+    stream_set_blocking($cl, false);
+    $big = random_bytes(3 << 20);
+    [$sent, $got, $t0] = [0, '', microtime(true)];
+    while (strlen($got) < strlen($big) && microtime(true) - $t0 < 30) {
+        $sent < strlen($big) && ($n = @fwrite($bk, substr($big, $sent, 262144))) !== false && $sent += $n;
+        microtime(true) - $t0 < 1 ? usleep(10000) : $got .= $fbRead($cl, 1 << 20, 0.05);
+    }
+    $fr['late'] = [strlen($got), $got === $big];
+    fwrite($bk, 'bye');
+    fclose($bk);
+    $t0 = microtime(true);
+    $fr['last'] = $fbRead($cl, 3, 3.0);
+    $fbRead($cl, 1, 8.0);
+    $fr['closed'] = feof($cl) && microtime(true) - $t0 < 8.0;
+    fclose($cl);
+    $cl   = stream_socket_client("tls://127.0.0.1:$tlsPort", $en, $es, 5, STREAM_CLIENT_CONNECT, $tlsCtx());
+    $tail = random_bytes(200000);
+    fwrite($cl, "RDG_IN_DATA /remoteDesktopGateway/ HTTP/1.1\r\nHost: gw.test\r\n\r\n$tail");
+    fclose($cl);
+    $bk   = stream_socket_accept($fb, 5);
+    $got  = $bk === false ? '' : $fbRead($bk, PHP_INT_MAX, 8.0);
+    $fr['client_last'] = [str_ends_with($got, $tail), $bk !== false && feof($bk)];
+    $bk !== false && fclose($bk);
+    // the service's last bytes and its close, the client reading nothing yet; it sends 10 bytes: read and dropped, not taken
+    // for its end (closed with bytes unread, the system resets the connection, and the client can lose what it was sent
+    // last): the connection still open after them, all the service's bytes there. Then 300 KB more: closed at once
+    // (DRAIN_MAX), not CLOSE_TIME after. (Before, 900 KB the client read after its 10 bytes: a Linux system took them all
+    // and kept them through the reset, and reading them took nearly CLOSE_TIME: neither check failed without its code)
+    $cl = stream_socket_client("tls://127.0.0.1:$tlsPort", $en, $es, 5, STREAM_CLIENT_CONNECT, $tlsCtx());
+    stream_set_timeout($cl, 5);
+    fwrite($cl, "RDG_OUT_DATA /remoteDesktopGateway/ HTTP/1.1\r\nHost: gw.test\r\n\r\n");
+    $bk   = stream_socket_accept($fb, 5);
+    $tail = random_bytes(20000);
+    if ($bk !== false) {
+        $fbRead($bk, strlen($fbHead), 3.0);                                          // (read: closed with it unread, it would be reset)
+        fwrite($bk, $tail);
+        fclose($bk);
+    }
+    usleep(300000);
+    fwrite($cl, str_repeat('x', 10));
+    usleep(300000);
+    $fr['drained'] = [$fbRead($cl, strlen($tail), 3.0) === $tail, $fbRead($cl, 1, 0.3) === '' && !feof($cl)];
+    $t0 = microtime(true);
+    @fwrite($cl, str_repeat('y', 300000));
+    $fbRead($cl, 1, 4.0);
+    $fr['drain_max'] = [feof($cl), microtime(true) - $t0 < 2.0];
+    fclose($cl);
+    // the older transport's sign-in (RDG_IN_DATA with a byte), answered by the service, which then reads the same
+    // connection's next request: its head passed on as the first's, whether it comes after the answer or with the sign-in
+    // (before, as it came: its own X-Forwarded-For believed, any path of the service reached); after it, another path
+    // refused (404) and a second sign-in (400), nothing more passed on
+    $rdgIn  = static fn(string $more): string => "RDG_IN_DATA /remoteDesktopGateway/ HTTP/1.1\r\nHost: gw.test\r\nRDG-Connection-Id: {0b1e7a1d-5c4e-4d3a-9f2b-6a8c0d1e2f30}\r\nX-Forwarded-For: 198.51.100.9\r\n$more\r\n";
+    $rdgFwd = static fn(string $more): string => "RDG_IN_DATA /remoteDesktopGateway/ HTTP/1.1\r\nHost: gw.test\r\nRDG-Connection-Id: {0b1e7a1d-5c4e-4d3a-9f2b-6a8c0d1e2f30}\r\n{$more}X-Forwarded-For: 127.0.0.1\r\nX-Forwarded-Proto: https\r\n\r\n";
+    $fbNo   = static fn(string $status): string => "HTTP/1.1 $status\r\nConnection: close\r\nContent-Length: 0\r\n\r\n";
+    [$sIn, $sNext] = [$rdgIn("Content-Length: 1\r\n") . 'x', $rdgIn("Transfer-Encoding: chunked\r\n") . "5\r\nhello\r\n"];
+    [$sFirst, $sSecond] = [$rdgFwd("Content-Length: 1\r\n") . 'x', $rdgFwd("Transfer-Encoding: chunked\r\n") . "5\r\nhello\r\n"];
+    $sOk    = "HTTP/1.1 200 OK\r\nContent-Length: 0\r\n\r\n";
+    $fr['sign_in'] = [];
+    $cl = stream_socket_client("tls://127.0.0.1:$tlsPort", $en, $es, 5, STREAM_CLIENT_CONNECT, $tlsCtx());
+    fwrite($cl, $sIn);
+    $bk = stream_socket_accept($fb, 5);
+    $fr['sign_in'][] = $bk !== false && $fbRead($bk, strlen($sFirst), 3.0) === $sFirst;
+    $bk !== false && fwrite($bk, $sOk);
+    $fr['sign_in'][] = $fbRead($cl, strlen($sOk), 3.0);
+    fwrite($cl, $sNext);
+    $fr['sign_in'][] = $bk !== false && $fbRead($bk, strlen($sSecond), 3.0) === $sSecond;
+    fclose($cl);
+    $bk !== false && fclose($bk);
+    $cl = stream_socket_client("tls://127.0.0.1:$tlsPort", $en, $es, 5, STREAM_CLIENT_CONNECT, $tlsCtx());
+    fwrite($cl, $sIn . $sNext);
+    $bk = stream_socket_accept($fb, 5);
+    $fr['sign_in'][] = $bk !== false && $fbRead($bk, strlen($sFirst . $sSecond), 3.0) === $sFirst . $sSecond;
+    fclose($cl);
+    $bk !== false && fclose($bk);
+    foreach (["GET /ws HTTP/1.1\r\nHost: gw.test\r\nX-Forwarded-For: 203.0.113.9\r\n\r\n" => '404 Not Found', $rdgIn("Content-Length: 0\r\n") => '400 Bad Request'] as $next => $status) {
+        $cl = stream_socket_client("tls://127.0.0.1:$tlsPort", $en, $es, 5, STREAM_CLIENT_CONNECT, $tlsCtx());
+        fwrite($cl, $sIn);
+        $bk = stream_socket_accept($fb, 5);
+        $bk !== false && $fbRead($bk, strlen($sFirst), 3.0);
+        $bk !== false && fwrite($bk, $sOk);
+        $fbRead($cl, strlen($sOk), 3.0);
+        fwrite($cl, $next);
+        $fr['sign_in'][] = [$fbRead($cl, strlen($fbNo($status)), 3.0), $bk === false ? 'not passed on' : $fbRead($bk, 1, 3.0)];
+        fclose($cl);
+        $bk !== false && fclose($bk);
+    }
+    // fair shares (the front's memory_limit here 40M: BUFFERS 8 MB): ten tunnels whose clients take nothing, their service
+    // sending until the front takes no more. Past half of BUFFERS each one is read up to its share only, so an eleventh
+    // still goes both ways (with the total alone, they would fill BUFFERS, and no one would be read)
+    $hogs = [];
+    for ($i = 0; $i < 10; $i++) {
+        $h = stream_socket_client("tls://127.0.0.1:$tlsPort", $en, $es, 5, STREAM_CLIENT_CONNECT, $tlsCtx());
+        fwrite($h, "RDG_OUT_DATA /remoteDesktopGateway/ HTTP/1.1\r\nHost: gw.test\r\n\r\n");
+        if (($hb = stream_socket_accept($fb, 5)) === false) {
+            break;
+        }
+        $fbRead($hb, strlen($fbHead), 3.0);
+        stream_set_blocking($hb, false);
+        $hogs[] = [$h, $hb];
+    }
+    $fill = random_bytes(262144);
+    for ([$t0, $moved] = [microtime(true), microtime(true)]; microtime(true) - $moved < 1.0 && microtime(true) - $t0 < 30; usleep(5000)) {
+        foreach ($hogs as [, $hb]) {
+            (int)@fwrite($hb, $fill) > 0 && $moved = microtime(true);
+        }
+    }
+    $cl = stream_socket_client("tls://127.0.0.1:$tlsPort", $en, $es, 5, STREAM_CLIENT_CONNECT, $tlsCtx());
+    fwrite($cl, "RDG_OUT_DATA /remoteDesktopGateway/ HTTP/1.1\r\nHost: gw.test\r\n\r\n");
+    $bk = stream_socket_accept($fb, 5);
+    $bk !== false && $fbRead($bk, strlen($fbHead), 3.0);
+    fwrite($cl, 'ping');                                                             // (after its head: not read with it)
+    $toB = $bk === false ? '' : $fbRead($bk, 4, 3.0);
+    $bk !== false && fwrite($bk, 'pong');
+    $fr['shares'] = [count($hogs), $toB, $fbRead($cl, 4, 3.0)];
+    fclose($cl);
+    $bk !== false && fclose($bk);
+    foreach ($hogs as [$h, $hb]) {
+        fclose($h);
+        fclose($hb);
+    }
+    fclose($fb);
+    $fr['no_service'] = substr($tlsAsk($tlsPort, "RDG_OUT_DATA /remoteDesktopGateway/ HTTP/1.1\r\nHost: gw.test\r\n\r\n"), 0, 12);
+    fclose($fpp[0]);
+    $fr['ended'] = $tlsWait(static fn(): bool => !proc_get_status($fp)['running'], 5);
+    proc_close($fp);
+    file_put_contents("$app/config.php", $tlsKeep);
+    check('gateway over HTTPS of its own, before a server that plays the service: the head as the service takes it and the bytes of its record past 8 KB at once; 3 MB read late; each side\'s last bytes and close; a closing client\'s bytes dropped up to DRAIN_MAX; after the older transport\'s sign-in, its next request\'s head passed on as the first\'s (another path 404, a second sign-in 400); each tunnel read up to its share; 503 without the service; it ends with its parent',
+        $fr, ['up' => true, 'passed' => true, 'late' => [3 << 20, true], 'last' => 'bye', 'closed' => true, 'client_last' => [true, true], 'drained' => [true, true],
+            'drain_max' => [true, true], 'sign_in' => [true, $sOk, true, true, [$fbNo('404 Not Found'), ''], [$fbNo('400 Bad Request'), '']],
+            'shares' => [10, 'ping', 'pong'], 'no_service' => 'HTTP/1.1 503',
+            'ended' => true], (string)@file_get_contents("$tmp/ws-tls.log"));
+    @unlink("$tmp/ws-tls.log");
+    // websocket_listen not on this computer: the front does not start (the service would believe no address it passed)
+    $tlsKeep = (string)file_get_contents("$app/config.php");
+    file_put_contents("$app/config.php", '<?php return ' . var_export(['data_dir' => "$tmp/data", 'websocket_listen' => '192.0.2.10:8091',
+        'gateway_tls' => ['cert' => __FILE__, 'listen' => "127.0.0.1:$tlsPort"]], true) . ';');
+    $p = proc_open([PHP_BINARY, "$app/tools/ws-tls.php"], [0 => ['pipe', 'r'], 1 => ['pipe', 'w'], 2 => ['pipe', 'w']], $pp);
+    $said = (string)stream_get_contents($pp[2]);
+    fclose($pp[0]);
+    fclose($pp[1]);
+    fclose($pp[2]);
+    $code = proc_close($p);
+    file_put_contents("$app/config.php", $tlsKeep);
+    check('gateway over HTTPS of its own: with websocket_listen not on this computer\'s loopback or every address, it does not start, and says why',
+        [$code, trim($said)], [1, "MuDeskClient gateway: websocket_listen (192.0.2.10:8091) is not on this computer's loopback or every address: the service would not believe the clients' addresses"]);
+    @unlink("$tmp/gw-tls.crt");
+    @unlink("$tmp/gw-tls.key");
+}
 
 // Remote Desktop Gateway (MS-TSGU over WebSocket) against a gateway played by tests/fixtures/rdg_server.php: signed in with
 // NTLM and the channel binding of its certificate (computed there on its own), the tunnel and the channel to the computer
@@ -11880,10 +12431,14 @@ foreach (['open', 'closed'] as $k) {
     fclose($probe);
     $expoSrv[$k] = proc_open([PHP_BINARY, '-S', "127.0.0.1:{$expoPort[$k]}", '-t', "$expoRoot/$k"], [1 => ['file', $nul, 'w'], 2 => ['file', $nul, 'w']], $expoPipes);
 }
-for ($i = 0; $i < 100 && !($ws = @fsockopen('127.0.0.1', $expoPort['closed'])); $i++) {
-    usleep(50000);
+// (both up before the first look: 1.5.0's waited for the second only, and on a slower computer, 1.5.0's CI on an Intel Mac,
+// the first was not yet listening once: its look said unknown)
+foreach ($expoPort as $expoUp) {
+    for ($i = 0; $i < 100 && !($ws = @fsockopen('127.0.0.1', $expoUp)); $i++) {
+        usleep(50000);
+    }
+    $ws && fclose($ws);
 }
-$ws && fclose($ws);
 $st0 = MuDesk\Exposure::save('ok', 'server');
 file_put_contents("$expoRoot/open/data/web-check.txt", (string)file_get_contents("$tmp/data/web-check.txt"));
 $srvOf = static fn(int $port, string $uri = '/public/api.php', ?string $host = null): array => ['SERVER_ADDR' => '127.0.0.1', 'SERVER_PORT' => $port,
@@ -14697,9 +15252,38 @@ $cdir = "$tmp/check";
 mkdir($cdir);
 $csrc = (string)file_get_contents(__DIR__ . '/../tools/check.php');
 file_put_contents("$cdir/as-is.php", $csrc);
-file_put_contents("$cdir/mine.php", str_replace("const TOKEN = 'CAMBIAR';", "const TOKEN = 'clave-de-prueba-larga';", $csrc));
-file_put_contents("$cdir/short.php", str_replace("const TOKEN = 'CAMBIAR';", "const TOKEN = 'corta';", $csrc));   // (shorter than 16: closed)
-file_put_contents("$cdir/old.php", str_replace(["const TOKEN = 'CAMBIAR';", 'const CADUCA = 86400;'], ["const TOKEN = 'clave-de-prueba-larga';", 'const CADUCA = -1;'], $csrc));
+file_put_contents("$cdir/mine.php", str_replace("const TOKEN = 'CHANGE-ME';", "const TOKEN = 'clave-de-prueba-larga';", $csrc));
+file_put_contents("$cdir/short.php", str_replace("const TOKEN = 'CHANGE-ME';", "const TOKEN = 'corta';", $csrc));   // (shorter than 16: closed)
+file_put_contents("$cdir/old.php", str_replace(["const TOKEN = 'CHANGE-ME';", 'const LIFETIME = 86400;'], ["const TOKEN = 'clave-de-prueba-larga';", 'const LIFETIME = -1;'], $csrc));
+file_put_contents("$cdir/accent.php", str_replace("const TOKEN = 'CHANGE-ME';", "const TOKEN = 'contraseña-de-prueba';", $csrc));   // (no browser sends it: closed)
+file_put_contents("$cdir/future.php", str_replace("const TOKEN = 'CHANGE-ME';", "const TOKEN = 'clave-de-prueba-larga';", $csrc));
+touch("$cdir/future.php", time() + 86400 * 365);                  // (a date ahead of the clock, as an FTP client may keep it)
+$cloop = (string)preg_replace('~(function unsafe\(string \$ip\): bool\s*\{)~', "\$1\n    return false;", str_replace("const TOKEN = 'CHANGE-ME';", "const TOKEN = 'clave-de-prueba-larga';", $csrc), 1);
+file_put_contents("$cdir/loop.php", $cloop);                     // (its remote computers below are on this one)
+file_put_contents("$cdir/nocert.php", str_replace('openssl_x509_parse($cert)', 'false', $cloop));   // (a certificate PHP cannot read)
+// a remote computer for its RDP test: its port first, then one connection, the negotiation's answer (TLS chosen) a byte
+// every 0.9 s (slow), or whole and then TLS with the certificate given (tls)
+file_put_contents("$tmp/check-rdp.php", <<<'SRV'
+<?php
+[, $mode, $pem] = $argv;
+$srv = stream_socket_server('tcp://127.0.0.1:0', $en, $es, STREAM_SERVER_BIND | STREAM_SERVER_LISTEN,
+    stream_context_create(['ssl' => ['local_cert' => $pem, 'verify_peer' => false]]));
+echo substr((string)strrchr((string)stream_socket_get_name($srv, false), ':'), 1), "\n";
+$c = stream_socket_accept($srv, 30);
+fread($c, 19);
+$cc = "\x03\x00\x00\x13\x0e\xd0\x00\x00\x12\x34\x00\x02\x00\x08\x00\x01\x00\x00\x00";
+if ($mode === 'slow') {
+    for ($i = 0; $i < 19 && @fwrite($c, $cc[$i]) !== false; $i++) {
+        usleep(900000);
+    }
+} else {
+    fwrite($c, $cc);
+    @stream_socket_enable_crypto($c, true, STREAM_CRYPTO_METHOD_TLS_SERVER);
+    fread($c, 1);
+}
+fclose($c);
+SRV);
+file_put_contents("$tmp/check-rdp.pem", $sgC . $sgK);
 $cprobe = stream_socket_server('tcp://127.0.0.1:0');
 $cport  = (int)substr((string)strrchr((string)stream_socket_get_name($cprobe, false), ':'), 1);
 fclose($cprobe);
@@ -14709,25 +15293,112 @@ for ($i = 0; $i < 100 && !($cs = @fsockopen('127.0.0.1', $cport)); $i++) {
     usleep(50000);
 }
 fclose($cs);
-$cget = static function (string $path, string $token = '') use ($cport): array {
+$cget = static function (string $path, string $token = '', string $lang = '') use ($cport): array {
     $s = fsockopen('127.0.0.1', $cport, $en, $es, 5);
-    fwrite($s, "GET /$path HTTP/1.0\r\nHost: 127.0.0.1\r\n" . ($token !== '' ? "X-Token: $token\r\n" : '') . "\r\n");
+    fwrite($s, "GET /$path HTTP/1.0\r\nHost: 127.0.0.1\r\n" . ($token !== '' ? "X-Token: $token\r\n" : '') . ($lang !== '' ? "Accept-Language: $lang\r\n" : '') . "\r\n");
     $r = (string)stream_get_contents($s);
     fclose($s);
-    return [(int)substr($r, 9, 3), substr($r, (int)strpos($r, "\r\n\r\n") + 4)];
+    return [(int)substr($r, 9, 3), substr($r, (int)strpos($r, "\r\n\r\n") + 4), strtolower(substr($r, 0, (int)strpos($r, "\r\n\r\n")))];
 };
 [$c1, $b1c] = $cget('as-is.php');
-$checks = [$c1, str_contains($b1c, 'Cambia TOKEN'), str_contains($b1c, '<fieldset'), $cget('as-is.php?a=env', 'CAMBIAR')[0],
-    $cget('mine.php?a=ping', 'clave-de-prueba-larga'), $cget('mine.php?a=ping', 'otra')[0], $cget('old.php')[0], $cget('old.php?a=ping', 'clave-de-prueba-larga')[0],
+$checks = [$c1, str_contains($b1c, 'Change TOKEN'), str_contains($b1c, '<fieldset'), $cget('as-is.php?a=env', 'CHANGE-ME')[0],
+    array_slice($cget('mine.php?a=ping', 'clave-de-prueba-larga'), 0, 2), $cget('mine.php?a=ping', 'otra')[0], $cget('old.php')[0], $cget('old.php?a=ping', 'clave-de-prueba-larga')[0],
     $cget('short.php')[0], $cget('short.php?a=ping', 'corta')[0]];
 foreach (['127.0.0.1', 'localhost', '[::1]', '::ffff:127.0.0.1', '169.254.169.254', '100.100.100.200', 'fd00:ec2::254'] as $ch) {
-    $checks[] = substr((string)(json_decode($cget('mine.php?a=rdp&h=' . rawurlencode($ch) . "&p=$cport", 'clave-de-prueba-larga')[1], true)['error'] ?? ''), 0, 23);
+    $checks[] = strstr((string)(json_decode($cget('mine.php?a=rdp&h=' . rawurlencode($ch) . "&p=$cport", 'clave-de-prueba-larga')[1], true)['error'] ?? ''), ':', true);
+}
+foreach (["x.example\nPHP Fatal error: made up", 'x.example<b>', "x.example\x1b[2J"] as $ch) {
+    $checks[] = json_decode($cget('mine.php?a=rdp&h=' . rawurlencode($ch) . '&p=3389', 'clave-de-prueba-larga')[1], true)['error'] ?? '';
+}
+$cwrong   = $cget('mine.php?a=ping', 'otra');
+$checks[] = [str_contains($cwrong[2], "\r\ncontent-type: text/plain; charset=utf-8"), str_contains($cget('mine.php')[2], "\r\nvary: accept-language")];
+// (1.6.0's review) a token no browser can send in a header, and a date ahead of the clock: closed (before, the one never
+// worked and said nothing, the other never expired); a list for a text (h[]=, f[]=): refused, without PHP's warning; the
+// page opened with more after its name (check.php/x, check.php/): 404 (before, its relative addresses led elsewhere, and its
+// data folder's test said OK while the folder could be downloaded); a zone in the host: no host
+$checks[] = [array_slice($cget('accent.php'), 0, 2), $cget('future.php')[0], $cget('future.php?a=ping', 'clave-de-prueba-larga')[0],
+    json_decode($cget('mine.php?a=rdp&h[]=x', 'clave-de-prueba-larga')[1], true)['error'] ?? '', $cget('mine.php?a=data_end&f[]=x', 'clave-de-prueba-larga')[1],
+    array_slice($cget('mine.php/x'), 0, 2), $cget('mine.php/x?a=ping', 'clave-de-prueba-larga')[0], $cget('mine.php/')[0],
+    json_decode($cget('mine.php?a=rdp&h=' . rawurlencode('fe80::1%1') . '&p=3389', 'clave-de-prueba-larga')[1], true)['error'] ?? ''];
+// its answers never kept nor read as another type; its page with its own script and style only (their nonce), never in a frame
+[, $cpb, $cph] = $cget('mine.php');
+$cnonce = preg_match("~\r\ncontent-security-policy: default-src 'none'; script-src 'nonce-([^']+)'; style-src 'nonce-([^']+)'; connect-src 'self'; base-uri 'none'; form-action 'none'; frame-ancestors 'none'\r\n~", "$cph\r\n", $cn)
+    && $cn[1] === $cn[2] ? $cn[1] : '';
+$cping  = $cget('mine.php?a=ping', 'clave-de-prueba-larga')[2];
+$checks[] = [$cnonce !== '' && str_contains(strtolower($cpb), "<script nonce=\"$cnonce\">") && str_contains(strtolower($cpb), "<style nonce=\"$cnonce\">"),
+    str_contains($cph, "\r\nx-frame-options: deny"), str_contains($cping, "\r\ncache-control: no-store") && str_contains($cping, "\r\nx-content-type-options: nosniff")];
+// a remote computer that sends its answer a byte every 0.9 s (each within the socket's 5 s): the test ends at its 10 s and
+// says so (before, it waited for them all, past PHP's time limit: a fatal error); its certificate read (its name, its end),
+// and one PHP cannot read: said (before, PHP's warning, and today as its end)
+$crdp = static function (string $page, string $mode) use ($tmp, $cget): array {
+    $sp   = proc_open([PHP_BINARY, "$tmp/check-rdp.php", $mode, "$tmp/check-rdp.pem"], [1 => ['pipe', 'w'], 2 => ['pipe', 'w']], $spp);
+    $port = (int)fgets($spp[1]);
+    $t    = microtime(true);
+    $r    = json_decode($cget("$page?a=rdp&h=127.0.0.1&p=$port", 'clave-de-prueba-larga')[1], true) ?? [];
+    $secs = microtime(true) - $t;
+    proc_terminate($sp);
+    fclose($spp[1]);
+    fclose($spp[2]);
+    proc_close($sp);
+    return [$r, $secs];
+};
+[$cslow, $cslowSecs] = $crdp('loop.php', 'slow');
+$ctls     = $crdp('loop.php', 'tls')[0];
+$cnocert  = $crdp('nocert.php', 'tls')[0];
+$checks[] = [$cslow['error'] ?? '', $cslowSecs > 9 && $cslowSecs < 14, [$ctls['protocol'] ?? '', $ctls['certificate_cn'] ?? '', $ctls['certificate_expires'] ?? ''],
+    [$cnocert['protocol'] ?? '', $cnocert['certificate'] ?? '', isset($cnocert['certificate_expires'])]];
+@unlink("$tmp/check-rdp.php");
+@unlink("$tmp/check-rdp.pem");
+// its page (the language, the heading, a text of its script) and its plain answers (the token unchanged, a wrong token)
+$clang = [];
+foreach (['es-ES,es;q=0.9', 'en-US', '', 'fr, es;q=0.8', 'fr-FR, en;q=0.9, es;q=0.8', 'fr, de'] as $cal) {
+    $cpage   = $cget('mine.php', '', $cal)[1];
+    $clang[] = [preg_match('~<html lang="(\w+)">~', $cpage, $cm) ? $cm[1] : '', preg_match('~<h1>(.*)</h1>~', $cpage, $cm) ? $cm[1] : '',
+        preg_match('~"connecting":"([^"]*)"~', $cpage, $cm) ? $cm[1] : '', $cget('as-is.php', '', $cal)[1], $cget('mine.php?a=ping', 'otra', $cal)[1]];
 }
 proc_terminate($cweb);
 proc_close($cweb);
-$checks[] = str_contains((string)@file_get_contents("$cdir/php.log"), "prueba de RDP saliente a 127.0.0.1:$cport pedida desde 127.0.0.1 (rechazada: 127.0.0.1)");
-check('hosting diagnostics: closed with the token it comes with or one shorter than 16 characters; its checks with the right token only; nothing a day after it was put there; no RDP test to this server, link-local or cloud metadata, each logged',
-    $checks, [403, true, false, 403, [200, 'ok'], 403, 410, 410, 403, 403, ...array_fill(0, 7, 'Dirección no permitida'), true]);
+$clog     = (string)@file_get_contents("$cdir/php.log");
+$checks[] = [str_contains($clog, "outgoing RDP test to 127.0.0.1:$cport asked from 127.0.0.1 (refused: 127.0.0.1)"), str_contains($clog, 'made up'), str_contains($clog, "\x1b"),
+    str_contains($clog, 'Array to string')];
+check('hosting diagnostics: closed with the token it comes with, one shorter than 16 characters or of other characters than ASCII\'s; its checks with the right token only (a wrong one answered as plain text); nothing a day after it was put there, or with a date ahead of the clock; opened by its own name only; no RDP test to this server, link-local or cloud metadata, each logged; a host that is no name or address refused before it is logged (before, a new line in it wrote a line of its own in PHP\'s log), a list for a text without PHP\'s warning; its answers not kept, its page\'s policy; a slow remote computer given 10 s; its certificate read, or said unreadable',
+    $checks, [403, true, false, 403, [200, 'ok'], 403, 410, 410, 403, 403, ...array_fill(0, 7, 'Address not allowed'), ...array_fill(0, 3, 'Invalid host or port'), [true, true],
+        [[403, "Change TOKEN in this file to one of 16 characters or more (letters, digits and signs, without accents or spaces) to use it, and delete it when done.\n"], 410, 410,
+         'Invalid host or port', 'ok', [404, "Open this file by its own address, with nothing after its name.\n"], 404, 404, 'Invalid host or port'],
+        [true, true, true],
+        ['The remote computer did not give its whole answer within 10 s', true, ['TLS', 'Pruebas MuDesk', date('Y-m-d', (int)openssl_x509_parse($sgC)['validTo_time_t'])],
+         ['TLS', 'its certificate could not be read', false]],
+        [true, false, false, false]]);
+// in the browser's language: the first of Spanish and English in its Accept-Language, as the application picks it, else
+// English (with no header too); every text in both languages with the same {placeholders}, each one used and none called
+// that is not there
+preg_match('~^const TEXTS = (\[.*?^\]);~ms', $csrc, $ctm);
+file_put_contents("$tmp/check-texts.php", '<?php return ' . ($ctm[1] ?? '[]') . ';');
+$ctexts = include "$tmp/check-texts.php";
+$cbody  = str_replace($ctm[0] ?? '', '', $csrc);
+preg_match_all("~'(\w+)'~", $cbody, $clit);
+preg_match_all("~\b[th]\('(\w+)'|\btxt\('(\w+)'~", $cbody, $ccall);
+$cbad = [];
+foreach ($ctexts as $ck => $cv) {
+    preg_match_all('~\{\w+\}~', (string)($cv['en'] ?? ''), $cpe);
+    preg_match_all('~\{\w+\}~', (string)($cv['es'] ?? ''), $cps);
+    sort($cpe[0]);
+    sort($cps[0]);
+    if (array_keys($cv) !== ['en', 'es'] || !is_string($cv['en']) || !is_string($cv['es']) || $cv['en'] === '' || $cv['es'] === '' || $cpe[0] !== $cps[0]) {
+        $cbad[] = $ck;
+    }
+    if (!in_array(str_starts_with($ck, 'js_') ? substr($ck, 3) : $ck, $clit[1], true)) {
+        $cbad[] = "$ck (unused)";
+    }
+}
+foreach ([...array_filter($ccall[1]), ...array_map(static fn($k) => "js_$k", array_filter($ccall[2]))] as $ck) {
+    isset($ctexts[$ck]) || $cbad[] = "$ck (missing)";
+}
+$ces = ['es', 'MuDeskClient · diagnóstico del hosting', 'Conectando…', "Cambia TOKEN en este fichero por uno de 16 caracteres o más (letras, números y signos, sin tildes, eñes ni espacios) para usarlo, y bórralo al terminar.\n", 'Token no válido o sin cambiar'];
+$cen = ['en', 'MuDeskClient · hosting diagnostics', 'Connecting…', "Change TOKEN in this file to one of 16 characters or more (letters, digits and signs, without accents or spaces) to use it, and delete it when done.\n", 'Invalid or unchanged token'];
+check('hosting diagnostics: its page and plain answers in the first of Spanish and English the browser asks for, as the application, else in English; every text in both',
+    [$clang, count($ctexts) > 60, $cbad, array_map(static fn(string $h): string => MuDesk\I18n::accept($h), ['es-ES,es;q=0.9', 'en-US', '', 'fr, es;q=0.8', 'fr-FR, en;q=0.9, es;q=0.8', 'fr, de'])],
+    [[$ces, $cen, $cen, $ces, $cen, $cen], true, [], ['es', 'en', 'en', 'es', 'en', 'en']]);
 
 // a session given up as stale (its process killed by the hosting): what its clipboard files and print jobs took of its user's
 // quota goes back with them, as its own end would have given it back (before, until the file manager counted it again)
@@ -14888,6 +15559,9 @@ MuDesk\Files::remove(MuDesk\Config::dir('tmp/restore-old-0123456789ab'));
 MuDesk\Users::delete($keepU);
 unlink($cnf);
 MuDesk\Files::remove($tmp);
+// the data folder of config.php (or the project's own) as it was before the tests: nothing of theirs left in it
+$ownTidy();
+check('the tests leave config.php\'s data folder (or the project\'s own) as it was', $ownList(), $ownHad);
 
 echo $fail === 0 ? "\nAll tests passed\n" : "\n$fail test(s) failed\n";
 exit($fail === 0 ? 0 : 1);

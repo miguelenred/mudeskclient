@@ -1,7 +1,7 @@
 // MuDeskClient - https://miguelenred.es/mudeskclient - Apache License 2.0
 // Unit tests of the bitmap and pointer decoders: node tests/gfx_unit.mjs
 import { Worker } from 'node:worker_threads';
-import { bitmapUpdate, pointerDecode, rleDecode } from '../public/assets/gfx.js';
+import { bitmapUpdate, planarDecode, pointerDecode, rleDecode } from '../public/assets/gfx.js';
 
 let failed = 0;
 const check = (name, ok, info = '') => { console.log((ok ? 'OK   ' : 'FAIL ') + name + (info ? ' ' + info : '')); if (!ok) failed++; };
@@ -24,6 +24,22 @@ let r = await inWorker((m) => m.planarDecode(Uint8Array.of(0x30, 0x40), 4, 2));
 check('planar: truncated plane', r === 'threw: Planar: truncated plane', r);
 r = await inWorker((m) => m.planarDecode(Uint8Array.of(0x30, 0x00), 4, 2));
 check('planar: control byte 0 at the end', r === 'threw: Planar: truncated plane', r);
+// an empty input (0 bytes, no header) gives every pixel 0, not what the planes' buffer, reused, kept from the bitmap before
+// (a header read past an empty input, CVE-2026-31897). Raw planes of 0x7f first
+{
+  planarDecode(Uint8Array.from([0x00, ...Array(16).fill(0x7f)]), 2, 2);
+  const plain = [...planarDecode(new Uint8Array(0), 2, 2)], opaque = [...planarDecode(new Uint8Array(0), 2, 2, true)];
+  check('planar: empty input, every pixel 0', plain.every((v) => v === 0) && opaque.every((v) => v === 0xff000000), `${plain} | ${opaque}`);
+}
+// RLE planes (2 x 2, no alpha): a raw run longer than its row stops at the row's end, the bytes it did not take read as
+// the next control byte (R: raw 3 in both rows); raw bytes past the input read as 0, not the bytes after it (B's last row:
+// raw 15 with 1 byte, a delta of 0 after it). Raw bytes past the input were read from memory after it, CVE-2026-67306
+{
+  const data = [0x30, 0x30, 0x10, 0x20, 0x30, 0x02, 0x04, 0x20, 0x30, 0x40, 0x20, 0x00, 0x00, 0x20, 0x50, 0x60, 0xf0, 0x06];
+  let got = '';
+  try { got = [...planarDecode(Uint8Array.from([...data, 0xee, 0xee]).subarray(0, data.length), 2, 2)].map((v) => v.toString(16)).join(); } catch (e) { got = e.message; }
+  check('planar: raw run bounded by its row, raw bytes past the input read as 0', got === 'ff503010,ff604020,ff533011,ff604022', got);
+}
 
 // pointers: larger than the protocol allows (384x384) are refused before allocating; 16 bpp white is white
 const ptr = (bpp, w, h, xor) => {
@@ -83,7 +99,6 @@ check('bitmap: larger than the desktop or of no RDP depth refused', msg === 'dra
 // not show its leftovers); the digest of every pixel and error is the one the decoders gave before
 {
   const { createHash } = await import('node:crypto');
-  const { planarDecode } = await import('../public/assets/gfx.js');
   let seed = 5;
   const rnd = (n) => { seed = (seed * 1103515245 + 12345) >>> 0; return (seed >>> 8) % n; };
   const bytes = (n) => Array.from({ length: n }, () => rnd(256));
@@ -140,6 +155,15 @@ check('bitmap: larger than the desktop or of no RDP depth refused', msg === 'dra
   const got = [];
   bitmapUpdate(u, new Uint32Array(256), (x, y, w, h, rgba) => got.push(rgba.every((v) => v === 0xffffffff) ? 'white' : rgba.every((v) => v === 0xff000000) ? 'black' : 'mixed'), 64);
   check('RLE: length past the end of the data, the rest black after a white bitmap', got.join() === 'white,black,white,black', got.join());
+}
+// ... and pixel bytes past the end of a bitmap's data read as 0, not the bytes after it in the update: a 24 bpp colour
+// image of 4 pixels with 1 and a third of them (other clients read on past the end, CVE-2024-32460)
+{
+  const data = [0x84, 0x11, 0x22, 0x33, 0x44];
+  const u = Uint8Array.from([1, 0, 1, 0, ...[0, 0, 3, 0, 4, 1, 24, 0x401, data.length].flatMap((v) => [v & 255, v >> 8]), ...data, ...Array(9).fill(0xee)]);
+  let got = '';
+  bitmapUpdate(u, new Uint32Array(256), (x, y, w, h, rgba) => { got = [...rgba].map((v) => v.toString(16)).join(); }, 64);
+  check('RLE: pixel bytes past the end of the data read as 0', got === 'ff112233,ff440000,ff000000,ff000000', got);
 }
 
 // a palette update shorter than its header, or than the entries it announces: no error (it threw out of the stream

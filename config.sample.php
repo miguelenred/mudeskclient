@@ -18,7 +18,7 @@ return [
     // computer misuses the session's key against it. Only while such a computer cannot be updated.
     // 'credssp_unpatched' => false,
 
-    // The optional WebSocket service (Docker starts it; on a Linux or Windows server of your own, tools/ws-server.php as a
+    // The optional WebSocket service (Docker and the installers in deploy/ start it; on a server of your own, tools/ws-server.php as a
     // service behind a proxy rule for <public>/ws, see docs/WEBSOCKET.md): the page tries it and uses it when it answers,
     // else HTTP as always; the gateway for Remote Desktop Connection needs it. false: never tried, and the service does
     // not start (one running ends its sessions as when their browser goes, then stops). websocket_listen: where the
@@ -45,12 +45,19 @@ return [
     // The site's public address (where index.php is): signing in with OpenID Connect and passkeys use it instead of each
     // request's Host header (behind a proxy that does not pass the public name on), and the data folder's check its port
     // (without it, 443 or 80: a site on another port is then checked by the browsers only). The gateway for Remote Desktop
-    // Connection gives it, with https://, in its .rdp files, and gives none without it (docs/RD-GATEWAY.md).
+    // Connection gives it, with https://, in its .rdp files, signed when there is a signing certificate. Without it, they
+    // give the address the page was opened with (its name as typed, its port), unsigned (docs/RD-GATEWAY.md).
     // 'public_url' => 'https://mudesk.example.com',
 
-    // The address the .rdp files give for that gateway when it is not public_url's: with OpenLiteSpeed, which refuses those
-    // clients' requests, the gateway goes on a port of its own (docs/WEBSOCKET.md). Only its name and port are used.
+    // The address the .rdp files give for that gateway when it is on another layout than the page's: a port of its own
+    // behind another web server. Only its name and port are used. With OpenLiteSpeed and LiteSpeed, gateway_tls instead.
     // 'gateway_url' => 'https://mudesk.example.com:8443',
+
+    // (Linux and macOS: OpenLiteSpeed and LiteSpeed, which refuse those clients' requests) The WebSocket service takes the
+    // gateway itself over HTTPS on a port of its own (tools/ws-tls.php, which it starts), with the site's certificate and
+    // key in PEM, files its user can read (read at each connection: a renewed certificate is used from the next one). The
+    // .rdp files then give the page's name on that port. 'listen': 0.0.0.0:8443 when not given (docs/WEBSOCKET.md).
+    // 'gateway_tls' => ['cert' => '/etc/ssl/certs/mudesk.example.com.pem', 'key' => '/etc/ssl/private/mudesk.example.com.key', 'listen' => '0.0.0.0:8443'],
 
     // How short requests reach the running session: 'auto' (a Unix socket; on Windows a TCP port of this computer, with PHP's
     // sockets extension; the queue file when neither can be opened) or 'file' (always the queue file: restricted hostings).

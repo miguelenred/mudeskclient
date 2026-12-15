@@ -13,7 +13,7 @@ Thank you for helping. Please keep these rules:
 7. **Security.** Never commit secrets, real host names or personal data.
 8. **File header.** Every code file (PHP, JavaScript, CSS, Python, C#, PowerShell, shell scripts, YAML, the Dockerfile) starts with the line `MuDeskClient - https://miguelenred.es/mudeskclient - Apache License 2.0` as a comment. So do the configuration files of the web server and git (`.htaccess`, `web.config` after its XML declaration, `.gitignore`, `.gitattributes`, `.dockerignore`), and every document carries `miguelenred.es/mudeskclient` next to its language link; `tests/run.php` checks it.
 
-Miguel Sánchez is the author: the idea of the project is his, he organizes the work and he sets the way of working (the rules above are his). He is assisted by artificial intelligence. See *Authorship and way of working* in the [README](README.md).
+Miguel Sánchez is the author: the idea of the project is his, he organizes the work and he sets the way of working (the rules above are his). See *Authorship and way of working* in the [README](README.md).
 
 Contributions are accepted under the Apache License 2.0, as the rest of the project (section 5 of the [LICENSE](LICENSE)).
 

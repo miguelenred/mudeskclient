@@ -104,9 +104,9 @@ Open **`https://your-domain/mudesk/data/web-check.txt`**. It must give a **403 (
 
 Some hostings **do not allow outgoing connections** to other ports, the Remote Desktop one among them. The first run's **Try** button ([3.4](#34-first-run)) already tells; to check it before the first run, or later:
 
-1. Open `mudesk/tools/check.php` with the File Manager's editor and change `CAMBIAR` in the line `const TOKEN = 'CAMBIAR';` to a secret of yours of 16 characters or more.
+1. Open `mudesk/tools/check.php` with the File Manager's editor and change `CHANGE-ME` in the line `const TOKEN = 'CHANGE-ME';` to a secret of yours of 16 characters or more.
 2. Copy that file into the `mudesk/public/` folder.
-3. Open `https://your-domain/mudesk/public/check.php`, type your secret in *Token* and, under *Conexión RDP saliente* (outgoing RDP connection: that page is in Spanish), the address of your remote computer and **its port** (3389 unless it was changed; if your computer uses another one, type that one). Press **Probar**.
+3. Open `https://your-domain/mudesk/public/check.php` (in Spanish or English, whichever of the two comes first in your browser's languages, as the application), type your secret in *Token* and, under *Outgoing RDP connection*, the address of your remote computer and **its port** (3389 unless it was changed; if your computer uses another one, type that one). Press **Test**.
 4. If it cannot connect, see [section 7, firewalls](#7-firewalls-that-must-let-it-through).
 5. **Delete `public/check.php` when done.** It works for a day after it was copied, and while it is there the administration says so in red.
 

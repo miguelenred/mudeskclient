@@ -4,7 +4,7 @@
 
 MuDeskClient implements the Remote Desktop Protocol itself (the gateway in PHP, the pictures, sound and files in the browser), so the faults found over the years in other RDP clients could be in it too. In November 2026 every one published by official sources was looked for in its code, one by one: the vulnerabilities of RDP clients that INCIBE-CERT, CISA, CERT-UA, Microsoft and the NVD list, the research behind them (Check Point's *Reverse RDP*, CyberArk's), and all of FreeRDP's security advisories (348, from 2020 to November 2026: FreeRDP is the most used open-source RDP client, and its advisories cover every part of the protocol). In December 2026 the same was done for its two server parts: its Remote Desktop Gateway, against the 40 vulnerabilities of Windows' own, and its WebSocket service, against those of WebSocket servers (see their sections).
 
-Each one is here with what it was and how MuDeskClient stands: **not applicable** (code MuDeskClient does not have: a server, a proxy, a channel it never implements), **covered** (its code already prevents it: where), or **fixed in this review** (it was there, or something close to it: fixed for the version after 1.2.0, those of December 2026 for 1.5.0, each fix with a test that fails without it). Memory corruption as such (buffer overflows, use after free) cannot happen in PHP and JavaScript; its equivalents here are reading past the data, allocations or loops without a limit, and names or paths that leave their folder, and those were looked for.
+Each one is here with what it was and how MuDeskClient stands: **not applicable** (code MuDeskClient does not have: a server, a proxy, a channel it never implements), **covered** (its code already prevents it: where), or **fixed in this review** (it was there, or something close to it: fixed for 1.3.0, those of December 2026 for 1.5.0, each fix with a test that fails without it). Memory corruption as such (buffer overflows, use after free) cannot happen in PHP and JavaScript; its equivalents here are reading past the data, allocations or loops without a limit, and names or paths that leave their folder, and those were looked for.
 
 ## A malicious server attacking the client
 
@@ -32,7 +32,7 @@ Connecting to a computer someone else controls (or to one impersonated by someon
 
 ## Malicious .rdp files
 
-In October 2024 CERT-UA and CISA warned of thousands of emails with .rdp files that connected to the attacker's computer with the victim's drives, clipboard and devices shared; Microsoft answered in April 2026 (CVE-2026-26151): a file it cannot verify shows its destination and every sharing it asks for, all off. **Fixed in this review**: importing a file never turns on the clipboard, the shared folder, the printer, the microphone or the camera; what it asked for and its gateway are said in the import notes, to be turned on by hand where the computer is trusted (`rdpfile.js`); an administrator's import is nobody's until the users are chosen, and the certificate box "valid for every user" comes unticked (`app.js`). The first connection to a computer stops for its certificate before the password is sent (`confirm_new_certificates`, on by default).
+In October 2024 CERT-UA and CISA warned of thousands of emails with .rdp files that connected to the attacker's computer with the victim's drives, clipboard and devices shared; Microsoft answered in April 2026 (CVE-2026-26151): a file it cannot verify shows its destination and every sharing it asks for, all off. **Fixed in this review**: importing a file never turns on the clipboard, the shared folder, the printer, the microphone or the camera; what it asked for and its gateway are said in the import notes, to be turned on by hand where the computer is trusted (`rdpfile.js`); an administrator's import is nobody's until the users are chosen, and the certificate box "Valid for every user" comes unticked (`app.js`). The first connection to a computer stops for its certificate before the password is sent (`confirm_new_certificates`, on by default).
 
 ## Weaknesses of the remote computer itself
 
@@ -81,8 +81,8 @@ Every advisory FreeRDP published (GitHub, from 2020 to November 2026), read and 
 
 | Status in MuDeskClient | Advisories |
 |---|---|
-| Not applicable (FreeRDP's server, proxy or shadow server; channels MuDeskClient never implements: USB, smart cards, serial and parallel ports, video redirection) | 194 |
-| Covered (its code already prevents it) | 145 |
+| Not applicable (FreeRDP's server, proxy or shadow server; channels MuDeskClient never implements: USB, smart cards, serial and parallel ports, video redirection) | 192 |
+| Covered (its code already prevents it) | 147 |
 | Covered within a limit (see below) | 1 |
 | Fixed in this review (the same fault, or a close one, was there) | 8 |
 
@@ -166,11 +166,11 @@ The technical notes are FreeRDP's terms, in English as its advisories; the files
 | [CVE-2023-40186](https://github.com/FreeRDP/FreeRDP/security/advisories/GHSA-hcj4-3c3r-5j3v) | 2023-08-31 | gdi_CreateSurface scanline x height overflow | covered | rdpgfx.js sides capped at 32766, JS arithmetic does not wrap |
 | [CVE-2023-39350](https://github.com/FreeRDP/FreeRDP/security/advisories/GHSA-rrrv-3w42-pffh) | 2023-08-31 | RemoteFX blockLen below its header, underflow | covered | rfx.js `len < 6 or p + len > s.length` stops; reads past throw RangeError (that PDU only) |
 | [CVE-2024-22211](https://github.com/FreeRDP/FreeRDP/security/advisories/GHSA-rjhp-44rv-7v59) | 2024-01-19 | client planar context reset size overflow | covered | no planar context sized from ResetGraphics; ResetGraphics bounded, rdpgfx.js |
-| [CVE-2024-32460](https://github.com/FreeRDP/FreeRDP/security/advisories/GHSA-4rr8-gr65-vqrr) | 2024-04-22 | interleaved_decompress: pbEnd off by one | covered | gfx.js `s < end`; past-end reads give 0 (tested) |
-| [CVE-2024-32459](https://github.com/FreeRDP/FreeRDP/security/advisories/GHSA-cp4q-p737-rmw9) | 2024-04-22 | ncrush_decompress: SrcSize < 4 read | covered | bulk.js throws under 4 bytes (tested); Ncrush.php zero-pads and rejects an end read from the padding |
+| [CVE-2024-32460](https://github.com/FreeRDP/FreeRDP/security/advisories/GHSA-4rr8-gr65-vqrr) | 2024-04-22 | interleaved_decompress: pbEnd off by one | covered | gfx.js: each bitmap's data is a view cut to its declared length, so reads past it give 0 (tested) |
+| [CVE-2024-32459](https://github.com/FreeRDP/FreeRDP/security/advisories/GHSA-cp4q-p737-rmw9) | 2024-04-22 | ncrush_decompress: SrcSize < 4 read | covered | bulk.js throws under 4 bytes (tested); Ncrush.php reads zeros past the block, which never make the end code: one cut short is refused (tested) |
 | [CVE-2024-32458](https://github.com/FreeRDP/FreeRDP/security/advisories/GHSA-vvr6-h646-mp4p) | 2024-04-22 | planar_skip_plane_rle: plane sizes past the data | covered | no skip pass; gfx.js throws when a control byte is past the data; raw reads past the end give 0 |
 | [CVE-2024-32041](https://github.com/FreeRDP/FreeRDP/security/advisories/GHSA-5r4p-mfx2-m44r) | 2024-04-22 | zgfx_decompress_segment: literal count not checked against input | covered | rdpgfx.js `p + count > data.length` throws |
-| [CVE-2024-32039](https://github.com/FreeRDP/FreeRDP/security/advisories/GHSA-q5h8-7j42-j4r9) | 2024-04-22 | residual runLengthFactor overflow, OOB write | covered | rdpgfx.js fill clamped to the total (tested: a run of 0xffffffff) |
+| [CVE-2024-32039](https://github.com/FreeRDP/FreeRDP/security/advisories/GHSA-q5h8-7j42-j4r9) | 2024-04-22 | residual runLengthFactor overflow, OOB write | covered | rdpgfx.js: the run is read unsigned and the fill stops at the end of the rectangle (tested: a run of 0xffffffff) |
 | [CVE-2024-32040](https://github.com/FreeRDP/FreeRDP/security/advisories/GHSA-23c5-cp23-h2h5) | 2024-04-22 | nsc_rle_decode: len vs left underflow | covered | rdpgfx.js `len < 2 or len > left - 4` throws (tested) |
 | [CVE-2024-32658](https://github.com/FreeRDP/FreeRDP/security/advisories/GHSA-vpv3-m3m9-4c2v) | 2024-04-23 | Interleaved RLE ExtractRunLength* OOB read (codec, misfiled here) | covered | public/assets/gfx.js rleDecode() : loop bounded by src end and n pixels; typed arrays (reads past the end give undefined -> 0, writes ignored) |
 | [CVE-2024-32659](https://github.com/FreeRDP/FreeRDP/security/advisories/GHSA-8jgr-7r33-x87w) | 2024-04-23 | freerdp_image_copy with width or height 0 | covered | session.js, gfxsurfaces.js skip empty rectangles |
@@ -340,7 +340,7 @@ The technical notes are FreeRDP's terms, in English as its advisories; the files
 | [GHSA-f526-rq4j-5ch8](https://github.com/FreeRDP/FreeRDP/security/advisories/GHSA-f526-rq4j-5ch8) | 2026-09-29 | smartcard stale handle | not applicable | no smartcard |
 | [GHSA-f46f-pxh9-w2rh](https://github.com/FreeRDP/FreeRDP/security/advisories/GHSA-f46f-pxh9-w2rh) | 2026-09-29 | Header-only RDG CLOSE_CHANNEL: NULL stream | covered | Gateway.php pump() (no body read); in expect() any unexpected packet is an error; control() needs at least 2 bytes |
 | [GHSA-qjwp-c855-hc69](https://github.com/FreeRDP/FreeRDP/security/advisories/GHSA-qjwp-c855-hc69) | 2026-09-29 | ARM empty HTTP 200 | not applicable | gateway/ARM |
-| [GHSA-7vfc-chg9-q5r8](https://github.com/FreeRDP/FreeRDP/security/advisories/GHSA-7vfc-chg9-q5r8) | 2026-09-29 | RD Gateway chunked + clean TLS EOF loop | not applicable | gateway |
+| [GHSA-7vfc-chg9-q5r8](https://github.com/FreeRDP/FreeRDP/security/advisories/GHSA-7vfc-chg9-q5r8) | 2026-09-29 | RD Gateway chunked + clean TLS EOF loop | covered | Gateway.php response(): each wait within a deadline, a closed connection an error (read()); the older transport's chunked stream ends with the connection (pump()) |
 | [GHSA-g8jw-gv54-r94p](https://github.com/FreeRDP/FreeRDP/security/advisories/GHSA-g8jw-gv54-r94p) | 2026-09-29 | PKCS#11 CKA_ID hex into 128-byte stack buffer | not applicable | no PKCS#11, no smart card logon |
 | [GHSA-96rv-gf42-7wq9](https://github.com/FreeRDP/FreeRDP/security/advisories/GHSA-96rv-gf42-7wq9) | 2026-09-29 | video/geometry coordinates overflow | not applicable | no video/geometry channel |
 | [GHSA-4ww8-3vqm-jgcf](https://github.com/FreeRDP/FreeRDP/security/advisories/GHSA-4ww8-3vqm-jgcf) | 2026-09-29 | ARM redirected user name overflows the CLI prompt | not applicable | no ARM flow, no CLI prompt |
@@ -411,7 +411,7 @@ The technical notes are FreeRDP's terms, in English as its advisories; the files
 | [GHSA-qw7w-hhxq-763c](https://github.com/FreeRDP/FreeRDP/security/advisories/GHSA-qw7w-hhxq-763c) | 2026-10-20 | proxy DRDYNVC tracker race | not applicable | proxy |
 | [GHSA-2557-79qc-6gfr](https://github.com/FreeRDP/FreeRDP/security/advisories/GHSA-2557-79qc-6gfr) | 2026-10-20 | Kerberos SSPI retrieveSomeTgt double free (server) | not applicable | server side |
 | [GHSA-xjhw-2r55-m95g](https://github.com/FreeRDP/FreeRDP/security/advisories/GHSA-xjhw-2r55-m95g) | 2026-10-20 | ResetGraphics thread race on shared planar buffers | not applicable | one worker thread; scratch reused only within a synchronous call (gfx.js) |
-| [GHSA-q82v-5wjg-6h57](https://github.com/FreeRDP/FreeRDP/security/advisories/GHSA-q82v-5wjg-6h57) | 2026-10-20 | RPC gateway fragment overflow | not applicable | gateway |
+| [GHSA-q82v-5wjg-6h57](https://github.com/FreeRDP/FreeRDP/security/advisories/GHSA-q82v-5wjg-6h57) | 2026-10-20 | RPC gateway fragment overflow | covered | as CVE-2021-41159 (GatewayRpc.php) |
 | [GHSA-4qq4-qwxq-49m8](https://github.com/FreeRDP/FreeRDP/security/advisories/GHSA-4qq4-qwxq-49m8) | 2026-10-20 | server: truncated slow-path input | not applicable | server-side |
 | [GHSA-xc85-4mqc-xgcx](https://github.com/FreeRDP/FreeRDP/security/advisories/GHSA-xc85-4mqc-xgcx) | 2026-10-20 | proxy bitmap cache v2 caps OOB write | not applicable | proxy |
 | [GHSA-6wqx-rv3q-vcxp](https://github.com/FreeRDP/FreeRDP/security/advisories/GHSA-6wqx-rv3q-vcxp) | 2026-10-20 | rdpgfx DVC: same name twice, close frees the callback (UAF) | covered | one gfxId; a close clears only its own (Drdynvc.php); no manual frees |

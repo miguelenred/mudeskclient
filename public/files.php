@@ -240,25 +240,14 @@ switch ($a) {
         // the connection cut before its whole body came: none of it is kept, so the same piece can be sent again. Before, it was
         // taken as whole: a cut last piece put a file cut short in the place of the old one
         if ($n !== false && $n < $size) {
-            if ($offset === 0) {
-                @unlink($dest);
-            } elseif (($h = @fopen($dest, 'r+')) !== false) {
-                ftruncate($h, $offset);
-                fclose($h);
-            }
+            Files::cutBack($dest, $offset);
             Http::fail('offset');
         }
         // charged once written (a session may have taken the room meanwhile); over the quota what this request wrote is dropped
         // (of a replacement, all of it: the old file stays, counted again)
         if ($n === false || $n > $left || !Files::charge($u['id'], $n, $old)) {
-            if ($offset === 0) {
-                @unlink($dest);
-            } else {
-                $h = fopen($dest, 'r+');
-                ftruncate($h, $offset);
-                fclose($h);
-                $over && $dropPart($path);
-            }
+            Files::cutBack($dest, $offset);
+            $offset > 0 && $over && $dropPart($path);
             Http::fail('quota');
         }
         if ($last && $over) {

@@ -38,8 +38,8 @@ final class ZipStream
      */
     public static function write(array $entries, $out): void
     {
-        $central = '';
-        $offset  = 0;
+        $sums   = '';                              // (each entry's date and CRC, for the directory at the end)
+        $offset = 0;
         foreach ($entries as [$name, $path, $size]) {
             $time = $path !== null ? (int)@filemtime($path) : time();
             $in   = $path !== null ? @fopen($path, 'rb') : false;
@@ -66,11 +66,22 @@ final class ZipStream
             if ($in !== false) {
                 fclose($in);
             }
-            $central .= pack('VvvvvVVVVvvvvvVV', 0x02014b50, 20, 20, 0x0800, 0, $dos, $crc, $size, $size, strlen($name), 0, 0, 0, 0,
-                $path === null ? 0x10 : 0, $offset) . $name;
+            $sums   .= pack('VV', $dos, $crc);
             $offset += self::LOCAL + strlen($name) + $size;
         }
-        fwrite($out, $central . pack('VvvvvVVv', 0x06054b50, 0, 0, count($entries), count($entries), strlen($central), $offset, 0));
+        // the directory made as it is sent too (before, held whole: every name twice in memory)
+        [$start, $length, $offset, $buf] = [$offset, 0, 0, ''];
+        foreach (array_values($entries) as $i => [$name, $path, $size]) {
+            $buf .= pack('Vvvvv', 0x02014b50, 20, 20, 0x0800, 0) . substr($sums, 8 * $i, 8)
+                . pack('VVvvvvvVV', $size, $size, strlen($name), 0, 0, 0, 0, $path === null ? 0x10 : 0, $offset) . $name;
+            $offset += self::LOCAL + strlen($name) + $size;
+            $length += self::CENTRAL + strlen($name);
+            if (strlen($buf) >= 1048576) {
+                fwrite($out, $buf);
+                $buf = '';
+            }
+        }
+        fwrite($out, $buf . pack('VvvvvVVv', 0x06054b50, 0, 0, count($entries), count($entries), $length, $start, 0));
     }
 
     /** MS-DOS time and date in one 32-bit value (time in the low half), local time, from 1980. */

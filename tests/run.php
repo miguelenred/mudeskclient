@@ -2428,6 +2428,30 @@ $dos = new ReflectionMethod(MuDesk\ZipStream::class, 'dosTime');
 check('file manager: a ZIP over its entry limit refused, dates before 1980 and after 2107 clamped', [MuDesk\Files::zipEntries('fxtest', 'a', ['up', 'b9'], 3),
     $dos->invoke(null, 0), $dos->invoke(null, mktime(12, 0, 0, 1, 1, 2200)), $dos->invoke(null, mktime(10, 30, 20, 6, 15, 2026))],
     [false, 0x00210000, 0xFF9FBF7D, (10 << 11 | 30 << 5 | 10) | ((46 << 9 | 6 << 5 | 15) << 16)]);
+// ... and its names and paths held only up to a limit (65,535 empty files with long paths took 258 MB, more than PHP is given);
+// its directory made as it is sent (before, held whole: every name twice in memory)
+final class ZipPieces
+{
+    public static int $most = 0;
+    public static string $all = '';
+    public $context;
+    public function stream_open(string $path, string $mode, int $options, ?string &$opened): bool { return true; }
+    public function stream_write(string $data): int { self::$most = max(self::$most, strlen($data)); self::$all .= $data; return strlen($data); }
+    public function stream_close(): void {}
+    public function stream_flush(): bool { return true; }
+}
+stream_wrapper_register('zippieces', ZipPieces::class);
+$zpList = array_map(static fn(int $i): array => [str_pad("f$i-", 500, 'n'), "$fr/not there", $i % 3], range(1, 4000));
+$zpOut  = fopen('zippieces://x', 'wb');
+MuDesk\ZipStream::write($zpList, $zpOut);
+fclose($zpOut);
+$zpRead = $unzip(ZipPieces::$all);
+$zpNeed = array_sum(array_map(static fn(array $e): int => strlen($e[0]) - (int)str_ends_with($e[0], '/') + strlen($e[1] ?? "$fr/a/" . rtrim($e[0], '/')), $entries));
+check('file manager: a ZIP whose names and paths take too much memory refused; its directory written in pieces, every entry in it',
+    [MuDesk\Files::zipEntries('fxtest', 'a', ['up', 'b9'], 65535, $zpNeed - 1), count(MuDesk\Files::zipEntries('fxtest', 'a', ['up', 'b9'], 65535, $zpNeed) ?: []),
+     ZipPieces::$most < 1048576 + 600, count($zpRead), array_unique(array_column($zpRead, 0)), $zpRead[$zpList[3999][0]][2], strlen(ZipPieces::$all) === MuDesk\ZipStream::length($zpList)],
+    [false, count($entries), true, 4000, [true], 1, true]);
+ZipPieces::$all = '';
 check('file manager: a name asked for twice goes into the ZIP once (the folder walked once)', array_column(MuDesk\Files::zipEntries('fxtest', 'a', ['b9', 'b9', 'up', './b9', 'up']) ?: [], 0),
     array_column(MuDesk\Files::zipEntries('fxtest', 'a', ['b9', 'up']) ?: [], 0));
 // the part of an upload that replaces a file is never moved away (the quota is let be passed by it until it takes the file's
@@ -13691,6 +13715,24 @@ $up = [$baReq($baA, 'POST', "backup.php?a=upload&id=$upId&o=0", substr($dl, 0, $
     $baReq($baA, 'POST', "backup.php?a=upload&id=$upId&o=$half", substr($dl, $half))[0], $baReq($baU, 'POST', "backup.php?a=upload&id=$upId&o=0", 'x')[0],
     // a piece of more than 8 MB refused (the page sends 2 MB; before, any size: an upload could fill the disk)
     json_decode($baReq($baA, 'POST', 'backup.php?a=upload&id=' . bin2hex(random_bytes(8)) . '&o=0', str_repeat('x', (8 << 20) + 1))[1], true)['error'] ?? null];
+// ... and one sent in chunks, which says no size before (before, it had no limit at all): what came of it is taken back; one
+// within the limit is taken
+$chId = bin2hex(random_bytes(8));
+$chUp = static function (int $at, int $mb, string $more) use ($baPort, $baA, $ba, $chId): array {
+    $s = fsockopen('127.0.0.1', $baPort, $en, $es, 30);
+    fwrite($s, "POST /backup.php?a=upload&id=$chId&o=$at HTTP/1.1\r\nHost: 127.0.0.1\r\nUser-Agent: test\r\nCookie: MUDESKSID={$baA[0]}\r\nX-CSRF: {$baA[1]}\r\n"
+        . "Content-Type: application/octet-stream\r\nConnection: close\r\nTransfer-Encoding: chunked\r\n\r\n");
+    for ($i = 0; $i < $mb; $i++) {
+        fwrite($s, "100000\r\n" . str_repeat('x', 1 << 20) . "\r\n");
+    }
+    fwrite($s, ($more === '' ? '' : dechex(strlen($more)) . "\r\n$more\r\n") . "0\r\n\r\n");
+    $r = (string)stream_get_contents($s);
+    fclose($s);
+    clearstatcache();
+    return [(int)substr($r, 9, 3), (int)@filesize("$ba/data/tmp/restore-$chId.mudeskbackup")];
+};
+$baSeen[] = [$chUp(0, 0, 'begins'), $chUp(6, 8, 'x'), $chUp(6, 8, ''), $chUp(0, 9, '')];
+@unlink("$ba/data/tmp/restore-$chId.mudeskbackup");
 $baSeen[] = $up;
 $wrongPw = $baApi($baA, ['action' => 'admin.backup.restore', 'id' => $upId, 'password' => 'Otra-clave-99']);
 file_put_contents("$ba/data/run/restoring", (string)time());                // a restore under way: the gateway waits
@@ -13713,7 +13755,8 @@ proc_close($baWeb);
 MuDesk\Files::remove($ba);
 MuDesk\Files::remove($bk);
 check('backup over the web: prepared with a password of 10 characters at least (a file the server cannot read said then), downloaded once, by an administrator only; sent in pieces in order, restored with its password (a wrong one keeps it), every session ended; "restoring" meanwhile',
-    $baSeen, [['backup_weak', 403, 'backup_unreadable'], [200, true, 404, 403, [true, 404]], [200, 'offset', 200, 403, 'backup_piece'],
+    $baSeen, [['backup_weak', 403, 'backup_unreadable'], [200, true, 404, 403, [true, 404]],
+    [[200, 6], [413, 6], [200, 6 + (8 << 20)], [413, 0]], [200, 'offset', 200, 403, 'backup_piece'],
     ['backup_password', [503, ['error' => 'restoring']], 200, [200, ['ok' => true]], 'signed out', 9, null, [], ['backup_restore']]]);
 
 // users who are not administrators make no connections unless the administrator allows it (off by default): no new one, no

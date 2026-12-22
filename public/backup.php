@@ -2,7 +2,7 @@
 // MuDeskClient - https://miguelenred.es/mudeskclient - Apache License 2.0
 declare(strict_types=1);
 
-use MuDesk\{Audit, Auth, Backup, Config, Http};
+use MuDesk\{Audit, Auth, Backup, Config, Files, Http};
 
 require __DIR__ . '/../src/bootstrap.php';
 
@@ -54,14 +54,13 @@ if ($q('a') === 'upload' && ($_SERVER['REQUEST_METHOD'] ?? '') === 'POST') {
     $file = Config::dir("tmp/restore-$id.mudeskbackup");
     $at   = (int)($_GET['o'] ?? 0);
     // pieces of 8 MB at most (the page sends 2 MB), and none that would leave this server less than 512 MB free (before, no
-    // limit: an upload could fill the disk). Its whole size is unknown here: what is free is asked for each piece
+    // limit: an upload could fill the disk). Its whole size is unknown here: what is free is asked for each piece. One sent in
+    // chunks says no size before: what comes of it has the same limits (before, none)
     $size = (int)($_SERVER['CONTENT_LENGTH'] ?? 0);
-    if ($size > 8 << 20) {
-        Http::fail('backup_piece', 413);
-    }
     $free = @disk_free_space(Config::dir('tmp'));
-    if ($free !== false && $free - $size < 512 << 20) {
-        Http::fail('backup_space', 507);
+    $why  = static fn(int $n): ?array => $n > 8 << 20 ? ['backup_piece', 413] : ($free !== false && $free - $n < 512 << 20 ? ['backup_space', 507] : null);
+    if (($no = $why($size)) !== null) {
+        Http::fail(...$no);
     }
     clearstatcache(true, $file);
     if ($at < 0 || ($at > 0 && (!is_file($file) || filesize($file) !== $at))) {
@@ -72,8 +71,13 @@ if ($q('a') === 'upload' && ($_SERVER['REQUEST_METHOD'] ?? '') === 'POST') {
     if ($out === false) {
         Http::fail('internal', 500);
     }
-    $n = stream_copy_to_stream($in, $out);
+    $n = (int)stream_copy_to_stream($in, $out, (int)min(8 << 20, $free === false ? PHP_INT_MAX : $free - (512 << 20)) + 1);
     fclose($out);
-    Http::json(['ok' => true, 'size' => $at + (int)$n]);
+    // refused, or the connection cut before all of it came: none of it is kept
+    if (($no = $n < $size ? ['offset'] : $why($n)) !== null) {
+        Files::cutBack($file, $at);
+        Http::fail(...$no);
+    }
+    Http::json(['ok' => true, 'size' => $at + $n]);
 }
 Http::fail('unknown_action', 404);

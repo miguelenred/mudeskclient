@@ -333,10 +333,11 @@ final class Files
     /**
      * What a ZIP of the items $names of the folder $base holds: [name in the ZIP ("a/", "a/b.txt"), path of the file or
      * null for a folder, size], folders with all they hold. Null when a name is not there or not valid; false past $max
-     * entries or 64 folders deep (no ZIP of that: see ZipStream::length).
+     * entries or 64 folders deep (no ZIP of that: see ZipStream::length), or $room bytes of names and paths, which are held
+     * until it is sent (before, no limit: 65,535 empty files with long paths took 258 MB, more than PHP is given).
      * @return list<array{string, ?string, int}>|null|false
      */
-    public static function zipEntries(string $uid, string $base, array $names, int $max = 65535): array|null|false
+    public static function zipEntries(string $uid, string $base, array $names, int $max = 65535, int $room = 64 << 20): array|null|false
     {
         $root = self::path($uid, $base);
         if ($root === null || !is_dir($root) || !$names) {
@@ -345,11 +346,11 @@ final class Files
         $out  = [];
         $seen = [];
         $over = false;
-        $walk = static function (string $path, string $name, int $depth = 0) use (&$walk, &$out, &$over, $max): void {
+        $walk = static function (string $path, string $name, int $depth = 0) use (&$walk, &$out, &$over, $max, &$room): void {
             if ($over || self::isLink($path)) {
                 return;
             }
-            if (count($out) >= $max || $depth > 64) {
+            if (count($out) >= $max || $depth > 64 || ($room -= strlen($path) + strlen($name)) < 0) {
                 $over = true;
                 return;
             }
@@ -435,6 +436,17 @@ final class Files
             $used[strtolower($n)] = 2;
         }
         return $out;
+    }
+
+    /** Takes back what a request wrote at the end of $file, which had $at bytes before it (none: made by it, it goes). */
+    public static function cutBack(string $file, int $at): void
+    {
+        if ($at === 0) {
+            @unlink($file);
+        } elseif (($h = @fopen($file, 'r+')) !== false) {
+            ftruncate($h, $at);
+            fclose($h);
+        }
     }
 
     /** Bytes of a file, or of all the files in a folder and ENTRY for each folder in it (not for itself). */

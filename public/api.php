@@ -348,9 +348,8 @@ switch ($action) {
         } elseif ($action === 'session.share') {
             // (none for RemoteApp, nor for a native client's session through the gateway: its picture never passes here as
             // such, and a guest's request waited for it as long as the session lasted, holding a web server's process)
-            $none = !empty($info['app']) || ($info['via'] ?? '') === 'rdg';
-            if ($none || count((array)($info['shares'] ?? [])) >= Sessions::MAX_SHARES) {
-                Http::fail($none ? 'share_unavailable' : 'too_many_shares');
+            if (!empty($info['app']) || ($info['via'] ?? '') === 'rdg') {
+                Http::fail('share_unavailable');
             }
             $mode    = $str('mode') === 'control' ? 'control' : 'view';
             // (within what the administrator allows: none, or to watch only)
@@ -360,6 +359,9 @@ switch ($action) {
             }
             $minutes = in_array($int('minutes'), [15, 60, 240], true) ? $int('minutes') : 0;   // (0: as long as the session)
             $new     = Sessions::share($sid, $mode, $minutes) ?? Http::fail((string)@file_get_contents(MuDesk\Config::dir('run/' . $sid . '.mode')) === 'file' ? 'share_unavailable' : 'share_failed');
+            if ($new === []) {
+                Http::fail('too_many_shares');
+            }
             Audit::log('share_create', ['sid' => $sid, 'conn' => $info['conn'] ?? '', 'share' => $new['id'], 'mode' => $mode] + ($minutes ? ['minutes' => $minutes] : []), null, true);
             Http::json(['id' => $new['id'], 'mode' => $mode, 'link' => $sid . '.' . $new['secret'], 'shares' => $list(Sessions::info($sid) ?? [])]);
         }

@@ -1048,10 +1048,17 @@ function gatewayDenied(string $ip, string $why, ?array $rec): void
     $keep = $_SERVER;
     [$_SERVER['REMOTE_ADDR'], $_SERVER['HTTP_X_FORWARDED_FOR']] = [$ip, ''];
     try {
-        \MuDesk\RdGateway::denied($why, $rec !== null ? ['conn' => $rec['name']] : [], $rec['n'] ?? null);
+        // as a request does (Http::guard): not written while a restore puts a backup in place, and with the key there is now.
+        // Before, those of the second after a restore were signed with the key it had replaced (see freshFiles), and the
+        // restored audit never passed its check again: anybody could cause it, sending identifiers while one ran
+        if (\MuDesk\Backup::enter()) {
+            \MuDesk\Crypto::forgetAppKey();
+            \MuDesk\RdGateway::denied($why, $rec !== null ? ['conn' => $rec['name']] : [], $rec['n'] ?? null);
+        }
     } catch (Throwable) {
         // (the audit could not be written: the refusal stands)
     } finally {
+        \MuDesk\Backup::leave();
         $_SERVER = $keep;
     }
 }

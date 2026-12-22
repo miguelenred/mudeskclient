@@ -899,8 +899,9 @@ final class Sessions
 
     /**
      * A new share of session $sid ('view' or 'control'), for $minutes or (0) as long as the session: [id, secret]. Its file keeps the secret's SHA-256, never the
-     * secret, which goes only in the link the owner gives (sid.secret). Null when the session uses the queue file (no
-     * sockets: a guest cannot be sent the session).
+     * secret, which goes only in the link the owner gives (sid.secret). [] when it has MAX_SHARES (counted as it is written:
+     * before, api.php counted them first, and several asked for at once were all given). Null when the session uses the queue
+     * file (no sockets: a guest cannot be sent the session).
      */
     public static function share(string $sid, string $mode, int $minutes = 0): ?array
     {
@@ -910,11 +911,15 @@ final class Sessions
         }
         $id     = bin2hex(random_bytes(8));
         $secret = rtrim(strtr(base64_encode(random_bytes(24)), '+/', '-_'), '=');
-        $saved = self::rewrite($sid, static function (array &$i) use ($id, $secret, $mode, $minutes): void {
+        $full   = false;
+        $saved  = self::rewrite($sid, static function (array &$i) use ($id, $secret, $mode, $minutes, &$full): void {
+            if ($full = count((array)($i['shares'] ?? [])) >= self::MAX_SHARES) {
+                return;
+            }
             $i['shares'][$id] = ['hash' => hash('sha256', $secret), 'mode' => $mode === 'control' ? 'control' : 'view', 'created' => date('c')]
                 + ($minutes > 0 ? ['expires' => time() + $minutes * 60] : []);   // (else, with the session)
         });
-        return $saved ? ['id' => $id, 'secret' => $secret] : null;   // (a link never saved is never given)
+        return $full ? [] : ($saved ? ['id' => $id, 'secret' => $secret] : null);   // (a link never saved is never given)
     }
 
     /**

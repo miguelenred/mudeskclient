@@ -974,6 +974,12 @@ final class RdGateway
         }
         [, $token, $caps, $used] = $o;
         $buf = (string)substr($buf, $used);
+        // held as a request is until its process ends (Http::guard), and none opened while a restore puts a backup in place.
+        // Before, one opening right then went on, and could write into the restored audit, with the key it had replaced
+        if (!Backup::enter()) {
+            $out(self::refusal(self::E_INTERNAL, false, $shook));
+            return;
+        }
         $deny = static function (int $hr, string $why, array $more = []) use ($out, $ip, $shook): void {
             $out(self::refusal($hr, false, $shook));
             self::denied($why, $more, $more['user'] ?? null);

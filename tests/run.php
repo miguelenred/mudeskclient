@@ -10311,6 +10311,45 @@ MuDesk\Crypto::forgetAppKey();
 $rkSeen[] = MuDesk\Auth::cookie('x', false) === $rkName;
 $wsEnd($rkP, $rkPipes);
 check('WebSocket service: a server key replaced while it runs (a backup restored) taken without starting it again', $rkSeen, [1013, true, 1013, true]);
+// ... and while the restore moves things (its flag, the requests' lock held alone) no native client's refusal is audited, nor
+// a tunnel opened; right after, refusals go into the restored audit with its key. Before, those of that second were signed
+// with the key replaced: the restored audit never passed its check again
+$rkDir = MuDesk\Config::dir('audit');
+MuDesk\Crypto::appKey();                                                   // (its key there before the service starts)
+[$rkP, $rkPipes, $rkPort] = $wsStart();
+$rkAsk = static function (string $token, string $ip) use ($gOpen, $gRead, $gHr, $rkPort): array {
+    $c   = $gOpen($rkPort, $token, $ip);
+    $got = array_map($gHr, array_slice($gRead($c, 2), 0, 2));
+    fclose($c->s);
+    return $got;
+};
+$rkSeen = [$rkAsk(str_repeat('D', 43), '203.0.113.86')];                     // (the key it has now, used)
+rename($rkDir, "$rkDir.kept");                                                 // (this one's lines left out of what is looked at)
+mkdir($rkDir);
+$rkGate = fopen(MuDesk\Config::dir('run/requests.lock'), 'c');
+flock($rkGate, LOCK_EX);
+file_put_contents(MuDesk\Config::dir('run/restoring'), (string)time());
+$rkSeen[] = $rkAsk(MuDesk\RdGateway::issue($gUser, $gConn, 'wid-restore', '198.51.100.7')['token'], '203.0.113.88');
+usleep(1050000 - (int)(fmod(microtime(true), 1) * 1e6));                 // (a second just begun: the service has looked at its key in it,
+$rkSeen[] = $rkAsk(str_repeat('E', 43), '203.0.113.87');                 // and does not again before the last one asked)
+$rkSeen[] = scandir($rkDir);
+rename($rkFile, "$rkFile.kept");
+file_put_contents("$rkFile.new", "<?php exit; ?>\n" . base64_encode(random_bytes(32)) . "\n");
+rename("$rkFile.new", $rkFile);
+unlink(MuDesk\Config::dir('run/restoring'));
+flock($rkGate, LOCK_UN);
+fclose($rkGate);
+$rkSeen[] = $rkAsk(str_repeat('F', 43), '203.0.113.89');
+$wsEnd($rkP, $rkPipes);
+MuDesk\Crypto::forgetAppKey();
+$rkSeen[] = array_intersect_key(MuDesk\Audit::verify(), ['ok' => 1, 'lines' => 1]);
+rename("$rkFile.kept", $rkFile);
+rename($rkDir, "$rkDir.restored");
+rename("$rkDir.kept", $rkDir);
+MuDesk\Files::remove("$rkDir.restored");
+MuDesk\Crypto::forgetAppKey();
+check('gateway through the WebSocket service: nothing audited nor opened while a backup is put in place, its refusals right after signed with the restored key',
+    $rkSeen, [['00000000', '800759F8'], ['00000000', '800759D8'], ['00000000', '800759F8'], ['.', '..'], ['00000000', '800759F8'], ['ok' => true, 'lines' => 1]]);
 
 // (Linux) less memory available than MEM_RESERVE (here more than any computer has): new connections busy (503), their pages
 // over HTTP, as the Windows service does (before, sessions were started until the kernel ended processes to make room)
@@ -12842,6 +12881,14 @@ if (here($sockIn, $noSock)) {
     $pump(static fn($got) => count($got) >= 2);
     [$unSt, $un] = $shApi(['action' => 'session.unshare', 'sid' => $shSid, 'id' => $mk['id'] ?? '']);
     $unEv        = $pump(static fn($got) => $got !== []);
+    // ... at most 10 links of one session, counted as each one is written (before, by api.php first: several asked for at once
+    // were all given)
+    $fullSid  = bin2hex(random_bytes(16));
+    $fullSess = MuDesk\Sessions::register($fullSid, ['uid' => $wu['id'], 'user' => 'webuser', 'conn' => 'Muchos', 'host' => 'h', 'token' => '']);
+    $fullGot  = array_map(static fn(int $i): ?int => ($n = MuDesk\Sessions::share($fullSid, 'view')) === null ? null : count($n), range(1, 11));
+    $fullApi  = [$shApi(['action' => 'session.share', 'sid' => $fullSid, 'mode' => 'view'])[1]['error'] ?? null, count(MuDesk\Sessions::info($fullSid)['shares'] ?? [])];
+    MuDesk\Sessions::cleanup($fullSid);
+    check('sharing: at most 10 links of one session, counted as each is written', [$fullGot, $fullApi], [[...array_fill(0, 10, 2), 0], ['too_many_shares', 10]]);
     $otherSid    = bin2hex(random_bytes(16));
     $otherSess   = MuDesk\Sessions::register($otherSid, ['uid' => 'someone-else', 'user' => 'other', 'conn' => 'X', 'host' => 'h', 'token' => '']);
     $appSid      = bin2hex(random_bytes(16));

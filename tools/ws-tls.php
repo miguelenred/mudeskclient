@@ -31,7 +31,8 @@ const HEAD_MAX = 8192;          // bytes of a request's head (the service's own 
 const OPEN_TIME = 10;           // seconds for the TLS handshake and the head together (the service's HANDSHAKE_TIME)
 const PRE_PER_IP = 10;          // connections of one address (an IPv6 one: its /64) not past their head yet, at once
 const MAX_CONNS = 240;          // connections at once (each two descriptors: select() sees 1024)
-const PRE_MAX = 120;            // of them not past their head yet: the rest of the room is for tunnels
+const PRE_MAX = 120;            // of them not past their head yet: the rest of the room is for tunnels (one more: the oldest
+                                // of the address that has the most let go)
 const READ_MAX = 262144;        // bytes read from one side in one turn
 const HIGH = 1 << 20;           // bytes waiting for one side past which the other is not read
 const CLOSE_TIME = 5;           // seconds a closing client has to take its last bytes and close
@@ -157,16 +158,36 @@ function pass(array &$c): void
 function refuse(array &$c, string $status): void
 {
     $c['toC'] .= "HTTP/1.1 $status\r\nConnection: close\r\nContent-Length: 0\r\n\r\n";
-    [$c['st'], $c['closeAt']] = ['closing', microtime(true)];
+    closing($c);
+}
+
+/**
+ * Nothing more goes to the service: what waits for the client is sent, then it is closed. What waited for the service let go
+ * (before 1.6.0 was released, held for CLOSE_TIME: enough refused at once filled BUFFERS, and nobody was read)
+ */
+function closing(array &$c): void
+{
+    [$c['st'], $c['closeAt'], $c['toB'], $c['buf']] = ['closing', microtime(true), '', ''];
     is_resource($c['b']) && @fclose($c['b']);
     $c['b'] = null;
+}
+
+/** The oldest connection that only waits for its client to close it (what it was sent last went), its place for a new one when full; null: none */
+function leaving(array $conns): ?int
+{
+    foreach ($conns as $k => $c) {
+        if ($c['st'] === 'closing' && $c['toC'] === '') {
+            return $k;
+        }
+    }
+    return null;
 }
 
 while (!$stop || $conns !== []) {
     $now  = microtime(true);
     // (full: its port not looked at, the next ones left waiting there; looked at and not taken, each turn would be one
     // without pause, the CPU at 100 % for as long as they waited)
-    $r    = $stop || count($conns) >= MAX_CONNS ? [] : [$srv];
+    $r    = $stop || (count($conns) >= MAX_CONNS && leaving($conns) === null) ? [] : [$srv];
     $w    = [];
     $parent !== null && !$stop && $r[] = $parent;
     [$total, $holds] = [0, []];
@@ -209,21 +230,26 @@ while (!$stop || $conns !== []) {
         $stop = true;                                 // (the service that started it ended)
     }
     if (!$stop && isset($rs[get_resource_id($srv)])) {
-        $pre = [];
-        foreach ($conns as $o) {
-            in_array($o['st'], ['shake', 'head', 'connect'], true) && $pre[$o['key']] = ($pre[$o['key']] ?? 0) + 1;
-        }
-        while (count($conns) < MAX_CONNS && ($s = @stream_socket_accept($srv, 0, $peer)) !== false) {
+        // (whatever its state: a sign-in answered, its next request awaited, and a refused one still closing too)
+        $pre = array_map(static fn(array $o): string => $o['ip'], array_filter($conns, static fn(array $o): bool => !$o['past']));
+        while ((count($conns) < MAX_CONNS || ($old = leaving($conns)) !== null) && ($s = @stream_socket_accept($srv, 0, $peer)) !== false) {
             $ip  = addrOf((string)$peer);
             $key = RdGateway::addrKey($ip);
-            if (($pre[$key] ?? 0) >= PRE_PER_IP || array_sum($pre) >= PRE_MAX) {
-                fclose($s);                           // (too many of its own, or of everybody, still opening)
+            if (count(array_filter($pre, static fn(string $a): bool => RdGateway::addrKey($a) === $key)) >= PRE_PER_IP) {
+                fclose($s);                           // (too many of its own still opening)
                 continue;
             }
-            $pre[$key] = ($pre[$key] ?? 0) + 1;
+            // (too many of everybody's: not the new one refused. Before 1.6.0 was released, a dozen addresses' silent
+            // connections kept everybody else out)
+            $old = count($pre) >= PRE_MAX ? RdGateway::crowding($pre) : (count($conns) >= MAX_CONNS ? $old : null);
+            if ($old !== null) {
+                drop($conns[$old]);
+                unset($conns[$old], $pre[$old]);
+            }
+            $pre[get_resource_id($s)] = $ip;
             stream_set_blocking($s, false);
             stream_set_read_buffer($s, 0);
-            $conns[get_resource_id($s)] = ['c' => $s, 'b' => null, 'st' => 'shake', 'ip' => $ip, 'key' => $key, 'since' => $now, 'buf' => '',
+            $conns[get_resource_id($s)] = ['c' => $s, 'b' => null, 'st' => 'shake', 'ip' => $ip, 'since' => $now, 'past' => false, 'buf' => '',
                 'toB' => '', 'toC' => '', 'closeAt' => 0.0, 'drained' => 0, 'again' => null];
         }
     }
@@ -269,14 +295,14 @@ while (!$stop || $conns !== []) {
                 refuse($c, '431 Request Header Fields Too Large');
             }
         }
-        if (in_array($c['st'], ['shake', 'head', 'connect'], true) && $now - $c['since'] > OPEN_TIME) {
+        if (!$c['past'] && $c['st'] !== 'closing' && $now - $c['since'] > OPEN_TIME) {
             drop($c);
         }
         if ($c['st'] === 'connect' && isset($ws[get_resource_id($c['b'])])) {
             if (@stream_socket_get_name($c['b'], true) === false) {
                 refuse($c, '503 Service Unavailable');
             } else {
-                $c['st'] = 'relay';
+                [$c['st'], $c['since']] = ['relay', $now];   // (a sign-in: OPEN_TIME more for its next request's head)
             }
         }
         if ($c['st'] === 'relay') {
@@ -294,16 +320,16 @@ while (!$stop || $conns !== []) {
                     $total += strlen($d);
                 }
                 $c['again'] !== null && pass($c);
-                if ($d === false) {
-                    [$c['st'], $c['closeAt']] = ['flushB', $now];
+                if ($d === false && $c['st'] === 'relay') {   // (nobody to send the rest to)
+                    [$c['st'], $c['closeAt'], $c['toC'], $c['buf']] = ['flushB', $now, '', ''];
                 }
             }
+            // past its head (the one after its sign-in, if it signed in): the rest is its tunnel's
+            $c['past'] = $c['past'] || $c['again'] === null;
             if ($c['st'] === 'relay' && $room && strlen($c['toC']) < HIGH && $total < BUFFERS && isset($rs[get_resource_id($c['b'])])) {
                 $d = take($c['b'], min(READ_MAX, BUFFERS - $total));
                 if ($d === false) {
-                    [$c['st'], $c['closeAt']] = ['closing', $now];
-                    @fclose($c['b']);
-                    $c['b'] = null;
+                    closing($c);
                 } else {
                     $c['toC'] .= $d;
                     $total    += strlen($d);

@@ -619,6 +619,27 @@ final class RdGateway
     }
 
     /**
+     * Of connections not told whose they are yet ($of: each one's client address by its key, the oldest first), the oldest
+     * of the address that has the most of them (an IPv6 one by its /48): the one let go for a new one when they are all that
+     * may wait, so that a few addresses' idle ones never keep everybody else out.
+     */
+    public static function crowding(array $of): int|string|null
+    {
+        $by = [];
+        foreach ($of as $k => $ip) {
+            $a = self::addrKey($ip);
+            $by[str_ends_with($a, '::/64') ? substr($a, 0, 12) : $a][] = $k;
+        }
+        $most = max([0, ...array_map('count', array_values($by))]);
+        foreach ($by as $keys) {
+            if (count($keys) === $most) {
+                return $keys[0];
+            }
+        }
+        return null;
+    }
+
+    /**
      * An identifier refused from $ip: counted (FAIL_MAX in FAIL_TIME, then its guesses are, for FAIL_TIME; a good one never), in this
      * process's memory ($here: the WebSocket service, whose loop never waits on a file for it: before, a file rewritten
      * for every refusal, grown by any number of addresses, stalled every session), else in a store of FAILS_KEPT entries

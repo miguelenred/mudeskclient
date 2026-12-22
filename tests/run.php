@@ -10183,6 +10183,54 @@ $wsEnd($crP, $crPipes);
 check('WebSocket service: full of connections without a request, the oldest of the address with the most let go for a new one (not the new one refused)',
     [$crStatus, $crGone], [[101, 101, 101, 101, 101, 101], ['a', 'b']]);
 
+// the older transport's sign-in (its IN channel's first request), answered and its next request awaited, counts like any
+// other connection not told whose it is: RDG_PRE_PER_IP of them from an address (as many OUT channels too: each client has
+// one of each), within PER_IP, and within what may wait of all (one more: the oldest of the address that has the most let
+// go). Its next request is not refused for itself. Before (1.5.0), a sign-in counted for nothing: one address held as many
+// as it liked, and with them the whole service
+[$siP, $siPipes, $siPort] = $wsStart([], ['MAX_CONNS' => '8', 'PER_IP' => '3', 'RDG_PRE_PER_IP' => '2']);
+$siGo = static function (string $verb, string $ip, string $cid, string $more = '', mixed $s = null, bool $said = true) use ($siPort): array {
+    $s ??= stream_socket_client("tcp://127.0.0.1:$siPort", $en, $es, 5);     // [its connection, the status it is answered with]
+    stream_set_timeout($s, 10);
+    fwrite($s, "$verb /remoteDesktopGateway/ HTTP/1.1\r\nHost: gw.test\r\nRDG-Connection-Id: $cid\r\nX-Forwarded-For: $ip\r\n$more\r\n");
+    $head = '';
+    while ($said && !str_contains($head, "\r\n\r\n") && ($d = fread($s, 1)) !== false && $d !== '') {
+        $head .= $d;
+    }
+    return [$s, (int)substr($head, 9, 3)];
+};
+$siId = static fn(int $n): string => sprintf('{0a1b2c3d-4e5f-6071-8293-%012x}', $n);
+$si   = [];
+foreach ([['in1', 'RDG_IN_DATA', '203.0.113.20', 1], ['in2', 'RDG_IN_DATA', '203.0.113.20', 1], ['in3', 'RDG_IN_DATA', '203.0.113.20', 2], ['out', 'RDG_OUT_DATA', '203.0.113.20', 1]] as [$k, $verb, $ip, $n]) {
+    $si[$k] = $siGo($verb, $ip, $siId($n));
+}
+fclose($si['in3'][0]);
+$siPage = $wsOpen($siPort, "https://mudesk.test\r\nX-Forwarded-For: 203.0.113.20");   // (a fourth of its address: PER_IP)
+fclose($siPage[0]);
+usleep(300000);
+$si['b'] = $siGo('RDG_IN_DATA', '203.0.113.21', $siId(3));
+$si['c'] = $siGo('RDG_IN_DATA', '203.0.113.22', $siId(4));                    // (a fifth of all that wait, of four)
+usleep(300000);
+$siGone  = array_keys(array_filter(array_diff_key($si, ['in3' => 1]), static function (array $c): bool {
+    stream_set_blocking($c[0], false);
+    $end = fread($c[0], 1) === '' && feof($c[0]);
+    stream_set_blocking($c[0], true);
+    return $end;
+}));
+$siPage2 = $wsOpen($siPort, "https://mudesk.test\r\nX-Forwarded-For: 203.0.113.20");  // (its third, now that one was let go)
+$siGo('RDG_IN_DATA', '203.0.113.20', $siId(1), "Transfer-Encoding: chunked\r\n", $si['in2'][0], false);
+fwrite($si['in2'][0], sprintf("%x\r\n", strlen($gHello)) . $gHello . "\r\n");
+$siGot = '';
+stream_set_timeout($si['out'][0], 5);
+while (!str_contains($siGot, MuDesk\RdGateway::handshakeOk()) && ($d = fread($si['out'][0], 512)) !== false && $d !== '') {
+    $siGot .= $d;
+}
+$siRes = [array_map(static fn(array $c): int => $c[1], $si), $siPage[1], $siGone, $siPage2[1], str_contains($siGot, MuDesk\RdGateway::handshakeOk())];
+array_map(static fn(array $c) => is_resource($c[0]) && fclose($c[0]), [...array_values($si), $siPage2]);
+$wsEnd($siP, $siPipes);
+check('WebSocket service: the older transport\'s sign-ins, answered and waiting for their next request: counted for their address and in what may wait of all, the oldest of the address with the most let go; a whole client goes on',
+    $siRes, [['in1' => 200, 'in2' => 200, 'in3' => 503, 'out' => 200, 'b' => 200, 'c' => 200], 503, ['in1'], 101, true]);
+
 // a backup restored while it runs: its new server key taken within a second or two (the name of a page's cookie comes from
 // it). Before, the service found no page's session until it was started again (SPAWN_PER_IP 0: 1013 for one that has its
 // session, before any process starts; 1008 for one that has none)
@@ -10498,8 +10546,12 @@ MuDesk\Settings::signingCertificate(null);
 // 431 (its answer kept while the client goes on sending), a folded one 400; none of the service's sockets held; started
 // again TLS_RETRY seconds after it ended, on another port when gateway_tls changes, gone when it goes, and with the service
 // however it ends; a certificate it cannot read said. On Linux (other loopback addresses than 127.0.0.1, /proc): more
-// connections not past their head than PRE_PER_IP from one address, or PRE_MAX from all, closed at once; at MAX_CONNS the
-// next one waits, its CPU idle meanwhile; no TLS and no head within OPEN_TIME: closed (here 2, 3, 4 and 6 s)
+// connections not past their head than PRE_PER_IP from one address closed at once; one more than PRE_MAX from all, the
+// oldest of the address with the most let go for it (before 1.6.0 was released, the new one was closed: a dozen addresses'
+// silent ones kept everybody else out); at MAX_CONNS the next one waits, its CPU idle meanwhile, but a refused one that
+// its client does not close gives it its place; no TLS and no head within OPEN_TIME: closed; the older transport's sign-in,
+// answered and its next request awaited, counted and closed the same (before, neither: one address could hold them all, for
+// ever without the service) (here 2, 3, 4 and 6 s)
 if (here(!$wsWin, 'not on Windows: the service starts it on Linux and macOS')) {
     [$tlsCrt, $tlsKey] = $sgCert($sgKeyOpt, 30);
     file_put_contents("$tmp/gw-tls.crt", $tlsCrt);
@@ -10676,11 +10728,11 @@ if (here(!$wsWin, 'not on Windows: the service starts it on Linux and macOS')) {
         $lim['one_address'] = $ended($raw('127.0.0.1'), 1.0);                        // a third of 127.0.0.1's: closed at once
         $b1 = $raw('127.0.0.2');
         usleep(300000);
-        $lim['all'] = $ended($raw('127.0.0.2'), 1.0);                                // a fourth of all: closed at once
-        $lim['kept'] = [$ended($a1, 0.1), $ended($b1, 0.1)];
+        $b0 = $raw('127.0.0.2');                                                   // a fourth of all: 127.0.0.1's oldest let go
+        $lim['all'] = [$ended($a1, 1.0), $ended($b0, 0.1)];
+        $lim['kept'] = [$ended($a2, 0.1), $ended($b1, 0.1)];
         $shut = static fn($s) => is_resource($s) && fclose($s);                     // (one the front did not take: false)
-        $shut($a2);
-        $shut($b1);
+        array_map($shut, [$a1, $b0, $b1]);
         usleep(300000);
         // one past its head (the tunnel's handshake answered: its request awaited for PRE_TIME), and three not: MAX_CONNS
         $rc = $gOpen($tlsPort, 'x', '203.0.113.50', true, true);
@@ -10692,10 +10744,32 @@ if (here(!$wsWin, 'not on Windows: the service starts it on Linux and macOS')) {
         $lim['idle'] = $cpu($tlsFront) - $was < 30;
         $shut($b3);
         $lim['room'] = $tlsWait(static fn(): bool => $tlsUp($tlsPort), 3.0);
-        // 127.0.0.1's first connection, with no TLS yet: closed OPEN_TIME after it came
-        $lim['open_time'] = $ended($a1, max(0.1, 9.0 - (microtime(true) - $t0))) && ($el = microtime(true) - $t0) > 5.5 && $el < 9.0;
-        $shut($rc->s);
-        $shut($b2);
+        // 127.0.0.1's second connection, with no TLS yet: closed OPEN_TIME after it came
+        $lim['open_time'] = $ended($a2, max(0.1, 9.0 - (microtime(true) - $t0))) && ($el = microtime(true) - $t0) > 5.5 && $el < 9.0;
+        array_map($shut, [$rc->s, $b2, $a2]);
+        usleep(300000);
+        // two sign-ins answered (200) by the service, their next requests not sent: all that 127.0.0.1 may have; closed
+        // OPEN_TIME after (the service would HANDSHAKE_TIME after: 10 s)
+        $in = [];
+        for ($i = 0; $i < 2; $i++) {
+            $in[] = $s = stream_socket_client("tls://127.0.0.1:$tlsPort", $en, $es, 5, STREAM_CLIENT_CONNECT, $tlsCtx());
+            fwrite($s, "RDG_IN_DATA /remoteDesktopGateway/ HTTP/1.1\r\nHost: gw.test\r\nRDG-Connection-Id: {0b1e7a1d-5c4e-4d3a-9f2b-6a8c0d1e2f3$i}\r\nContent-Length: 0\r\n\r\n");
+            $lim['sign_in'][] = (int)substr((string)fread($s, 200), 9, 3);
+        }
+        $t0 = microtime(true);
+        $lim['sign_in'][] = $ended($raw('127.0.0.1'), 1.0);
+        $lim['sign_in'][] = $ended($in[1], 9.0) && ($el = microtime(true) - $t0) > 4.5 && $el < 8.5;
+        array_map($shut, $in);
+        usleep(300000);
+        // MAX_CONNS refused by the service (an identifier never issued), which their clients do not close: a new one taken
+        // in the oldest one's place (before, once CLOSE_TIME let one go)
+        $no = [];
+        for ($i = 0; $i < 4; $i++) {
+            $no[] = $c = $gOpen($tlsPort, rtrim(strtr(base64_encode(random_bytes(32)), '+/', '-_'), '='), '203.0.113.50', false, true);
+            $gRead($c, 2);
+        }
+        $lim['refused'] = [array_column($no, 'status'), $tlsUp($tlsPort, 1)];
+        array_map(static fn(object $c) => $shut($c->s), $no);
     }
     $tlsRes['limits'] = $lim;
     // killed: started again (TLS_RETRY, here 1 s: twice that, ended within a minute), another process
@@ -10727,8 +10801,8 @@ if (here(!$wsWin, 'not on Windows: the service starts it on Linux and macOS')) {
             'late' => [2 << 20, true], 'close' => [0x11], 'unknown' => ['00000000', '800759F8'], 'pipelined' => [1, 101],
             'refused' => ['HTTP/1.1 404 Not Found', 'HTTP/1.1 404 Not Found', 'HTTP/1.1 431', 'HTTP/1.1 431', 'HTTP/1.1 400 Bad Request'],
             'renewed' => [true, true, true], 'audited' => [['127.0.0.1'], true, true],
-            'limits' => $tlsLinux ? ['one_address' => true, 'all' => true, 'kept' => [false, false], 'relay' => [101, [2]], 'full' => false, 'idle' => true, 'room' => true,
-                'open_time' => true] : null,
+            'limits' => $tlsLinux ? ['one_address' => true, 'all' => [true, false], 'kept' => [false, false], 'relay' => [101, [2]], 'full' => false, 'idle' => true, 'room' => true,
+                'open_time' => true, 'sign_in' => [200, 200, true, true], 'refused' => [[101, 101, 101, 101], true]] : null,
             'restarted' => [true, true, true], 'moved' => [true, true], 'removed' => [true], 'unreadable' => true, 'with_service' => true]);
     // The front alone (started as the service starts it, --parent), before a plain server that plays the service at
     // websocket_listen's port: what each side gets, byte for byte. The head passed on as the service takes it, and the
@@ -10886,16 +10960,49 @@ if (here(!$wsWin, 'not on Windows: the service starts it on Linux and macOS')) {
         fclose($h);
         fclose($hb);
     }
+    // (Linux: other loopback addresses) refused after their sign-in, their next request's head too long: what each had sent,
+    // up to READ_MAX, let go at once. Before 1.6.0 was released, held for CLOSE_TIME: these forty filled BUFFERS, and a
+    // tunnel was not read meanwhile
+    $fr['refused_held'] = 'no other loopback addresses here';
+    if ($tlsLinux) {
+        $cl = stream_socket_client("tls://127.0.0.1:$tlsPort", $en, $es, 5, STREAM_CLIENT_CONNECT, $tlsCtx());
+        fwrite($cl, "RDG_OUT_DATA /remoteDesktopGateway/ HTTP/1.1\r\nHost: gw.test\r\n\r\n");
+        $bk = stream_socket_accept($fb, 5);
+        $bk !== false && $fbRead($bk, strlen($fbHead), 3.0);
+        $held = [];
+        for ($i = 0; $i < 40; $i++) {
+            $h = stream_socket_client("tls://127.0.0.1:$tlsPort", $en, $es, 5, STREAM_CLIENT_CONNECT, $tlsCtx('127.0.0.' . (2 + intdiv($i, 10))));
+            fwrite($h, $sIn);
+            $held[] = [$h, $hb = stream_socket_accept($fb, 5)];
+            $hb !== false && $fbRead($hb, strlen($sFirst), 3.0);
+            stream_set_blocking($h, false);
+        }
+        posix_kill((int)proc_get_status($fp)['pid'], SIGSTOP);                      // (their bytes all there when it reads them)
+        foreach ($held as [$h]) {
+            for ($i = 0; $i < 20 && @fwrite($h, str_repeat('x', 16000)) === 16000; $i++) {
+            }
+        }
+        posix_kill((int)proc_get_status($fp)['pid'], SIGCONT);
+        usleep(1000000);
+        fwrite($cl, 'ping');
+        $fr['refused_held'] = $bk === false ? '' : $fbRead($bk, 4, 2.0);
+        fclose($cl);
+        $bk !== false && fclose($bk);
+        foreach ($held as [$h, $hb]) {
+            fclose($h);
+            $hb !== false && fclose($hb);
+        }
+    }
     fclose($fb);
     $fr['no_service'] = substr($tlsAsk($tlsPort, "RDG_OUT_DATA /remoteDesktopGateway/ HTTP/1.1\r\nHost: gw.test\r\n\r\n"), 0, 12);
     fclose($fpp[0]);
     $fr['ended'] = $tlsWait(static fn(): bool => !proc_get_status($fp)['running'], 5);
     proc_close($fp);
     file_put_contents("$app/config.php", $tlsKeep);
-    check('gateway over HTTPS of its own, before a server that plays the service: the head as the service takes it and the bytes of its record past 8 KB at once; 3 MB read late; each side\'s last bytes and close; a closing client\'s bytes dropped up to DRAIN_MAX; after the older transport\'s sign-in, its next request\'s head passed on as the first\'s (another path 404, a second sign-in 400); each tunnel read up to its share; 503 without the service; it ends with its parent',
+    check('gateway over HTTPS of its own, before a server that plays the service: the head as the service takes it and the bytes of its record past 8 KB at once; 3 MB read late; each side\'s last bytes and close; a closing client\'s bytes dropped up to DRAIN_MAX; after the older transport\'s sign-in, its next request\'s head passed on as the first\'s (another path 404, a second sign-in 400); each tunnel read up to its share; what refused ones sent let go; 503 without the service; it ends with its parent',
         $fr, ['up' => true, 'passed' => true, 'late' => [3 << 20, true], 'last' => 'bye', 'closed' => true, 'client_last' => [true, true], 'drained' => [true, true],
             'drain_max' => [true, true], 'sign_in' => [true, $sOk, true, true, [$fbNo('404 Not Found'), ''], [$fbNo('400 Bad Request'), '']],
-            'shares' => [10, 'ping', 'pong'], 'no_service' => 'HTTP/1.1 503',
+            'shares' => [10, 'ping', 'pong'], 'refused_held' => $tlsLinux ? 'ping' : 'no other loopback addresses here', 'no_service' => 'HTTP/1.1 503',
             'ended' => true], (string)@file_get_contents("$tmp/ws-tls.log"));
     @unlink("$tmp/ws-tls.log");
     // websocket_listen not on this computer: the front does not start (the service would believe no address it passed)

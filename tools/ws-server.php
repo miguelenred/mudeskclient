@@ -485,21 +485,15 @@ function held(array $c): int
         + strlen((string)($c['frag'][1] ?? '')) + strlen($c['ibuf']) + strlen($c['rout']);
 }
 
-/** The oldest of connections $of whose client address (an IPv6 one by its /48) has the most of them: its key. */
-function crowding(array $of): int
+/**
+ * What connection $o, its opening request answered, has not brought yet: 'page' (its session's request), 'id' (a native
+ * client's identifier, by either transport), 'in' (the older transport's next request, after its IN channel's sign-in), or
+ * null: nothing. It counts for its address and for the total for as long as it waits, whatever its state. Before (1.5.0), a
+ * sign-in answered did not until its next request came: one address held as many as it liked, each HANDSHAKE_TIME.
+ */
+function waits(array $o): ?string
 {
-    $by = [];
-    foreach ($of as $k => $o) {
-        $a = \MuDesk\RdGateway::addrKey((string)($o['server']['REMOTE_ADDR'] ?? ''));
-        $by[str_ends_with($a, '::/64') ? substr($a, 0, 12) : $a][] = $k;
-    }
-    $most = max(array_map('count', $by));
-    foreach ($by as $keys) {
-        if (count($keys) === $most) {
-            return $keys[0];
-        }
-    }
-    return array_key_first($of);
+    return $o['proc'] === null && $o['server'] !== [] ? (['' => 'page', 'rdg' => 'id', 'rdg-out' => 'id', 'rdg-in-auth' => 'in'][(string)$o['kind']] ?? null) : null;
 }
 
 /**
@@ -1428,7 +1422,7 @@ function closeWith(array &$c, string $frames): void
         $c['closing']   = true;
         $c['closingAt'] = time();
         // (what it sent is not read any more: before, kept until it left)
-        [$c['buf'], $c['frag'], $c['ibuf']] = ['', null, ''];
+        [$c['buf'], $c['frag'], $c['ibuf'], $c['rbuf']] = ['', null, '', ''];
     }
 }
 
@@ -1770,27 +1764,27 @@ for (;;) {
                 $c['kind'] = $g !== null && $g[0] !== false ? $g[0] : null;
                 // one client address takes PER_IP connections at most (before, one could take all MAX_CONNS: everybody else
                 // went over HTTP); refused as busy: its page goes over HTTP. Native clients not past their identifier yet:
-                // RDG_PRE_PER_IP of them from one address, and only good identifiers from one refused too often
+                // RDG_PRE_PER_IP of them from one address (and as many of the older transport's IN channels past their sign-in
+                // only: each client has one of each), and only good identifiers from one refused too often
                 // (an IPv6 address counted by its /64, which one host may have whole: see RdGateway::addrKey)
-                $ip   = $server !== false ? ($server['REMOTE_ADDR'] ?? '') : '';
-                $key  = \MuDesk\RdGateway::addrKey($ip);
-                $from = static fn(array $o): bool => $o['up'] && \MuDesk\RdGateway::addrKey($o['server']['REMOTE_ADDR'] ?? '') === $key;
+                $c['server'] = [];                    // (its sign-in, answered before this one: not counted against it)
+                $key  = \MuDesk\RdGateway::addrKey($server !== false ? ($server['REMOTE_ADDR'] ?? '') : '');
+                $from = array_filter($conns, static fn(array $o): bool => $o['server'] !== [] && \MuDesk\RdGateway::addrKey($o['server']['REMOTE_ADDR'] ?? '') === $key);
                 // pages not past their request yet: PRE_MAX of the connections at most (before, a few addresses' idle ones,
                 // each held FIRST_TIME, could take them all); native clients not past their identifier, PRE_MAX too (the older
                 // transport's OUT channel waits PAIR_TIME for its IN: those of many addresses could take them all)
-                $native  = $c['kind'] === 'rdg' || $c['kind'] === 'rdg-out';
-                if ($server !== false && (count(array_filter($conns, $from)) >= PER_IP
-                    || ($c['kind'] !== 'probe' && memoryShort($now)) || (($c['kind'] === 'rdg' || $c['kind'] === 'rdg-out')
-                    && count(array_filter($conns, static fn(array $o): bool => $from($o) && ($o['kind'] === 'rdg' || $o['kind'] === 'rdg-out') && $o['proc'] === null)) >= RDG_PRE_PER_IP))) {
+                $wait = $server !== false ? waits(['server' => $server] + $c) : null;
+                $page = $wait === 'page';
+                if ($server !== false && (count($from) >= PER_IP || ($c['kind'] !== 'probe' && memoryShort($now))
+                    || ($wait !== null && !$page && count(array_filter($from, static fn(array $o): bool => waits($o) === $wait)) >= RDG_PRE_PER_IP))) {
                     [$server, $answer] = [false, "HTTP/1.1 503 Service Unavailable\r\nConnection: close\r\nContent-Length: 0\r\n\r\n"];
-                } elseif ($server !== false && ($c['kind'] === null || $native)
-                    && count($waiting = array_filter($conns, static fn(array $o): bool => $o['up'] && $o['sock'] !== null && $o['proc'] === null && !$o['closing']
-                    && ($native ? $o['kind'] === 'rdg' || $o['kind'] === 'rdg-out' : $o['kind'] === null))) >= MAX_CONNS * PRE_MAX) {
+                } elseif ($wait !== null && count($waiting = array_filter($conns, static fn(array $o): bool => $o['sock'] !== null && !$o['closing']
+                    && ($w = waits($o)) !== null && ($w === 'page') === $page)) >= MAX_CONNS * PRE_MAX) {
                     // full of them: the oldest of the address that has the most let go (a page sends its request at once).
                     // Before, the new one was refused: two addresses' idle connections kept everybody else out
-                    leave($conns[crowding($waiting)]);
+                    leave($conns[\MuDesk\RdGateway::crowding(array_map(static fn(array $o): string => (string)($o['server']['REMOTE_ADDR'] ?? ''), $waiting))]);
                 }
-                unset($waiting);
+                unset($waiting, $from);
                 // (the older transport's OUT channel: one per RDG-Connection-Id, here and in the service's other processes;
                 // where it waits written for them, with a secret of one use)
                 if ($server !== false && $c['kind'] === 'rdg-out') {
@@ -1825,7 +1819,7 @@ for (;;) {
                 }
                 if ($c['up'] && $c['kind'] === 'rdg-in-auth') {
                     // (the older transport's IN sign-in, answered: its next request on this connection brings its packets)
-                    [$c['up'], $c['kind'], $c['skip']] = [false, null, $g[3]['length']];
+                    [$c['up'], $c['skip']] = [false, $g[3]['length']];   // (its kind and address kept: see waits)
                     ++$c['rounds'] > 1 && closeWith($c, '');
                 } elseif ($c['up'] && $c['kind'] === 'rdg-in') {
                     // (its packets: given to its OUT channel's connection, here or in another of the service's processes)

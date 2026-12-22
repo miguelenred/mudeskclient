@@ -7,7 +7,8 @@ if (PHP_SAPI !== 'cli' && PHP_SAPI !== 'phpdbg') {
 }
 // A server with Standard RDP Security for the tests (MS-RDPBCGR 5.3), as Windows XP and Server 2003 answer: the X.224
 // answer without negotiation (xp), a refusal of TLS (refuse: RDP_NEG_FAILURE SSL_NOT_ALLOWED_BY_SERVER, then as xp), TLS
-// chosen but no TLS the client shares (tlsfail: Server 2003's RC4 and triple DES, which OpenSSL 3 leaves out; then as xp)
+// chosen but no TLS the client shares (tlsfail: Server 2003's RC4 and triple DES, which OpenSSL 3 leaves out; then as xp;
+// tlsreq: the same handshakes failed, then without TLS refused, SSL_REQUIRED_BY_SERVER, as one with TLS only)
 // or PROTOCOL_RDP chosen (select0); its key in a proprietary certificate or an X.509 chain; the client random decrypted with
 // its private key, the session keys made (the server's side of MuDesk\Rdp\RdpSecurity, whose key derivation run.php checks
 // against values written from the specification on their own); the Client Info, licensing, the Demand Active, the client's
@@ -102,7 +103,12 @@ for ($conn = 0; $conn < 3 && ($c = @stream_socket_accept($srv, 30)); $conn++) { 
             fclose($c);
             continue;
         }
-        if ($mode === 'tlsfail' && $neg !== null && $neg !== 0) {   // TLS chosen, its handshake refused (a TLS alert)
+        if ($mode === 'tlsreq' && !$neg) {
+            fwrite($c, $tpkt("\x0e\xd0\x00\x00\x12\x34\x00" . pack('CCvV', 3, 0, 8, 1)));
+            fclose($c);
+            continue;
+        }
+        if (($mode === 'tlsfail' || $mode === 'tlsreq') && $neg !== null && $neg !== 0) {   // TLS chosen, its handshake refused (a TLS alert)
             fwrite($c, $tpkt("\x0e\xd0\x00\x00\x12\x34\x00" . pack('CCvV', 2, 0, 8, 1)));
             fread($c, 5);
             fwrite($c, "\x15\x03\x01\x00\x02\x02\x28");      // alert: handshake_failure

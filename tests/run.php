@@ -7596,6 +7596,15 @@ check('Standard RDP Security: XP (no negotiation), 2003 refusing TLS or sharing 
      ['redirected to 10.9.8.7', 'pinned', [], ['x224 3', 'methods 0x12', 'info ana Clave-XP-1'], '128-bit'],
      ['rdp_security', 'none', [], ['x224 1', 'methods none', 'error closed'], null],
      ['connected', 'pinned', ['05'], ['x224 3', 'x224 3', 'x224 none', 'methods 0x12', 'info ana Clave-XP-1', 'confirm ok', 'input 001e011e events 2'], '128-bit']]);
+// ... remembered as one without TLS only once that worked: one that then requires it (its handshake cut that once) is not
+// (before, it was: TLS 1.0 only offered to it for a day, to every user)
+$noTls     = static fn(): int => count(array_filter(MuDesk\Store::read('tls'), static fn($e): bool => ($e[0] ?? null) === 'none'));
+$noTlsSeen = [$noTls()];
+foreach (['tlsfail', 'tlsreq'] as $noTlsMode) {
+    $noTlsSeen[] = $legacy($noTlsMode, 2, 2, 'proprietary')[0];
+    $noTlsSeen[] = $noTls() - $noTlsSeen[0];
+}
+check('Standard RDP Security instead of TLS remembered only once it worked', array_slice($noTlsSeen, 1), ['connected', 1, 'tls_required', 1]);
 // a computer seen with TLS (1.2 or 1.0) that then refuses it, answers without negotiation, picks PROTOCOL_RDP or shares no
 // TLS: refused (someone in between answering for it), the password never sent; seen only without TLS, as before; how TLS
 // went forgotten (its certificate forgotten on purpose in the connection): taken again. Before, taken, its key asked about

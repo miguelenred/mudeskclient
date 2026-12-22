@@ -368,7 +368,6 @@ final class Client
                 // no TLS this server and OpenSSL share (Windows Server 2003 offers RC4 and triple DES, which OpenSSL 3 leaves
                 // out): Standard RDP Security instead, as with a server that refuses TLS
                 $this->trace?->log('tls', ['failed' => $e->getMessage(), 'then' => 'Standard RDP Security']);
-                Transport::tlsWorked($tlsKey, 'none');    // (next time TLS 1.0 at once, then this: not TLS 1.2 first each time)
                 $this->t->close();
                 $this->legacyOnly = true;
                 $this->connect($verifyCert);
@@ -423,6 +422,9 @@ final class Client
             $this->trace?->log('rdp security', ['method' => $this->rdpSecurity,
                 'level' => $this->serverSec[3], 'key_bits' => strlen($key[0]) * 8, 'fingerprint' => $this->certFingerprint]);
             $verifyCert($this->certFingerprint, '');
+            // (no TLS shared, and this instead: next time TLS 1.0 at once, then this, not TLS 1.2 first each time. Before,
+            // said before this was tried: one handshake cut kept everybody a day out of a computer with TLS 1.2 only)
+            $this->tlsLegacy && Transport::tlsWorked($tlsKey, 'none');
         }
         $this->t->send(self::tpkt("\x02\xf0\x80\x04\x01\x00\x01\x00"));       // Erect Domain
         $this->t->send(self::tpkt("\x02\xf0\x80\x28"));                       // Attach User

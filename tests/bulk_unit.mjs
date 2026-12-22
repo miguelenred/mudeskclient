@@ -62,6 +62,9 @@ mo.pos = 65530;
 check('MPPC: history overflow', attempt(() => mo.decompress(new Uint8Array(10).fill(0x41), 0x21)) === 'MPPC: history overflow');
 const no = new Ncrush();
 check('NCRUSH: literal then end of stream', no.decompress(Uint8Array.of(0xc4, 0xff, 0x05, 0x00), 0x22).join() === '0');
+// "ABCDE" and a copy of 12 bytes from 12 back, past the history's start: zeros up to the end of its ring, then its front, in
+// the gateway too (tests/run.php has the same)
+check('NCRUSH: a copy from before the history\'s start', Buffer.from(new Ncrush().decompress(Buffer.from('e3274c9cb431c3f67f01', 'hex'), 0x22)).toString() === 'ABCDE\0\0\0\0\0\0\0ABCDE');
 no.pos = 65540;
 check('NCRUSH: history overflow', attempt(() => no.decompress(Uint8Array.of(0xc4, 0xff, 0x05, 0x00), 0x22)) === 'NCRUSH: history overflow');
 // a block under 4 bytes (the first 32 bits it reads) refused: taken, its missing bytes read as zeros made the block above,

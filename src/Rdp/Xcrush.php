@@ -35,10 +35,9 @@ final class Xcrush
         if ($flags & Mppc::FLUSHED) {
             $this->cur = $this->old = '';
         }
-        $data = substr($data, 2);
-        if ($l2 & Mppc::COMPRESSED) {
-            $data = $this->l2->decompress($data, $l2);
-        }
+        // level 2 always, as in the browser: its flushed or at front flags count without compression too (before, its history was
+        // left as it was, the compressor's started again: this one's PDUs misread, or a good session ended, "history overflow")
+        $data = $this->l2->decompress(substr($data, 2), $l2);
         if ($l1 & self::L1_AT_FRONT) {                       // writing starts again at offset 0
             if ($this->cur !== '' && strlen($this->cur) < self::SIZE - 65544) {   // only once the history is (nearly) full
                 throw new ProtocolException('XCRUSH: early history reset', 'protocol');
@@ -80,8 +79,7 @@ final class Xcrush
                 } elseif ($from < $pos) {                     // overlaps what is being written: the bytes between repeat
                     $cur .= substr(str_repeat(substr($cur, $from, $pos - $from), intdiv($len, $pos - $from) + 1), 0, $len);
                 } else {                                      // past the write position: from before the wrap (zeros if never written)
-                    $old  = (string)substr($this->old, $from, $len);
-                    $cur .= $old . str_repeat("\0", $len - strlen($old));
+                    $cur .= Mppc::past($cur, $this->old, $from, $len, self::SIZE);
                 }
                 $out = $at + $len;
             }

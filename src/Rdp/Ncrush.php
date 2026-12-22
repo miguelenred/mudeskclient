@@ -125,6 +125,9 @@ final class Ncrush
             return $data;
         }
         $n     = strlen($data);
+        if ($n < 4) {                                       // (the browser refuses it too; before, its missing bytes read as zeros)
+            throw new ProtocolException('NCRUSH: short block', 'protocol');
+        }
         $chr   = self::$chr;
         $lec   = self::$lec;
         $lom   = self::$lom;
@@ -203,8 +206,8 @@ final class Ncrush
                 throw new ProtocolException('NCRUSH: history overflow', 'protocol');
             }
             $from = ($pos - $off) & 0xFFFF;
-            if ($off === 0 || $from >= $pos) {               // before the start of the history: zeros
-                $h .= str_repeat("\0", $len);
+            if ($off === 0 || $from >= $pos) {               // from before the start of the history: zeros, then its front
+                $h .= Mppc::past($h, '', $from, $len);
             } elseif ($off >= $len) {
                 $h .= substr($h, $from, $len);
             } else {                                        // overlapping: the last $off bytes repeat

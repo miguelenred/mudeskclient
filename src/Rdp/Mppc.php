@@ -120,7 +120,7 @@ final class Mppc
             } elseif ($from < $pos) {                 // overlapping what it writes: those last bytes repeat
                 $h .= substr(str_repeat(substr($h, $from, $pos - $from), intdiv($len, $pos - $from) + 1), 0, $len);
             } else {
-                $h .= $this->older($h, $from, $len);
+                $h .= self::past($h, $this->old, $from, $len);
             }
         }
         if (strlen($h) > self::SIZE) {
@@ -131,13 +131,14 @@ final class Mppc
     }
 
     /**
-     * A copy from past the write position: the history before the restart (zeros where it was never written) up to the end
-     * of the 64 KB ring, then from its front, what was written since the restart (that copy's own bytes once past them).
+     * A copy from past the write position, in the three compressions: the history before the restart ($old, zeros where it was
+     * never written) up to the end of the ring ($size), then from its front, what was written since the restart ($h, and that
+     * copy's own bytes once past them).
      */
-    private function older(string $h, int $from, int $len): string
+    public static function past(string $h, string $old, int $from, int $len, int $size = self::SIZE): string
     {
-        $end  = min($len, self::SIZE - $from);
-        $out  = (string)substr($this->old, $from, $end);
+        $end  = min($len, $size - $from);
+        $out  = (string)substr($old, $from, $end);
         $out .= str_repeat("\0", $end - strlen($out));
         // past the ring's end: its front (what was written since the restart), then this copy's own bytes again, a period of
         // the old part and all of $h. Whole strings: a byte at a time, a hostile computer's 6-byte copies of 64 KB each took

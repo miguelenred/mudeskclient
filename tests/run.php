@@ -5314,6 +5314,25 @@ $da = static function (int $w, int $h): string {
         (new ReflectionMethod(Client::class, 'demandActive'))->invoke($c, new MuDesk\Rdp\Reader(pack('Vvv', 1, 4, 4 + strlen($cap)) . "RDP\0" . pack('vv', 1, 0) . $cap));
     } catch (Throwable $e) {
         return str_starts_with($e->getMessage(), 'Desktop of') ? 'refused' : 'past the check';   // (no connection to answer on)
+// the gateway reads each block as the browser does (tests/bulk_unit.mjs has the same). XCRUSH's level 2 flushed without
+// compression: its history starts again (a copy from before gave the old bytes, "ABC"; then 60 KB more, "history overflow").
+// Level 1 not compressed; MPPC literals below 0x80 are their own bytes; F8 80: a copy of 3 bytes from 4 back
+$xc  = new MuDesk\Rdp\Xcrush();
+$xcL = static fn(int $l2, string $d): string => $xc->decompress("\x02" . chr($l2) . $d, 0x23);
+$xcOut = [$xcL(0x21, 'ABCD'), $xcL(0x80, 'xy'), $xcL(0x21, "\xf8\x80"), $xcL(0x21, 'EFGH'), $xcL(0x40, 'xy'), $xcL(0x21, 'IJ')];
+$xcL(0x21, str_repeat('a', 8000));
+$xcL(0x80, 'z');
+check('XCRUSH: level 2 flushed without compression', [$xcOut, $refused(static function () use ($xcL): void {
+    for ($i = 0; $i < 15; $i++) {
+        $xcL(0x21, str_repeat('a', 4096));
+    }
+})], [['ABCD', 'xy', "\0\0\0", 'EFGH', 'xy', 'IJ'], 'taken']);
+// NCRUSH: "ABCDE" and a copy of 12 bytes from 12 back, past the history's start (zeros up to the end of its ring, then its
+// front: it gave zeros only); a block under 4 bytes refused (its missing bytes read as zeros)
+$ncB = static fn(string $hex, int $flags = 0x22): string => (new MuDesk\Rdp\Ncrush())->decompress((string)hex2bin($hex), $flags);
+check('NCRUSH: a copy from before the history\'s start, and a block under 4 bytes, as the browser', [$ncB('e3274c9cb431c3f67f01'), $ncB('c4ff0500'),
+    array_map(static fn(string $h): string => $refused(static fn() => $ncB($h)), ['', 'c4', 'c4ff05']), $ncB('c4', 0x02)],
+    ["ABCDE\0\0\0\0\0\0\0ABCDE", "\0", ['protocol', 'protocol', 'protocol'], "\xc4"]);
     }
     return 'past the check';
 };

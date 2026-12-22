@@ -128,7 +128,7 @@ final class RdGateway
         $until = $now + 3600 * max(1, min(24, (int)Settings::get('rdg_hours')));
         $rec   = ['u' => (string)$user['id'], 'n' => (string)$user['username'], 'w' => $wid, 'c' => (string)$conn['id'], 'name' => (string)$conn['name'],
                   'h' => strtolower(trim((string)$conn['host'], " []")), 'p' => (int)($conn['port'] ?? 3389) ?: 3389, 'm' => $now, 'x' => $until,
-                  'f' => 0, 'a' => '', 'z' => 0, 'k' => 0, 'ip' => $ip, 'sv' => (int)($user['sv'] ?? 1)];   // (sv: see serve's policy)
+                  'f' => 0, 'a' => '', 'z' => 0, 'k' => 0, 'ip' => $ip, 'sv' => (int)($user['sv'] ?? 1)];   // (sv: see policy)
         Store::update('rdg', static function (array &$all) use ($token, $rec, $now): void {
             self::sweep($all, $now);
             // a user keeps UNUSED_MAX files not yet opened at most: a new one takes the place of the oldest (before, one
@@ -234,6 +234,61 @@ final class RdGateway
     }
 
     /**
+     * Why what identifier record $rec is for is not allowed now for a client at $ip (null: it is): the gateway, the data
+     * folder, its user and the account's version, its connection and computer, the client's network, the user's hours, each
+     * read anew (the administrator may change any of it meanwhile). $user and $conn: those it read; $since: when the tunnel
+     * started (see serve).
+     */
+    public static function policy(array $rec, string $ip, ?array &$user = null, ?array &$conn = null, ?int $since = null): ?string
+    {
+        Settings::forget();
+        $user = Users::get($rec['u']);
+        $conn = $user === null ? null : Connections::get($user['id'], $rec['c'], $since);
+        return match (true) {
+            !Settings::get('rdg_enabled')                                     => 'gateway_off',
+            // (nothing works while the data folder can be read from the web: a tunnel through the WebSocket service is no web
+            // request, which Http::start stops then; before, it opened and went on)
+            Exposure::state()['state'] === 'exposed'                         => 'data_exposed',
+            $user === null || !$user['enabled']                              => 'user_disabled',
+            // the account's version when the file was downloaded: a password changed since (by the user, an administrator, or
+            // in the domain, seen at the next sign-in), its web sessions ended, opens nothing more, nor keeps a tunnel
+            isset($rec['sv']) && (int)($user['sv'] ?? 1) !== (int)$rec['sv'] => 'password_changed',
+            $conn === null || empty($conn['managed']) || empty($conn['rdg']) => 'connection_not_allowed',
+            strtolower(trim((string)$conn['host'], " []")) !== $rec['h'] || ((int)($conn['port'] ?? 3389) ?: 3389) !== $rec['p'] => 'connection_changed',
+            !Access::clientAllowed($ip)                                      => 'client_not_allowed',
+            !Users::withinHours($user)                                       => 'outside_hours',
+            default                                                          => null,
+        };
+    }
+
+    /**
+     * A tunnel refused ($why; $more: for whom, to what), in the audit, within the refusals of someone not signed in that it
+     * takes from an address (Audit::anonymous): its own (serve) and the WebSocket service's before it (its gatewayDenied).
+     * Before (1.5.0), the tunnel's wrote a line at each try, without limit: a client refused for its network or hours, or
+     * losing the race for its identifier, 120 a minute.
+     */
+    public static function denied(string $why, array $more = [], ?string $user = null): void
+    {
+        Audit::anonymous() && Audit::log('rdg_denied', ['reason' => $why] + $more, $user, false);
+    }
+
+    /**
+     * Identifier $token refused for what it is for (policy): marked so ('d', when), and the WebSocket service asks policy
+     * itself before it starts a process for its next try (see its gatewayOpening); its claim takes the mark away. Before
+     * (1.5.0), each try of a client refused so (its network, its hours: it tries again by itself, or in a loop) started a
+     * process to be refused, 120 a minute from an address.
+     */
+    private static function refused(string $token): void
+    {
+        $h = hash('sha256', $token);
+        Store::update('rdg', static function (array &$all) use ($h): void {
+            if (isset($all[$h]) && is_array($all[$h])) {
+                $all[$h]['d'] = time();
+            }
+        });
+    }
+
+    /**
      * The tunnel of session $sid, of a client at address $ip, takes identifier $token, under the store's lock: its record,
      * or why not ('unknown', 'expired', 'in_use', 'elsewhere'). From then on no other tunnel opens with it until release();
      * its first tunnel's address is kept, the only one its reconnections may come from.
@@ -254,6 +309,7 @@ final class RdGateway
             if (($why = self::refusedBecause($r, $now, $ip)) !== null) {
                 return $why;
             }
+            unset($r['d']);                              // (allowed now: its next try starts a process as any does, see refused)
             $all[$h] = ['a' => $sid, 'f' => $r['f'] ?: $now, 'k' => $now, 'ka' => $r['ka'] ?? self::addrKey($ip)] + $r;
             return $all[$h] + ['hash' => $h, 'first' => $r['f'] === 0];
         });
@@ -899,7 +955,7 @@ final class RdGateway
         $buf = (string)substr($buf, $used);
         $deny = static function (int $hr, string $why, array $more = []) use ($out, $ip, $shook): void {
             $out(self::refusal($hr, false, $shook));
-            Audit::log('rdg_denied', ['reason' => $why] + $more, $more['user'] ?? null, false);
+            self::denied($why, $more, $more['user'] ?? null);
         };
         // the identifier, and what it is for allowed now: checked before it is taken, so that a refusal (outside the user's
         // hours, say) does not use it up. An address refused for its guesses is refused only those, never a good identifier
@@ -915,30 +971,11 @@ final class RdGateway
             return;
         }
         // what the identifier is for, allowed now (read anew each time: the administrator may change any of it meanwhile)
-        $user   = $conn = $since = null;                // ($since: when the tunnel started)
-        $policy = static function () use (&$user, &$conn, &$since, $rec, $ip): ?string {
-            Settings::forget();
-            $user = Users::get($rec['u']);
-            $conn = $user === null ? null : Connections::get($user['id'], $rec['c'], $since);
-            return match (true) {
-                !Settings::get('rdg_enabled')                                     => 'gateway_off',
-                // (nothing works while the data folder can be read from the web: a tunnel through the WebSocket service is no
-                // web request, which Http::start stops then; before, it opened and went on)
-                Exposure::state()['state'] === 'exposed'                         => 'data_exposed',
-                $user === null || !$user['enabled']                              => 'user_disabled',
-                // the account's version when the file was downloaded: a password changed since (by the user, an administrator,
-                // or in the domain, seen at the next sign-in), its web sessions ended, opens nothing more, nor keeps a tunnel
-                isset($rec['sv']) && (int)($user['sv'] ?? 1) !== (int)$rec['sv'] => 'password_changed',
-                $conn === null || empty($conn['managed']) || empty($conn['rdg']) => 'connection_not_allowed',
-                strtolower(trim((string)$conn['host'], " []")) !== $rec['h'] || ((int)($conn['port'] ?? 3389) ?: 3389) !== $rec['p'] => 'connection_changed',
-                !Access::clientAllowed($ip)                                      => 'client_not_allowed',
-                !Users::withinHours($user)                                       => 'outside_hours',
-                default                                                          => null,
-            };
-        };
-        $who = ['user' => $rec['n'], 'conn' => $rec['name']];
-        $why = $policy();
+        $user = $conn = $since = null;                  // ($since: when the tunnel started)
+        $who  = ['user' => $rec['n'], 'conn' => $rec['name']];
+        $why  = self::policy($rec, $ip, $user, $conn, $since);
         if ($why !== null) {
+            self::refused($token);
             $deny(self::E_COOKIE_DENIED, $why, $who);
             return;
         }
@@ -982,7 +1019,7 @@ final class RdGateway
         // and the service not stopping it; null, or why it ends. Checked while it waits for the client's requests too (before,
         // only once it relayed: one waiting there over a minute was taken for gone, left the active sessions, let a second
         // tunnel open with its identifier, and outlived its revocation, its user disabled, its sign-out)
-        $alive = static function () use ($sess, $hash, $policy): ?string {
+        $alive = static function () use ($sess, $hash, $rec, $ip, &$user, &$conn, &$since): ?string {
             if (self::$stop !== '') {
                 return self::$stop;
             }
@@ -992,7 +1029,7 @@ final class RdGateway
             // (its registration gone: taken for a dead process while it waited on its client; it ends, and its identifier
             // may open the next within REJOIN. Before, read as a revocation: the identifier deleted, and the client's own
             // reconnection with it ended)
-            return $sess->heartbeat() ? $policy() : 'lost';
+            return $sess->heartbeat() ? self::policy($rec, $ip, $user, $conn, $since) : 'lost';
         };
         // handshake and tunnel accepted: no capability of the client's taken (no consent, service messages, reauthentication)
         $out(($shook ? '' : self::handshakeOk()) . self::packet(self::TUNNEL_RESPONSE, pack('vVvvVV', 0, 0, 0x0003, 0, random_int(1, 0x7FFFFFFF), 0)));

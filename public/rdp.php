@@ -77,7 +77,8 @@ if ($a === 'watch') { // a guest's view of a shared session: no account, the sec
     // a guest holds a PHP process as a session does: within the limit of all users (before, not counted)
     $total = Settings::get('max_sessions_total');
     if ($share !== null && $total > 0 && Sessions::inUse() >= $total) {
-        Audit::log('share_join', ['sid' => $share[0], 'conn' => $share[3]['conn'] ?? '', 'owner' => $share[3]['user'] ?? '', 'share' => $share[1], 'reason' => 'busy'], null, false);
+        // (within the limit of refusals of someone not signed in, by address: before, a line at each try, without one)
+        Audit::anonymous() && Audit::log('share_join', ['sid' => $share[0], 'conn' => $share[3]['conn'] ?? '', 'owner' => $share[3]['user'] ?? '', 'share' => $share[1], 'reason' => 'busy'], null, false);
         Http::$auditFailures = false;
         Http::fail('busy', 503);
     }
@@ -393,7 +394,7 @@ $localDir = null;   // [name, read only]: a folder of this computer shared from 
 $cleaned = false;
 $bytesIn = $bytesOut = 0;                  // of the connections before this one (made again for guests)
 $recEnd  = null;                            // a recording made in the browser being stopped: how it ends, once its page sent the rest
-$cleanup = static function () use (&$cleaned, &$drive, &$rec, &$recEnd, $sess, $sid, $user, $clipBytes): void {
+$cleanup = static function () use (&$cleaned, &$drive, &$clip, &$rec, &$recEnd, $sess, $sid, $user, $clipBytes): void {
     if (!$cleaned) {
         $cleaned = true;
         $rec?->close($recEnd ?? []);                           // what waits is written, its details completed
@@ -401,7 +402,7 @@ $cleanup = static function () use (&$cleaned, &$drive, &$rec, &$recEnd, $sess, $
         $drive?->removeLocal(false);                           // this computer's folder: its files still open audited
         $drive?->release();                                    // drive quota taken in advance and not used
         Files::charge($user['id'], -$clipBytes($sid));         // the clipboard files and print jobs go with the session
-        $sess->close();
+        $sess->close(($drive?->counts() ?? []) + ($clip?->counts() ?? []));   // (what they counted: for the page's next session)
         Files::remove(Cliprdr::tmpDir($sid));
     }
 };
@@ -659,8 +660,8 @@ $gwOpen = $gw === null ? null : static function (string $target, int $port) use 
         static fn(string $fp, string $sha1 = '') => $pinFor($gw[0], $fp, null, true, $sha1), $consent);
 };
 $redirect = null;                             // a connection broker's redirection being followed: [info, host, ip, the others, TLS scope]
-// (what the shared folder of the session this one replaces counted: see Rdpdr::carry)
-$counted = $sess->replaced;
+// (what the shared folder and the clipboard of the session this one replaces counted: see Rdp\Counted::carry)
+$counted = $sess->counted;
 $build = static function () use (&$client, &$dvc, &$rail, &$clip, &$snd, &$drive, &$size, &$redirect, &$localDir, &$watched, $counted, $tr, $conn, $ip, $gw, $gwOpen, $login, $domain, $password, $perf, $channels, $app, $in, $emit, $sid, $user, $scale): void {
     [$w, $h, $mons] = $size;
     // no bulk compression while guests watch (the connection is made again when one joins) or the connection is recorded:
@@ -697,8 +698,10 @@ $build = static function () use (&$client, &$dvc, &$rail, &$clip, &$snd, &$drive
         }
     }
     // (which way the clipboard and the files may go: the administrator's, for each connection)
+    $clipBefore = $clip;
     $clip = $conn['clipboard'] ? new Cliprdr($client, $sid, $conn['name'], $conn['clip_dir'], $conn['files_dir']) : null;
     if ($clip) {
+        $clip->carry($clipBefore ?? $counted);       // (the session's limit: see Rdp\Counted::carry)
         $client->addChannel($clip);
         // pastes text through the remote clipboard (see Client::pasteText), where this computer's may go there; else typed
         // character by character (before, through the clipboard all the same: the phone keyboard's text, a guest's)
@@ -709,7 +712,7 @@ $build = static function () use (&$client, &$dvc, &$rail, &$clip, &$snd, &$drive
         $client->addChannel($drive = new Rdpdr($client, $user['id'], $conn['drive'], $conn['printer'], Cliprdr::tmpDir($sid), $sid, $conn['name'],
             ($in['lang'] ?? '') === 'en' ? 'Shared folder' : 'Carpeta compartida',   // in the language of the page
             $conn['files_dir']));                       // (read only, or write only, for the remote computer)
-        $before !== null ? $drive->carry($before) : ($counted !== null && $drive->carry($counted));   // (the session's limits: see carry)
+        $drive->carry($before ?? $counted);          // (the session's limits: see Rdp\Counted::carry)
         $localDir !== null && $drive->addLocal(...$localDir);   // (this computer's folder, shared before a connection made again)
     }
     $snd = $conn['audio'] ? new Rdpsnd($client) : null;   // (its confirms sent as each block is played: see Rdpsnd::tick)

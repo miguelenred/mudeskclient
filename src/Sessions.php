@@ -39,6 +39,13 @@ final class Sessions
     private static bool $registering = false;
     /** The session this one took the place of (see register()'s $replaces): its registration, and whether it still ran. */
     public ?array $replaced = null;
+    /**
+     * What the session this one takes the place of counted against its channels' limits (COUNTS): its registration, or what
+     * it left when it ended (see close()); null: none (see Rdp\Counted::carry).
+     */
+    public ?array $counted = null;
+    /** What a session's channels count against their limits, carried to the session that takes its place (see report, close) */
+    private const COUNTS = ['drive_made' => 0, 'drive_lines' => 0, 'clip_lines' => 0];
 
     public const MAX_VIEWERS = 5;              // guests at once on one session
     public const MAX_SHARES  = 10;             // links of one session at once
@@ -413,12 +420,13 @@ final class Sessions
      */
     public static function register(string $sid, array $info, int $perUser = 0, int $total = 0, ?array $replaces = null, int $perTarget = 0): self|string
     {
-        $old = (string)($replaces['sid'] ?? '');
-        $o   = $replaces !== null && $old !== $sid && self::validSid($old) ? self::info($old) : null;
-        if ($o !== null && !(($o['uid'] ?? null) === ($info['uid'] ?? '') && ($info['wid'] ?? '') !== '' && ($o['wid'] ?? null) === $info['wid']
-            && hash_equals((string)($o['token'] ?? ''), hash('sha256', (string)($replaces['token'] ?? ''))))) {
-            $o = null;
-        }
+        $old  = (string)($replaces['sid'] ?? '');
+        $old  = $replaces !== null && $old !== $sid && self::validSid($old) ? $old : '';
+        // (the same user, web session and input token: in its registration, or in what it left when it ended, see close())
+        $same = static fn(mixed $o): bool => is_array($o) && ($o['uid'] ?? null) === ($info['uid'] ?? '') && ($info['wid'] ?? '') !== ''
+            && ($o['wid'] ?? null) === $info['wid'] && hash_equals((string)($o['token'] ?? ''), hash('sha256', (string)($replaces['token'] ?? '')));
+        $o    = $old !== '' ? self::info($old) : null;
+        $o    = $same($o) ? $o : null;
         // (a process still there ends, saying so). Its queue file (ipc 'file') takes the message whether a process reads it or
         // not: there, running while its registration was touched by the loop's heartbeat (every 15 s) lately
         $running = $o !== null && self::send($old, pack('V', 0xFFFFFFFF) . "\x09replaced", 0.03)
@@ -426,7 +434,7 @@ final class Sessions
         $lock = Store::lockFile(Config::dir('run/register.lock'));
         flock($lock, LOCK_EX);
         self::$registering = true;
-        $replaced = null;
+        $replaced = $counted = null;
         try {
             // the session replaced gives its place to this one: not counted in the limits, and touched only once this one is
             // registered (before, removed first: a refusal after it, too many starts, left it neither running nor audited)
@@ -457,8 +465,17 @@ final class Sessions
             if (!self::claim($sid) || !self::put($sid, $info + ['sid' => $sid, 'started' => date('c')])) {
                 return 'register_failed';
             }
+            if ($old !== '' && !$there) {
+                // one that ended (its server ended it, say: the page connects again by itself all the same) and took its
+                // registration with it: what it left (see close), once
+                $left = json_decode((string)@file_get_contents(self::file($old, 'carry')), true);
+                if ($same($left)) {
+                    $counted = array_intersect_key($left, self::COUNTS);
+                    @unlink(self::file($old, 'carry'));
+                }
+            }
             if ($there) {
-                $replaced = $o + ['running' => $running];
+                [$replaced, $counted] = [$o + ['running' => $running], array_intersect_key($o, self::COUNTS)];
                 if ($running) {
                     // its process ends (told above) and gives back its own files and their quota: only unregistered here.
                     // Before, given back here as well, without a lock it respects: twice when both counted them first
@@ -486,7 +503,7 @@ final class Sessions
             fclose($lock);
         }
         $s    = new self($sid);
-        $s->replaced = $replaced;
+        [$s->replaced, $s->counted] = [$replaced, $counted];
         $path = self::sockPath($sid);
         @unlink($path);
         // its socket, mode file (on Windows the secret of its TCP port) and queue: this account's only
@@ -881,11 +898,11 @@ final class Sessions
     /**
      * What session $sid's process says of itself for the administration's status: the memory it takes now and at most ('mem',
      * 'mem_peak', once a minute) and how many guests watch it ('viewers', when it changes); and what its shared folder counted
-     * against its limits ('drive_made', 'drive_lines': see Rdpdr::carry). Other keys are left out.
+     * against its limits, its clipboard too (COUNTS: see Rdp\Counted). Other keys are left out.
      */
     public static function report(string $sid, array $what): bool
     {
-        $what = array_map('intval', array_intersect_key($what, ['mem' => 0, 'mem_peak' => 0, 'viewers' => 0, 'drive_made' => 0, 'drive_lines' => 0]));
+        $what = array_map('intval', array_intersect_key($what, ['mem' => 0, 'mem_peak' => 0, 'viewers' => 0] + self::COUNTS));
         return $what !== [] && self::rewrite($sid, static function (array &$i) use ($what): void {
             $i = array_replace($i, $what);
         });
@@ -1058,9 +1075,9 @@ final class Sessions
      * Writes a session's file whole (a reader never sees half of it). On Windows a file another request is reading cannot be
      * replaced ("Access denied"): tried again for up to half a second; false if it never could (the temporary file removed).
      */
-    private static function put(string $sid, array $info): bool
+    private static function put(string $sid, array $info, string $ext = 'json'): bool
     {
-        $file = self::file($sid, 'json');
+        $file = self::file($sid, $ext);
         $tmp  = $file . '.' . bin2hex(random_bytes(4)) . '.tmp';
         $old  = umask(0077);                     // (this account's only, as the stores: never readable by other sites' users)
         $ok   = file_put_contents($tmp, json_encode($info));
@@ -1101,7 +1118,15 @@ final class Sessions
         return false;
     }
 
-    public function close(): void
+    /**
+     * The session's end. When its channels counted something against their limits ($counts, COUNTS), its registration, which
+     * holds no fewer (each reports them ahead: see Rdp\Counted::keep), is left for the session its page opens in its place
+     * (renamed run/<sid>.carry, taken by register(); else removed after an hour, see Maintenance); one that cannot be renamed,
+     * written anew. Before (1.5.0), only a session cut off left them, in its registration; one its server ended took them
+     * away, the page connected again by itself counting from 0, and a server that ended it again and again had lines without
+     * end.
+     */
+    public function close(array $counts = []): void
     {
         $this->dropViewers();
         foreach ($this->conns as $c) {
@@ -1109,6 +1134,13 @@ final class Sessions
         }
         if ($this->server !== null) {
             @fclose($this->server);
+        }
+        $counts = array_filter(array_map('intval', array_intersect_key($counts, self::COUNTS)));
+        if ($counts !== []) {
+            @unlink(self::file($this->sid, 'mode'));          // (first, as cleanup does: a rewrite meanwhile makes nothing again)
+            if (!@rename(self::file($this->sid, 'json'), self::file($this->sid, 'carry')) && ($i = self::info($this->sid)) !== null) {
+                self::put($this->sid, array_intersect_key($i, ['uid' => 0, 'wid' => 0, 'token' => 0]) + $counts, 'carry');
+            }
         }
         self::cleanup($this->sid);
     }

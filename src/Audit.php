@@ -22,16 +22,22 @@ final class Audit
     private const ANON_IP  = 100;                    // lines an hour about refused requests of someone not signed in, per address
     private const ANON_ALL = 5000;                   // and from all addresses
     private const KEY_HEAD = "<?php exit; ?>\n";      // data/audit-key.php: PHP shows nothing even if the folder were served
+    /**
+     * The longest line written (bytes; see fit()): far above any the code writes by design (the longest, a clipboard copy's
+     * first 50 file names, about 40 KB) and far below the 1 MB blocks the log is read back in.
+     */
+    private const LINE_MAX = 65536;
+    private const JSON     = JSON_UNESCAPED_SLASHES | JSON_UNESCAPED_UNICODE | JSON_INVALID_UTF8_SUBSTITUTE | JSON_PARTIAL_OUTPUT_ON_ERROR;
 
     /** $ok: outcome of the event (null when it is not a success/failure kind of event). */
     public static function log(string $event, array $data = [], ?string $user = null, ?bool $ok = null): void
     {
         $sid  = session_id();
         $user = $user ?? Auth::username();
-        $rec  = ['t' => (new \DateTimeImmutable())->format('Y-m-d\TH:i:s.vP'), 'ip' => Http::clientIp(), 'user' => $user === null ? null : substr($user, 0, 256), 'event' => $event]
-             + ($ok === null ? [] : ['ok' => $ok])
-             + $data
-             + ['ua' => substr((string)($_SERVER['HTTP_USER_AGENT'] ?? ''), 0, 160), 'ws' => $sid === '' || $sid === false ? '' : substr(hash('sha256', $sid), 0, 12)];
+        $lead = ['t' => (new \DateTimeImmutable())->format('Y-m-d\TH:i:s.vP'), 'ip' => Http::clientIp(), 'user' => $user === null ? null : substr($user, 0, 256), 'event' => $event]
+              + ($ok === null ? [] : ['ok' => $ok]);
+        $tail = ['ua' => substr((string)($_SERVER['HTTP_USER_AGENT'] ?? ''), 0, 160), 'ws' => $sid === '' || $sid === false ? '' : substr(hash('sha256', $sid), 0, 12)];
+        $rec  = $lead + $data + $tail;
         $dir  = Config::dir('audit');
         $lock = Store::lockFile($dir . '/.lock');
         if ($lock === false || !flock($lock, LOCK_EX)) {
@@ -46,7 +52,10 @@ final class Audit
             $cut  = false;                          // (the log's end is a line cut halfway: the next one goes on a line of its own)
             $last = self::lastWritten($dir, $last, $trusted, $cut);
             $rec['p'] = substr($last, 0, 32);
-            $body     = json_encode($rec, JSON_UNESCAPED_SLASHES | JSON_UNESCAPED_UNICODE | JSON_INVALID_UTF8_SUBSTITUTE | JSON_PARTIAL_OUTPUT_ON_ERROR);
+            $body     = json_encode($rec, self::JSON);
+            if (strlen($body) > self::LINE_MAX) {
+                $body = self::fit($lead, $data, $tail, $rec['p'], strlen($body));
+            }
             $h        = self::mac($body);
             // the line whole or nothing of it, and only then named the last one. Before, a line that could not be written (a
             // full disk) was named by .last all the same, and a part of one stayed: the log said for good it had been cut
@@ -85,6 +94,33 @@ final class Audit
         if (random_int(1, 500) === 1) {
             self::purge();
         }
+    }
+
+    /**
+     * A line longer than LINE_MAX ($bytes long) as it is written: its texts cut to 512 bytes and its lists to their first 50
+     * entries, at any depth, or, if that is still too long, without its data; "cut" says how long it was. Before (1.5.0), no
+     * limit: one click on Download of a hostile RDP server's 55,000 names wrote a line of 40 MB, which every sign-in read
+     * back whole (see sinceLogin) and ran out of memory on, the administrators' too.
+     */
+    private static function fit(array $head, array $data, array $tail, string $p, int $bytes): string
+    {
+        $head += ['cut' => $bytes];
+        $body  = json_encode($head + self::shorten($data) + $tail + ['p' => $p], self::JSON);
+        return strlen($body) > self::LINE_MAX ? json_encode($head + $tail + ['p' => $p], self::JSON) : $body;
+    }
+
+    /**
+     * $v with its texts cut to 512 bytes and its lists to their first 50 entries, at any depth: a line too long (see fit()), the
+     * shared folder's paths (Rdpdr). Bytes, not characters (Text::cut): what it reads is 512 of them whatever comes, any
+     * text, valid UTF-8 or not (json_encode makes a sequence cut valid).
+     */
+    public static function shorten(mixed $v): mixed
+    {
+        return match (true) {
+            is_string($v) => strlen($v) > 512 ? substr($v, 0, 512) . '…' : $v,
+            is_array($v)  => array_map(self::shorten(...), array_slice($v, 0, 50, true)),
+            default       => $v,
+        };
     }
 
     /**
@@ -157,9 +193,10 @@ final class Audit
 
     /**
      * The same, last first, read from the end in blocks of 1 MB: a day of hundreds of MB no longer goes into memory (it
-     * stopped sign-ins). $numbered: the line numbers too (one more pass to count them).
+     * stopped sign-ins). $numbered: the line numbers too (one more pass to count them). $longest: a longer line is passed
+     * over without being put together in memory (see sinceLogin).
      */
-    private static function backwards(string $file, bool $numbered = true): \Generator
+    private static function backwards(string $file, bool $numbered = true, int $longest = PHP_INT_MAX): \Generator
     {
         $n = $numbered ? self::count($file) : 0;
         $h = self::open($file, $st);
@@ -168,19 +205,27 @@ final class Audit
         }
         $pos  = (int)$st['size'];
         $tail = '';
+        $long = false;                                   // (in a line longer than $longest, whose start is in an earlier block)
         while ($pos > 0) {
             $len  = min(1048576, $pos);
             $pos -= $len;
             fseek($h, $pos);
             $parts = explode("\n", (string)fread($h, $len) . $tail);
             $tail  = array_shift($parts);                // the start of a line that began in an earlier block
+            if ($long && $parts !== []) {                // (the long line's start: passed over too, its number counted)
+                array_pop($parts);
+                [$long, $n] = [false, $n - 1];
+            }
             for ($i = count($parts) - 1; $i >= 0; $i--) {
                 if (($l = rtrim($parts[$i], "\r")) !== '') {
                     yield $n-- => $l;
                 }
             }
+            if (strlen($tail) > $longest) {
+                [$tail, $long] = ['', true];
+            }
         }
-        if (($l = rtrim($tail, "\r")) !== '') {
+        if (!$long && ($l = rtrim($tail, "\r")) !== '') {
             yield $n => $l;
         }
         fclose($h);
@@ -591,7 +636,9 @@ final class Audit
                 $out['partial'] = true;
                 break;
             }
-            foreach (self::backwards(Config::dir("audit/$d.jsonl"), false) as $l) {
+            // (a line longer than log() writes passed over, never put together: before, one of 40 MB written by 1.5.0 stopped
+            // every sign-in for as long as its day was kept, also once log() cut them)
+            foreach (self::backwards(Config::dir("audit/$d.jsonl"), false, self::LINE_MAX) as $l) {
                 if (!preg_match($re, $l, $m)) {
                     continue;
                 }

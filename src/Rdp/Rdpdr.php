@@ -4,7 +4,7 @@ declare(strict_types=1);
 
 namespace MuDesk\Rdp;
 
-use MuDesk\{Audit, Files, Sessions, Settings, Text};
+use MuDesk\{Audit, Files, Settings, Text};
 
 /**
  * Device redirection (MS-RDPEFS / MS-RDPEPC):
@@ -16,6 +16,8 @@ use MuDesk\{Audit, Files, Sessions, Settings, Text};
  */
 final class Rdpdr implements Channel
 {
+    use Counted;                                  // (its entries made and audit lines against the session's limits)
+
     private const OK = 0;
     private const NO_MORE_FILES = 0x80000006;
     private const UNSUCCESSFUL = 0xC0000001;
@@ -50,9 +52,10 @@ final class Rdpdr implements Channel
     private ?array $usage = null;
     private array $handles = [];
     private int $nextId = 1;
-    private int $created = 0;                     // files and folders created by this session
-    private int $audited = 0;                     // audit lines of this session
+    /** @var array{drive_made: int, drive_lines: int} files and folders created by this session, and its audit lines (see Counted) */
+    private array $count = ['drive_made' => 0, 'drive_lines' => 0];
     private const MAX_HANDLES = 1024, MAX_STREAMS = 64, MAX_CREATED = 20000, MAX_AUDIT = 2000;
+    private const AHEAD_MAX = ['drive_made' => self::MAX_CREATED, 'drive_lines' => self::MAX_AUDIT];   // (the line past it says so)
     private const TOO_MANY_FILES = 0xC000011F;    // STATUS_TOO_MANY_OPENED_FILES
     /** @var array<int, true> the devices the server took (Device Reply with STATUS_SUCCESS), by DeviceId */
     private array $accepted = [];
@@ -115,30 +118,6 @@ final class Rdpdr implements Channel
         $this->driveName = trim((string)preg_replace('/[^\x20-\x7E]+/', '', $driveName)) ?: 'MuDesk';
         $this->root  = Files::root($uid);
         $this->quota = Files::quotaLeft($uid) === PHP_INT_MAX ? PHP_INT_MAX : 0;
-    }
-
-    /**
-     * What this session's connection before counted (a guest joining, a broker's late redirection make it again), or the
-     * registration of the session this one replaces (the page connected again by itself after a cut, see Sessions::register):
-     * the entries it made and the audit lines it wrote go on being counted against their limits. Before, counted again from 0
-     * at each, and only within one process: a server that cut the connection again and again had entries and lines without end.
-     */
-    public function carry(self|array $before): void
-    {
-        [$this->created, $this->audited] = $before instanceof self ? [$before->created, $before->audited]
-            : [max(0, (int)($before['drive_made'] ?? 0)), max(0, (int)($before['drive_lines'] ?? 0))];
-        $this->counted(true);
-    }
-
-    /**
-     * Keeps what this session counted in its registration (Sessions::report), every 32 entries or lines and when $now: a
-     * session that replaces it after a cut goes on from there (see carry).
-     */
-    private function counted(bool $now = false): void
-    {
-        if ($this->sid !== '' && ($now || (($this->created + $this->audited) & 31) === 0)) {
-            Sessions::report($this->sid, ['drive_made' => $this->created, 'drive_lines' => $this->audited]);
-        }
     }
 
     /** Gives back the quota taken in advance beyond $keep bytes (all of it when the session ends). */
@@ -629,20 +608,19 @@ final class Rdpdr implements Channel
 
     /**
      * Drive/printer audit: path inside the user's drive, never file contents. At most MAX_AUDIT lines a session (then one
-     * that says so), paths cut to 512 characters: a server looping file operations filled the log under its lock.
+     * that says so), its texts cut (Audit::shorten): a server looping file operations filled the log under its lock.
      */
     private function audit(string $event, array $d, bool $ok = true): void
     {
-        if (++$this->audited > self::MAX_AUDIT) {
-            if ($this->audited === self::MAX_AUDIT + 1) {
-                $this->counted(true);
+        if (++$this->count['drive_lines'] > self::MAX_AUDIT) {
+            if ($this->count['drive_lines'] === self::MAX_AUDIT + 1) {
+                $this->keep(true);
                 Audit::log('drive_audit_cut', ['sid' => $this->sid, 'conn' => $this->conn, 'lines' => self::MAX_AUDIT], null, false);
             }
             return;
         }
-        $this->counted();
-        $d = array_map(static fn($v) => is_string($v) && strlen($v) > 512 ? substr($v, 0, 512) . '…' : $v, $d);
-        Audit::log($event, ['sid' => $this->sid, 'conn' => $this->conn] + $d, null, $ok);
+        $this->keep();
+        Audit::log($event, ['sid' => $this->sid, 'conn' => $this->conn] + Audit::shorten($d), null, $ok);
     }
 
     /**
@@ -727,10 +705,10 @@ final class Rdpdr implements Channel
         }
         $info = 1;
         if (!$exists) {
-            ++$this->created;
-            $this->counted();
+            ++$this->count['drive_made'];
+            $this->keep();
         }
-        if (!$exists && $this->created > self::MAX_CREATED) {   // empty files cost no quota: not millions of them
+        if (!$exists && $this->count['drive_made'] > self::MAX_CREATED) {   // empty files cost no quota: not millions of them
             $this->reply($cid, self::ACCESS_DENIED, $fail);
             return;
         }
@@ -828,7 +806,7 @@ final class Rdpdr implements Channel
                     return $ok ? $size : 0;
                 });
                 // (one this session made: no longer counted in MAX_CREATED; before, a session's temporary files used it up)
-                $ok && $h['made'] && $this->created = max(0, $this->created - 1);
+                $ok && $h['made'] && $this->count['drive_made'] = max(0, $this->count['drive_made'] - 1);
                 $this->audit($dir ? 'drive_rmdir' : 'drive_delete', ['path' => $this->rel($h['path'])], $ok);
             } elseif ($h['read'] || $h['written'] || $h['new'] || $h['truncated']) {   // metadata-only opens (Explorer browsing) are not logged
                 $this->audit('drive_file', ['path' => $this->rel($h['path']), 'created' => $h['new'], 'overwritten' => $h['truncated'],

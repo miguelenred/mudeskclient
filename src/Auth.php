@@ -947,9 +947,10 @@ final class Auth
         }
         if (in_array($r, ['unreachable', 'timeout', 'nla_unavailable', 'ad_cert', 'mitm', 'protocol', 'kerberos', 'kerberos_integrity', 'credssp_unpatched'], true)) {
             // the computer that checks them did not (down, not the one pinned, or its CredSSP without the 2018 update): not
-            // the user's failure, so not counted
+            // the user's failure, so not counted, and its line within the limit of refusals of someone not signed in, by
+            // address (before, one at each try, without one, while the domain's computer was down)
             self::giveBack($keys);
-            Audit::log('login_fail', ['method' => 'windows', 'reason' => $r], $name, false);
+            Audit::anonymous() && Audit::log('login_fail', ['method' => 'windows', 'reason' => $r], $name, false);
             return 'ad_unavailable';
         }
         if ($r !== 'ok' || ($u !== null && !$u['enabled'])) {   // (counted: see reserve)

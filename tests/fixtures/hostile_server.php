@@ -7,6 +7,8 @@
  *         answers slowly (2 MB every 10 s), for <seconds>.
  *   pre:  its first connection writes a file of the shared folder before the activation and leaves it open, then sends the
  *         client to itself; the second is activated and closed.
+ *   clip: at each connection (until none comes for a minute), once the session is open, copies a text <seconds> times over
+ *         (here a number of copies, not seconds), the client asking for each, then ends the session.
  */
 declare(strict_types=1);
 
@@ -55,7 +57,7 @@ $write = static fn(int $fid, string $d): string => $io($fid, 4, pack('VP', strle
 $ask   = static fn(int $fid, int $n): string => $io($fid, 3, pack('VP', $n, 0) . str_repeat("\0", 20));
 $size  = static fn(int $fid, int $n): string => $io($fid, 6, pack('VV', 20, 8) . str_repeat("\0", 24) . pack('P', $n));
 
-for ($k = 0; $k < ($mode === 'pre' ? 2 : 1); $k++) {
+for ($k = 0; $k < ($mode === 'pre' ? 2 : ($mode === 'clip' ? 100 : 1)); $k++) {
     $c = @stream_socket_accept($srv, 60);
     if ($c === false) {
         break;
@@ -89,7 +91,7 @@ for ($k = 0; $k < ($mode === 'pre' ? 2 : 1); $k++) {
     $demand = pack('vvv', strlen($da) + 6, 0x11, 1002) . $da;
     $lic    = $sd(1003, pack('vv', 0x0080, 0) . pack('CCv', 0xFF, 0x83, 16) . pack('VVvv', 7, 2, 4, 0));
     $dr     = static fn(string $m): string => $sd($ch['rdpdr'], pack('VV', strlen($m), 3) . $m);
-    $hello  = $dr(pack('vvvvV', 0x4472, 0x496E, 1, 12, 1));
+    $hello  = isset($ch['rdpdr']) ? $dr(pack('vvvvV', 0x4472, 0x496E, 1, 12, 1)) : '';   // (no shared folder asked for: none)
     if ($mode === 'pre' && $k === 0) {
         $put($c, $lic . $hello . $dr($make('/hostile.txt', 2)) . $dr($write(1, 'taken')));
         $body = "\0\0" . pack('vvVV', 0x0400, 12 + 4 + 8, 1, 0x2) . pack('V', 8) . "tok=1\r\n ";
@@ -122,6 +124,33 @@ for ($k = 0; $k < ($mode === 'pre' ? 2 : 1); $k++) {
             usleep($sent < strlen($batch) ? 200 : 20000);
         }
         $say(feof($c) ? 'the client left' : 'the client still there');
+    }
+    if ($mode === 'clip') {
+        // the clipboard's capabilities (long format names) and monitor ready, then a text copied over and over: its list, and
+        // its contents once the client asks for them (an answer it has not asked for yet it drops, as Windows' client does);
+        // what else the client sends read and passed over
+        $cb  = static fn(int $type, int $flags, string $d): string => $sd($ch['cliprdr'], pack('VV', 8 + strlen($d), 3) . pack('vvV', $type, $flags, strlen($d)) . $d);
+        $ask = static function () use ($c, $read, $ch): bool {     // (until its Format Data Request; false: none came)
+            while (($p = $read($c)) !== '') {
+                if (strlen($p) > 14 && unpack('n', $p, 10)[1] === $ch['cliprdr']) {
+                    $at = 13 + (ord($p[13]) & 0x80 ? 2 : 1) + 8;
+                    if (strlen($p) >= $at + 2 && unpack('v', $p, $at)[1] === 4) {
+                        return true;
+                    }
+                }
+            }
+            return false;
+        };
+        $put($c, $cb(7, 0, pack('vvvvVV', 1, 0, 1, 12, 2, 0x2)) . $cb(1, 0, ''));
+        for ($i = 0; $i < (int)$secs; $i++) {
+            $put($c, $cb(2, 0, pack('V', 13) . "\0\0"));
+            if (!$ask()) {
+                break;
+            }
+            $put($c, $cb(5, 1, MuDesk\Text::toUtf16("copia $i") . "\0\0"));
+        }
+        sleep(1);
+        $say($i === (int)$secs ? 'copied' : "copied $i");
     }
     fclose($c);
 }

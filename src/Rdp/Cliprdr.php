@@ -23,6 +23,8 @@ use MuDesk\{Audit, Config, Files, Text};
  */
 final class Cliprdr implements Channel
 {
+    use Counted;                                     // (its lines against the session's 2,000: see audit)
+
     private const FMT_TEXT = 13;
     private const FMT_DIB = 8;
     private const FMT_FILES = 0xC0F1;   // registered ids we announce
@@ -84,16 +86,34 @@ final class Cliprdr implements Channel
         return $this->in;
     }
 
-    private int $audited = 0;
+    private array $count = ['clip_lines' => 0];     // its audit lines (see Counted)
+    private const AHEAD_MAX = ['clip_lines' => 1999]; // (the 2,000th, which says so, kept as it is: written once)
     private float $requestedAt = 0.0;
 
-    /** Clipboard audit: type and size, never the contents; at most 2,000 lines a session (a server copying in a loop). */
+    /**
+     * Clipboard audit: type and size, never the contents; at most 2,000 lines a session (a server copying in a loop), counted
+     * for the session, across its connections and the sessions that take its place (see Counted). Before (1.5.0), counted
+     * again from 0 at each connection: a server that ended it again and again, the page connecting again by itself, had
+     * lines without end (75 MB each time).
+     */
     private function audit(string $event, array $d): void
     {
-        if (++$this->audited > 2000) {
+        if (++$this->count['clip_lines'] > 2000) {
             return;
         }
-        Audit::log($event, ['sid' => $this->sid, 'conn' => $this->conn] + $d + ($this->audited === 2000 ? ['note' => 'later clipboard events not logged'] : []), null, true);
+        $this->keep($this->count['clip_lines'] === 2000);
+        Audit::log($event, ['sid' => $this->sid, 'conn' => $this->conn] + $d + ($this->count['clip_lines'] === 2000 ? ['note' => 'later clipboard events not logged'] : []), null, true);
+    }
+
+    /**
+     * A list of files as the audit takes it: how many, and the first 50, each its name, cut, and its size ($sized), or "/"
+     * for a folder. Before (1.5.0), only the server's list was cut so: a download's line held every name the server gave
+     * (55,000 of a hostile one: 40 MB), and a copy's from the browser too.
+     */
+    private static function listed(array $files, bool $sized = true): array
+    {
+        return ['count' => count($files), 'files' => array_map(static fn(array $f): string => Text::cut($f['name'], 260)
+            . (!empty($f['dir']) ? '/' : ($sized ? ' (' . $f['size'] . ')' : '')), array_slice($files, 0, 50))];
     }
 
     public function name(): string
@@ -321,8 +341,7 @@ final class Cliprdr implements Channel
             $name          = str_replace('/', '\\', Files::zipName(Text::fromUtf16(substr($raw, 0, $end)))) ?: '_';
             $this->files[] = ['name' => $name, 'size' => $hi * 4294967296 + $lo, 'dir' => (bool)($attr & 0x10)];
         }
-        $this->audit('clip_from_remote', ['type' => 'files', 'count' => count($this->files),   // (the first 50 names, each cut)
-            'files' => array_map(static fn($f) => Text::cut($f['name'], 260) . ($f['dir'] ? '/' : ' (' . $f['size'] . ')'), array_slice($this->files, 0, 50))]);
+        $this->audit('clip_from_remote', ['type' => 'files'] + self::listed($this->files));
         $this->toBrowser('F' . json_encode($this->files, JSON_UNESCAPED_UNICODE));
     }
 
@@ -674,13 +693,12 @@ final class Cliprdr implements Channel
                         $this->localFiles[] = ['name' => basename(str_replace('\\', '/', (string)$f['name'])), 'size' => filesize($path), 'path' => $path];
                     }
                 }
-                $this->audit('clip_to_remote', ['type' => 'files', 'files' => array_map(static fn($f) => $f['name'] . ' (' . $f['size'] . ')', $this->localFiles)]);
+                $this->audit('clip_to_remote', ['type' => 'files'] + self::listed($this->localFiles));
                 $this->announce(false, true);
                 break;
             case 'D':
                 if ($this->files) {
-                    $this->audit('clip_files_download', ['files' => array_values(array_map(static fn($f) => $f['name'],
-                        array_filter($this->files, static fn($f) => !$f['dir'])))]);
+                    $this->audit('clip_files_download', self::listed(array_filter($this->files, static fn($f) => !$f['dir']), false));
                     $this->dl = ['i' => 0, 'pos' => 0, 'stream' => random_int(1, 0x7fffffff)];
                     $this->requestChunk();
                 } else {                                // (none now, as after a reconnection: before, no answer, and the page went on waiting)

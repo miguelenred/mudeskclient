@@ -76,11 +76,12 @@ final class Maintenance
         }
         // sessions: the stale ones (Sessions::active cleans them up); then the remains of one whose registration file is
         // already gone (its mode, queue and socket files, its folder of uploads and print jobs, a socket in the system's
-        // temporary folder when the data folder's path was too long for one)
+        // temporary folder when the data folder's path was too long for one, what it counted left for a session its page
+        // did not open: Sessions::close)
         Sessions::active();
         $sids = [];
         foreach (glob(Config::dir('run/*.*')) ?: [] as $f) {
-            if (preg_match('/^([a-f0-9]{32})\.(mode|q|sock)$/', basename($f), $m)) {
+            if (preg_match('/^([a-f0-9]{32})\.(mode|q|sock|carry)$/', basename($f), $m)) {
                 $sids[$m[1]] = true;
             }
         }
@@ -112,12 +113,13 @@ final class Maintenance
             if (is_file(Config::dir("run/$sid.json"))) {
                 continue;                        // running
             }
-            $files = [Config::dir("run/$sid.mode"), Config::dir("run/$sid.q"), Config::dir("run/$sid.sock"), Config::dir("tmp/$sid"),
-                Sessions::tmpSock($sid)];
+            $files = [Config::dir("run/$sid.mode"), Config::dir("run/$sid.q"), Config::dir("run/$sid.sock"), Config::dir("run/$sid.carry"),
+                Config::dir("tmp/$sid"), Sessions::tmpSock($sid)];
             $young = array_filter($files, static fn($f) => file_exists($f) && !self::older($f, $old));
             if ($young === []) {                 // (one just starting writes its mode file before its registration)
                 Sessions::cleanup($sid);
                 @unlink(Sessions::tmpSock($sid));
+                @unlink(Config::dir("run/$sid.carry"));
                 $out['sessions']++;
             }
         }

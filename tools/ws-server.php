@@ -503,16 +503,17 @@ function crowding(array $of): int
 }
 
 /**
- * Whether client address $ip may start one more session or tunnel now (noted if so): SPAWN_PER_IP a minute, SPAWN_MAX of
- * all addresses together. Each is a process; a page refused goes over HTTP, which has its own limits
- * (session_starts_per_minute).
+ * Whether connection $c's client address may start one more session or tunnel now (noted if so): SPAWN_PER_IP a minute,
+ * SPAWN_MAX of all addresses together. Each is a process; if not, $c closed so (1013): a page goes over HTTP, which has its
+ * own limits (session_starts_per_minute), a native client tries again.
  */
-function mayStart(string $ip, int $now): bool
+function mayStart(array &$c, int $now): bool
 {
     static $at = [];
-    $ip = \MuDesk\RdGateway::addrKey($ip);           // (an IPv6 address by its /64)
+    $ip = \MuDesk\RdGateway::addrKey((string)($c['server']['REMOTE_ADDR'] ?? ''));   // (an IPv6 address by its /64)
     $at = array_filter(array_map(static fn(array $ts): array => array_filter($ts, static fn(int $t): bool => $t > $now - 60), $at));
     if (count($at[$ip] ?? []) >= SPAWN_PER_IP || array_sum(array_map('count', $at)) >= SPAWN_MAX) {
+        closeWith($c, WebSocket::frame(WebSocket::CLOSE, pack('n', 1013)));
         return false;
     }
     $at[$ip][] = $now;
@@ -586,8 +587,7 @@ function startSession(array &$c, string $csrf, string &$body, string &$frame, ar
 {
     global $forking, $codeAt;
     static $told = false;
-    if (!mayStart((string)($c['server']['REMOTE_ADDR'] ?? ''), time())) {
-        closeWith($c, WebSocket::frame(WebSocket::CLOSE, pack('n', 1013)));   // (too many from there in a minute: over HTTP)
+    if (!mayStart($c, time())) {
         forgetRequest($frame, $msg, $body);
         return;
     }
@@ -693,10 +693,6 @@ function startGateway(array &$c): void
     global $forking, $codeAt, $backPort;
     $ctx = ['ip' => (string)($c['server']['REMOTE_ADDR'] ?? ''), 'agent' => (string)($c['server']['HTTP_USER_AGENT'] ?? ''),
             'shook' => !empty($c['shook'])];         // (its handshake answered already: see gatewayOpening)
-    if (!mayStart($ctx['ip'], time())) {
-        closeWith($c, WebSocket::frame(WebSocket::CLOSE, pack('n', 1013)));   // (too many from there in a minute: it tries again)
-        return;
-    }
     $mem = WebSocket::sessionMemory((string)ini_get('memory_limit'));
     [$c['toProc'], $c['rbuf'], $c['mode']] = [$c['rbuf'], '', $c['kind'] === 'rdg-out' ? 'rdg-http' : 'rdg'];
     if ($forking && codePrint() === $codeAt) {
@@ -835,6 +831,13 @@ function gatewayOpening(array &$c, int $now): void
             $rec = \MuDesk\RdGateway::find($o[1], true);
             $why = $rec === null ? (\MuDesk\RdGateway::blocked($ip, true) ? 'too_many_refused' : 'identifier_unknown')
                 : ((($r = \MuDesk\RdGateway::refusedBecause($rec, time(), $ip)) !== null) ? "identifier_$r" : null);
+            // a process for it, within its address's starts (mayStart), counted before what it is for is asked again here for
+            // one its tunnel refused for it (its client's network, its user's hours: see RdGateway::refused). Before (1.5.0),
+            // a process for each try, to be refused there: 120 a minute from an address
+            if ($why === null && !mayStart($c, time())) {
+                return;
+            }
+            $why ??= isset($rec['d']) ? \MuDesk\RdGateway::policy($rec, $ip) : null;
         } catch (Throwable $e) {
             // its data could not be read (a full disk, a damaged file): this one refused, the service goes on (before, it ended,
             // and every session with it)
@@ -1032,7 +1035,9 @@ function relayTurn(array &$c, array $rs, array $ws): void
 /**
  * A native client refused by the service before its tunnel ($why; $rec: its identifier's record, if any), in the audit: one
  * entry per address a minute and 30 a minute at most (before, none: a copy of a file used while the first was open, or
- * after its time, left no trace).
+ * after its time, left no trace), then as the tunnel's own (RdGateway::denied: within the audit's limit by address, which
+ * all the processes share). This one is each process's own, in its memory: a flood of refusals reaches the audit's files
+ * from its loop, which every connection through it waits on, 30 times a minute at most.
  */
 function gatewayDenied(string $ip, string $why, ?array $rec): void
 {
@@ -1049,7 +1054,7 @@ function gatewayDenied(string $ip, string $why, ?array $rec): void
     $keep = $_SERVER;
     [$_SERVER['REMOTE_ADDR'], $_SERVER['HTTP_X_FORWARDED_FOR']] = [$ip, ''];
     try {
-        \MuDesk\Audit::log('rdg_denied', ['reason' => $why] + ($rec !== null ? ['conn' => $rec['name']] : []), $rec['n'] ?? null, false);
+        \MuDesk\RdGateway::denied($why, $rec !== null ? ['conn' => $rec['name']] : [], $rec['n'] ?? null);
     } catch (Throwable) {
         // (the audit could not be written: the refusal stands)
     } finally {

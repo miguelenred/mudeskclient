@@ -928,6 +928,23 @@ MuDesk\Store::update('ratelimit', static function (array &$d): void {
 MuDesk\WindowsLogin::$check = null;
 check('Windows accounts: a sign-in of one\'s own gives its attempt back once, the address keeps the failures tried before it', $winOnce, [['ok', 1], ['ok', 2], ['ok', 3]]);
 check('Windows accounts: a computer with a CredSSP without the 2018 update says the domain cannot check them, not counted against the user', $cdOld, ['ad_unavailable', true]);
+// ... and its line within the limit of refusals of someone not signed in from an address (before, one at each try, without
+// one, while the domain's computer was down)
+MuDesk\WindowsLogin::$check = static fn(string $u, string $d, string $p): string => 'unreachable';
+$duAl   = MuDesk\Store::read('auditlimit');
+$duSeen = [];
+foreach (['10.24.0.12' => 101, '10.24.0.13' => 0] as $duIp => $duN) {
+    $_SERVER['REMOTE_ADDR'] = $duIp;
+    MuDesk\Store::update('auditlimit', static function (array &$a) use ($duIp, $duN): void { $a = ['hour' => intdiv(time(), 3600), 'all' => 0, 'ip' => [$duIp => $duN]]; });
+    $_SESSION = [];
+    $duSeen[] = [$try('ana.win', 'Clave-Nueva-22'), count(array_filter(MuDesk\Audit::search(['event' => 'login_fail', 'ip' => $duIp], 0, 100)['rows'],
+        static fn($r) => ($r['reason'] ?? '') === 'unreachable'))];
+}
+MuDesk\Store::update('auditlimit', static function (array &$a) use ($duAl): void { $a = $duAl; });
+MuDesk\WindowsLogin::$check = null;
+MuDesk\WindowsLogin::noteUp();                                                 // (twice out of reach: see below)
+check('Windows accounts: the domain\'s computer unavailable, its line within the limit of refusals of someone not signed in from an address',
+    $duSeen, [['ad_unavailable', 0], ['ad_unavailable', 1]]);
 // ... to the page, as a wrong password; and with Windows accounts on, a failed sign-in takes 3 s, a local user's as one checked
 // against the domain (before, "cannot be checked now" and the domain's longer answer told the names of local users)
 $adPad = MuDesk\Users::create('local-pad', 'Local-pad-clave-' . bin2hex(random_bytes(4)), 'user', false);
@@ -2190,7 +2207,50 @@ $proc = proc_open([PHP_BINARY, '-r', 'require $argv[1]; MuDesk\Config::load($arg
 fclose($pipes[1]);
 proc_close($proc);
 check('audit: a day of 40 MB searched, checked and read at sign-in in little memory', [$bt, $br, $bl, (int)$bpeak < 16 << 20], ['110000', '100', '110000', true]);
+// ... a line of 40 MB written by 1.5.0 (a hostile server's file names downloaded, see Audit::fit) passed over at sign-in,
+// never put together: the sign-ins around it found, in little memory. Before, read whole at every sign-in, the
+// administrators' too: out of memory for as long as its day was kept
+$fh = fopen("$tmp/big/data/audit/" . date('Y-m-d') . '.jsonl', 'w');
+$bigRow = static fn(string $ev, array $more = []): string => json_encode(['t' => date('Y-m-d\TH:i:s.vP'), 'ip' => '203.0.113.5', 'user' => 'bob', 'event' => $ev] + $more,
+    JSON_UNESCAPED_SLASHES | JSON_UNESCAPED_UNICODE) . "\n";
+fwrite($fh, $bigRow('login_ok', ['ok' => true]));
+fwrite($fh, $bigRow('login_fail', ['ok' => false]));
+fwrite($fh, rtrim($bigRow('clip_files_download', ['ok' => true, 'files' => ['x']]), "]}\n"));   // (its names written in pieces)
+for ($i = 0; $i < 40; $i++) {
+    fwrite($fh, ',"' . str_repeat('名', 349525) . '"');                                   // (1 MB each)
+}
+fwrite($fh, "]}\n" . $bigRow('login_fail', ['ok' => false]) . $bigRow('login_fail', ['ok' => false]));
+fclose($fh);
+$proc = proc_open([PHP_BINARY, '-d', 'memory_limit=64M', '-r', 'require $argv[1]; MuDesk\Config::load($argv[2]); $m = memory_get_usage();'
+    . ' $l = MuDesk\Audit::sinceLogin("bob", time() - 3600); echo json_encode([$l["login"] !== null, $l["failures"], memory_get_peak_usage() - $m < 8 << 20]);',
+    __DIR__ . '/../src/bootstrap.php', "$tmp/big/config.php"], [1 => ['pipe', 'w'], 2 => ['pipe', 'w']], $pipes);
+$bigOut = [json_decode((string)stream_get_contents($pipes[1]), true), (string)preg_replace('/\s+/', ' ', trim((string)stream_get_contents($pipes[2])))];
+fclose($pipes[1]);
+fclose($pipes[2]);
+proc_close($proc);
+check('audit: a line of 40 MB written by 1.5.0 passed over at sign-in, the sign-ins around it found, in little memory', $bigOut, [[true, 3, true], '']);
 MuDesk\Files::remove("$tmp/big");
+// a line longer than 64 KB written cut: its texts to 512 bytes and its lists to their first 50 entries, at any depth, or else
+// without its data, saying how long it was ("cut"), in the chain as any other; one within it as it was. Before (1.5.0), no
+// limit: see the line above
+$lcProblems = MuDesk\Audit::verify()['problems'];
+MuDesk\Audit::log('test_cut', ['n' => 1, 'files' => array_fill(0, 3000, str_repeat('名', 259)), 'text' => str_repeat('t', 200000)], 'cut-test', true);
+MuDesk\Audit::log('test_cut', ['n' => 2, 'deep' => array_fill(0, 60, array_fill(0, 60, str_repeat('w', 600)))], 'cut-test', true);
+MuDesk\Audit::log('test_cut', ['n' => 3, 'files' => array_fill(0, 60, 'short.txt')], 'cut-test', true);
+$lcLines = [];
+foreach ($back->invoke(null, MuDesk\Config::dir('audit/' . date('Y-m-d') . '.jsonl'), false) as $l) {
+    array_unshift($lcLines, $l);
+    if (count($lcLines) === 3) {
+        break;
+    }
+}
+$lcRows = array_map(static fn(string $l): array => (array)json_decode($l, true), $lcLines);
+check('audit: a line longer than 64 KB written cut (texts, lists, at any depth; else without its data), saying how long it was, in the chain; one within it as it was', [
+    array_map(static fn(string $l): bool => strlen($l) <= 65536, $lcLines), array_map(static fn(array $r) => $r['n'] ?? null, $lcRows),
+    array_map(static fn(array $r): bool => ($r['cut'] ?? 0) > 65536, $lcRows), [count($lcRows[0]['files'] ?? []), strlen($lcRows[0]['text'] ?? ''), isset($lcRows[1]['deep'])],
+    count($lcRows[2]['files'] ?? []), array_map(static fn(array $r) => [$r['user'] ?? null, $r['event'] ?? null, $r['ok'] ?? null], $lcRows),
+    MuDesk\Audit::verify()['problems'] === $lcProblems],
+    [[true, true, true], [1, null, 3], [true, true, false], [50, 515, false], 60, array_fill(0, 3, ['cut-test', 'test_cut', true]), true]);
 
 // shared folder: no file the web server or PHP reads as configuration (Apache, IIS, PHP-FPM), whatever the separator
 check('shared folder: configuration file names refused', array_map([MuDesk\Files::class, 'clean'],
@@ -4235,8 +4295,14 @@ $st($h, $dirp(1, 51, 0x02, ''));                                         // one 
 check('drive: at most 1024 handles open', [count(array_filter(array_slice($hs, 0, 1024), static fn($s) => $s === 0)), $hs[1024],
     $st($h, $dirp(0, 52, 0x00, $open('\\', 0x100001, 1, 0x21)))], [1024, 0xC000011F, 0]);
 $h->release();
+// (what a channel counted against its session's limits, read and set: see Rdp\Counted)
+$countOf  = static fn(object $ch, string $k): int => (new ReflectionProperty($ch, 'count'))->getValue($ch)[$k];
+$countSet = static function (object $ch, string $k, int $v): void {
+    $p = new ReflectionProperty($ch, 'count');
+    $p->setValue($ch, array_replace($p->getValue($ch), [$k => $v]));
+};
 $c = new Rdpdr($client, 'aliastest', true, false, $dir);
-(new ReflectionProperty(Rdpdr::class, 'created'))->setValue($c, 20000);
+$countSet($c, 'drive_made', 20000);
 $made = $st($c, $dirp(0, 53, 0x00, $open('\new.txt', 0x2, 2, 0x40)));
 check('drive: at most 20,000 new entries a session (an existing file still opens)', [$made, is_file(MuDesk\Files::root('aliastest') . '/new.txt'),
     $st($c, $dirp(0, 54, 0x00, $open('\c.bin', 0x1, 1, 0x40)))], [0xC0000022, false, 0]);
@@ -4336,32 +4402,31 @@ check('drive: with no quota, no file past the disk\'s free space; a size or a wr
 // ... an entry this session made and deleted no longer counted in its 20,000 (before, a session's temporary files used them
 // up); the limits of the session carried to its next connection (a guest joining, a broker's late redirection), its print
 // jobs' bytes counted from the files of the connections before
-$chCreated = new ReflectionProperty(Rdpdr::class, 'created');
-$c5Seen = [$chCreated->getValue($c1)];
+$c5Seen = [$countOf($c1, 'drive_made')];
 $st($c1, $dirp(0, 78, 0x00, $open('\tmp1.txt', 0x10002, 2, 0x1040)));     // made, delete-on-close
-$c5Seen[] = $chCreated->getValue($c1);
+$c5Seen[] = $countOf($c1, 'drive_made');
 $st($c1, $dirp($fid(), 79, 0x02, ''));
-$c5Seen[] = [$chCreated->getValue($c1), is_file(MuDesk\Files::root('chantest') . '/tmp1.txt')];
-(new ReflectionProperty(Rdpdr::class, 'audited'))->setValue($c1, 123);
+$c5Seen[] = [$countOf($c1, 'drive_made'), is_file(MuDesk\Files::root('chantest') . '/tmp1.txt')];
+$countSet($c1, 'drive_lines', 123);
 $c6 = new Rdpdr($client, 'chantest', true, true, $dir);
 $c6->carry($c1);
 MuDesk\Files::remove($dir);
 @mkdir($dir, 0700, true);
 file_put_contents("$dir/print-1", str_repeat('p', 100));
 $st($c6, $irp(0, 80, 0x00, str_repeat("\0", 32)));                         // a print job: the earlier ones' bytes counted
-$c5Seen[] = [$chCreated->getValue($c6), (new ReflectionProperty(Rdpdr::class, 'audited'))->getValue($c6), (new ReflectionProperty(Rdpdr::class, 'printed'))->getValue($c6)];
+$c5Seen[] = [$countOf($c6, 'drive_made'), $countOf($c6, 'drive_lines'), (new ReflectionProperty(Rdpdr::class, 'printed'))->getValue($c6)];
 check('drive: an entry made and deleted no longer counted; the session\'s limits carried to its next connection', $c5Seen,
     [$c5Seen[0], $c5Seen[0] + 1, [$c5Seen[0], false], [$c5Seen[0], 123, 100]]);
-// ... what a session's shared folder counted kept in its registration, and the session that replaces it after a cut (the page
-// connects again by itself) goes on from there (before, counted again from 0 at each connection: a server that cut it again
-// and again made entries and audit lines without end)
+// ... what a session's shared folder counted kept in its registration, 31 entries and lines ahead (see Rdp\Counted::keep), and
+// the session that replaces it after a cut (the page connects again by itself) goes on from there (before, counted again from
+// 0 at each connection: a server that cut it again and again made entries and audit lines without end)
 $rcA    = bin2hex(random_bytes(16));
 $rcB    = bin2hex(random_bytes(16));
 $rcInfo = ['uid' => 'chantest', 'user' => 'chantest', 'conn' => 'C', 'host' => '127.0.0.1', 'wid' => 'rc-wid', 'token' => hash('sha256', 'rc-token')];
 $rcSA   = MuDesk\Sessions::register($rcA, $rcInfo);
 $rcD    = new Rdpdr($client, 'chantest', true, false, $dir, $rcA);
-(new ReflectionProperty(Rdpdr::class, 'created'))->setValue($rcD, 19998);
-(new ReflectionProperty(Rdpdr::class, 'audited'))->setValue($rcD, 1);
+$countSet($rcD, 'drive_made', 19967);
+$countSet($rcD, 'drive_lines', 1);
 $rcSeen = [$st($rcD, $dirp(0, 90, 0x00, $open('\rc-a.txt', 0x2, 2, 0x40)))];
 $st($rcD, $dirp($fid(), 91, 0x02, ''));
 $rcSeen[] = array_intersect_key((array)MuDesk\Sessions::info($rcA), ['drive_made' => 0, 'drive_lines' => 0]);
@@ -4377,8 +4442,99 @@ $rcE->release();
 $rcD->release();
 $rcSB->close();
 $rcSA->close();
-check('drive: what a session counted kept in its registration, and the session that replaces it after a cut goes on from there', $rcSeen,
-    [0, ['drive_made' => 19999, 'drive_lines' => 1], 19999, 0, 0xC0000022, false]);
+check('drive: what a session counted kept in its registration (31 ahead), and the session that replaces it after a cut goes on from there', $rcSeen,
+    [0, ['drive_made' => 19999, 'drive_lines' => 32], 19999, 0, 0xC0000022, false]);
+// ... and so when its server ended it (its registration goes with it; the page connects again by itself all the same): what
+// its shared folder and clipboard counted left by its end (run/<sid>.carry), taken by the session its page opens in its place,
+// once, and only for the same user, web session and input token; kept through a refusal (too many sessions). Before (1.5.0),
+// counted again from 0: a server that ended the session again and again, the page connecting again by itself, had audit lines
+// without end (75 MB of clipboard lines at each connection)
+$ceA    = bin2hex(random_bytes(16));
+$ceSA   = MuDesk\Sessions::register($ceA, $rcInfo);
+$ceD    = new Rdpdr($client, 'chantest', true, false, $dir, $ceA);
+$ceD->carry(['drive_made' => 20000, 'drive_lines' => 7]);                  // (as counted, in its registration)
+$ceK    = new MuDesk\Rdp\Cliprdr($client, $ceA);
+$ceK->carry(['clip_lines' => 1999]);
+$ceSA->close($ceD->counts() + $ceK->counts());
+$ceFile = "$tmp/data/run/$ceA.carry";
+$ceSeen = [MuDesk\Sessions::info($ceA), is_file($ceFile)];
+$ceTry  = static function (array $with, string $token, int $perUser = 0) use ($rcInfo, $ceA): array {
+    $r = MuDesk\Sessions::register(bin2hex(random_bytes(16)), $with + $rcInfo, $perUser, 0, ['sid' => $ceA, 'token' => $token]);
+    is_string($r) || $r->close();
+    return is_string($r) ? [$r] : ['ok', $r->counted];
+};
+$ceHold   = MuDesk\Sessions::register(bin2hex(random_bytes(16)), $rcInfo);
+$ceSeen[] = $ceTry([], 'rc-token', 1);                                     // (refused: one session at most)
+$ceHold->close();
+$ceSeen[] = [$ceTry([], 'other-token'), $ceTry(['wid' => 'other-wid'], 'rc-token'), $ceTry(['uid' => 'other-user'], 'rc-token'), is_file($ceFile)];
+$ceB      = bin2hex(random_bytes(16));
+$ceSB     = MuDesk\Sessions::register($ceB, $rcInfo, 0, 0, ['sid' => $ceA, 'token' => 'rc-token']);
+$ceSeen[] = [$ceSB->counted, $ceSB->replaced, is_file($ceFile)];
+$ceE      = new Rdpdr($client, 'chantest', true, false, $dir, $ceB);
+$ceE->carry($ceSB->counted ?? []);                                        // (none taken: from 0, the test fails, not PHP)
+(new MuDesk\Rdp\Cliprdr($client, $ceB))->carry($ceSB->counted ?? []);
+$ceSeen[] = array_intersect_key((array)MuDesk\Sessions::info($ceB), ['drive_made' => 0, 'drive_lines' => 0, 'clip_lines' => 0]);
+$ceSeen[] = $st($ceE, $dirp(0, 95, 0x00, $open('\ce-a.txt', 0x2, 2, 0x40)));
+$ceE->release();
+$ceSB->close();
+$ceSeen[] = $ceTry([], 'rc-token');                                        // (taken once)
+// ... what is left there that is not one's own, or not JSON, taken as nothing, without a PHP warning
+$ceX = bin2hex(random_bytes(16));
+$ceW = [];
+set_error_handler(static function (int $n, string $m) use (&$ceW): bool { (error_reporting() & $n) && $ceW[] = $m; return true; });   // (not those silenced with @)
+foreach (['not json', '[1,2]', '{"uid":"chantest","wid":"rc-wid","token":7,"clip_lines":5}', '{"uid":["chantest"],"wid":"rc-wid"}'] as $junk) {
+    file_put_contents("$tmp/data/run/$ceX.carry", $junk);
+    $r     = MuDesk\Sessions::register(bin2hex(random_bytes(16)), $rcInfo, 0, 0, ['sid' => $ceX, 'token' => 'rc-token']);
+    $ceW[] = is_string($r) ? $r : $r->counted;
+    is_string($r) || $r->close();
+}
+restore_error_handler();
+@unlink("$tmp/data/run/$ceX.carry");
+check('sessions: what a session ended by its server counted left for the one its page opens in its place: once, the same user, web session and token only, kept through a refusal; anything else there taken as nothing',
+    [$ceSeen, $ceW], [[null, true, ['too_many_sessions'], [['ok', null], ['ok', null], ['ok', null], true],
+        [['drive_made' => 20000, 'drive_lines' => 7, 'clip_lines' => 1999], null, false], ['drive_made' => 20000, 'drive_lines' => 7, 'clip_lines' => 1999],
+        0xC0000022, ['ok', null]], [null, null, null, null]]);
+// ... one no page took: removed by the housekeeping after an hour (with what else of its session is left), a younger one kept
+@mkdir("$tmp/mc/data/run", 0700, true);
+file_put_contents("$tmp/mc/config.php", '<?php return ["data_dir" => ' . var_export("$tmp/mc/data", true) . '];');
+[$mcOld, $mcNew] = [bin2hex(random_bytes(16)), bin2hex(random_bytes(16))];
+foreach ([$mcOld, $mcNew] as $s) {
+    file_put_contents("$tmp/mc/data/run/$s.carry", '{"uid":"u","wid":"w","token":"t","clip_lines":5}');
+}
+touch("$tmp/mc/data/run/$mcOld.carry", time() - 3700);
+$proc = proc_open([PHP_BINARY, '-r', 'require $argv[1]; MuDesk\Config::load($argv[2]); MuDesk\Maintenance::run();', __DIR__ . '/../src/bootstrap.php', "$tmp/mc/config.php"],
+    [1 => ['pipe', 'w'], 2 => ['pipe', 'w']], $pipes);
+$mcSaid = trim(stream_get_contents($pipes[1]) . stream_get_contents($pipes[2]));
+fclose($pipes[1]);
+fclose($pipes[2]);
+proc_close($proc);
+clearstatcache();
+check('sessions: what a session left for the one its page did not open removed by the housekeeping after an hour, a younger one kept',
+    [is_file("$tmp/mc/data/run/$mcOld.carry"), is_file("$tmp/mc/data/run/$mcNew.carry"), $mcSaid], [false, true, '']);
+MuDesk\Files::remove("$tmp/mc");
+// ... kept ahead, and still the line that says a limit was reached written, once, by whichever connection gets there: here
+// each session replaced near its limit while it still runs (its registration there), its first line reserving what is left
+$rlSeen = [];
+foreach ([[Rdpdr::class, 1990, 'drive_'], [MuDesk\Rdp\Cliprdr::class, 1980, 'clip_']] as [$cls, $from, $ev]) {
+    [$sids, $made, $prev] = [[], [], null];
+    for ($i = 0; $i < 3; $i++) {
+        $sids[] = $s = bin2hex(random_bytes(16));
+        $made[] = $sess = MuDesk\Sessions::register($s, $rcInfo, 0, 0, $prev === null ? null : ['sid' => $prev, 'token' => 'rc-token']);
+        $ch     = $cls === Rdpdr::class ? new Rdpdr($client, 'chantest', true, false, $dir, $s) : new MuDesk\Rdp\Cliprdr($client, $s);
+        $sess->counted !== null ? $ch->carry($sess->counted) : $countSet($ch, $ev === 'drive_' ? 'drive_lines' : 'clip_lines', $from);
+        for ($j = 0; $j < 3; $j++) {
+            (new ReflectionMethod($cls, 'audit'))->invoke($ch, $ev . 'test', ['j' => $j]);
+            $i === 0 && $j === 0 && $j = 3;                                       // (the first: one line, then replaced)
+        }
+        $ch instanceof Rdpdr && $ch->release();
+        $prev = $s;
+    }
+    $rows = static fn(string $s): array => MuDesk\Audit::search(['event' => $ev, 'q' => $s], 0, 5)['rows'];
+    $rlSeen[] = [array_map(static fn(string $s): int => count($rows($s)), $sids), $rows($sids[1])[0]['event'] ?? null, $rows($sids[1])[0]['note'] ?? null];
+    array_map(static fn($m) => $m->close(), $made);
+}
+check('sessions: the line that says the clipboard\'s or the shared folder\'s lines reached their limit written once, by the connection that gets there, also after a replacement near it',
+    $rlSeen, [[[1, 1, 0], 'drive_audit_cut', null], [[1, 1, 0], 'clip_test', 'later clipboard events not logged']]);
 // ... a quota the administrator sets during a session taken up by it (before, never while it lasted: sessions last days)
 $c7 = new Rdpdr($client, 'chantest', true, false, $dir);
 $st($c7, $dirp(0, 81, 0x00, $open('\cuota.bin', 0x2, 2, 0x40)));
@@ -4432,7 +4588,8 @@ MuDesk\Settings::save(['files_quota_mb' => $rtQuota]);
 check('drive: the shared folder itself never deleted nor renamed; its size counted at most every 30 s', $rtGot, [true, 0xC0000022, 0xC0000022, [true, true, true]]);
 $m->release();
 $a = new Rdpdr($client, 'aliastest', true, false, $dir);
-(new ReflectionProperty(Rdpdr::class, 'audited'))->setValue($a, 1999);
+$countSet($a, 'drive_lines', 1999);
+$cutN = count(MuDesk\Audit::search(['event' => 'drive_audit_cut'])['rows']);             // (those of other tests before)
 foreach (['\cut1', '\cut2', '\cut3'] as $i => $n) {
     $st($a, $dirp(0, 60 + $i, 0x00, $open($n, 0x1, 2, 0x1)));
     $st($a, $dirp($fid(), 63 + $i, 0x02, ''));
@@ -4440,7 +4597,7 @@ foreach (['\cut1', '\cut2', '\cut3'] as $i => $n) {
 $a->release();
 $cut = array_column(MuDesk\Audit::search(['event' => 'drive_'])['rows'], 'event', 'path');
 check('drive: at most 2,000 audit lines a session, then one line saying so', [isset($cut['/cut1']), isset($cut['/cut2']), isset($cut['/cut3']),
-    count(MuDesk\Audit::search(['event' => 'drive_audit_cut'])['rows'])], [true, false, false, 1]);
+    count(MuDesk\Audit::search(['event' => 'drive_audit_cut'])['rows']) - $cutN], [true, false, false, 1]);
 MuDesk\Files::removeAll('aliastest');
 // drive read at offsets past the end or of 2^63 and more (negative in PHP): no data from another place, no notice (fseek() was
 // not checked: Windows refused the read near 2^63, elsewhere the data came from the previous position) [tests/fuzz.php]
@@ -5709,6 +5866,55 @@ MuDesk\Rdp\Cliprdr::$filesMax = 65535;
 check('clipboard: remote file names safe in a ZIP (look-alikes, streams, devices, what Windows refuses); at most what a ZIP holds',
     [$kNames, count(json_decode(substr((string)$kf[count($kf) - 1], 1), true) ?? [])],
     [['______evil.exe_Zone', 'a\_CON.txt\b_stream', 'x_y_z_.lnk', '_'], 3]);
+// ... a download's audit line, and a copy's from the browser: the first 50 names, each cut to 260 characters, and how many
+// there were. Before (1.5.0), every name: a hostile server's 55,000 (each of 259 characters) wrote a line of 40 MB, which
+// every sign-in then read back whole and ran out of memory on (see Audit::fit)
+$clFrom = MuDesk\Audit::search(['event' => 'clip_'], 0, 1)['total'];
+[$kc, $k, $kf] = $mkClip();
+$k->onData($flist(pack('V', 0xC0A0) . $lname('FileGroupDescriptorW')));
+$k->onData($resp(pack('V', 3000) . str_repeat($fdesc(Text::toUtf16(str_repeat('名', 259))), 3000)));
+$k->fromBrowser('D');
+$clDir = MuDesk\Rdp\Cliprdr::tmpDir('cliptest');
+$clHad = is_dir($clDir);
+@mkdir($clDir, 0700, true);
+for ($i = 0; $i < 60; $i++) {
+    file_put_contents("$clDir/$i", 'x');
+}
+$k->fromBrowser('F' . json_encode(array_fill(0, 60, ['name' => str_repeat('é', 400) . '.txt', 'size' => 1])));
+$clHad || MuDesk\Files::remove($clDir);
+$clRows = array_slice(MuDesk\Audit::search(['event' => 'clip_'], 0, 2)['rows'], 0, 2);
+$clLen  = static fn(array $r): array => [$r['event'] ?? null, $r['count'] ?? null, count($r['files'] ?? []), max(array_map(static fn($n) => strlen((string)preg_replace('/./su', '.', (string)$n)), $r['files'] ?? [''])), isset($r['cut'])];
+check('clipboard: a list of files audited by its first 50 names, each cut to 260 characters, and how many (from the server and from the browser)',
+    [MuDesk\Audit::search(['event' => 'clip_'], 0, 1)['total'] - $clFrom, array_map($clLen, $clRows)],
+    [3, [['clip_to_remote', 60, 50, 264, false], ['clip_files_download', 3000, 50, 259, false]]]);   // (264: 260 and " (1)", its size)
+// ... the 2,000 lines of a session counted on from those of the connection before (made again in the same process: a guest
+// joining) and from what the session it replaces counted (Sessions::$counted), and kept in its registration 31 ahead: one
+// that replaces it while it still runs goes on from no fewer than it wrote. Before (1.5.0), from 0 at each connection
+$countSet($k, 'clip_lines', 1999);
+$clSeen = [];
+foreach ([$k, ['clip_lines' => 1999]] as $before) {
+    [$kc, $k2, $kf] = $mkClip();
+    $k2->carry($before);
+    $n = MuDesk\Audit::search(['event' => 'clip_'], 0, 1)['total'];
+    foreach (['Xuno', 'Xdos', 'Xtres'] as $x) {
+        $k2->fromBrowser($x);
+    }
+    $clSeen[] = [MuDesk\Audit::search(['event' => 'clip_'], 0, 1)['total'] - $n, MuDesk\Audit::search(['event' => 'clip_'], 0, 1)['rows'][0]['note'] ?? null];
+}
+$clSid = bin2hex(random_bytes(16));
+$clSA  = MuDesk\Sessions::register($clSid, ['uid' => 'cliptest', 'user' => 'cliptest', 'conn' => 'K', 'host' => 'h', 'wid' => 'cl-wid', 'token' => hash('sha256', 'cl-token')]);
+[$kc]  = $mkClip();
+$k3    = new MuDesk\Rdp\Cliprdr($kc, $clSid);
+foreach (['long', 'ready'] as $p) {
+    (new ReflectionProperty(MuDesk\Rdp\Cliprdr::class, $p))->setValue($k3, true);
+}
+for ($i = 0; $i < 40; $i++) {
+    $k3->fromBrowser("Xcopia $i");
+}
+$clSeen[] = MuDesk\Sessions::info($clSid)['clip_lines'] ?? null;
+$clSA->close();
+check('clipboard: the session\'s 2,000 lines counted on from its connection before and from the session it replaces; kept in its registration 31 ahead',
+    $clSeen, [[1, 'later clipboard events not logged'], [1, 'later clipboard events not logged'], 64]);
 // remote formats: 1000 entries read at most, also when they repeat one id (before, 1000 different ones: a 40 MB list of one
 // id over and over took 10 s); a long name without its end (Windows' are 255 characters at most) ends the list there
 [$kc, $k, $kf] = $mkClip();
@@ -8470,6 +8676,74 @@ check('gateway: an address refused for its guesses refused a made-up identifier,
         static fn($r) => strtotime((string)($r['t'] ?? 'now')) >= $gbFrom && ($r['ip'] ?? '') === '203.0.113.82'
             && in_array($r['reason'] ?? '', ['too_many_refused', 'identifier_unknown'], true)), 'reason')],
     [['00000000', '800759F8'], ['00000000', '00000000'], 20, ['too_many_refused']]);
+// a tunnel's refusals (here its client's network not allowed; also outside its hours, its identifier just taken by another):
+// audited within the limit of refusals of someone not signed in, 100 an hour from an address, then one line saying so; the
+// client refused each time all the same. Before (1.5.0), a line at each try without limit: a native client tries again by
+// itself, and one sending tunnels in a loop wrote up to 120 a minute
+$gdAl    = MuDesk\Store::read('auditlimit');
+$gdKeep  = MuDesk\Settings::get('clients');
+$gdFrom  = time();
+$gdTok   = MuDesk\RdGateway::issue($gUser, $gConn, 'wid-denied', '198.51.100.7')['token'];
+MuDesk\Store::update('auditlimit', static function (array &$a): void { $a = []; });
+MuDesk\Settings::save(['clients' => ['mode' => 'list', 'list' => ['127.0.0.1', '::1']]]);
+file_put_contents("$tmp/rdg-deny.php", '<?php require $argv[1]; $n = 0; for ($i = 0; $i < (int)$argv[3]; $i++) {'
+    . ' [$a, $b] = stream_socket_pair(PHP_OS_FAMILY === "Windows" ? STREAM_PF_INET : STREAM_PF_UNIX, STREAM_SOCK_STREAM, STREAM_IPPROTO_IP);'
+    . ' fwrite($a, hex2bin($argv[2])); ob_start(); MuDesk\RdGateway::serve($b, ["ip" => "203.0.113.83", "agent" => "test"]);'
+    . ' $n += str_contains((string)ob_get_clean(), pack("V", 0x800759F8)) ? 1 : 0; fclose($a); fclose($b); } echo $n;');
+$gdP   = proc_open([PHP_BINARY, '-d', 'display_errors=stderr', "$tmp/rdg-deny.php", "$app/src/bootstrap.php", bin2hex($gHello . $gTunnel($gdTok)), '105'],
+    [1 => ['pipe', 'w'], 2 => ['file', "$tmp/rdg-deny.err", 'w']], $gdPp);
+$gdRefused = (int)stream_get_contents($gdPp[1]);
+fclose($gdPp[1]);
+proc_close($gdP);
+MuDesk\Settings::save(['clients' => $gdKeep]);
+$gdRows = array_filter(MuDesk\Audit::search(['ip' => '203.0.113.83'], 0, 1000)['rows'], static fn($r) => ($r['ip'] ?? '') === '203.0.113.83' && strtotime((string)($r['t'] ?? 'now')) >= $gdFrom);
+MuDesk\Store::update('auditlimit', static function (array &$a) use ($gdAl): void { $a = $gdAl; });
+check('gateway: a tunnel\'s refusals audited within the limit of refusals of someone not signed in (100 an hour from an address, then one line saying so), each refused all the same',
+    [$gdRefused, array_count_values(array_map(static fn($r) => ($r['event'] ?? '') . ':' . ($r['reason'] ?? $r['scope'] ?? ''), $gdRows)),
+     MuDesk\RdGateway::find($gdTok) !== null, preg_grep('/(Warning|Notice|Deprecated|Fatal error)/', (array)@file("$tmp/rdg-deny.err")),
+     is_int(MuDesk\RdGateway::find($gdTok)['d'] ?? null)],                   // (marked refused: see the next check but one)
+    [105, ['audit_limited:ip' => 1, 'rdg_denied:client_not_allowed' => 100], true, [], true]);
+// ... and those of the WebSocket service (an unknown identifier, here), within the same limit (before, within its own only:
+// one a minute from an address, 30 a minute in all)
+[$gwP, $gwPipes, $gwPort] = $wsStart();
+$gwFrom = time();
+MuDesk\Store::update('auditlimit', static function (array &$a): void { $a = ['hour' => intdiv(time(), 3600), 'all' => 0, 'ip' => ['203.0.113.84' => 101]]; });
+$gwSeen = [];
+foreach (['203.0.113.84', '203.0.113.85'] as $gwIp) {
+    $gw = $gOpen($gwPort, str_repeat('C', 43), $gwIp);
+    $gwSeen[] = array_map($gHr, array_slice($gRead($gw, 2), 0, 2));
+    fclose($gw->s);
+}
+$wsEnd($gwP, $gwPipes);
+$gwRows = array_filter(MuDesk\Audit::search(['event' => 'rdg_denied'], 0, 1000)['rows'], static fn($r) => strtotime((string)($r['t'] ?? 'now')) >= $gwFrom);
+MuDesk\Store::update('auditlimit', static function (array &$a) use ($gdAl): void { $a = $gdAl; });
+check('gateway through the WebSocket service: its refusals audited within the limit of refusals of someone not signed in from an address',
+    [$gwSeen, array_values(array_map(static fn($r) => [$r['ip'] ?? null, $r['reason'] ?? null], $gwRows))],
+    [[['00000000', '800759F8'], ['00000000', '800759F8']], [['203.0.113.85', 'identifier_unknown']]]);
+// ... and a tunnel refused for what its identifier is for (here its client's network not allowed): its process marks the
+// identifier, and the service asks that itself before it starts another process for its next tries: refused the same, with
+// no process (the mark as the first one left it); once allowed, its tunnel opens and the mark goes. Before (1.5.0), a process
+// for each try, to be refused there: a client trying again by itself, or in a loop, 120 a minute from an address
+[$gpP, $gpPipes, $gpPort] = $wsStart();
+$gpKeep = MuDesk\Settings::get('clients');
+$gpTok  = MuDesk\RdGateway::issue($gUser, $gConn, 'wid-policy', '198.51.100.7')['token'];
+$gpTry  = static function () use ($gOpen, $gRead, $gHr, $gpPort, $gpTok): array {
+    $c = $gOpen($gpPort, $gpTok, '203.0.113.86');
+    $a = array_map($gHr, array_slice($gRead($c, 2), 0, 2));
+    fclose($c->s);
+    return $a;
+};
+MuDesk\Settings::save(['clients' => ['mode' => 'list', 'list' => ['127.0.0.1', '::1']]]);
+$gpSeen = [$gpTry(), $gpD = MuDesk\RdGateway::find($gpTok)['d'] ?? null];
+sleep(1);                                                                   // (a process now would mark it a second later)
+$gpSeen[] = [$gpTry(), $gpTry(), (MuDesk\RdGateway::find($gpTok)['d'] ?? null) === $gpD];
+MuDesk\Settings::save(['clients' => ['mode' => 'list', 'list' => ['127.0.0.1', '::1', '203.0.113.86']]]);
+$gpSeen[] = [$gpTry(), array_key_exists('d', (array)MuDesk\RdGateway::find($gpTok))];
+MuDesk\Settings::save(['clients' => $gpKeep]);
+$wsEnd($gpP, $gpPipes);
+check('gateway through the WebSocket service: an identifier its tunnel refused for its client\'s network refused again by the service, with no process, the same answer; allowed, its tunnel opens',
+    [$gpSeen[0], is_int($gpSeen[1]), $gpSeen[2], $gpSeen[3]],
+    [['00000000', '800759F8'], true, [['00000000', '800759F8'], ['00000000', '800759F8'], true], [['00000000', '00000000'], false]]);
 // before its tunnel, a client's frames through the WebSocket service: RDG_PRE_FRAMES at most (a megabyte of empty frames and
 // pings, closed with 1008), its socket not read past twice PRE_MAX meanwhile. Before, without end: each read and answered,
 // none counted toward PRE_MAX, and the service's loop held for them
@@ -11542,6 +11816,23 @@ if ($sockIn) {
         MuDesk\Audit::search(['event' => $ev])['rows']);
     check('sharing: a guest joining and leaving is audited (whose session, which link)', [$shareLog('share_join')[0] ?? null, $shareLog('share_leave')[0] ?? null],
         [['webuser', $shView['id'], 'view'], ['webuser', $shView['id'], 'view']]);
+    // ... a guest refused for the limit of all users: its line within the limit of refusals of someone not signed in from an
+    // address (before, one at each try, without one)
+    $sbKeep = MuDesk\Settings::get('max_sessions_total');
+    $sbAl   = MuDesk\Store::read('auditlimit');
+    MuDesk\Settings::save(['max_sessions_total' => 1]);
+    $sbBusy = static fn(): int => count(array_filter(MuDesk\Audit::search(['event' => 'share_join'], 0, 1000)['rows'], static fn($r) => ($r['reason'] ?? '') === 'busy'));
+    $sbSeen = [];
+    foreach ([101, 0] as $sbN) {
+        MuDesk\Store::update('auditlimit', static function (array &$a) use ($sbN): void { $a = ['hour' => intdiv(time(), 3600), 'all' => 0, 'ip' => ['127.0.0.1' => $sbN]]; });
+        $n = $sbBusy();
+        [$sbSt, $sbBody] = $wres($anon('rdp.php?a=watch', json_encode(['link' => "$shSid.{$shCtl['secret']}"])));
+        $sbSeen[] = [$sbSt, json_decode($sbBody, true)['error'] ?? null, $sbBusy() - $n];
+    }
+    MuDesk\Settings::save(['max_sessions_total' => $sbKeep]);
+    MuDesk\Store::update('auditlimit', static function (array &$a) use ($sbAl): void { $a = $sbAl; });
+    check('sharing: a guest refused for the limit of all users audited within the limit of refusals of someone not signed in from an address',
+        $sbSeen, [[503, 'busy', 0], [503, 'busy', 1]]);
     // a guest's input: a mouse move (input message, 1 event); with control only, on its own lane; nothing but keyboard, mouse, touch
     $gsend = static fn(string $secret, string $payload): int => $wres($anon("rdp.php?a=send&sid=$shSid", pack('V', 7) . $payload, "X-MuDesk-Share: $secret\r\n"))[0];
     $mouse = "\x01\x01\x20\x00\x08\x10\x00\x20\x00";
@@ -14410,6 +14701,35 @@ MuDesk\Files::delete($wu['id'], $hsF);
 MuDesk\Settings::save(['files_quota_mb' => $hsQuota]);
 check('session sent to another computer before its desktop is there: what the first opened in the shared folder closed, its room counted right',
     $hsSeen, [['sent to itself', 'activated'], 'taken', 0], json_encode($hsPre));
+// one that copies a text over and over (2,000 clipboard lines a session at most), then ends the session, at each connection;
+// the page connects again by itself (replacing the session that ended, with its token): its lines counted on from those its
+// registration held, kept ahead (1,120 for 1,100: see Cliprdr::audit). Before (1.5.0), from 0 at each connection: 2,000 lines
+// more each time (75 MB of a hostile one's), without end
+$hcSrv  = proc_open([PHP_BINARY, __DIR__ . '/fixtures/hostile_server.php', 'clip', $hsPem, '1100'], [1 => ['pipe', 'w'], 2 => ['file', $nul, 'w']], $hcPipes);
+$hcConn = MuDesk\Connections::save($wu['id'], ['host' => '127.0.0.1', 'port' => (int)trim((string)fgets($hcPipes[1])), 'security' => 'tls', 'user' => 'ana',
+    'clipboard' => true, 'drive' => false, 'printer' => false, 'audio' => false], null);
+$hcRun  = static function (array $more) use ($hcConn, $hsPem, $wport, $wsid, $wcsrf): array {   // [its sid, its token, how it ended]
+    $sid  = bin2hex(random_bytes(16));
+    $body = json_encode(['c' => $hcConn['id'], 'sid' => $sid, 'w' => 800, 'h' => 600, 'trust' => openssl_x509_fingerprint((string)file_get_contents($hsPem), 'sha256')] + $more);
+    $s    = fsockopen('127.0.0.1', $wport, $en, $es, 5);
+    fwrite($s, "POST /rdp.php?a=stream HTTP/1.0\r\nHost: 127.0.0.1\r\nUser-Agent: test\r\nCookie: MUDESKSID=$wsid\r\nX-CSRF: $wcsrf\r\n"
+        . "Content-Type: application/json\r\nContent-Length: " . strlen($body) . "\r\n\r\n$body");
+    stream_set_timeout($s, 60);
+    $buf = (string)stream_get_contents($s);                                     // (until its session ends: the server ends it)
+    fclose($s);
+    return [$sid, preg_match('/"token":"([^"]+)"/', $buf, $m) ? $m[1] : '', preg_match('/"end":"([^"]+)"/', $buf, $m) ? $m[1] : substr($buf, -300)];
+};
+$hc1    = $hcRun([]);
+$hc2    = $hcRun(['replaces' => $hc1[0], 'rtoken' => $hc1[1]]);
+proc_terminate($hcSrv);
+$hcSaid = array_values(array_filter(explode("\n", trim((string)stream_get_contents($hcPipes[1]))), 'strlen'));
+proc_close($hcSrv);
+MuDesk\Connections::delete($wu['id'], $hcConn['id']);
+$hcLines = static fn(string $sid): array => MuDesk\Audit::search(['event' => 'clip_from_remote', 'q' => $sid], 0, 1);
+[$hcA, $hcB] = [$hcLines($hc1[0]), $hcLines($hc2[0])];
+check('session with a hostile computer that copies over and over and ends the session: its 2,000 clipboard lines counted on in the session its page opens again',
+    [$hcA['total'], $hcB['total'], $hcB['rows'][0]['note'] ?? null, $hc1[1] !== '', $hcSaid], [1100, 880, 'later clipboard events not logged', true, ['activated', 'copied', 'activated', 'copied']],
+    json_encode([$hc1, $hc2]));
 
 // an upload's last piece that came cut short (the network gone, the web server handing over what it had): dropped, the file it
 // was to replace stays as it was (before, the cut one took its place). Here the server says 500 bytes more than it got

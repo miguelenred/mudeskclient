@@ -51,13 +51,46 @@ if (($extThere = $extOf()) !== $extHere) {
 }
 unset($extOf, $extHere, $extThere);
 
-$fail = 0;
+$fail    = 0;
+$ran     = [];      // the lines of the checks that ran (as PHP gives them: see notRun)
+$notHere = [];      // what does not run here: [its line, why, the part of a check it is ('': the checks of its block)]
 function check(string $name, mixed $got, mixed $want, string $note = ''): void   // ($note: said when it fails)
 {
-    global $fail;
+    global $fail, $ran;
+    $ran[debug_backtrace(DEBUG_BACKTRACE_IGNORE_ARGS, 1)[0]['line']] = true;
     $ok = $got === $want;
     $fail += $ok ? 0 : 1;
     echo ($ok ? 'OK   ' : 'FAIL ') . $name . ($ok ? '' : "\n     got  " . var_export($got, true) . "\n     want " . var_export($want, true) . ($note === '' ? '' : "\n     note " . substr($note, 0, 2000))) . "\n";
+}
+/**
+ * Whether what follows can run here ($can); when not, why, told at the end of the tests: another system, a PHP without an
+ * optional extension or a copy without its documentation is no failure, but never passed over in silence. For the checks of
+ * a block, "if (here(...)) {" on a line of its own; for a part of a check, with what it is ($part)
+ */
+function here(bool $can, string $why, string $part = ''): bool
+{
+    global $notHere;
+    $can || $notHere[] = [debug_backtrace(DEBUG_BACKTRACE_IGNORE_ARGS, 1)[0]['line'], $why, $part];
+    return $can;
+}
+/**
+ * The checks of $src (a battery's lines) that did not run ($ran: the lines of those that did), each as [its line, its name,
+ * why]: what the if (here(...)) around it said ($notHere; its block ends at the first "}" at its margin), null when none did.
+ * (Of a call over several lines, PHP 8.1 gives the last one, later versions the first)
+ */
+function notRun(array $src, array $ran, array $notHere): array
+{
+    $checks = array_keys(preg_grep('~^(?!\s*//).*(?<![\w$>:\'"])(?<!function )check\(~', $src));
+    $of     = static fn(int $line): ?int => array_reduce($checks, static fn(?int $was, int $c): ?int => $c < $line ? $c : $was);
+    $why    = [];
+    foreach (array_filter($notHere, static fn(array $n): bool => $n[2] === '') as [$line, $said]) {
+        $end = str_repeat(' ', strspn($src[$line - 1], ' ')) . '}';
+        for ($i = $line; isset($src[$i]) && !str_starts_with($src[$i], $end); $i++) {
+            $why[$i] = $said;
+        }
+    }
+    return array_map(static fn(int $c): array => [$c + 1, preg_match('~check\(\s*([\'"])(.*?)(?<!\\\\)\1~s', $src[$c] . ($src[$c + 1] ?? ''), $m) ? stripslashes($m[2]) : '', $why[$c] ?? null],
+        array_values(array_diff($checks, array_map($of, array_keys($ran)))));
 }
 
 // MS-NLMP 4.2.4 NTLMv2 test vectors
@@ -316,10 +349,11 @@ check('NCRUSH: every offset class and length symbol, through one lookup each; a 
     [35342, 'cdee3045fc69aae703f9dca2db674ed6', bin2hex("A\xE9NCR\0\0"), '5b5b5b5b', 'NCRUSH: bad length', 'NCRUSH: history overflow']);
 try {
     (new MuDesk\Rdp\Bulk())->decompress('xx', 0x24);
-    check('unknown bulk compression type refused', false, true);
+    $ncBad = 'taken';
 } catch (MuDesk\Rdp\ProtocolException) {
-    check('unknown bulk compression type refused', true, true);
+    $ncBad = 'refused';
 }
+check('unknown bulk compression type refused', $ncBad, 'refused');
 check('compression setting -> level announced', array_map([MuDesk\Rdp\Bulk::class, 'level'], [true, 'mppc', 'rdp6', 'rdp61', false, 'x']), [1, 1, 2, 3, 0, 0]);
 
 // no arguments in the stack traces (a password passed down would end up in the error log), whatever php.ini says
@@ -1768,6 +1802,7 @@ check('sessions: an id that is a path neither written nor removed', [MuDesk\Sess
 // own binds let another socket bind it too, another account's as well, which got some of the connections and the session's
 // secret with them; without the extension, the queue file
 $sockIn = PHP_OS_FAMILY !== 'Windows' || extension_loaded('sockets');
+$noSock = 'PHP for Windows without its sockets extension';
 $ts     = bin2hex(random_bytes(16));
 $tsess  = MuDesk\Sessions::register($ts, ['uid' => 'u-tcp', 'token' => 't']);
 $tmode  = (string)file_get_contents("$tmp/data/run/$ts.mode");
@@ -1788,7 +1823,7 @@ check('sessions: input through a socket (on Windows a local TCP port of its own 
     [PHP_OS_FAMILY === 'Windows' ? ($sockIn ? (bool)preg_match('/^tcp:\d+:[0-9a-f]{32}$/', $tmode) : $tmode === 'file') : $tmode === 'sock', $tOwn, $sentT, array_map('strlen', $gotT)],
     [true, PHP_OS_FAMILY === 'Windows' && $sockIn ? true : null, [true, true], [2, 2001]]);
 $tsess->close();
-if ($sockIn) {                                                     // (Windows without PHP's sockets extension: the queue file)
+if (here($sockIn, $noSock)) {                                      // (Windows without PHP's sockets extension: the queue file)
     // a session's input channel: over TCP (Windows: any process of this computer can connect) a connection that does not start
     // with the session's secret is let go as soon as its 32 bytes are there; one never finished after 10 s too, a guest's start
     // as well (before, one with "\0WATCH" in it was kept for good, and those without the secret until their 10 s: 128 of them, with
@@ -3050,6 +3085,7 @@ check('targets, all allowed: this computer\'s own addresses refused unless liste
 // DNS said). (Linux and this Windows resolve any *.localhost name to 127.0.0.1, which proves it; a system that resolves
 // none only shows nothing is reached)
 $mlh = (gethostbynamel('mudesk.localhost') ?: [null])[0];
+here($mlh !== null, 'mudesk.localhost resolves to nothing', 'targets, list: a name rule never to this computer: its name resolves to it');
 check('targets, list: what is listed, loopback too; names before the IP check; a name rule never to this computer unless its address is listed',
     [$targets('list', ['127.0.0.1', 'localhost'], ['127.0.0.1', 'LOCALHOST']),
      $targets('list', ['10.0.0.0/8', '*.localhost'], ['mudesk.localhost', 'localhost', '10.1.2.3', '11.0.0.1']),
@@ -3298,12 +3334,12 @@ foreach (['README.md', 'README.es.md'] as $f) {
 check('README: a link to the latest release next to the language link', $latest, []);
 // Docker Compose runs the image of this version (a tag that does not change), not "latest": a new version reached the
 // server without anyone asking for it (and not the code that was checked)
-if (is_file(__DIR__ . '/../compose.yaml')) {
+if (here(is_file(__DIR__ . '/../compose.yaml'), 'this copy has no compose.yaml')) {
     preg_match('~^\s*image:\s*ghcr\.io/miguelenred/mudeskclient:(\S+)\s*$~m', (string)file_get_contents(__DIR__ . '/../compose.yaml'), $cm);
     check('Docker Compose: the image of this version, not the latest', $cm[1] ?? null, MuDesk\VERSION);
 }
 // the Helm chart runs the image of this version too (its appVersion, the image's tag when none is given)
-if (is_file(__DIR__ . '/../deploy/helm/mudeskclient/Chart.yaml')) {
+if (here(is_file(__DIR__ . '/../deploy/helm/mudeskclient/Chart.yaml'), 'this copy has no Helm chart')) {
     preg_match('~^appVersion:\s*"?([^"\s]+)"?\s*$~m', (string)file_get_contents(__DIR__ . '/../deploy/helm/mudeskclient/Chart.yaml'), $hm);
     check('Helm chart: the image of this version', $hm[1] ?? null, MuDesk\VERSION);
 }
@@ -4681,20 +4717,21 @@ $link = static function (string $at) use ($lout): bool {
     return $rc === 0;
 };
 $made = $link("$lroot/lnk") && $link("$lroot/box/in");
+$noLink = 'no link can be made here';
 $lk   = new Rdpdr($client, 'linktest', true, false, $dir);
 $lks  = [$st($lk, $dirp(0, 50, 0x00, $open('\lnk\secret.txt', 0x1, 1, 0x40))), $st($lk, $dirp(0, 51, 0x00, $open('\lnk\new.txt', 0x2, 2, 0x40))),
          $st($lk, $dirp(0, 52, 0x00, $open('\own.txt', 0x1, 1, 0x40)))];
-$lgot = !$made ? 'no link could be made here' : [MuDesk\Files::path('linktest', 'lnk/secret.txt'), MuDesk\Files::path('linktest', 'lnk'),
+$lgot = !$made ? [] : [MuDesk\Files::path('linktest', 'lnk/secret.txt'), MuDesk\Files::path('linktest', 'lnk'),
     MuDesk\Files::list('linktest', 'lnk'), MuDesk\Files::move('linktest', 'own.txt', 'lnk/own.txt'), MuDesk\Files::mkdirs('linktest', '', ['lnk/sub']),
     $lks, file_exists("$lout/new.txt") || file_exists("$lout/sub") || file_exists("$lout/own.txt"),
     array_column(MuDesk\Files::zipEntries('linktest', '', ['box']) ?: [], 0), MuDesk\Files::size($lroot) === 3 + MuDesk\Files::ENTRY,   // (own.txt, and box: a folder counts)
     MuDesk\Files::path('linktest', 'own.txt') === "$lroot/own.txt"];
-if ($made) {
+if (here($made, $noLink)) {
     MuDesk\Files::remove("$lroot/box");
     $lgot[] = [is_dir("$lroot/box"), (string)@file_get_contents("$lout/secret.txt")];
+    check('shared folder: a link out of it never followed (web, remote drive, delete, ZIP, quota), the rest as before', $lgot,
+        [null, null, null, 'invalid_path', 'invalid_name', [0xC0000022, 0xC0000022, 0], false, ['box/'], true, true, [false, 'outside']]);
 }
-check('shared folder: a link out of it never followed (web, remote drive, delete, ZIP, quota), the rest as before', $lgot,
-    !$made ? 'no link could be made here' : [null, null, null, 'invalid_path', 'invalid_name', [0xC0000022, 0xC0000022, 0], false, ['box/'], true, true, [false, 'outside']]);
 // ... nor one that leads nowhere (its target gone): a Windows junction is no link to is_link(), and the walk up went past it
 // (an upload through it created its target, out of the folder)
 @mkdir("$lout/gone");
@@ -4704,9 +4741,9 @@ if (!$lgone && PHP_OS_FAMILY === 'Windows') {                                   
     $lgone = $rc === 0;
 }
 $lgone = $lgone && @rmdir("$lout/gone");                                         // (its target removed: it leads nowhere)
-check('shared folder: a link that leads nowhere refused too', !$lgone ? 'no link could be made here'
-    : [MuDesk\Files::confined($lroot, "$lroot/dangling/new.txt"), MuDesk\Files::path('linktest', 'dangling/new.txt')],
-    !$lgone ? 'no link could be made here' : [false, null]);
+if (here($lgone, $noLink)) {
+    check('shared folder: a link that leads nowhere refused too', [MuDesk\Files::confined($lroot, "$lroot/dangling/new.txt"), MuDesk\Files::path('linktest', 'dangling/new.txt')], [false, null]);
+}
 MuDesk\Files::removeAll('readtest');
 
 // audio formats answered in the server's order (Windows 11 never sent audio when the client moved IMA ADPCM before PCM)
@@ -6565,8 +6602,10 @@ for ($i = 0; $i < 5; $i++) {
 }
 $tr->close(['reason' => 'user']);
 $log = (string)file_get_contents("$tmp/data/trace/0123456789abcdef0123456789abcdef.log");
+$fmodes = PHP_OS_FAMILY !== 'Windows';
+$noMode = 'Windows has no such file permissions';
 check('trace: lines written', [substr_count($log, ' unknown '), str_contains($log, '"fast:bitmap":"5 msgs / 500 B"'), str_contains($log, ' end {"reason":"user"}'),
-    PHP_OS_FAMILY === 'Windows' || decoct(fileperms("$tmp/data/trace/0123456789abcdef0123456789abcdef.log") & 0777) === '600'], [3, true, true, true]);
+    !here($fmodes, $noMode, 'trace: its file readable by this account only') || decoct(fileperms("$tmp/data/trace/0123456789abcdef0123456789abcdef.log") & 0777) === '600'], [3, true, true, true]);
 $big = new MuDesk\Rdp\Trace('fedcba9876543210fedcba9876543210', []);
 for ($i = 0; $i < 70000; $i++) {
     $big->log('filler', ['x' => str_repeat('a', 100)]);
@@ -6575,7 +6614,7 @@ $big->close([]);
 check('trace: size limited to 8 MB', filesize("$tmp/data/trace/fedcba9876543210fedcba9876543210.log") < 8 * 1048576 + 200, true);
 // a store's new file this account's only from the moment it is made (seen by a chmod of the store's own namespace that looks
 // at it first): before, made with the umask (0644) and written, only then 0600
-if (PHP_OS_FAMILY !== 'Windows') {
+if (here($fmodes, $noMode)) {
     file_put_contents("$tmp/permwatch.php", '<?php namespace MuDesk { function chmod(string $f, int $m): bool { if (str_contains($f, "permcheck")) { $GLOBALS["seen"][] = decoct(fileperms($f) & 0777); } return \chmod($f, $m); } }'
         . ' namespace { require $argv[1]; MuDesk\Config::load($argv[2]); umask(0022); MuDesk\Store::update("permcheck", static function (array &$d): void { $d["x"] = 1; }); echo json_encode([$GLOBALS["seen"] ?? [], decoct(umask())]); }');
     $pwP = proc_open([PHP_BINARY, "$tmp/permwatch.php", __DIR__ . '/../src/bootstrap.php', "$tmp/config.php"], [1 => ['pipe', 'w'], 2 => ['pipe', 'w']], $pwPipes);
@@ -6587,7 +6626,7 @@ if (PHP_OS_FAMILY !== 'Windows') {
 // ... and a key file's (secret.php) before it takes its name, not only once its permissions are set (seen by a chmod of the
 // application's own namespace that looks at it first; the umask put back): before, made with the umask (0644), another
 // account of a shared server could read the server key in the moment between
-if (PHP_OS_FAMILY !== 'Windows') {
+if (here($fmodes, $noMode)) {
     @mkdir("$tmp/kw/data", 0700, true);
     file_put_contents("$tmp/kw/config.php", '<?php return ["data_dir" => ' . var_export("$tmp/kw/data", true) . '];');
     file_put_contents("$tmp/keywatch.php", '<?php namespace MuDesk { function chmod(string $f, int $m): bool { if (str_contains($f, "secret.php.")) { $GLOBALS["seen"][] = decoct(fileperms($f) & 0777); } return \chmod($f, $m); } }'
@@ -6602,7 +6641,7 @@ if (PHP_OS_FAMILY !== 'Windows') {
 touch("$tmp/data/trace/fedcba9876543210fedcba9876543210.log", time() - 8 * 86400);
 // (one gone between its listing and its date, removed by another request's cleanup: here a link that leads nowhere, where
 // links can be made; it gave a PHP warning)
-$trGone = @symlink("$tmp/data/trace/nothing", "$tmp/data/trace/" . str_repeat('7', 32) . '.log');
+$trGone = here(@symlink("$tmp/data/trace/nothing", "$tmp/data/trace/" . str_repeat('7', 32) . '.log'), $noLink, 'trace: no warning for one gone while they are removed');
 $trWarn = 0;
 set_error_handler(static function (int $no) use (&$trWarn): bool { $trWarn += (error_reporting() & $no) ? 1 : 0; return true; });   // (not those silenced with @)
 MuDesk\Rdp\Trace::cleanup();
@@ -7008,7 +7047,7 @@ $tlsAt('c:1', 'modern', 366 * 86400);
 Transport::tlsWorked('e:1', 'TLSv1.2');
 Transport::tlsWorked('f:1', 'TLSv1.1');
 $tlsKinds = [$tlsUnwritten, Transport::tlsSeen('a:1'), Transport::tlsSeen('b:1'), Transport::tlsSeen('c:1'), Transport::tlsSeen('d:1'), Transport::tlsSeen('e:1'),
-    Transport::tlsSeen('f:1'), decoct(fileperms($tlsFile) & 0777) === '600' || PHP_OS_FAMILY === 'Windows'];
+    Transport::tlsSeen('f:1'), !here($fmodes, $noMode, 'the file of the TLS each computer gives: readable by this account only') || decoct(fileperms($tlsFile) & 0777) === '600'];
 // ... its file damaged (a crash, edited by hand), or one that cannot be written: never a reason for a connection to fail
 file_put_contents($tlsFile, '{"cut');
 $tlsDamaged = [Transport::tlsSeen('b:1'), count(glob("$tlsFile.damaged-*") ?: [])];
@@ -7783,9 +7822,13 @@ MuDesk\Connections::delete($wu['id'], $vc['id']);
             count($ended) === 1 && ($ended[0]['reason'] ?? '') === ($mode === 'held' || ($mode === 'service' && $direct) ? 'stopped' : 'browser_closed'), $left, $nosSaid, $hugeSaid];
     };
     $wsCopy = PHP_OS_FAMILY === 'Linux' && function_exists('pcntl_fork') && function_exists('posix_kill');   // (PHP's command line on Linux has them)
+    $noCopy = 'only where a session is a copy of the service (Linux, PHP with pcntl)';
+    $noWin  = 'only on Windows';
     $wsSame = [true, 403, [101, true], [[1, '{"error":"csrf"}'], 8], [8, 1002], [], null, [101, true], true, true, '203.0.113.9', '256M'];
-    check('WebSocket service, a session a copy of it: another site refused; a refusal before the frames said as text, a message too large before it let go; no PHP warning of it or its sessions; a whole session as over HTTP (its frames, the client\'s address, its memory limit, of the service\'s sockets only its own browser\'s held by it, as it holds that connection itself, a key reaching the computer and none sent before its token, its end when the browser leaves, its process reaped)',
-        $wsCopy ? $wsRun([]) : 'no pcntl here', $wsCopy ? [...$wsSame, [], 1, 1, 'input 001e011e events 2', true, true, [], [8, 1008], [8, 1002]] : 'no pcntl here');
+    if (here($wsCopy, $noCopy)) {
+        check('WebSocket service, a session a copy of it: another site refused; a refusal before the frames said as text, a message too large before it let go; no PHP warning of it or its sessions; a whole session as over HTTP (its frames, the client\'s address, its memory limit, of the service\'s sockets only its own browser\'s held by it, as it holds that connection itself, a key reaching the computer and none sent before its token, its end when the browser leaves, its process reaped)',
+            $wsRun([]), [...$wsSame, [], 1, 1, 'input 001e011e events 2', true, true, [], [8, 1008], [8, 1002]]);
+    }
     check('WebSocket service, a session in a PHP started for it (no pcntl_fork; on Windows by its spawner, connected back): the same, that PHP given 256M (it started with more than nine of the service\'s descriptors open, none of its sockets held)',
         $wsRun(['-d', 'disable_functions=pcntl_fork']), [...$wsSame, ['memory_limit=256M'], 1, 0, 'input 001e011e events 2', true, true, [], [8, 1008], [8, 1002]]);
     // stopped (SIGTERM: systemd, a new install), the service closes its sessions' input: they end as when their browser goes
@@ -7797,22 +7840,30 @@ MuDesk\Connections::delete($wu['id'], $vc['id']);
     $wsStopDirect[6] = [8, 143];
     $wsStale = $wsSame;
     $wsStale[6] = [true];
-    check('WebSocket service stopped with sessions open: each ends as when its browser goes, the service out with 143; its code changed since it started: a PHP started for the next session',
-        $wsCopy ? [$wsRun([], 'service'), $wsRun([], 'stale')] : 'no pcntl here',
-        $wsCopy ? [[...$wsStopDirect, [], 1, 1, 'input 001e011e events 2', true, true, [], [8, 1008], [8, 1002]], [...$wsStale, ['memory_limit=256M'], 1, 0, 'input 001e011e events 2', true, true, [], [8, 1008], [8, 1002]]] : 'no pcntl here');
+    if (here($wsCopy, $noCopy)) {
+        check('WebSocket service stopped with sessions open: each ends as when its browser goes, the service out with 143; its code changed since it started: a PHP started for the next session',
+            [$wsRun([], 'service'), $wsRun([], 'stale')],
+            [[...$wsStopDirect, [], 1, 1, 'input 001e011e events 2', true, true, [], [8, 1008], [8, 1002]], [...$wsStale, ['memory_limit=256M'], 1, 0, 'input 001e011e events 2', true, true, [], [8, 1008], [8, 1002]]]);
+    }
     // (Windows) stopped by its Windows service (Ctrl+Break, as tools/windows sends it): the same, out with 143
-    check('WebSocket service on Windows stopped with sessions open (Ctrl+Break): each ends as when its browser goes, the service out with 143',
-        $wsWin ? $wsRun([], 'service') : 'not Windows', $wsWin ? [...($wsDirect ? $wsStopDirect : $wsStop), ['memory_limit=256M'], 1, 0, 'input 001e011e events 2', true, true, [], [8, 1008], [8, 1002]] : 'not Windows');
+    if (here($wsWin, $noWin)) {
+        check('WebSocket service on Windows stopped with sessions open (Ctrl+Break): each ends as when its browser goes, the service out with 143',
+            $wsRun([], 'service'), [...($wsDirect ? $wsStopDirect : $wsStop), ['memory_limit=256M'], 1, 0, 'input 001e011e events 2', true, true, [], [8, 1008], [8, 1002]]);
+    }
     // (macOS) stopped by launchd (SIGTERM): the same
-    $wsMac && check('WebSocket service on macOS stopped with sessions open (SIGTERM): each ends as when its browser goes, the service out with 143',
-        $wsRun([], 'service'), [...$wsStop, ['memory_limit=256M'], 1, 0, 'input 001e011e events 2', true, true, [], [8, 1008], [8, 1002]]);
+    if (here($wsMac, 'only on macOS')) {
+        check('WebSocket service on macOS stopped with sessions open (SIGTERM): each ends as when its browser goes, the service out with 143',
+            $wsRun([], 'service'), [...$wsStop, ['memory_limit=256M'], 1, 0, 'input 001e011e events 2', true, true, [], [8, 1008], [8, 1002]]);
+    }
     // a session that does not end when its browser leaves (held here), told to end STOP_AFTER later (SIGTERM): it ends through
     // rdp.php's own end, audited as stopped, its registration gone, its process reaped. Before, SIGTERM ended it at once: no
     // end audited, its files left until taken for stale
     $wsHeld = $wsSame;
     $wsHeld[6] = [true];
-    check('WebSocket service: a session that does not end when its browser leaves, told to end (SIGTERM): it ends through rdp.php\'s own end, audited as stopped, its registration gone, its process reaped',
-        $wsCopy ? $wsRun([], 'held') : 'no pcntl here', $wsCopy ? [...$wsHeld, [], 1, 1, 'input 001e011e events 2', true, true, [], [8, 1008], [8, 1002]] : 'no pcntl here');
+    if (here($wsCopy, $noCopy)) {
+        check('WebSocket service: a session that does not end when its browser leaves, told to end (SIGTERM): it ends through rdp.php\'s own end, audited as stopped, its registration gone, its process reaped',
+            $wsRun([], 'held'), [...$wsHeld, [], 1, 1, 'input 001e011e events 2', true, true, [], [8, 1008], [8, 1002]]);
+    }
 
     // the service on a port of its own, $args given ($patch: constants of a copy of it changed, to reach a limit at once;
     // $stdin: what it reads first; $conf: more of config.php's, kept there until $wsEnd): [its process, its pipes, the port
@@ -7898,7 +7949,7 @@ MuDesk\Connections::delete($wu['id'], $vc['id']);
     // connections)
     $extDir = (string)ini_get('extension_dir');
     $extDir = preg_match('~^([A-Za-z]:)?[\\\\/]~', $extDir) ? $extDir : dirname(PHP_BINARY) . '/' . $extDir;   // (relative: to PHP's folder)
-    if ($wsWin && (extension_loaded('sockets') || is_file("$extDir/php_sockets.dll"))) {
+    if (here($wsWin && (extension_loaded('sockets') || is_file("$extDir/php_sockets.dll")), 'only on Windows, with PHP\'s sockets extension in its folder')) {
         [$exP, $exPipes, , $exLine] = $wsStart(['--shard'], [], "$secret\n", ['-d', 'memory_limit=-1', ...($wsChildSockets ? [] : ['-d', 'extension=sockets'])]);
         preg_match('/listening on 127\.0\.0\.1:(\d+) /', $exLine, $exm);
         $exOther = isset($exm[1]) ? @stream_socket_server('tcp://127.0.0.1:' . $exm[1], $en, $es) : null;
@@ -7951,7 +8002,7 @@ MuDesk\Connections::delete($wu['id'], $vc['id']);
 
     // (Windows) its spawner gone: no connection taken any more (the page goes over HTTP: before, each was taken and refused
     // at once), and the service ends once its sessions did (exit 1: its Windows service starts it again)
-    if ($wsWin) {
+    if (here($wsWin, $noWin)) {
         [$sdP, $sdPipes, $sdPort] = $wsStart();
         $sdPid = (int)proc_get_status($sdP)['pid'];
         $sdPs  = "Get-CimInstance Win32_Process -Filter \"ParentProcessId=$sdPid\" | Where-Object { \$_.CommandLine -like '*--spawner*' } | ForEach-Object { Stop-Process -Id \$_.ProcessId -Force; 'killed' }";
@@ -7972,7 +8023,7 @@ MuDesk\Connections::delete($wu['id'], $vc['id']);
     // than PHP for Windows can wait on in one process (256 sockets: before, those past it were never answered), each
     // answered by one of three PHPs or more; the program ended, its PHPs end with it (its job)
     $csc = getenv('WINDIR') . '\Microsoft.NET\Framework64\v4.0.30319';
-    if ($wsWin && is_file("$csc\\csc.exe")) {
+    if (here($wsWin && is_file("$csc\\csc.exe"), 'only on Windows, with .NET\'s compiler (csc.exe)')) {
         $hostExe = "$tmp\\ws-host.exe";
         exec('"' . "$csc\\csc.exe" . '" /noconfig /nologo /target:exe /optimize+ "/out:' . $hostExe . '" "/reference:' . "$csc\\System.dll" . '" "/reference:'
             . "$csc\\System.ServiceProcess.dll" . '" "' . realpath(__DIR__ . '/../tools/windows/MuDeskClientWebSocket.cs') . '" 2>&1', $cscOut, $cscCode);
@@ -8562,7 +8613,9 @@ $gWant = ['open' => [101, [2, 5], ['00000000', '00000000']], 'auth' => [7, 0x0A]
                 'rdg_end:signed_out', 'rdg_start:']];
 check('gateway through the WebSocket service, a tunnel a copy of it (or a PHP started for it where there is no pcntl_fork; on Windows its spawner\'s): opened, the redirections refused told, the bytes both ways to that computer only, its next channels in the same tunnel (eight at most), one tunnel at a time, back within REJOIN of its close, an administrator\'s end and a sign-out closing it (its identifier gone), an unknown identifier and another computer refused, audited',
     $gRun(), $gWant);
-$wsCopy && check('gateway through the WebSocket service, a tunnel in a PHP started for it: the same', $gRun(['-d', 'disable_functions=pcntl_fork']), $gWant);
+if (here($wsCopy, 'the check before it is this one where a tunnel is no copy of the service')) {
+    check('gateway through the WebSocket service, a tunnel in a PHP started for it: the same', $gRun(['-d', 'disable_functions=pcntl_fork']), $gWant);
+}
 
 // a tunnel stopped by the service (Linux: SIGUSR1, its client gone unseen; SIGTERM, the service stopping; Windows: Ctrl+Break
 // to its process group): it ends as one does, audited with that reason, its registration removed, its identifier released
@@ -8622,9 +8675,11 @@ $gsRun = static function (int $sig) use ($gsRead, $gHello, $gTunnel, $gPkt, $gU1
         (MuDesk\RdGateway::find($t['token'])['a'] ?? 'x') === '', preg_grep('/(Warning|Notice|Deprecated|Fatal error)/', (array)@file("$tmp/rdg-serve.err"))];
 };
 $gsWant = static fn(string $why): array => [[2, 5], [7], [9], [0x10, '000004D4', 'end'], $why, true, true, []];
-check('gateway: a tunnel the service stops ends as one does, audited with why (its client gone unseen: Linux SIGUSR1, Windows Ctrl+Break; the service stopping: Linux SIGTERM), its registration removed, its identifier released',
-    $wsWin ? [$gsRun(0)] : ($wsCopy ? [$gsRun(SIGUSR1), $gsRun(SIGTERM)] : 'no pcntl here'),
-    $wsWin ? [$gsWant('client_left')] : ($wsCopy ? [$gsWant('client_left'), $gsWant('service_stopped')] : 'no pcntl here'));
+if (here($wsWin || $wsCopy, 'only on Windows, and on Linux with pcntl')) {
+    check('gateway: a tunnel the service stops ends as one does, audited with why (its client gone unseen: Linux SIGUSR1, Windows Ctrl+Break; the service stopping: Linux SIGTERM), its registration removed, its identifier released',
+        $wsWin ? [$gsRun(0)] : [$gsRun(SIGUSR1), $gsRun(SIGTERM)],
+        $wsWin ? [$gsWant('client_left')] : [$gsWant('client_left'), $gsWant('service_stopped')]);
+}
 // a reconnection from another address than its first tunnel's: refused by the tunnel itself, audited, not counted against
 // that address (no guess: its client's own reconnections after moving to another network would keep it out, a new file too)
 $geTok = MuDesk\RdGateway::issue($gUser, $gConn, 'wid-stop', '198.51.100.7')['token'];
@@ -9490,7 +9545,7 @@ check('WebSocket service: a server key replaced while it runs (a backup restored
 
 // (Linux) less memory available than MEM_RESERVE (here more than any computer has): new connections busy (503), their pages
 // over HTTP, as the Windows service does (before, sessions were started until the kernel ended processes to make room)
-if (PHP_OS_FAMILY === 'Linux') {
+if (here(PHP_OS_FAMILY === 'Linux', 'only on Linux')) {
     [$mrP, $mrPipes, $mrPort] = $wsStart([], ['MEM_RESERVE' => '1 << 60']);
     [$mr, $mrStatus] = $wsOpen($mrPort);
     fclose($mr);
@@ -9588,7 +9643,7 @@ check('gateway: a file downloaded before its user\'s password changed opens noth
 
 // (Windows) the sessions' spawner, its requests over a socket as the service now sends them: a burst of them past 64 KB
 // no longer ends it (before: "sent more than a request", and no session could start any more)
-if ($wsWin) {
+if (here($wsWin, $noWin)) {
     $spw = proc_open([PHP_BINARY, "$app/tools/ws-session.php", '--spawner'], [0 => ['socket'], 1 => ['pipe', 'w'], 2 => ['pipe', 'w']], $spwPipes,
         null, null, ['bypass_shell' => true]);
     $spwProof = bin2hex(random_bytes(16)) . "\n";                        // (the service's proof that the socket is its own)
@@ -9776,7 +9831,7 @@ MuDesk\Settings::signingCertificate(null);
 // however it ends; a certificate it cannot read said. On Linux (other loopback addresses than 127.0.0.1, /proc): more
 // connections not past their head than PRE_PER_IP from one address, or PRE_MAX from all, closed at once; at MAX_CONNS the
 // next one waits, its CPU idle meanwhile; no TLS and no head within OPEN_TIME: closed (here 2, 3, 4 and 6 s)
-if (!$wsWin) {
+if (here(!$wsWin, 'not on Windows: the service starts it on Linux and macOS')) {
     [$tlsCrt, $tlsKey] = $sgCert($sgKeyOpt, 30);
     file_put_contents("$tmp/gw-tls.crt", $tlsCrt);
     file_put_contents("$tmp/gw-tls.key", $tlsKey);
@@ -9852,7 +9907,7 @@ if (!$wsWin) {
     $tlsRes = ['up' => $tlsWait(static fn(): bool => $tlsUp($tlsPort), 15)];
     // its descriptors: none of the service's sockets, its own listening one only (once the checks above are gone)
     $tlsFront = $tlsPid();
-    $tlsRes['sockets'] = !$tlsLinux || $tlsWait(static fn(): bool => $tlsFront > 0
+    $tlsRes['sockets'] = !here($tlsLinux, 'only on Linux (/proc)', 'gateway over HTTPS of its own: none of the service\'s sockets held') || $tlsWait(static fn(): bool => $tlsFront > 0
         && count(array_filter(glob("/proc/$tlsFront/fd/*") ?: [], static fn(string $f): bool => str_starts_with((string)@readlink($f), 'socket:'))) === 1, 3);
     // a whole tunnel; 2 MB from the computer while its client reads nothing for a second, then all of it, in order (its
     // user and connection as they are now: tests above changed the user's password)
@@ -9929,8 +9984,8 @@ if (!$wsWin) {
     $tlsRes['audited'] = [array_values(array_unique(array_column($rows, 'ip'))), in_array('rdg_start', array_column($rows, 'event'), true),
         in_array('identifier_unknown', array_column($rows, 'reason'), true)];
     // the limits (Linux: 127.0.0.2 and 127.0.0.3 are this computer's too)
-    $lim = 'no other loopback addresses here';
-    if ($tlsLinux) {
+    $lim = null;
+    if (here($tlsLinux, 'only on Linux (other loopback addresses than 127.0.0.1)', 'gateway over HTTPS of its own: its limits')) {
         $raw   = static fn(string $from) => @stream_socket_client("tcp://127.0.0.1:$tlsPort", $en, $es, 2, STREAM_CLIENT_CONNECT, $tlsCtx($from));
         $ended = static function ($s, float $secs): bool|string {                   // whether the front closed $s within $secs
             if ($s === false) {
@@ -10004,7 +10059,7 @@ if (!$wsWin) {
             'refused' => ['HTTP/1.1 404 Not Found', 'HTTP/1.1 404 Not Found', 'HTTP/1.1 431', 'HTTP/1.1 431', 'HTTP/1.1 400 Bad Request'],
             'renewed' => [true, true, true], 'audited' => [['127.0.0.1'], true, true],
             'limits' => $tlsLinux ? ['one_address' => true, 'all' => true, 'kept' => [false, false], 'relay' => [101, [2]], 'full' => false, 'idle' => true, 'room' => true,
-                'open_time' => true] : 'no other loopback addresses here',
+                'open_time' => true] : null,
             'restarted' => [true, true, true], 'moved' => [true, true], 'removed' => [true], 'unreadable' => true, 'with_service' => true]);
     // The front alone (started as the service starts it, --parent), before a plain server that plays the service at
     // websocket_listen's port: what each side gets, byte for byte. The head passed on as the service takes it, and the
@@ -11764,7 +11819,7 @@ check('connections from before the gateway: the same target, their password and 
 
 // (sharing needs a socket of the session's own: on Windows without PHP's sockets extension its input is the queue file, and
 // no link is made, said so to the page)
-if ($sockIn) {
+if (here($sockIn, $noSock)) {
     // sharing a session: a link (only its secret's SHA-256 in the session's file); a guest's view over the web without an account,
     // sent the session from its admission on; the guest's input with control on a lane of its own, refused for view only and for
     // anything but keyboard, mouse and touch; a revoked link lets its guest go at once; the owner's page cannot send what is not
@@ -11994,7 +12049,8 @@ if ($sockIn) {
     check('connection broker: a guest joining connects the session again to the computer the broker sent it to, not to the broker', $rjSaid,
         ['redirect sent', 'target Cookie: mstshash=ana cluster=13 session=42 user=ana password=Galleta-1',
          'target Cookie: mstshash=ana cluster=13 session=42 user=ana password=Galleta-1']);
-} else {
+}
+if (here(!$sockIn, 'only with PHP for Windows without its sockets extension')) {
     $shSid  = bin2hex(random_bytes(16));
     $shSess = MuDesk\Sessions::register($shSid, ['uid' => $wu['id'], 'user' => 'webuser', 'conn' => 'Shared PC', 'host' => '127.0.0.1', 'token' => hash('sha256', 'owner-token')]);
     check('sharing (Windows without PHP\'s sockets extension): no link, the session\'s input being its queue file',
@@ -13040,7 +13096,7 @@ $bkSeen[] = [$size === strlen($raw1), str_starts_with($raw1, MuDesk\Backup::MAGI
 // what it writes, for the server's account only (before, the process's mask: a restored secret.php readable by the other
 // accounts of a shared server); a disk that fills up: refused, nothing taken as read (before, put in place cut short)
 BkFullDisk::$room = 200000;
-$bkSeen[] = [PHP_OS_FAMILY === 'Windows' || (fileperms("$bk/out1/secret.php") & 0777) === 0600, @MuDesk\Backup::extract("$bk/b1", 'Clave-de-copia-1', 'bkfull://out')];
+$bkSeen[] = [!here($fmodes, $noMode, 'backup: what is restored readable by this account only') || (fileperms("$bk/out1/secret.php") & 0777) === 0600, @MuDesk\Backup::extract("$bk/b1", 'Clave-de-copia-1', 'bkfull://out')];
 // a file gone meanwhile left out (as in a backup made a moment later); one that cannot be read, or grows shorter while it is
 // read: the backup ends there, without its last chunk, refused whole (before, zeros in its place, and taken for good)
 $bkWrite("$bk/b5", [['users.json', "$bk/data/users.json"], ['hosts/ido.json', "$bk/data/hosts/ido.json"]]);
@@ -15461,10 +15517,7 @@ $log = (string)file_get_contents("$papp/server.log");
 // (PHP 8.1's built-in server at GitHub, Ubuntu and Windows, stops on running out of memory before any page is sent, also
 // without exit() in the shutdown function; it is a development server only. There the out-of-memory page is said not
 // checkable instead of failing: it is checked with PHP 8.1 elsewhere and with 8.2 to 8.6 everywhere)
-$oomHere = !($s5 === 0 && PHP_VERSION_ID < 80200);
-if (!$oomHere) {
-    echo "NOTE out-of-memory page not checkable here: PHP " . PHP_VERSION . "'s built-in server stopped on it\n";
-}
+$oomHere = here(!($s5 === 0 && PHP_VERSION_ID < 80200), 'PHP ' . PHP_VERSION . '\'s built-in server stopped on it', 'error page: that of a PHP out of memory');
 check('error page: an exception or a fatal error (out of memory) gives our page, never the trace (logged)', [
     $s4, str_contains($b4, '<h1>Algo ha fallado</h1>'), $leaks($b4), $oomHere ? $s5 : 500, !$oomHere || str_contains($b5, '<h1>Something went wrong</h1>'), $oomHere && $leaks($b5),
     $s6, $b6, str_contains($log, 'secret detail'), str_contains($log, 'Allowed memory size')],
@@ -15524,10 +15577,8 @@ $tpost = static function (string $body, string $path = 'ok/public/api.php') use 
 proc_terminate($tweb);
 proc_close($tweb);
 $tlog    = (string)file_get_contents("$papp/tmp-server.log");
-$dropped = !str_contains($tb1, '"build"');
-if (!$dropped) {
-    echo "NOTE body dropped by PHP not checkable here: it found a temporary folder anyway (upload_tmp_dir, sys_temp_dir, system, display_startup_errors: $tini)\n";
-}
+$dropped = here(!str_contains($tb1, '"build"'), "PHP found a temporary folder anyway (upload_tmp_dir, sys_temp_dir, system, display_startup_errors: $tini)",
+    'PHP without a writable temporary folder: the body it drops');
 check('PHP without a writable temporary folder: a body over 16 KB it dropped is refused with tmp_dir (and logged), a small one goes',
     [$dropped ? $ts1 : 500, $dropped ? $tb1 : '{"error":"tmp_dir"}', $ts3, $tb3, str_contains($tlog, 'cannot write to its temporary folder'), $ts2,
         isset(json_decode($tb2, true)['build'])],
@@ -15863,7 +15914,7 @@ touch(MuDesk\Config::dir('tmp/restore-old-0123456789ab'), $ago);
 $legacyAt   = sys_get_temp_dir() . '/mudesk-' . str_repeat('f', 32) . '.sock';
 $legacyLive = in_array('unix', stream_get_transports(), true) ? @stream_socket_server('unix://' . $legacyAt, $en, $es) : false;
 $legacyLive !== false && touch($legacyAt, $ago);
-$legacyLive === false && print("NOTE no Unix sockets in this PHP: a live socket named as before not checked here\n");
+here($legacyLive !== false, 'no Unix sockets in this PHP', 'housekeeping: a live socket named as before kept');
 @unlink(MuDesk\Config::dir('run/maintenance'));
 MuDesk\Maintenance::maybe();                     // due: runs
 $legacyKept = $legacyLive === false || file_exists($legacyAt);
@@ -15887,8 +15938,7 @@ check('sessions: a socket of the temporary folder in /tmp when its path there is
     ['/' . str_repeat('x', $sdFit - 1), PHP_OS_FAMILY === 'Windows' ? '/' . str_repeat('x', $sdFit) : '/tmp', true]);
 // ... and, with a temporary folder that long (made so with sys_temp_dir), the housekeeping finds there one that a session
 // that ended left (before, it looked for it in the long folder)
-$sdSeen = [['/tmp', false], ''];
-if (PHP_OS_FAMILY !== 'Windows') {
+if (here(PHP_OS_FAMILY !== 'Windows', 'not on Windows: its sessions have no socket files')) {
     $sdLongTmp = "$tmp/" . str_repeat('t', 60);
     @mkdir($sdLongTmp);
     $sdP = proc_open([PHP_BINARY, '-d', "sys_temp_dir=$sdLongTmp", '-r', 'require $argv[1]; MuDesk\Config::load($argv[2]);'
@@ -15899,8 +15949,8 @@ if (PHP_OS_FAMILY !== 'Windows') {
     proc_close($sdP);
     @unlink('/tmp/' . MuDesk\Sessions::tmpPrefix() . str_repeat('c', 32) . '.sock');
     @rmdir($sdLongTmp);
+    check('housekeeping: a dead session\'s socket of a temporary folder too long for one found in /tmp, where it is', $sdSeen, [['/tmp', false], '']);
 }
-check('housekeeping: a dead session\'s socket of a temporary folder too long for one found in /tmp, where it is', $sdSeen, [['/tmp', false], '']);
 $tmpOwn = [str_starts_with(basename(MuDesk\Sessions::tmpSock($deadS)), MuDesk\Sessions::tmpPrefix()), MuDesk\Sessions::tmpPrefix() !== 'mudesk-0123456789ab-',
     (bool)preg_match('/^mudesk-[0-9a-f]{12}-$/', MuDesk\Sessions::tmpPrefix())];
 @unlink(MuDesk\Sessions::sockDir() . '/mudesk-0123456789ab-' . $deadS . '.sock');
@@ -15911,7 +15961,7 @@ check('housekeeping: unfinished writes, dead sessions (their files, folder and s
 // .last too, the umask put back (before, made with the umask: 0644, and another account of a shared server could open a
 // store's lock and hold it, every sign-in waiting, or read the audit); those an earlier version left so, made this account's
 // only by the housekeeping
-if (PHP_OS_FAMILY !== 'Windows') {
+if (here($fmodes, $noMode)) {
     @mkdir("$tmp/lk/data", 0700, true);
     file_put_contents("$tmp/lk/config.php", '<?php return ["data_dir" => ' . var_export("$tmp/lk/data", true) . '];');
     file_put_contents("$tmp/lkwatch.php", '<?php require $argv[1]; umask(0022); MuDesk\Config::load($argv[2]);'
@@ -15947,7 +15997,7 @@ if (PHP_OS_FAMILY !== 'Windows') {
 // once (retry=0), there and in every example of the documentation
 $apDocs = [];
 foreach (['docker/apache.conf', 'docs/HOSTING.md', 'docs/es/HOSTING.md', 'docs/WEBSOCKET.md', 'docs/es/WEBSOCKET.md'] as $apF) {
-    if (is_file(__DIR__ . "/../$apF")) {                                 // (an installation may go without its documentation)
+    if (here(is_file(__DIR__ . "/../$apF"), 'this copy has no such file', "Apache: the WebSocket service tried at once after a restart, in $apF")) {
         preg_match_all('~ProxyPass ws://\S+?(?:ws|Gateway/)(?= |`|\s)(?! retry=0)~', (string)file_get_contents(__DIR__ . "/../$apF"), $apM);
         $apDocs = [...$apDocs, ...array_map(static fn(string $l): string => "$apF: $l", $apM[0])];
     }
@@ -15967,5 +16017,22 @@ MuDesk\Files::remove($tmp);
 $ownTidy();
 check('the tests leave config.php\'s data folder (or the project\'s own) as it was', $ownList(), $ownHad);
 
-echo $fail === 0 ? "\nAll tests passed\n" : "\n$fail test(s) failed\n";
+// what did not run here, and why: said, and no "All tests passed" then (before 1.6.0, without PHP's sockets extension 13
+// checks of the sessions' input and of sharing were passed over in silence, and others said OK without having run). A
+// check left out without a reason fails here: one more inside an "if" of its own, an exception that jumps over it...
+$nrSrc = ['check' . "('one',", '    1, 1);', "if (here(false, 'no x')) {", '    check' . "('two', 1, 1);", '    if ($y) {', '        check' . "('it\\'s three',", '            1, 1);', '    }',
+    '}', 'if ($z) {', '    check' . "('four', 1, 1);", '}'];
+check('the tests that did not run told with why, one left out in silence told apart', [notRun($nrSrc, [2 => true], [[3, 'no x', ''], [1, 'no y', 'a part']]), notRun($nrSrc, [1 => true, 4 => true, 6 => true, 11 => true], [])],
+    [[[4, 'two', 'no x'], [6, "it's three", 'no x'], [11, 'four', null]], []]);
+$left = notRun(array_slice((array)file(__FILE__), 0, __LINE__ - 1), $ran, $notHere);
+check('every check of these tests ran, or said why not', array_values(array_filter($left, static fn(array $l): bool => $l[2] === null)), []);
+$whys = [];
+foreach ([...$left, ...array_map(static fn(array $n): array => [$n[0], $n[2], $n[1]], array_filter($notHere, static fn(array $n): bool => $n[2] !== ''))] as [, $what, $why]) {
+    $whys[$why ?? 'no reason given'][] = strlen($what) > 150 ? substr($what, 0, 147) . '...' : $what;
+}
+foreach ($whys as $why => $what) {
+    echo "\nNot run: $why\n  - ", implode("\n  - ", array_unique($what)), "\n";
+}
+$skipped = array_sum(array_map(static fn(array $what): int => count(array_unique($what)), $whys));
+echo $fail > 0 ? "\n$fail test(s) failed\n" : ($skipped > 0 ? "\nEvery test run here passed; $skipped not run here, said above with why\n" : "\nAll tests passed\n");
 exit($fail === 0 ? 0 : 1);

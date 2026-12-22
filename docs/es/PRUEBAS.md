@@ -18,7 +18,7 @@ En GitHub, `.github/workflows/tests.yml` se ejecuta en cada envío y pull reques
 
 En el equipo de pruebas con Windows las mismas baterías de PHP pasan también con las compilaciones oficiales para Windows de PHP 8.1.34, 8.2.35, 8.3.33, 8.4.27, 8.5.12 y 8.6.0 (x64, solo con la extensión `openssl` activada, la 8.3 también con `sockets`, `error_reporting=-1`), sin ningún aviso, notice ni deprecación; `php -l` pasa en todos los ficheros PHP con cada una.
 
-`tests/run.php` arranca otros PHP (el servidor web, el servicio WebSocket y sus sesiones, los simuladores) sin opciones `-d`, como los arranca la pasarela: cargan lo que diga su `php.ini`. Se para en el acto (salida 2) si fueran a cargar otras extensiones (`sockets`, `pcntl`, `openssl`) que él, por ejemplo con `php -d extension=sockets tests/run.php`: lo que probaría no sería lo que se ejecuta. Pon la extensión en un `php.ini` que lean todos (`PHPRC` con su carpeta).
+`tests/run.php` arranca otros PHP (el servidor web, el servicio WebSocket y sus sesiones, los simuladores) sin opciones `-d`, como los arranca la pasarela: cargan lo que diga su `php.ini`. Se para en el acto (salida 2) si fueran a cargar otras extensiones (`sockets`, `pcntl`, `openssl`) que él, por ejemplo con `php -d extension=sockets tests/run.php`: lo que probaría no sería lo que se ejecuta. Pon la extensión en un `php.ini` que lean todos (`PHPRC` con su carpeta). Lo que no se puede ejecutar en un equipo (una prueba de otro sistema, o que necesita `sockets`, un enlace simbólico, permisos de fichero…) sale al final con su motivo, y la última línea dice entonces cuántas fueron, no «All tests passed»; el código de salida sigue siendo 0. Una prueba que se quede fuera sin motivo hace fallar.
 
 | Orden | Qué comprueba |
 |---|---|

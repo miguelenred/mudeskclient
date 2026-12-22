@@ -18,7 +18,7 @@ On GitHub, `.github/workflows/tests.yml` runs on every push and pull request (on
 
 On the Windows test computer the same PHP suites also pass with the official Windows builds of PHP 8.1.34, 8.2.35, 8.3.33, 8.4.27, 8.5.12 and 8.6.0 (x64, only the `openssl` extension enabled, 8.3 with `sockets` too, `error_reporting=-1`), with no warning, notice or deprecation; `php -l` passes on every PHP file with each one.
 
-`tests/run.php` starts other PHPs (the web server, the WebSocket service and its sessions, the fixtures) without `-d` options, as the gateway starts them: they load what their `php.ini` says. It stops at once (exit 2) when they would load other extensions (`sockets`, `pcntl`, `openssl`) than itself, say with `php -d extension=sockets tests/run.php`: what it tested would not be what runs. Give the extension in a `php.ini` they all read instead (`PHPRC` set to its folder).
+`tests/run.php` starts other PHPs (the web server, the WebSocket service and its sessions, the fixtures) without `-d` options, as the gateway starts them: they load what their `php.ini` says. It stops at once (exit 2) when they would load other extensions (`sockets`, `pcntl`, `openssl`) than itself, say with `php -d extension=sockets tests/run.php`: what it tested would not be what runs. Give the extension in a `php.ini` they all read instead (`PHPRC` set to its folder). What cannot run on a computer (a test of another system, or one that needs `sockets`, a symbolic link, file permissions…) is listed at the end with why, and the last line then says how many they were, not "All tests passed"; the exit code stays 0. A test left out without a reason fails.
 
 | Command | What it checks |
 |---|---|

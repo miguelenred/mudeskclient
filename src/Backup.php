@@ -130,22 +130,30 @@ final class Backup
             }
         }
         foreach (self::DIRS as $d) {
-            if ((in_array($d, self::OPTIONAL, true) && !in_array($d, $with, true)) || !is_dir("$root/$d")) {
+            if (in_array($d, self::OPTIONAL, true) && !in_array($d, $with, true)) {
                 continue;
             }
             // (a recording whose session goes on stays out: no administrator follows a live session, see rdp.php's replay)
             $live = $d === 'recordings' ? array_flip(array_column(Recording::all(Recording::live(...)), 'id')) : [];
-            foreach (self::walk("$root/$d") as $file) {
-                if (isset($live[pathinfo($file, PATHINFO_FILENAME)])) {
-                    continue;
-                }
-                $name = substr($file, strlen($root) + 1);
-                if (self::allowed($name)) {
-                    $out[] = [$name, $file];
+            foreach (self::under($d) as $e) {
+                if (!isset($live[pathinfo($e[1], PATHINFO_FILENAME)])) {
+                    $out[] = $e;
                 }
             }
         }
         return $out;
+    }
+
+    /** The files of folder $d (of DIRS) a backup of now carries, as entries(). */
+    private static function under(string $d): \Generator
+    {
+        $root = Config::dir();
+        foreach (is_dir("$root/$d") ? self::walk("$root/$d") : [] as $file) {
+            $name = substr($file, strlen($root) + 1);
+            if (self::allowed($name)) {
+                yield [$name, $file];
+            }
+        }
     }
 
     /**
@@ -188,12 +196,18 @@ final class Backup
      * written as zeros, and the backup taken for good (a secret.php so restored stopped the whole installation). Except a
      * user's file or a recording (OPTIONAL) that grows shorter: what is missing of it is written as zeros (its user deleted or
      * emptied it meanwhile). Before, that made the whole backup fail: a user could keep every backup from being taken.
+     * It throws too when a restore puts other data in place meanwhile (one waits for the requests in progress, not for ever):
+     * before, the backup went on with some files of each, the keys of one and what the other had encrypted.
      */
     public static function write($out, string $key, string $salt, array $manifest, array $entries): int
     {
         $total = (int)fwrite($out, self::MAGIC . $salt . pack('N', self::ROUNDS));
         [$buf, $index] = ['', 0];
-        $emit = static function (string $plain, bool $last) use ($out, $key, &$index, &$total): void {
+        $before = self::restored();
+        $emit   = static function (string $plain, bool $last) use ($out, $key, $before, &$index, &$total): void {
+            if (self::restored() !== $before) {
+                throw new \RuntimeException('a backup was restored meanwhile');
+            }
             $nonce = random_bytes(12);
             $ct    = (string)openssl_encrypt($plain, 'aes-256-gcm', $key, OPENSSL_RAW_DATA, $nonce, $tag, self::MAGIC . pack('NC', $index, $last ? 1 : 0), 16);
             $total += (int)fwrite($out, pack('NC', strlen($ct), $last ? 1 : 0) . $nonce . $ct . $tag);
@@ -206,16 +220,22 @@ final class Backup
                 $buf = (string)substr($buf, self::CHUNK);
             }
         };
-        $json = (string)json_encode($manifest + ['files' => count($entries)], Http::JSON);
-        $push(pack('n', 9) . '.manifest' . pack('J', strlen($json)) . $json);
         // the audit as it was at one moment, under its lock: each day as long as it was then, its other files (.last) as they
         // were then. Before, a day and .last were read at different moments (a chunk sent to a slow browser between them): a
-        // line written meanwhile was named by .last and missing from its day, and the restored log failed its verification
+        // line written meanwhile was named by .last and missing from its day, and the restored log failed its verification.
+        // Its days are held until this returns (Audit::holdDays), and one begun since $entries were listed is taken too
         $snap  = [];
         $audit = array_filter($entries, static fn(array $e): bool => str_starts_with((string)$e[0], 'audit/'));
+        $all   = $audit !== [] ? Audit::holdDays() : false;
         if ($audit !== [] && ($l = @Store::lockFile(Config::dir('audit/.lock'))) !== false) {
             try {
                 if (flock($l, LOCK_SH)) {
+                    $listed = array_column($audit, 1, 0);
+                    foreach (self::under('audit') as $e) {
+                        if (!isset($listed[$e[0]])) {
+                            $audit[] = $entries[] = $e;
+                        }
+                    }
                     foreach ($audit as [$name, $path]) {
                         clearstatcache(true, $path);
                         $v = str_ends_with($name, '.jsonl') ? @filesize($path) : @file_get_contents($path);
@@ -229,6 +249,8 @@ final class Backup
                 fclose($l);
             }
         }
+        $json = (string)json_encode($manifest + ['files' => count($entries)], Http::JSON);
+        $push(pack('n', 9) . '.manifest' . pack('J', strlen($json)) . $json);
         foreach ($entries as [$name, $path]) {
             if (is_string($snap[$name] ?? null)) {
                 $push(pack('n', strlen($name)) . $name . pack('J', strlen($snap[$name])) . $snap[$name]);
@@ -469,6 +491,7 @@ final class Backup
         if ($gate !== false && !$held) {
             error_log('MuDeskClient: a restore went ahead with requests still running');
         }
+        @file_put_contents(Config::dir('run/restored'), bin2hex(random_bytes(8)));   // (a backup being taken ends there: write())
         try {
             return self::put($dir, $with, $live, $old, $flag);
         } finally {
@@ -570,6 +593,12 @@ final class Backup
     {
         $t = (int)@file_get_contents(Config::dir('run/restoring'));
         return $t > 0 && time() - $t < 300;
+    }
+
+    /** What says that a restore has begun to move the data: another each time ('' when none has). */
+    private static function restored(): string
+    {
+        return (string)@file_get_contents(Config::dir('run/restored'));
     }
 
     private static function readFull($h, int $n): string

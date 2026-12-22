@@ -17,8 +17,10 @@ namespace MuDesk;
  * that loads proves it again while it is still readable). The code changes each time it is looked at; on PHP's built-in
  * server, which never asks itself, every 10 minutes (before, it never had one there, and no browser could stop it).
  *
- * Where it was found readable (the address, port, name and folder) is kept, and asked again with the request's: a request
- * with another name or path (another of the server's names, a path after the script's) never finds it protected alone.
+ * Where this site answered, or was found readable (the address, port, name and folder), is kept, and asked again with the
+ * request's: a request with another name or path (another of the server's names, a path after the script's) never finds it
+ * protected alone (before, only where it was found readable: with the name of a neighbour's site that gives a copy of OURS,
+ * a folder that had just become readable went on as protected).
  *
  * What a request names can steer where the server asks (a web server builds its name from the request's Host; its port is
  * never taken from the request, see target), so only this site's answers count: readable only with the file's code now (no other site has it), protected only where
@@ -38,7 +40,7 @@ final class Exposure
         // (a session run by the WebSocket service is no web request: what is known is only read; the web server's own
         // requests look again, and a 'unknown' saved from there would have let the application work while exposed)
         if (self::due($s, time()) && Http::$serviceIn === null) {
-            $s = PHP_SAPI === 'cli' || PHP_SAPI === 'cli-server' ? self::save('unknown', 'server') : (self::probe($_SERVER) ?? $s);
+            $s = PHP_SAPI === 'cli' || PHP_SAPI === 'cli-server' ? self::save('unknown', 'server', null, 0, $s['token']) : (self::probe($_SERVER, $s['token']) ?? $s);
         }
         if ($s['state'] === 'exposed') {
             ErrorPage::send(503, 'data_exposed');
@@ -47,7 +49,7 @@ final class Exposure
 
     /**
      * What is known: ['state' => 'ok'|'exposed'|'unknown', 'at' => when, 'by' => 'server'|'browser', 'token' => the file's code,
-     * 'where' => where it was found readable (see target), or null, 'seen' => when the server last found it readable].
+     * 'where' => where this site answered or was found readable (see target), or null, 'seen' => when the server last found it readable].
      */
     public static function state(): array
     {
@@ -116,9 +118,11 @@ final class Exposure
      * site answered, its own script read beside the page (before, any other answer counted: a port of another server,
      * named in the Host, made an exposed folder look protected for 10 minutes). Found readable by the server, a look that
      * cannot tell (no answer, or not this site's) keeps it so while it was seen within AGAIN_OK (before, one such look made
-     * it work again, 10 minutes).
+     * it work again, 10 minutes). A browser's proof that comes while it looks stands, whatever it finds (before, it was
+     * written over: exposed, it worked until the next page or look). With $token, only while what is known is still what the
+     * caller read (its code): another request that looked, or a browser's proof, since then stands too.
      */
-    public static function probe(array $srv): ?array
+    public static function probe(array $srv, ?string $token = null): ?array
     {
         $lock = @Store::lockFile(Config::dir('run/exposure.lock'));
         if ($lock === false || !flock($lock, LOCK_EX | LOCK_NB)) {
@@ -126,35 +130,49 @@ final class Exposure
             return null;
         }
         try {
-            // here, and where it was found readable before: protected again only when that place says so too
-            $was   = self::state();
-            $where = [self::target($srv)];
-            if ($was['state'] === 'exposed' && is_array($was['where']) && $was['where'] != $where[0]) {
-                $where[] = $was['where'];
+            $was = self::state();
+            if ($token !== null && $was['token'] !== $token) {
+                return $was;
             }
             $seenAt = (int)$was['seen'] ?: (int)$was['at'];   // (when found readable; kept by an earlier version: its time)
-            $code   = self::code();                // (none yet, as the folder is made: one now)
-            $code   = $code !== '' ? $code : self::save($was['state'], $was['by'], $was['where'], $seenAt)['token'];
-            [$states, $found] = [[], null];
-            $own = self::ownPath($srv);
-            foreach ($where as $w) {
-                $seen = [];
-                foreach (array_unique(array_filter([self::path("{$w['dir']}/../data/web-check.txt"), self::path("{$w['dir']}/data/web-check.txt"), $own])) as $path) {
-                    $seen[] = self::fetch($w, $path, Config::WEB_CHECK . "\n" . $code);
+            if (($code = self::code()) === '') {              // (none yet, as the folder is made: one now)
+                $was  = self::save($was['state'], $was['by'], $was['where'], $seenAt, $was['token']);
+                $code = $was['token'];
+            }
+            // here, and where this site answered before: protected only when that place says so too. A place that no longer is
+            // this site is forgotten, unless it was found readable there
+            [$here, $own] = [self::target($srv), self::ownPath($srv)];
+            $state = self::look($here, $own, $code);
+            $where = $state === 'unknown' ? null : $here;
+            if ($state !== 'exposed' && is_array($was['where']) && $was['where'] != $here) {
+                $there = self::look($was['where'], $own, $code);
+                if ($there !== 'unknown' || $was['state'] === 'exposed') {
+                    $state = $there === 'ok' ? $state : $there;
+                    $where = $was['where'];
                 }
-                $states[] = in_array(true, $seen, true) ? 'exposed'
-                    : (in_array(false, $seen, true) && self::fetch($w, self::path("{$w['dir']}/assets/datacheck.js"), self::OURS) === true ? 'ok' : 'unknown');
-                $found ??= in_array(true, $seen, true) ? $w : null;
             }
-            $state = in_array('exposed', $states, true) ? 'exposed' : (in_array('unknown', $states, true) ? 'unknown' : 'ok');
             if ($state === 'unknown' && $was['state'] === 'exposed' && $was['by'] === 'server' && time() - $seenAt < self::AGAIN_OK) {
-                return self::save('exposed', 'server', $was['where'], $seenAt);
+                return self::save('exposed', 'server', $was['where'], $seenAt, $was['token']);
             }
-            return self::save($state, 'server', $found, $state === 'exposed' ? time() : 0);
+            return self::save($state, 'server', $where, time(), $was['token']);
         } finally {
             flock($lock, LOCK_UN);
             fclose($lock);
         }
+    }
+
+    /**
+     * Whether the file with $code can be read at $w (see target), beside the page's folder, one above it or at $own (ownPath):
+     * 'exposed', 'ok' (this site is there and does not give it) or 'unknown'.
+     */
+    private static function look(array $w, ?string $own, string $code): string
+    {
+        $seen = [];
+        foreach (array_unique(array_filter([self::path("{$w['dir']}/../data/web-check.txt"), self::path("{$w['dir']}/data/web-check.txt"), $own])) as $path) {
+            $seen[] = self::fetch($w, $path, Config::WEB_CHECK . "\n" . $code);
+        }
+        return in_array(true, $seen, true) ? 'exposed'
+            : (in_array(false, $seen, true) && self::fetch($w, self::path("{$w['dir']}/assets/datacheck.js"), self::OURS) === true ? 'ok' : 'unknown');
     }
 
     /**
@@ -167,21 +185,31 @@ final class Exposure
         if ($token === '' || !str_contains($read, Config::WEB_CHECK . "\n" . $token)) {
             return false;
         }
-        self::save('exposed', 'browser', self::target($srv ?? $_SERVER));   // (the page's place: where its browser read it)
-        return true;
+        // (the page's place: where its browser read it)
+        return self::save('exposed', 'browser', self::target($srv ?? $_SERVER), 0, $token)['state'] === 'exposed';
     }
 
     /**
      * Keeps what was found and writes the file again with a new code (the old one no longer proves anything); $seen: when
-     * the server found it readable.
+     * the server found it readable. With $token, only while the code is still that one, the one what was found is about: else
+     * another request has said something since, and that stands. What is known now.
      */
-    public static function save(string $state, string $by, ?array $where = null, int $seen = 0): array
+    public static function save(string $state, string $by, ?array $where = null, int $seen = 0, ?string $token = null): array
     {
-        $s = ['state' => $state, 'at' => time(), 'by' => $by, 'token' => bin2hex(random_bytes(16)), 'where' => $state === 'exposed' ? $where : null,
-              'seen' => $state === 'exposed' ? $seen : 0];
-        self::put(Config::dir('web-check.txt'), Config::WEB_CHECK . "\n" . $s['token'] . "\n");
-        self::put(Config::dir('run/exposure.json'), (string)json_encode($s));
-        return $s;
+        $lock = @Store::lockFile(Config::dir('run/exposure-save.lock'));   // (held for these writes alone; exposure.lock, for a whole look)
+        $lock && flock($lock, LOCK_EX);
+        try {
+            if ($token !== null && ($now = self::state())['token'] !== $token) {
+                return $now;
+            }
+            $s = ['state' => $state, 'at' => time(), 'by' => $by, 'token' => bin2hex(random_bytes(16)), 'where' => $where,
+                  'seen' => $state === 'exposed' ? $seen : 0];
+            self::put(Config::dir('web-check.txt'), Config::WEB_CHECK . "\n" . $s['token'] . "\n");
+            self::put(Config::dir('run/exposure.json'), (string)json_encode($s));
+            return $s;
+        } finally {
+            $lock && fclose($lock);
+        }
     }
 
     /**

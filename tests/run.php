@@ -12798,16 +12798,19 @@ check('status: now (sessions, guests, processes, memory, disk, problems, server)
 $expoRoot = "$tmp/expo";
 @mkdir("$expoRoot/open/data", 0700, true);
 @mkdir("$expoRoot/closed/public", 0700, true);
-foreach (['open', 'closed'] as $k) {                  // (this site's own script beside the page: where it answers, it is this site)
+foreach (['open', 'closed', 'raced'] as $k) {         // (this site's own script beside the page: where it answers, it is this site)
     @mkdir("$expoRoot/$k/public/assets", 0700, true);
     copy(__DIR__ . '/../public/assets/datacheck.js', "$expoRoot/$k/public/assets/datacheck.js");
 }
+// (asked for the file, this one lets a browser prove first that it could read it, and then does not give it)
+file_put_contents("$expoRoot/raced.php", '<?php if (!str_ends_with($_SERVER["REQUEST_URI"], "/web-check.txt")) { return false; } require ' . var_export(__DIR__ . '/../src/bootstrap.php', true) . '; MuDesk\Config::load(' . var_export("$tmp/config.php", true) . ');'
+    . ' MuDesk\Exposure::proof((string)file_get_contents(' . var_export("$tmp/data/web-check.txt", true) . ')); http_response_code(404);');
 $expoSrv = [];
-foreach (['open', 'closed'] as $k) {
+foreach (['open', 'closed', 'raced'] as $k) {
     $probe = stream_socket_server('tcp://127.0.0.1:0');
     $expoPort[$k] = (int)substr((string)strrchr((string)stream_socket_get_name($probe, false), ':'), 1);
     fclose($probe);
-    $expoSrv[$k] = proc_open([PHP_BINARY, '-S', "127.0.0.1:{$expoPort[$k]}", '-t', "$expoRoot/$k"], [1 => ['file', $nul, 'w'], 2 => ['file', $nul, 'w']], $expoPipes);
+    $expoSrv[$k] = proc_open([PHP_BINARY, '-S', "127.0.0.1:{$expoPort[$k]}", '-t', "$expoRoot/$k", ...($k === 'raced' ? ["$expoRoot/raced.php"] : [])], [1 => ['file', $nul, 'w'], 2 => ['file', $nul, 'w']], $expoPipes);
 }
 // (both up before the first look: 1.5.0's waited for the second only, and on a slower computer, 1.5.0's CI on an Intel Mac,
 // the first was not yet listening once: its look said unknown)
@@ -12919,6 +12922,23 @@ MuDesk\Exposure::save('ok', 'server');
 $expoMore[] = [MuDesk\Exposure::state()['state'], glob(MuDesk\Config::dir('run/exposure.json.*.tmp')) ?: [], glob(MuDesk\Config::dir('web-check.txt.*.tmp')) ?: []];
 check('data folder readable from the web: only this site\'s answers count (another code, an answer where its script is not: not known); a folder with a space asked for encoded; found by the server, kept so through a look that cannot tell (10 minutes); written whole',
     $expoMore, [['unknown', 'unknown', 'exposed'], ['exposed', 'unknown'], ['ok', [], []]]);
+// a browser's proof that comes while the server looks stands (before, what the look found was written over it: exposed, it all
+// worked on for up to 10 minutes)
+$expoRace = [$probeNew($srvOf($expoPort['raced'])), MuDesk\Exposure::state()['by'], MuDesk\Exposure::save('ok', 'server', null, 0, 'another code')['state'],
+    MuDesk\Exposure::probe($srvOf($expoPort['closed']), 'another code')['state'] ?? null];
+// where this site answered is asked again when a request comes with another name, whose site may be a neighbour's with a copy
+// of the public script (before, only where it was found readable: that request found it protected, every 10 minutes); one
+// where this site no longer answers is forgotten
+$expoRace[] = [$probeNew($srvOf($expoPort['open'])), MuDesk\Exposure::state()['where']['SERVER_PORT'] === $expoPort['open'],
+    rename("$expoRoot/open/data/web-check.old", "$expoRoot/open/data/web-check.txt") ? $probeNow($srvOf($expoPort['closed'])) : 'not moved'];
+MuDesk\Exposure::save('ok', 'server', MuDesk\Exposure::target($srvOf($deadP)));
+$expoRace[] = [$probeNow($srvOf($expoPort['closed'])), MuDesk\Exposure::state()['where']['SERVER_PORT'] === $expoPort['closed'],
+    $probeNow($srvOf($deadP)), MuDesk\Exposure::state()['where']['SERVER_PORT'] === $expoPort['closed']];
+MuDesk\Config::load("$tmp/config.php");
+@unlink("$tmp/expo.php");
+MuDesk\Exposure::save('ok', 'server');
+check('data folder readable from the web: a browser\'s proof stands over what the server finds meanwhile; where this site answered asked again with a request of another name',
+    $expoRace, ['exposed', 'browser', 'exposed', 'exposed', ['ok', true, 'exposed'], ['ok', true, 'unknown', true]]);
 @unlink("$app/public/index.php");
 @unlink(MuDesk\Config::dir('run/exposure.json'));
 foreach ($expoSrv as $p) {
@@ -13472,6 +13492,94 @@ check('backup: a user\'s file or a recording emptied while it is read: the rest 
     [['written', 'read', [3 * 1048576, true, true]], ['written', 'read', [3 * 1048576, true, true]],
      ['connections/u1.json grew shorter while it was read', 'backup_damaged', null], ['secret.php grew shorter while it was read', 'backup_damaged', null]]);
 MuDesk\Files::remove($wf3);
+// the audit's days held while they are read one after another: the hourly purge, come while a backup is sent (here when its
+// first chunk goes out), deletes none of them, and does at the next one. Before, a day was missing from the backup and not
+// from its .last: the restored log said for good that lines had been taken away. A day begun between the list of files and
+// the moment the audit is copied is taken too (before, .last named a line of it the backup did not have)
+$wf6 = "$tmp/wf6";
+@mkdir("$wf6/data", 0700, true);
+$wf6In = static function (string $data) use ($wf6): void {
+    file_put_contents("$wf6/config.php", '<?php return ["data_dir" => ' . var_export($data, true) . '];');
+    MuDesk\Config::load("$wf6/config.php");
+    MuDesk\Crypto::forgetAppKey();
+    MuDesk\Settings::forget();
+};
+$wf6In("$wf6/data");
+$wf6Keep = static fn(int $days): array => MuDesk\Settings::save(['audit_retention_days' => $days]);
+$wf6Keep(0);
+$wf6Log  = static function (int $n, ?string $day) use ($wf6): void {   // ($day: the lines written now, as if they were of that day)
+    for ($i = 0; $i < $n; $i++) {
+        MuDesk\Audit::log('wf6', ['n' => $i], 'ana', true);
+    }
+    $day === null || rename("$wf6/data/audit/" . date('Y-m-d') . '.jsonl', "$wf6/data/audit/$day.jsonl");
+};
+$wf6Log(3, '2020-01-01');
+$wf6Log(4, date('Y-m-d', strtotime('-1 day')));
+foreach (['a', 'b'] as $f) {                       // (the first chunk goes out before the audit is read, and with no file open)
+    file_put_contents("$wf6/data/connections/$f.json", str_repeat(' ', 700000) . '{}');
+}
+$wf6Key  = MuDesk\Backup::key('Clave-wf6-123', str_repeat('s', 16));
+$wf6Back = static function (Closure $first, ?Closure $listed = null) use ($wf6, $wf6Key, $wf6In): array {
+    $entries = MuDesk\Backup::entries([]);
+    $listed === null || $listed();
+    Wf3Out::$sink  = fopen("$wf6/b", 'wb');
+    Wf3Out::$first = $first;
+    $out = fopen('wf3out://b', 'wb');
+    try {
+        MuDesk\Backup::write($out, $wf6Key, str_repeat('s', 16), ['version' => MuDesk\VERSION], $entries);
+        $r = ['written'];
+    } catch (RuntimeException $e) {
+        $r = [$e->getMessage()];
+    } finally {
+        fclose($out);
+        fclose(Wf3Out::$sink);
+    }
+    MuDesk\Files::remove("$wf6/out");
+    @mkdir("$wf6/out");
+    $m = MuDesk\Backup::extract("$wf6/b", 'Clave-wf6-123', "$wf6/out");
+    if (is_string($m)) {
+        return [...$r, $m];
+    }
+    $wf6In("$wf6/out");
+    $v = MuDesk\Audit::verify();
+    $wf6In("$wf6/data");
+    return [...$r, $m['files'] === count(MuDesk\Backup::entries([])), $v['lines'], $v['problems']];
+};
+$wf6Old = static fn(): bool => is_file("$wf6/data/audit/2020-01-01.jsonl");
+$wf6Got = [$wf6Back(static fn() => null, static fn() => $wf6Log(2, null)),
+    $wf6Back(static function () use ($wf6Keep): void { $wf6Keep(30); MuDesk\Audit::purge(); }), $wf6Old()];
+// ... and verify() holds them too (here a purge is under way, in this process: the other one waits for it)
+$wf6Purge = MuDesk\Audit::holdDays(LOCK_EX);
+$wf6Other = proc_open([PHP_BINARY, '-r', 'require $argv[1]; MuDesk\Config::load($argv[2]); MuDesk\Audit::days(); echo "here\n"; echo json_encode(MuDesk\Audit::verify()["ok"]), "\n";',
+    __DIR__ . '/../src/bootstrap.php', "$wf6/config.php"], [1 => ['pipe', 'w']], $wf6P, null, null, PHP_OS_FAMILY === 'Windows' ? ['bypass_shell' => true] : []);
+$wf6Got[] = trim((string)fgets($wf6P[1]));
+usleep(700000);
+$wf6Got[] = proc_get_status($wf6Other)['running'];
+fclose($wf6Purge);
+$wf6Got[] = trim((string)fgets($wf6P[1]));
+fclose($wf6P[1]);
+proc_close($wf6Other);
+MuDesk\Audit::purge();
+$wf6Got[] = [$wf6Old(), MuDesk\Audit::verify()['problems']];
+check('audit: its days held while a backup or its verification reads them (no purge meanwhile, the next one deletes); a day begun as the backup starts taken too',
+    $wf6Got, [['written', true, 9, []], ['written', true, 9, []], true, 'here', true, 'true', [false, []]]);
+// a restore puts other data in place while a backup is still being sent (it waits for it, not for ever): the backup ends there,
+// refused whole. Before, it went on with files of both, the keys of one and what the other had encrypted, and was taken for good
+@mkdir("$wf6/other/audit", 0700, true);
+file_put_contents("$wf6/other/users.json", '{"u9":{}}');
+MuDesk\Backup::$waitSessions = 1;
+MuDesk\Backup::$waitRequests = 0.1;
+$wf6Elog = ini_set('error_log', "$wf6/errors.log");
+$wf6Got  = [$wf6Back(static function () use ($wf6, &$wf6R): void { $wf6R = MuDesk\Backup::restore("$wf6/other"); }), $wf6R ?? null,
+    (string)@file_get_contents("$wf6/data/users.json")];
+ini_set('error_log', (string)$wf6Elog);
+MuDesk\Backup::$waitRequests = 15.0;
+check('backup: one still being sent when a restore changes the data ends there, refused whole', $wf6Got,
+    [['a backup was restored meanwhile', 'backup_damaged'], true, '{"u9":{}}']);
+MuDesk\Config::load("$tmp/config.php");
+MuDesk\Crypto::forgetAppKey();
+MuDesk\Settings::forget();
+MuDesk\Files::remove($wf6);
 // a backup made by hand: a key file not behind its exit (any PHP in place of secret.php or audit-key.php) refused whole when
 // restored; a name the web server or PHP reads as configuration (.htaccess, web.config, .user.ini), or a Windows device,
 // never carried, in a user's folder or anywhere else. Before, both were put in place

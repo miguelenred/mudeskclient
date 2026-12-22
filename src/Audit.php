@@ -399,9 +399,11 @@ final class Audit
             return;
         }
         $dir  = Config::dir('audit');
-        $lock = Store::lockFile($dir . '/.lock');
+        $all  = self::holdDays(LOCK_EX | LOCK_NB);   // (somebody reads them now: at the next purge)
+        $lock = $all ? Store::lockFile($dir . '/.lock') : false;
         if ($lock === false || !flock($lock, LOCK_EX)) {
             $lock && fclose($lock);
+            $all && fclose($all);
             return;
         }
         $mask = umask(0077);
@@ -429,10 +431,28 @@ final class Audit
             umask($mask);
             flock($lock, LOCK_UN);
             fclose($lock);
+            fclose($all);
         }
         if ($gone !== []) {
             self::log('audit_purge', ['from' => $gone[count($gone) - 1], 'to' => $gone[0], 'days' => count($gone), 'kept_from' => $limit]);
         }
+    }
+
+    /**
+     * The days held as they are (no purge deletes one) until the handle given is closed: by who reads them one after another
+     * and needs them all, a backup or verify(). Before, a day purged meanwhile was missing from what it had read and not from
+     * its .last: a restored log failed its verification for as long as its days were kept. (In run/, which a restore does
+     * not move, and apart from the writers' lock: lines go on being written.)
+     * @return resource|false
+     */
+    public static function holdDays(int $mode = LOCK_SH)
+    {
+        $h = @Store::lockFile(Config::dir('run/audit-days.lock'));
+        if ($h !== false && !flock($h, $mode)) {
+            fclose($h);
+            return false;
+        }
+        return $h;
     }
 
     /** Days with entries, newest first. */
@@ -732,6 +752,7 @@ final class Audit
     {
         $dir    = Config::dir('audit');
         $legacy = self::legacy($dir);
+        $all    = self::holdDays();            // (until it returns)
         // the end of the check, taken under the writers' lock and only for that moment: the days, the size of the newest
         // and its last line (.last, with its MAC: if that line is not found, lines were removed at the end), and the line
         // before the first one kept (if the first line does not follow it, lines were removed at the start). Lines

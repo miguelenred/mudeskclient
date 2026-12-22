@@ -336,25 +336,28 @@ function wait(): void
 }
 
 /**
- * Up to $n bytes of $s: those that came by $until (microtime), none more than 5 s after the one before. A server that
- * sends them one by one, each within those 5 s, holds the test no longer (before, until PHP's max_execution_time ended it
- * with a fatal error)
+ * The first packet a computer answers with on $s (its first 19 bytes), whole by the length it says itself (TPKT, RFC 1006:
+ * 11 bytes without negotiation, 19 with it); '' when what it sent is no such packet, or it closed before the end of it;
+ * null when $until (microtime) came first. Only the clock says that: PHP's waits may end some milliseconds early. Before
+ * (1.5.0), 5 s without data ended the reading: a silent computer was taken for one that is not RDP, half an answer for a
+ * whole one; and a byte every few seconds held the test until PHP's max_execution_time ended it with a fatal error
  */
-function readn($s, int $n, float $until): string
+function answer($s, float $until): ?string
 {
     $b = '';
-    while (strlen($b) < $n && !feof($s) && ($left = $until - microtime(true)) > 0) {
-        $r    = array($s);
-        $w    = $e = null;
-        $wait = min($left, 5.0);
-        if (!@stream_select($r, $w, $e, (int)$wait, (int)(($wait - (int)$wait) * 1000000))) {
-            break;
+    while (strlen($b) < ($need = strlen($b) < 4 ? 4 : min(19, unpack('n', $b, 2)[1]))) {
+        if (($left = $until - microtime(true)) <= 0) {
+            return null;
         }
-        $c = fread($s, $n - strlen($b));
-        if ($c === false || $c === '') {
-            break;
+        stream_set_timeout($s, (int)$left, (int)(($left - (int)$left) * 1000000));
+        $c = (string)@fread($s, $need - strlen($b));
+        if ($c === '' && !stream_get_meta_data($s)['timed_out']) {
+            return '';
         }
         $b .= $c;
+        if ($b !== '' && $b[0] !== "\x03") {
+            return '';
+        }
     }
     return $b;
 }
@@ -462,18 +465,16 @@ function rdp(): void
         return;
     }
     $r['tcp_ms'] = round((microtime(true) - $t) * 1000, 1);
-    stream_set_timeout($s, 5);
 
     // X.224 Connection Request + RDP_NEG_REQ (TLS | NLA)
     fwrite($s, "\x03\x00\x00\x13\x0e\xe0\x00\x00\x00\x00\x00\x01\x00\x08\x00\x03\x00\x00\x00");
-    $until = microtime(true) + 10;
-    $resp  = readn($s, 19, $until);
-    if (strlen($resp) < 19 && microtime(true) >= $until) {
+    $resp = answer($s, microtime(true) + 10);
+    if ($resp === null) {
         fclose($s);
         json($r + ['error' => t('rdp_slow')]);
         return;
     }
-    if (strlen($resp) < 11 || $resp[0] !== "\x03" || $resp[5] !== "\xd0") {
+    if (strlen($resp) < 11 || $resp[5] !== "\xd0") {
         fclose($s);
         json($r + ['error' => t('rdp_not_rdp')]);
         return;

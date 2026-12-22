@@ -15582,7 +15582,8 @@ $cloop = (string)preg_replace('~(function unsafe\(string \$ip\): bool\s*\{)~', "
 file_put_contents("$cdir/loop.php", $cloop);                     // (its remote computers below are on this one)
 file_put_contents("$cdir/nocert.php", str_replace('openssl_x509_parse($cert)', 'false', $cloop));   // (a certificate PHP cannot read)
 // a remote computer for its RDP test: its port first, then one connection, the negotiation's answer (TLS chosen) a byte
-// every 0.9 s (slow), or whole and then TLS with the certificate given (tls)
+// every 0.9 s (slow), its first 11 bytes and closed (half), nothing at all (silent), the 11 bytes of one with classic
+// security only, which then waits (classic), or whole and then TLS with the certificate given (tls)
 file_put_contents("$tmp/check-rdp.php", <<<'SRV'
 <?php
 [, $mode, $pem] = $argv;
@@ -15596,6 +15597,11 @@ if ($mode === 'slow') {
     for ($i = 0; $i < 19 && @fwrite($c, $cc[$i]) !== false; $i++) {
         usleep(900000);
     }
+} elseif ($mode === 'half') {
+    fwrite($c, substr($cc, 0, 11));
+} elseif ($mode === 'silent' || $mode === 'classic') {
+    $mode === 'classic' && fwrite($c, "\x03\x00\x00\x0b\x06\xd0\x00\x00\x12\x34\x00");
+    fread($c, 1);                                                // (until the other end closes)
 } else {
     fwrite($c, $cc);
     @stream_socket_enable_crypto($c, true, STREAM_CRYPTO_METHOD_TLS_SERVER);
@@ -15667,6 +15673,17 @@ $ctls     = $crdp('loop.php', 'tls')[0];
 $cnocert  = $crdp('nocert.php', 'tls')[0];
 $checks[] = [$cslow['error'] ?? '', $cslowSecs > 9 && $cslowSecs < 14, [$ctls['protocol'] ?? '', $ctls['certificate_cn'] ?? '', $ctls['certificate_expires'] ?? ''],
     [$cnocert['protocol'] ?? '', $cnocert['certificate'] ?? '', isset($cnocert['certificate_expires'])]];
+// what a computer answers told apart by its packet's own length, its close and the clock, never by a wait without data
+// (before, 5 s of it ended the reading: a silent computer said to be no RDP, half an answer taken for classic security
+// only; and a slow one, above, now and then too: PHP's waits may end some milliseconds before their time)
+$ckinds = [];
+foreach (['silent' => [9, 14], 'half' => [0, 4], 'classic' => [0, 4]] as $cmode => [$cfrom, $cto]) {
+    [$cr, $csecs]   = $crdp('loop.php', $cmode);
+    $ckinds[$cmode] = [$cr['error'] ?? '', $csecs > $cfrom && $csecs < $cto];
+}
+check('hosting diagnostics: a computer that says nothing is a slow one, half an answer is no RDP, and one with classic security only is told at once', $ckinds,
+    ['silent' => ['The remote computer did not give its whole answer within 10 s', true], 'half' => ['The answer is not RDP', true],
+     'classic' => ['No negotiation: classic RDP security only', true]]);
 @unlink("$tmp/check-rdp.php");
 @unlink("$tmp/check-rdp.pem");
 // its page (the language, the heading, a text of its script) and its plain answers (the token unchanged, a wrong token)

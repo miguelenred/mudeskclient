@@ -6,6 +6,7 @@ declare(strict_types=1);
  * Signing in with OpenID Connect (see Oidc):
  *  GET ?start=1  the browser is sent to the provider
  *  GET ?code=&state=  back from it: the session is opened and the browser goes to the page (or to the page with ?oidc_error=)
+ *  GET ?link=1  a user linking their account, back from it: asked again by the browser, with their session this time
  */
 
 use MuDesk\{Audit, Auth, Http, Oidc, Settings, Users};
@@ -42,7 +43,11 @@ if (isset($_GET['start'])) {
     header('Location: ' . $url, true, 302);
     exit;
 }
-$who = Oidc::finish($_GET);
+$linked = static function (bool $ok): never {
+    header('Location: ./?oidc_link=' . ($ok ? 'ok' : 'failed') . '#/profile', true, 302);   // (said in the profile, where it was asked)
+    exit;
+};
+$who = isset($_GET['link']) ? (Oidc::held() ?? $linked(false)) : Oidc::finish($_GET);
 if (is_string($who)) {
     Audit::anonymous() && Audit::log('login_fail', ['method' => 'oidc', 'reason' => $who], null, false);
     $back($who);
@@ -56,25 +61,33 @@ if ($who['link'] !== null) {
     // a user linking their own account, from their profile (the flow was started by api.php's oidc.link, signed in with their
     // password and second step): the provider's account bound to it, if it is no one else's and the account is as it was when
     // the flow began (a password changed or reset, a link undone or the account disabled meanwhile refuse it: before, a flow
-    // begun before an administrator's reset linked the account again after it)
+    // begun before an administrator's reset linked the account again after it), and only for the sign-in that asked for it,
+    // still open: this browser asks again, from this page, which brings the session's Strict cookie as the provider's
+    // redirect does not. Before, signed out or not: see Oidc::start
+    if (!isset($_GET['link'])) {
+        Oidc::hold($who);
+        echo '<!doctype html><meta charset="utf-8"><meta name="color-scheme" content="light dark"><title>MuDeskClient</title>'
+            . '<meta http-equiv="refresh" content="0;url=./oidc.php?link=1">';
+        exit;
+    }
+    Auth::hasCookie() && Auth::start();
     $u     = Users::get($who['link']);
     $other = Users::byOidc($link);
     $moved = $u !== null && (!$u['enabled'] || ($u['sv'] ?? 1) !== $who['sv']);
-    if ($u === null || $moved || ($u['source'] ?? null) !== null || $u['role'] === 'admin' || isset($u['oidc']) || ($other !== null && $other['id'] !== $u['id'])) {
-        Audit::log('oidc_link', ['target' => $u['username'] ?? '', 'reason' => $moved ? 'account_changed' : ($other !== null ? 'other_account' : 'not_linkable')],
+    $mine  = Auth::wid() !== '' && hash_equals(Auth::wid(), $who['wid']) && (Auth::user()['id'] ?? null) === $who['link'];
+    if ($u === null || $moved || !$mine || ($u['source'] ?? null) !== null || $u['role'] === 'admin' || isset($u['oidc']) || ($other !== null && $other['id'] !== $u['id'])) {
+        Audit::log('oidc_link', ['target' => $u['username'] ?? '', 'reason' => $moved ? 'account_changed' : (!$mine ? 'other_session' : ($other !== null ? 'other_account' : 'not_linkable'))],
             $u['username'] ?? null, false);
-        header('Location: ./?oidc_link=failed#/profile', true, 302);   // (said in the profile, where it was asked)
-        exit;
+        $linked(false);
     }
-    $linked = false;                          // (looked at again under the users' lock: changed meanwhile, not linked)
-    Users::update($u['id'], static function (array &$x) use ($link, $who, &$linked): void {
+    $done = false;                            // (looked at again under the users' lock: changed meanwhile, not linked)
+    Users::update($u['id'], static function (array &$x) use ($link, $who, &$done): void {
         if (!isset($x['oidc']) && $x['enabled'] && ($x['sv'] ?? 1) === $who['sv']) {
-            [$x['oidc'], $linked] = [$link, true];
+            [$x['oidc'], $done] = [$link, true];
         }
     });
-    Audit::log('oidc_link', ['target' => $u['username']] + ($linked ? [] : ['reason' => 'account_changed']), $u['username'], $linked);
-    header('Location: ./?oidc_link=' . ($linked ? 'ok' : 'failed') . '#/profile', true, 302);
-    exit;
+    Audit::log('oidc_link', ['target' => $u['username']] + ($done ? [] : ['reason' => 'account_changed']), $u['username'], $done);
+    $linked($done);
 }
 // the account linked to the provider's one first, whatever its name now; else by the name the provider gives
 $u = Users::byOidc($link) ?? Users::byName($who['name']);

@@ -73,20 +73,50 @@ final class Oidc
      * The provider's address to send the browser to, with this browser's state, nonce and PKCE verifier kept.
      * $link: the id of a user linking their own account to the provider's (from their profile, signed in: see oidc.php), kept
      * in the flow, sealed with the rest (the provider's redirect back brings no Strict session cookie), with the account's
-     * version of now (its "sv": a password changed or reset, or a link undone, changes it): oidc.php links only the account as
-     * it was. Before, a flow started before an administrator's reset linked the account again after it.
+     * version of now (its "sv": a password changed or reset, or a link undone, changes it) and the sign-in that asks for it:
+     * oidc.php links only the account as it was, asked again by that sign-in (hold()). Before, a flow started before an
+     * administrator's reset linked the account again after it; and whoever had the browser, or the cookie, after its user
+     * signed out ended the link with a provider account of their own, and signed in as that user from then on.
      */
     public static function start(?string $link = null): string
     {
         $conf = self::configuration() ?? throw new \RuntimeException('oidc_provider');
-        $flow = ['state' => self::random(), 'nonce' => self::random(), 'verifier' => self::random(), 'exp' => time() + self::FLOW]
-            + ($link !== null ? ['link' => $link, 'sv' => (int)(Users::get($link)['sv'] ?? 1)] : []);
-        self::cookie(self::b64(Crypto::encrypt(Crypto::appKey(), json_encode($flow), 'oidc-flow')), time() + self::FLOW);
+        $flow = ['state' => self::random(), 'nonce' => self::random(), 'verifier' => self::random()]
+            + ($link !== null ? ['link' => $link, 'sv' => (int)(Users::get($link)['sv'] ?? 1), 'wid' => Auth::wid()] : []);
+        self::keep($flow, 'oidc-flow', self::FLOW);
         return $conf['authorization_endpoint'] . (str_contains($conf['authorization_endpoint'], '?') ? '&' : '?') . http_build_query([
             'response_type' => 'code', 'client_id' => Settings::get('oidc_client_id'), 'redirect_uri' => self::redirectUri(),
             'scope' => 'openid email profile', 'state' => $flow['state'], 'nonce' => $flow['nonce'],
             'code_challenge' => self::b64(hash('sha256', $flow['verifier'], true)), 'code_challenge_method' => 'S256',
         ]);
+    }
+
+    /** $what in this browser's cookie, sealed as $as, for $secs seconds (see COOKIE). */
+    private static function keep(array $what, string $as, int $secs): void
+    {
+        $what['exp'] = time() + $secs;
+        self::cookie(self::b64(Crypto::encrypt(Crypto::appKey(), json_encode($what), $as)), $what['exp']);
+    }
+
+    /** What keep() left there as $as, once whatever happens; null: nothing, or too late. */
+    private static function kept(string $as): ?array
+    {
+        $raw  = self::unb64((string)($_COOKIE[Auth::cookie(self::COOKIE)] ?? ''));
+        $what = $raw === false ? null : json_decode((string)Crypto::decrypt(Crypto::appKey(), $raw, $as), true);
+        self::cookie('', 1);
+        return is_array($what) && is_int($what['exp'] ?? null) && $what['exp'] >= time() ? $what : null;
+    }
+
+    /** A link the provider vouched for (finish()'s) kept while the browser asks for it again with its session (see oidc.php). */
+    public static function hold(array $who): void
+    {
+        self::keep(array_intersect_key($who, ['link' => 0, 'sv' => 0, 'wid' => 0, 'iss' => 0, 'sub' => 0]), 'oidc-link', 60);
+    }
+
+    /** The link hold() kept, once; null: none. */
+    public static function held(): ?array
+    {
+        return self::kept('oidc-link');
     }
 
     /**
@@ -95,11 +125,8 @@ final class Oidc
      */
     public static function finish(array $q): array|string
     {
-        $raw  = self::unb64((string)($_COOKIE[Auth::cookie(self::COOKIE)] ?? ''));
-        $flow = $raw === false ? null : json_decode((string)Crypto::decrypt(Crypto::appKey(), $raw, 'oidc-flow'), true);
-        self::cookie('', 1);                                // used once, whatever happens
-        if (!is_array($flow) || !is_int($flow['exp'] ?? null) || $flow['exp'] < time() || !is_string($flow['state'] ?? null)
-            || !is_string($q['state'] ?? null) || !hash_equals($flow['state'], $q['state'])) {   // (one without them: as expired, no warning)
+        $flow = self::kept('oidc-flow');
+        if ($flow === null || !is_string($flow['state'] ?? null) || !is_string($q['state'] ?? null) || !hash_equals($flow['state'], $q['state'])) {   // (one without them: as expired, no warning)
             return 'oidc_state';
         }
         if (isset($q['error']) || !is_string($q['code'] ?? null) || $q['code'] === '') {
@@ -133,7 +160,8 @@ final class Oidc
             return 'oidc_domain';
         }
         return ['name' => $name, 'sub' => $claims['sub'], 'iss' => (string)$claims['iss'], 'link' => is_string($flow['link'] ?? null) ? $flow['link'] : null,
-            'sv' => is_int($flow['sv'] ?? null) ? $flow['sv'] : null,   // (the linking account's version when the flow began)
+            'sv' => is_int($flow['sv'] ?? null) ? $flow['sv'] : null,   // (the linking account's version when the flow began, and its sign-in)
+            'wid' => (string)($flow['wid'] ?? ''),
             'groups' => Groups::fromClaims($claims, (string)Settings::get('oidc_groups_claim'))];   // (its groups there: see Groups)
     }
 

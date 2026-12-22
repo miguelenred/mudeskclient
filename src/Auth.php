@@ -233,12 +233,18 @@ final class Auth
             return array_keys($at);
         };
         $hour = intdiv(time(), 3600);
-        $dev  = explode('.', self::cookieValue(self::DEVICE_COOKIE, time() + 31536000));
-        $dev  = count($dev) === 3 && hash_equals(hash_hmac('sha256', $dev[0] . '.' . $dev[1], Crypto::appKey()), $dev[2]) ? $dev[1] : null;
         try {
+            // (a browser its user still knows, and may sign in with: before, the cookie of one forgotten, or of a user
+            // disabled or deleted, had its own count for a year; each sign-in without a cookie makes one, without limit)
+            $c   = self::deviceCookie();
+            $u   = $c !== null ? Users::get($c[0]) : null;
+            $dev = $u !== null && $u['enabled'] ? self::device($u) : null;
             if ($dev !== null && Store::update('sessionlimit', static function (array &$s) use ($dev, $hour): bool {
                 if (($s['hour'] ?? 0) !== $hour) {
                     $s = ['hour' => $hour, 'ip' => []];
+                }
+                if (!isset($s['dev'][$dev]) && count($s['dev'] ?? []) >= self::NEW_SESSIONS_ADDRESSES) {
+                    return false;                    // (as many as addresses: the rest by theirs)
                 }
                 return ($s['dev'][$dev] = ($s['dev'][$dev] ?? 0) + 1) <= self::NEW_SESSIONS_DEVICE;
             })) {
@@ -549,12 +555,18 @@ final class Auth
         return false;
     }
 
-    /** Id of this browser among the known browsers of $u (device cookie: user id, random id, MAC with the server key) or null. */
+    /** The device cookie (user id, random id, MAC with the server key), when it is one given here: [user id, random id]. */
+    private static function deviceCookie(): ?array
+    {
+        $p = explode('.', self::cookieValue(self::DEVICE_COOKIE, time() + 31536000));
+        return count($p) === 3 && hash_equals(hash_hmac('sha256', $p[0] . '.' . $p[1], Crypto::appKey()), $p[2]) ? [$p[0], $p[1]] : null;
+    }
+
+    /** Id of this browser among the known browsers of $u (see deviceCookie) or null. */
     private static function device(?array $u): ?string
     {
-        $parts = explode('.', self::cookieValue(self::DEVICE_COOKIE, time() + 31536000));
-        return $u !== null && count($parts) === 3 && $parts[0] === $u['id'] && isset(self::devices($u)[$parts[1]])
-            && hash_equals(hash_hmac('sha256', $parts[0] . '.' . $parts[1], Crypto::appKey()), $parts[2]) ? $parts[1] : null;
+        $c = $u !== null ? self::deviceCookie() : null;
+        return $c !== null && $c[0] === $u['id'] && isset(self::devices($u)[$c[1]]) ? $c[1] : null;
     }
 
     /**

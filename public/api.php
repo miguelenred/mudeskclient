@@ -108,6 +108,19 @@ function reauth(string $password): array
     return $u;
 }
 
+/**
+ * Ends a running session ($info: its registration), asked by an administrator or its user ($said: what the audit says of
+ * it). A native client's tunnel: its .rdp identifier voided too (before, with its process already gone, the client's
+ * reconnection undid the end). Not said as done when nothing could tell it and it is still there (a full disk).
+ */
+function endSession(string $sid, array $info, array $said): never
+{
+    ($info['via'] ?? '') === 'rdg' && RdGateway::revokeSession($sid);
+    $ok = Sessions::kill($sid) || Sessions::info($sid) === null;
+    Audit::log('session_kill', ['sid' => $sid] + $said + ['conn' => $info['conn'] ?? ''], null, $ok);
+    $ok ? Http::json(['ok' => true]) : Http::fail('internal', 500);
+}
+
 function reauthed(): array
 {
     $u = Auth::require(false, true);
@@ -293,12 +306,7 @@ switch ($action) {
         if (($info['uid'] ?? null) !== $u['id']) {
             Http::fail('not_found', 404);
         }
-        // a native client's tunnel: its .rdp identifier voided too (before, with its process already gone, the client's
-        // reconnection undid the end)
-        ($info['via'] ?? '') === 'rdg' && RdGateway::revokeSession($str('sid'));
-        Sessions::kill($str('sid'));
-        Audit::log('session_kill', ['sid' => $str('sid'), 'conn' => $info['conn'] ?? '', 'by' => 'owner'], null, true);
-        Http::json(['ok' => true]);
+        endSession($str('sid'), $info, ['by' => 'owner']);
 
     case 'session.record':         // the user's running session recorded from now on (on), or no longer: administrators, and
         $u    = Auth::require();       // users when the settings allow it (record_users)
@@ -1025,10 +1033,7 @@ switch ($action) {
     case 'admin.sessions.kill':
         Auth::require(true);
         $info = Sessions::info($str('sid')) ?? Http::fail('not_found', 404);
-        ($info['via'] ?? '') === 'rdg' && RdGateway::revokeSession($str('sid'));   // (as profile.session.kill)
-        Sessions::kill($str('sid'));
-        Audit::log('session_kill', ['sid' => $str('sid'), 'target' => $info['user'] ?? '', 'conn' => $info['conn'] ?? ''], null, true);
-        Http::json(['ok' => true]);
+        endSession($str('sid'), $info, ['target' => $info['user'] ?? '']);
 
     default:
         Http::fail('unknown_action', 404);

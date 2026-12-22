@@ -1844,6 +1844,26 @@ clearstatcache();
 check('sessions: a queue of at most 16 MB', [$sent, filesize("$tmp/data/run/$qs.q") <= 16 << 20], [[true, false], true]);
 $qq->close();
 MuDesk\Sessions::cleanup($qs);
+// ... and the end asked for is written in the session's registration too, seen in its next heartbeat: with its queue full
+// (its own user can fill it) the message does not reach it. Before, lost and said as done: the session, its user disabled or
+// their password reset, went on for up to 12 hours. The first one's reason; not shown in the list; an ended one not made again
+$qeS = bin2hex(random_bytes(16));
+$qeW = bin2hex(random_bytes(16));
+$qeA = MuDesk\Sessions::register($qeS, ['uid' => 'u-qend', 'user' => 'q', 'token' => 't', 'wid' => $qeW]);
+file_put_contents("$tmp/data/run/$qeS.mode", 'file');
+$qeR = [$qeA->heartbeat(), $qeA->ending(), $qeA->read()];
+file_put_contents("$tmp/data/run/$qeS.q", str_repeat("\0", 16 << 20));
+MuDesk\Sessions::killWeb($qeW);
+$qeR[] = MuDesk\Sessions::kill($qeS);
+clearstatcache();
+$qeR[] = [filesize("$tmp/data/run/$qeS.q") === 16 << 20, array_key_exists('end', MuDesk\Sessions::active('u-qend')[0] ?? ['end' => 1])];
+file_put_contents("$tmp/data/run/$qeS.q", '');
+$qeR[] = [$qeA->heartbeat(), $qeA->ending(), $qeA->read(), $qeA->read()];
+$qeA->close();
+$qeR[] = [MuDesk\Sessions::kill($qeS), MuDesk\Sessions::info($qeS), is_file("$tmp/data/run/$qeS.json")];
+MuDesk\Sessions::cleanup($qeS);
+check('sessions: ended also when the message that says so cannot reach it (its queue full), in its next heartbeat', $qeR,
+    [true, null, [], true, [true, false], [true, "\x09signed_out", ["\x09signed_out"], ["\x09signed_out"]], [false, null, false]]);
 // a session id that is a path: nothing written or removed out of the folder of the sessions
 file_put_contents("$tmp/data/decoy.json", '{}');
 file_put_contents("$tmp/data/decoy.mode", 'file');
@@ -2974,16 +2994,36 @@ check('new web sessions: at most 4000 an hour from one IPv6 /48 (its /64s togeth
 MuDesk\Store::update('sessionlimit', static function (array &$s) use ($nsHour): void {
     $s = ['hour' => $nsHour, 'ip' => ['203.0.113.51' => 1000], 'dev' => ['k00' => 98]];
 });
+$nsWas = MuDesk\Users::get($uo['id']);
+$nsUo  = MuDesk\Users::update($uo['id'], static fn(array &$x) => $x['devices'] = ['k00' => ['used' => time()]]);
 $_SERVER['REMOTE_ADDR'] = '203.0.113.51';
 $nsDev = [];
 foreach ([[], [$ckName => 'x.k00.' . str_repeat('0', 64)], $nsCookie, $nsCookie, $nsCookie] as $_COOKIE) {
     $nsDev[] = $nsAllowed->invoke(null);
 }
-MuDesk\Store::delete('sessionlimit');
+// ... while its user knows it and may sign in: forgotten, its user disabled or gone, as any other (before, its cookie had a
+// count of its own for a year, and each sign-in without a cookie made another, their counts without limit: not more now than
+// of addresses)
+MuDesk\Store::update('sessionlimit', static function (array &$s): void {
+    $s['dev'] = ['k00' => 1];
+});
 $_COOKIE = $nsCookie;
+foreach ([static fn(array &$x) => $x['devices'] = [], static fn(array &$x) => $x = ['enabled' => false] + $nsUo, static fn(array &$x) => $x = $nsUo] as $nsSet) {
+    MuDesk\Users::update($uo['id'], $nsSet);
+    $nsDev[] = $nsAllowed->invoke(null);
+}
+$_COOKIE = [$ckName => 'gone.k00.' . hash_hmac('sha256', 'gone.k00', MuDesk\Crypto::appKey())];
+$nsDev[] = $nsAllowed->invoke(null);
+$_COOKIE = $nsCookie;
+MuDesk\Store::update('sessionlimit', static function (array &$s): void {
+    $s['dev'] = array_fill(0, 20000, 1);
+});
+$nsDev[] = [$nsAllowed->invoke(null), count(MuDesk\Store::read('sessionlimit')['dev'])];
+MuDesk\Users::update($uo['id'], static fn(array &$x) => $x = $nsWas);
+MuDesk\Store::delete('sessionlimit');
 $_SERVER['REMOTE_ADDR'] = '127.0.0.1';
-check('new web sessions: a browser known here not kept out by its address\'s count (100 an hour of its own); one with a cookie made up, as any other',
-    $nsDev, [false, false, true, true, false]);
+check('new web sessions: a browser known here not kept out by its address\'s count (100 an hour of its own); one with a cookie made up, forgotten, or of a user disabled or deleted, as any other',
+    $nsDev, [false, false, true, true, false, false, false, true, false, [false, 20000]]);
 // two used in the same second: this browser first (they came in any order, and the sign-in test failed now and then)
 $now = time();
 MuDesk\Users::update($uo['id'], static function (array &$x) use ($now): void {
@@ -15151,28 +15191,53 @@ $linkStart = static function (array $who, string $pw = '') use ($wport, $cookies
     }
     return [(int)substr($r, 9, 3), json_decode($body, true), $cookiesOf($h)];
 };
-$linkBack = static function (array $start, array $claims) use ($get, $b64u): string {    // back from the provider: where it sends
+// back from the provider with $start's flow: the page that asks again, which that request ($who: the session its browser has
+// then) links; where it sends, and the last one's headers
+$linkBack = static function (array $start, array $claims, ?array $who) use ($get, $cookiesOf, $b64u, &$linkHead): string {
     parse_str((string)parse_url($start[1]['url'] ?? '', PHP_URL_QUERY), $q);
     $code = $b64u(json_encode(['nonce' => $q['nonce'] ?? '', 'challenge' => $q['code_challenge'] ?? '', 'claims' => $claims]));
-    return $get('oidc.php?code=' . $code . '&state=' . rawurlencode($q['state'] ?? ''), $start[2])[1]['location'][0] ?? '';
+    [$st, $h, $page] = $get('oidc.php?code=' . $code . '&state=' . rawurlencode($q['state'] ?? ''), $start[2]);
+    if ($st !== 200 || !str_contains($page, 'content="0;url=./oidc.php?link=1"')) {
+        return $h['location'][0] ?? "no page: $st";
+    }
+    $linkHead = $get('oidc.php?link=1', $cookiesOf($h) + ($who !== null ? ['MUDESKSID' => $who[0]] : []))[1];
+    return $linkHead['location'][0] ?? '';
 };
 MuDesk\Settings::save(['totp_required' => false]);                                  // (these sessions have no second step)
 $preWho    = $preSess($pre, 'pre@empresa.com');
 // (asked with the user's password again: before, the session alone linked a provider account of whoever borrowed it)
 $preNoPw   = [$linkStart($preWho)[1]['error'] ?? null, $linkStart($preWho, 'Otra-clave-mala-1')[1]['error'] ?? null];
 $preStart  = $linkStart($preWho, $prePw);
-$preLinked = [$preStart[0], $linkBack($preStart, ['email' => 'pre@empresa.com', 'email_verified' => true, 'sub' => 'pre-1']),
+$preLinked = [$preStart[0], $linkBack($preStart, ['email' => 'pre@empresa.com', 'email_verified' => true, 'sub' => 'pre-1'], $preWho),
     MuDesk\Users::get($pre['id'])['oidc']['sub'] ?? null];
 $preLinked[] = $round(['email' => 'pre@empresa.com', 'email_verified' => true, 'sub' => 'pre-1'])[1];
 $preLinked[] = $round(['email' => 'renombrado@empresa.com', 'email_verified' => true, 'sub' => 'pre-1'])[1];
 $preLinked[] = $linkStart($preWho, $prePw)[0];
 $otro      = MuDesk\Users::create('otro@empresa.com', $otroPw = 'Otro-clave-larga-' . bin2hex(random_bytes(4)), 'user', false);
-$preLinked[] = $linkBack($linkStart($preSess($otro, 'otro@empresa.com'), $otroPw), ['email' => 'otro@empresa.com', 'email_verified' => true, 'sub' => 'pre-1']);
+$otroWho  = $preSess($otro, 'otro@empresa.com');
+$preLinked[] = $linkBack($linkStart($otroWho, $otroPw), ['email' => 'otro@empresa.com', 'email_verified' => true, 'sub' => 'pre-1'], $otroWho);
 $preLinked[] = MuDesk\Users::get($otro['id'])['oidc'] ?? null;
+// ... only by the sign-in that asked for it, still open: back in the same browser with its user signed out, with nobody
+// signed in, with another user or another sign-in of theirs, refused and said in the audit; and asked for with nothing kept.
+// Before, whoever used the browser next, or had its cookie, ended the link with a provider account of their own
+$tieMe    = ['email' => 'intruso@empresa.com', 'email_verified' => true, 'sub' => 'intruso-1'];
+$tieFlow  = $linkStart($otroWho, $otroPw);
+unlink("$tmp/data/sessions/sess_$otroWho[0]");                      // (signed out)
+$tieSeen  = [$linkBack($tieFlow, $tieMe, $otroWho), MuDesk\Audit::search(['event' => 'oidc_link'])['rows'][0]['reason'] ?? null];
+foreach ([null, $preWho, $preSess($otro, 'otro@empresa.com')] as $tieBy) {
+    $tieFrom   = $preSess($otro, 'otro@empresa.com');
+    $tieSeen[] = $linkBack($linkStart($tieFrom, $otroPw), $tieMe, $tieBy);
+}
+$tieSeen[] = $get('oidc.php?link=1', ['MUDESKSID' => $tieFrom[0]])[1]['location'][0] ?? '';
+$tieSeen[] = MuDesk\Users::get($otro['id'])['oidc'] ?? null;
+$tieSeen[] = $linkBack($linkStart($tieFrom, $otroPw), ['sub' => 'otro-1'] + $tieMe, $tieFrom);
 MuDesk\Users::delete($otro['id']);
 MuDesk\Settings::save(['totp_required' => true]);
 check('OpenID Connect: a local account linked by its user from their profile, signed in, then by that link (also under another name); one provider account, one user',
     $preLinked, [200, './?oidc_link=ok#/profile', 'pre-1', './', './', 403, './?oidc_link=failed#/profile', null]);
+check('OpenID Connect: a link ended only by the sign-in that asked for it (signed out, another user or another sign-in: refused, audited)', $tieSeen,
+    ['./?oidc_link=failed#/profile', 'other_session', './?oidc_link=failed#/profile', './?oidc_link=failed#/profile', './?oidc_link=failed#/profile',
+     './?oidc_link=failed#/profile', null, './?oidc_link=ok#/profile']);
 check('OpenID Connect: an account linked only with its password given again', $preNoPw, ['invalid_password', 'invalid_password']);
 // ... undone by an administrator (a wrong account linked): the link gone, the user's sessions ended (also one opened through
 // that account), audited; the provider's account then no longer signs in as that user, who links one again from the profile.
@@ -15190,7 +15255,7 @@ $apiAs = static function (array $who, array $body) use ($wport): array {        
 MuDesk\Settings::save(['totp_required' => false]);
 $des    = MuDesk\Users::create('des@empresa.com', $desPw = 'Des-clave-larga-' . bin2hex(random_bytes(4)), 'user', false);
 $desWho = $preSess($des, 'des@empresa.com');
-$linkBack($linkStart($desWho, $desPw), ['email' => 'des@empresa.com', 'email_verified' => true, 'sub' => 'des-1']);
+$linkBack($linkStart($desWho, $desPw), ['email' => 'des@empresa.com', 'email_verified' => true, 'sub' => 'des-1'], $desWho);
 $boss    = MuDesk\Users::create('jefa-des', 'Jefa-clave-larga-' . bin2hex(random_bytes(4)), 'admin', false);
 $bossWho = $preSess($boss, 'jefa-des');
 $unlink  = static fn(array $who, string $id): array => $apiAs($who, ['action' => 'admin.user.oidc_unlink', 'id' => $id]);
@@ -15202,7 +15267,8 @@ $unSeen[] = $apiAs($desWho, ['action' => 'state'])[1]['user'] ?? 'signed out';  
 $unSeen[] = array_map(static fn(array $r): array => [$r['event'], $r['target'] ?? null],
     array_slice(MuDesk\Audit::search(['event' => 'oidc_unlink'])['rows'], 0, count(MuDesk\Audit::search(['event' => 'oidc_unlink'])['rows']) - $audit0));
 $unSeen[] = $round(['email' => 'des@empresa.com', 'email_verified' => true, 'sub' => 'des-1'])[1];
-$unSeen[] = $linkBack($linkStart($preSess($des, 'des@empresa.com', MuDesk\Users::get($des['id'])['sv'] ?? 1), $desPw), ['email' => 'des@empresa.com', 'email_verified' => true, 'sub' => 'des-2']);   // (signed in again)
+$desWho   = $preSess($des, 'des@empresa.com', MuDesk\Users::get($des['id'])['sv'] ?? 1);   // (signed in again)
+$unSeen[] = $linkBack($linkStart($desWho, $desPw), ['email' => 'des@empresa.com', 'email_verified' => true, 'sub' => 'des-2'], $desWho);
 $unSeen[] = MuDesk\Users::get($des['id'])['oidc']['sub'] ?? null;
 $unSeen[] = $unlink($bossWho, $oidcMadeId = (MuDesk\Users::byName('nuevo@empresa.com')['id'] ?? ''))[1]['error'] ?? null;
 $unSeen[] = isset(MuDesk\Users::get($oidcMadeId)['oidc']);
@@ -15246,16 +15312,16 @@ $desReady = static function () use ($des): array {
     MuDesk\Users::update($des['id'], static function (array &$x): void { $x['must_change'] = false; });
     return MuDesk\Users::get($des['id']);
 };
-$desFlow  = $linkStart($preSess($des, 'des@empresa.com', $desReady()['sv'] ?? 1), 'Nueva-clave-larga-del-1');
+$desWho   = $preSess($des, 'des@empresa.com', $desReady()['sv'] ?? 1);
+$desFlow  = $linkStart($desWho, 'Nueva-clave-larga-del-1');
 MuDesk\Users::setPassword($des['id'], 'Otra-clave-larga-del-2', null, true);
-$lateSeen = [$desFlow[0], $linkBack($desFlow, ['email' => 'des@empresa.com', 'email_verified' => true, 'sub' => 'robado-1']), isset(MuDesk\Users::get($des['id'])['oidc']),
+$lateSeen = [$desFlow[0], $linkBack($desFlow, ['email' => 'des@empresa.com', 'email_verified' => true, 'sub' => 'robado-1'], $desWho), isset(MuDesk\Users::get($des['id'])['oidc']),
     MuDesk\Audit::search(['event' => 'oidc_link'])['rows'][0]['reason'] ?? null];
-$desFlow  = $linkStart($preSess($des, 'des@empresa.com', $desReady()['sv'] ?? 1), 'Otra-clave-larga-del-2');
-parse_str((string)parse_url($desFlow[1]['url'] ?? '', PHP_URL_QUERY), $desQ);
-[, $desH] = $get('oidc.php?code=' . $b64u(json_encode(['nonce' => $desQ['nonce'] ?? '', 'challenge' => $desQ['code_challenge'] ?? '',
-    'claims' => ['email' => 'des@empresa.com', 'email_verified' => true, 'sub' => 'des-3']])) . '&state=' . rawurlencode($desQ['state'] ?? ''), $desFlow[2]);
-$sidSet   = static fn(array $ck): array => array_values(array_filter(array_keys($ck), static fn($k) => str_contains((string)$k, 'MUDESKSID')));
-$lateSeen[] = [$desH['location'][0] ?? '', $sidSet($cookiesOf($desH)), MuDesk\Users::get($des['id'])['oidc']['sub'] ?? null];
+$desWho   = $preSess($des, 'des@empresa.com', $desReady()['sv'] ?? 1);
+$desOk    = $linkBack($linkStart($desWho, 'Otra-clave-larga-del-2'), ['email' => 'des@empresa.com', 'email_verified' => true, 'sub' => 'des-3'], $desWho);
+$sidSet   = static fn(array $ck, string $sid = ''): array => array_values(array_filter(array_keys($ck),        // (another's than $sid; its old name taken away: none)
+    static fn($k) => str_contains((string)$k, 'MUDESKSID') && !in_array($ck[$k], [$sid, 'deleted'], true)));
+$lateSeen[] = [$desOk, $sidSet($cookiesOf($linkHead), $desWho[0]), MuDesk\Users::get($des['id'])['oidc']['sub'] ?? null];
 $desFail  = $round(['email' => 'des@empresa.com', 'email_verified' => true, 'sub' => 'des-9']);   // (linked to another one: refused)
 $lateSeen[] = [$desFail[1], $sidSet($desFail[2])];
 check('OpenID Connect: a link begun before a password reset refused after it; the way back sets no session cookie unless it signs someone in', $lateSeen,

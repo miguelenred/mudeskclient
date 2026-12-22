@@ -611,10 +611,7 @@ $keep     = static function () use ($sess, &$held, $endOf): void {
     if ($ended !== null) {
         throw new ProtocolException('Ended while connecting', $ended);
     }
-    if (array_sum(array_map('strlen', $held)) > 8 << 20) {
-        return;
-    }
-    foreach ($sess->read() as $m) {
+    foreach (array_sum(array_map('strlen', $held)) > 8 << 20 ? array_filter([$sess->ending()]) : $sess->read() as $m) {
         $held[] = $m;
         if (in_array(ord($m[0] ?? "\0"), [5, 9], true)) {
             throw new ProtocolException('Ended while connecting', $ended = $endOf($m));

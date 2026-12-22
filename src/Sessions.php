@@ -35,6 +35,8 @@ final class Sessions
     private array $since = [];
     /** Messages for the stream loop that are not the browser's input: a guest joined (0x21 + share id) */
     private array $events = [];
+    /** The end asked for, written in its registration too (see kill), once heartbeat() saw it: its message */
+    private ?string $end = null;
     /** register() holds the registry's lock: a dead session found meanwhile is removed under it (see bury) */
     private static bool $registering = false;
     /** The session this one took the place of (see register()'s $replaces): its registration, and whether it still ran. */
@@ -270,7 +272,7 @@ final class Sessions
     {
         return array_map(static function (array $s): array {
             $s['shared'] = count((array)($s['shares'] ?? []));   // how many links, never their hashes
-            unset($s['token'], $s['wid'], $s['shares']);
+            unset($s['token'], $s['wid'], $s['shares'], $s['end']);
             return $s;
         }, self::running($uid));
     }
@@ -538,12 +540,26 @@ final class Sessions
         return $s;
     }
 
-    /** The session is still registered (touched as alive); false once its file is gone (removed as stale: not made again). */
+    /**
+     * The session is still registered (touched as alive); false once its file is gone (removed as stale: not made again). An
+     * end written in it (see kill) is read by the next read(), as its message.
+     */
     public function heartbeat(): bool
     {
         $f = self::file($this->sid, 'json');
         clearstatcache(true, $f);
-        return is_file($f) && @touch($f);
+        if (!is_file($f) || !@touch($f)) {
+            return false;
+        }
+        $why = self::info($this->sid)['end'] ?? null;
+        $this->end ??= is_string($why) ? "\x09" . $why : null;
+        return true;
+    }
+
+    /** The end asked for in its registration, as its message (see heartbeat): for who does not read() now; null: none. */
+    public function ending(): ?string
+    {
+        return $this->end;
     }
 
     /** Streams to watch with stream_select (in queue-file mode only the WebSocket service's input, if any). */
@@ -683,7 +699,7 @@ final class Sessions
                 $this->seq = min(array_keys($this->held));
             }
         }
-        $out          = $this->events;              // first, in the order they came
+        $out          = $this->end !== null ? [$this->end, ...$this->events] : $this->events;   // first, in the order they came
         $this->events = [];
         while (isset($this->held[$this->seq])) {
             $out[] = $this->held[$this->seq];
@@ -761,12 +777,18 @@ final class Sessions
         return false;
     }
 
-    /** Asks a session to end; $why ('signed_out') tells the page why, else an administrator ended it. */
-    public static function kill(string $sid, string $why = ''): void
+    /**
+     * Asks a session to end; $why ('signed_out') tells the page why, else an administrator ended it. Written in its
+     * registration, where its next heartbeat sees it (within 15 s), and sent to it, which ends it at once. Before, only
+     * sent: with its queue file or its port's waiting line full (its own user can fill them) the message was lost, said as
+     * done, and the session went on for hours. False: neither could be done (it ended by itself, or the disk is full).
+     */
+    public static function kill(string $sid, string $why = ''): bool
     {
-        if (self::validSid($sid)) {
-            self::send($sid, pack('V', 0xFFFFFFFF) . "\x09" . $why);
-        }
+        $noted = self::rewrite($sid, static function (array &$i) use ($why): void {
+            $i['end'] ??= $why;
+        });
+        return self::send($sid, pack('V', self::OUT_OF_BAND) . "\x09" . $why) || $noted;
     }
 
     /** Bytes of a session's clipboard files and print jobs: counted in its user's quota until the session ends. */

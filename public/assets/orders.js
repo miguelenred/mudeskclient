@@ -7,8 +7,9 @@
 // bitmap cache rev. 2 as the gateway offers it (Client.php): 3 cells of 600, 600 and 1024 entries, bitmaps of up to 256,
 // 1024 and 4096 pixels (MS-RDPBCGR); a server asking for others would grow the cache without bound
 const CACHE_CELLS = [600, 600, 1024], CACHE_PIXELS = [256, 1024, 4096];
+const CACHE_ALL = CACHE_CELLS.reduce((n, c, i) => n + c * CACHE_PIXELS[i], 0);   // (every cell full: 5 million)
 
-import { decodeBitmap } from './gfx.js';
+import { decodeBitmap, pixelRoom } from './gfx.js';
 
 const FIELD_BYTES = { 0x00: 1, 0x01: 2, 0x02: 1, 0x0a: 1, 0x0d: 2, 0x0e: 3, 0x13: 2, 0x18: 2, 0x1b: 3 };
 const HATCHES = [[0xff, 0xff, 0xff, 0x00, 0xff, 0xff, 0xff, 0xff], [0xf7, 0xf7, 0xf7, 0xf7, 0xf7, 0xf7, 0xf7, 0xf7],
@@ -322,7 +323,9 @@ export class OrderParser {
       if (type === 5 && !(flags & 0x08)) { length = dv.getUint16(q + 2, true); q += 8; }   // compression header
       const id = extra & 7;                               // a cell offered, within its entries and its bitmap size
       if (bpp && w && h && !(flags & 0x10) && id < 3 && idx < CACHE_CELLS[id] && w * h <= CACHE_PIXELS[id]) {
-        const px = decodeBitmap(u8.subarray(q, q + length), w, h, bpp, type === 5, palette, max);
+        const data = u8.subarray(q, q + length);
+        this.room(w * h, data.length);
+        const px = decodeBitmap(data, w, h, bpp, type === 5, palette, max);
         draw({ op: 'cache', id, idx, w, h, px });
       }
     }
@@ -340,6 +343,8 @@ export class OrderParser {
    */
   parse(u8, bpp, draw, palette, max) {
     this.pal = palette;                                  // (8 bpp: order colours are indexes of it)
+    this.placed = 0;                                     // (see GLYPHS_PER_UPDATE)
+    this.room = pixelRoom(Math.max(max || 0, CACHE_ALL));   // (the update's cached bitmaps, as those of a bitmap update)
     try {
       return this.#parse(u8, bpp, draw, palette, max);
     } catch {                                            // truncated order, bad cached bitmap...: not worth the session

@@ -253,14 +253,26 @@ export function decodeBitmap(data, w, h, bpp, compressed, palette, max) {
 }
 
 /**
- * Parses a bitmap update and calls draw(x, y, w, h, rgba Uint32Array (stride w), cw, ch); max: see decodeBitmap. Its bitmaps
- * together: four desktops at most, and what its bytes could hold; past that it throws. Before, any number: 40 of the desktop's
- * size, in 724 bytes, took the worker up to 7 s, and an update may bring 65,535.
+ * What the bitmaps of one update may decode together: four desktops (max: the desktop's pixels) and what their own bytes
+ * could hold, 16 desktops in all; past that, room(pixels, bytes) throws. Before, any number of them: 40 of the desktop's
+ * size, in 724 bytes, took the worker up to 7 s; then 8 pixels for each byte of the update, also of what followed its
+ * last bitmap: 16 MB of nothing gave room for 570 MB.
  */
+export function pixelRoom(max) {
+  let base = 4 * max, extra = 12 * max;
+  return (pixels, bytes) => {
+    const more = Math.min(extra, 8 * bytes);
+    extra -= more;
+    if ((base += more - pixels) < 0) throw new Error('too many bitmaps in an update');
+  };
+}
+
+/** Parses a bitmap update and calls draw(x, y, w, h, rgba Uint32Array (stride w), cw, ch); max: see decodeBitmap, pixelRoom. */
 export function bitmapUpdate(u8, palette, draw, max) {
   const dv = new DataView(u8.buffer, u8.byteOffset, u8.byteLength);
   const count = dv.getUint16(2, true);
-  let p = 4, room = 4 * max + 8 * u8.length;
+  const room = pixelRoom(max);
+  let p = 4;
   for (let i = 0; i < count; i++) {
     const left = dv.getUint16(p, true), top = dv.getUint16(p + 2, true);
     const right = dv.getUint16(p + 4, true), bottom = dv.getUint16(p + 6, true);
@@ -271,7 +283,7 @@ export function bitmapUpdate(u8, palette, draw, max) {
     let data = u8.subarray(p, p + len);
     p += len;
     const compressed = flags & 0x0001;
-    if ((room -= w * h) < 0) throw new Error('too many bitmaps in an update');
+    room(w * h, data.length);
     if (compressed && !(flags & 0x0400)) data = data.subarray(8);
     draw(left, top, w, h, decodeBitmap(data, w, h, bpp, compressed, palette, max), right - left + 1, bottom - top + 1);
   }

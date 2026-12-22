@@ -191,7 +191,7 @@ An administrator can let a connection's clipboard, or its files, go one way only
 
 ## Shared folder
 
-*Shared folder* in the web interface manages a personal folder on the web server; in the session it is a drive that Windows Explorer lists under "Redirected drives and folders" as **Shared folder on MuDesk** (in the language of the page; Windows adds its own "on"). The administrator sets the quota; the bar at the top shows how much is used.
+*Shared folder* in the web interface manages a personal folder on the web server; in the session it is a drive that Windows Explorer lists under "Redirected drives and folders" as **Shared folder on MuDesk** (in the language of the page; Windows adds its own "on"). The administrator sets the quota; the bar at the top shows how much is used (each file counts 4 KB at least, and each folder 4 KB, about what they take on the disk).
 
 It works like a file explorer:
 

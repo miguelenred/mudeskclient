@@ -191,7 +191,7 @@ Un administrador puede hacer que el portapapeles de una conexión, o sus archivo
 
 ## Carpeta compartida
 
-*Carpeta compartida* en la web gestiona una carpeta personal en el servidor web; en la sesión es una unidad que el Explorador de Windows muestra en «Carpetas y unidades redirigidas» como **Carpeta compartida en MuDesk** (en el idioma de la página; el «en» lo pone Windows). El administrador fija la cuota; la barra de arriba muestra lo ocupado.
+*Carpeta compartida* en la web gestiona una carpeta personal en el servidor web; en la sesión es una unidad que el Explorador de Windows muestra en «Carpetas y unidades redirigidas» como **Carpeta compartida en MuDesk** (en el idioma de la página; el «en» lo pone Windows). El administrador fija la cuota; la barra de arriba muestra lo ocupado (cada archivo cuenta como mínimo 4 KB, y cada carpeta 4 KB, más o menos lo que ocupan en el disco).
 
 Funciona como un explorador de archivos:
 

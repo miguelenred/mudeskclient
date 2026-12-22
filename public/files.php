@@ -221,23 +221,25 @@ switch ($a) {
         if ($over && $offset === 0 && !$last) {
             Files::notePart($u['id'], substr($path, strlen(Files::root($u['id'])) + 1));
         }
-        $old  = $over && is_file($path) ? (int)filesize($path) : 0;   // the file replaced: the quota may be passed by it (see $partOf)
+        if ($offset !== 0 && (!is_file($dest) || filesize($dest) !== $offset)) {
+            Http::fail('offset');
+        }
+        $counts = static fn(): int => is_file($path) ? Files::cost((int)filesize($path)) : 0;   // what the file there counts
+        $old  = $over ? $counts() : 0;                            // the file replaced: the quota may be passed by it (see $partOf)
+        $had  = $offset === 0 ? 0 : Files::cost($offset);         // (what came of this one before, counted already)
         $left = Files::quotaLeft($u['id'], $old);
-        if ($size > $left) {
+        $room = $left === PHP_INT_MAX ? $left : $left + $had - $offset;   // bytes that fit: the first 4 KB are counted at once
+        if ($left < Files::ENTRY - $had || $size > $room) {
             Http::fail('quota');
         }
-        if ($offset === 0) {
-            if (!$last) {                                         // recorded from the first chunk, whatever the client sends later
-                Audit::log('file_upload_start', ['path' => $p, 'size' => $size], null, true);
-            }
-        } elseif (!is_file($dest) || filesize($dest) !== $offset) {
-            Http::fail('offset');
+        if ($offset === 0 && !$last) {                            // recorded from the first chunk, whatever the client sends later
+            Audit::log('file_upload_start', ['path' => $p, 'size' => $size], null, true);
         }
         $out = @fopen($dest, 'ab');
         if ($out === false) {                                     // a name the file system refuses
             Http::fail('invalid_path');
         }
-        $n = stream_copy_to_stream($in, $out, $left === PHP_INT_MAX ? null : $left + 1);
+        $n = stream_copy_to_stream($in, $out, $room === PHP_INT_MAX ? null : $room + 1);
         fclose($out);
         clearstatcache(true, $dest);
         // the connection cut before its whole body came: none of it is kept, so the same piece can be sent again. Before, it was
@@ -248,7 +250,7 @@ switch ($a) {
         }
         // charged once written (a session may have taken the room meanwhile); over the quota what this request wrote is dropped
         // (of a replacement, all of it: the old file stays, counted again)
-        if ($n === false || $n > $left || !Files::charge($u['id'], $n, $old)) {
+        if ($n === false || $n > $room || !Files::charge($u['id'], Files::cost($offset + $n) - $had, $old)) {
             Files::cutBack($dest, $offset);
             $offset > 0 && $over && $dropPart($path);
             Http::fail('quota');
@@ -257,19 +259,18 @@ switch ($a) {
             // in its place; a file another process has open (Windows) cannot be replaced: tried again for half a second (a
             // thumbnail read), then the old one stays as it was (said as a file that could not be moved: open remotely)
             clearstatcache(true, $path);
-            $was  = is_file($path) ? (int)filesize($path) : 0;
             // the quota was let be passed by the old file's size because that room comes back now: what is really replaced
             // must give it back. Before, an old file moved away (or emptied) before the last chunk gave less, or nothing, and
             // the new one took its place all the same: the quota passed for good, by up to its size (twice the quota kept)
-            if (!Files::fits($u['id'], $was)) {
+            if (!Files::fits($u['id'], $counts())) {
                 $dropPart($path);
                 Http::fail('quota');
             }
             for ($i = 0, $ok = false; !$ok; $i++) {
                 // the old file's room given back as it goes (Files::freed: a session may be emptying it at this moment)
-                Files::freed($u['id'], static function () use ($path, $dest, &$ok): int {
+                Files::freed($u['id'], static function () use ($path, $dest, $counts, &$ok): int {
                     clearstatcache(true, $path);
-                    $was  = is_file($path) ? (int)filesize($path) : 0;
+                    $was  = $counts();
                     // (elsewhere a stream still open on the old file kept its bytes on the disk once replaced, its room given
                     // back: emptied through a handle of its own, as Files::remove does. Not on Windows: there a file open
                     // cannot be replaced)

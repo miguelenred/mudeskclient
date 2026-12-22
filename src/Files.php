@@ -8,8 +8,9 @@ namespace MuDesk;
 final class Files
 {
     /**
-     * What a folder counts in the quota besides the files in it (about what one takes on the disk). Before, folders counted
-     * nothing: a user made thousands of them a request (mkdirs), past any quota, until the disk had no room for more.
+     * What a folder counts in the quota besides the files in it, and a file of less (see cost()): about what one takes on the
+     * disk. Before, folders counted nothing: a user made thousands of them a request (mkdirs), past any quota, until the disk
+     * had no room for more; and empty files nothing either.
      */
     public const ENTRY = 4096;
 
@@ -449,14 +450,20 @@ final class Files
         }
     }
 
-    /** Bytes of a file, or of all the files in a folder and ENTRY for each folder in it (not for itself). */
+    /** What a file of $size bytes counts in the quota. */
+    public static function cost(int $size): int
+    {
+        return max(self::ENTRY, $size);
+    }
+
+    /** What a file counts in the quota, or all the files in a folder and ENTRY for each folder in it (not for itself). */
     public static function size(string $path): int
     {
         if (self::isLink($path)) {             // what a link leads to is not the user's
             return 0;
         }
         if (!is_dir($path)) {
-            return is_file($path) ? (int)@filesize($path) : 0;
+            return is_file($path) ? self::cost((int)@filesize($path)) : 0;
         }
         $total = 0;
         $dirs  = new \RecursiveCallbackFilterIterator(new \RecursiveDirectoryIterator($path, \FilesystemIterator::SKIP_DOTS),
@@ -472,14 +479,14 @@ final class Files
             });
         // (a folder removed during the walk is skipped: it threw, and the request ended in an error 500)
         foreach (new \RecursiveIteratorIterator($dirs, \RecursiveIteratorIterator::LEAVES_ONLY, \RecursiveIteratorIterator::CATCH_GET_CHILD) as $f) {
-            $total += $f->isFile() && !$f->isLink() ? $f->getSize() : 0;
+            $total += $f->isFile() && !$f->isLink() ? self::cost((int)$f->getSize()) : 0;
         }
         return $total;
     }
 
     /**
-     * Bytes in the user's folder. $recount (the file manager lists it) also sets the quota counter to them when no session of
-     * the user is running (sessions hold quota the folder does not show): files changed by other means count again.
+     * Bytes the user's folder counts (see size()). $recount (the file manager lists it) also sets the quota counter to them when
+     * no session of the user is running (sessions hold quota the folder does not show): files changed by other means count again.
      */
     public static function usage(string $uid, bool $recount = false): int
     {
@@ -578,7 +585,7 @@ final class Files
         });
     }
 
-    /** Removes a file or folder of the user's and gives its quota back (ENTRY for each folder too, itself included). */
+    /** Removes a file or folder of the user's and gives its quota back (cost() of each file, ENTRY for each folder, itself too). */
     public static function delete(string $uid, string $path): void
     {
         if (self::limit($uid) === 0) {
@@ -613,7 +620,7 @@ final class Files
             self::freed($uid, static function () use ($path): int {
                 $count = static function () use ($path): int {
                     clearstatcache(true, $path);
-                    return is_file($path) && !self::isLink($path) ? (int)@filesize($path) : 0;
+                    return is_file($path) && !self::isLink($path) ? self::cost((int)@filesize($path)) : 0;
                 };
                 $size = $count();
                 self::remove($path, true);
@@ -655,7 +662,8 @@ final class Files
     /**
      * Runs $fn(int &$used) under the lock of the user's quota counter: one for every way of writing to the folder (the drive
      * of each session, the file manager, clipboard files), so that together they stay within the quota. It holds the bytes
-     * used, and those sessions took in advance (see Rdpdr). Counted from the folder when missing.
+     * used, and those sessions took in advance (see Rdpdr), after an "f" (each file at its cost()). Counted from the folder when
+     * missing, or without it: 1.5.0's, where files under 4 KB counted their bytes only (each one deleted would give back more).
      */
     private static function counter(string $uid, callable $fn): mixed
     {
@@ -672,12 +680,12 @@ final class Files
         try {
             rewind($h);
             $old  = (string)stream_get_contents($h);
-            $used = preg_match('/^\d+$/', $old) ? (int)$old : self::size(self::root($uid));
+            $used = preg_match('/^f(\d+)$/D', $old, $m) ? (int)$m[1] : self::size(self::root($uid));
             $out  = $fn($used);
-            if ((string)$used !== $old) {
+            if ("f$used" !== $old) {
                 rewind($h);
                 ftruncate($h, 0);
-                fwrite($h, (string)$used);
+                fwrite($h, "f$used");
             }
             return $out;
         } finally {

@@ -1387,7 +1387,7 @@ touch("$tmp/data/run/$dqs.json", time() - 120);
 mkdir("$tmp/data/tmp/$dqs", 0700, true);
 file_put_contents("$tmp/data/tmp/$dqs/print-1", str_repeat('p', 1000));
 @mkdir("$tmp/data/files", 0700, true);
-file_put_contents("$tmp/data/files/u-refund.quota", '5000');
+file_put_contents("$tmp/data/files/u-refund.quota", 'f5000');
 $dql = fopen("$tmp/data/files/u-refund.quota", 'c+');
 flock($dql, LOCK_EX);
 [$dqp, $dqPipes] = [[], []];
@@ -1408,7 +1408,7 @@ clearstatcache();
 $dqSeen = [(string)file_get_contents("$tmp/data/files/u-refund.quota"), is_file("$tmp/data/run/$dqs.json"), is_dir("$tmp/data/tmp/$dqs")];
 unlink("$tmp/data/files/u-refund.quota");
 MuDesk\Settings::save(['files_quota_mb' => $dq0]);
-check('sessions: a dead session\'s quota given back once when two requests find it at once', $dqSeen, ['4000', false, false]);
+check('sessions: a dead session\'s quota given back once when two requests find it at once', $dqSeen, ['f4000', false, false]);
 // a session's file read while it is written (empty, fresh) is not a dead one: it was removed with its queue, and the
 // session's input got 404
 $wsid0 = bin2hex(random_bytes(16));
@@ -4379,6 +4379,45 @@ clearstatcache();
 check('drive quota: a rename to the same file under another case gives nothing back', [$ren, MuDesk\Files::usage('aliastest'), $put($q, '\c.bin', 600000)],
     [0, 600000, 0xC000007F]);
 $q->release();
+// each file counts Files::ENTRY at least, as a folder does, through all that happens to it: made, written a little, grown, cut,
+// emptied, replaced, deleted; the counter as the folder says all along. Before, an empty file counted nothing: they were made
+// without end past any quota (the hosting's limit of files, the disk's). A counter of 1.5.0's, without that, counted again
+$q    = new Rdpdr($client, 'costtest', true, false, $dir);
+$fcAt = static fn(): array => [1048576 - MuDesk\Files::quotaLeft('costtest'), MuDesk\Files::usage('costtest')];
+$fcDo = static function (string $name, int $access, int $disp, int $opts, string ...$then) use ($q, $st, $dirp, $open, $fid, $fcAt): array {
+    $s = [$st($q, $dirp(0, 45, 0x00, $open($name, $access, $disp, $opts)))];
+    $f = $fid();
+    foreach ($then as $x) {
+        $s[] = $st($q, $dirp($f, 46, ord($x[0]), substr($x, 1)));
+    }
+    $s[0] === 0 && $st($q, $dirp($f, 47, 0x02, ''));
+    return [...$s, ...$fcAt()];
+};
+$fcWrite = static fn(int $at, int $n): string => "\x04" . pack('VP', $n, $at) . str_repeat("\0", 20) . str_repeat('a', $n);
+$fcEnd   = static fn(int $size): string => "\x06" . pack('VV', 20, 8) . str_repeat("\0", 24) . pack('P', $size);
+$fcTo    = Text::toUtf16('\one') . "\0\0";
+$fcSeen  = [
+    $fcDo('\one', 0x2, 2, 0x40),                                                // made, nothing written
+    $fcDo('\one', 0x2, 1, 0x40, $fcWrite(0, 100), $fcWrite(100, 100)),
+    $fcDo('\one', 0x2, 1, 0x40, $fcWrite(200, 4800)),                           // 5,000 bytes
+    $fcDo('\one', 0x2, 1, 0x40, $fcEnd(10), $fcEnd(4000)),
+    $fcDo('\one', 0x2, 1, 0x40, $fcEnd(7000)),
+    $fcDo('\one', 0x40000000, 5, 0x40),                                         // emptied
+    $fcDo('\two', 0x2, 2, 0x40, $fcWrite(0, 6000), "\x06" . pack('VV', 10, 6 + strlen($fcTo)) . str_repeat("\0", 24) . "\1\0" . pack('V', strlen($fcTo)) . $fcTo),
+    $fcDo('\one', 0x10000, 1, 0x1040),                                          // deleted
+    $fcDo('\big', 0x2, 2, 0x40, $fcEnd(1048576 - 2 * 4096)),
+    $fcDo('\e1', 0x2, 2, 0x40), $fcDo('\e2', 0x2, 2, 0x40), $fcDo('\e3', 0x2, 2, 0x40),
+];
+clearstatcache();
+$fcSeen[] = is_file(MuDesk\Files::root('costtest') . '/e3');
+$q->release();
+file_put_contents("$tmp/data/files/costtest.quota", (string)(1048576 - 2 * 4096));   // as 1.5.0 counted it: e1 and e2 for nothing
+$fcSeen[] = [MuDesk\Files::quotaLeft('costtest'), (string)file_get_contents("$tmp/data/files/costtest.quota")];
+MuDesk\Files::removeAll('costtest');
+check('drive quota: each file counts 4 KB at least, whatever happens to it; empty files past the quota refused; a counter of 1.5.0\'s counted again', $fcSeen, [
+    [0, 4096, 4096], [0, 0, 0, 4096, 4096], [0, 0, 5000, 5000], [0, 0, 0, 4096, 4096], [0, 0, 7000, 7000], [0, 4096, 4096], [0, 0, 0, 6000, 6000], [0, 0, 0],
+    [0, 0, 1048576 - 2 * 4096, 1048576 - 2 * 4096], [0, 1048576 - 4096, 1048576 - 4096], [0, 1048576, 1048576], [0xC000007F, 1048576, 1048576], false,
+    [0, 'f1048576']]);
 MuDesk\Settings::save(['files_quota_mb' => 500]);
 $h  = new Rdpdr($client, 'aliastest', true, false, $dir);
 $hs = [];
@@ -4782,7 +4821,7 @@ $lks  = [$st($lk, $dirp(0, 50, 0x00, $open('\lnk\secret.txt', 0x1, 1, 0x40))), $
 $lgot = !$made ? [] : [MuDesk\Files::path('linktest', 'lnk/secret.txt'), MuDesk\Files::path('linktest', 'lnk'),
     MuDesk\Files::list('linktest', 'lnk'), MuDesk\Files::move('linktest', 'own.txt', 'lnk/own.txt'), MuDesk\Files::mkdirs('linktest', '', ['lnk/sub']),
     $lks, file_exists("$lout/new.txt") || file_exists("$lout/sub") || file_exists("$lout/own.txt"),
-    array_column(MuDesk\Files::zipEntries('linktest', '', ['box']) ?: [], 0), MuDesk\Files::size($lroot) === 3 + MuDesk\Files::ENTRY,   // (own.txt, and box: a folder counts)
+    array_column(MuDesk\Files::zipEntries('linktest', '', ['box']) ?: [], 0), MuDesk\Files::size($lroot) === 2 * MuDesk\Files::ENTRY,   // (own.txt and box)
     MuDesk\Files::path('linktest', 'own.txt') === "$lroot/own.txt"];
 if (here($made, $noLink)) {
     MuDesk\Files::remove("$lroot/box");
@@ -12424,7 +12463,7 @@ $files('list', '', '&count=1');
 $rq[] = [$rqLeft, $rqLeft2, MuDesk\Files::quotaLeft($wu['id'])];                // the counter as the folder all along: nothing given twice
 $files('delete', 'rq.bin');
 check('file manager: a replacement started and dropped again and again gives no room past the quota; a new version that fits once the old one is gone taken',
-    $rq, [200, [200, 0, 400], [200, 200, 400], [200, 0, 400], [200, 700 * 1024, []], [1048576 - 900 * 1024 - 1, 1048576 - 1000 * 1024, 1048576 - 1000 * 1024]]);
+    $rq, [200, [200, 0, 400], [200, 200, 400], [200, 0, 400], [200, 700 * 1024, []], [1048576 - 900 * 1024 - MuDesk\Files::ENTRY, 1048576 - 1000 * 1024, 1048576 - 1000 * 1024]]);
 // a replacement whose old file is moved away before its last chunk: refused at that chunk, its part dropped, when the
 // quota without the room the old file gave back would stay passed. Before, the part took the old name all the same, the
 // old file's room never given back: two files of near the quota kept for good (here 300 KB used of 1 MB: 600 KB more,
@@ -12451,9 +12490,33 @@ $listUsage = static function (string $more) use ($wreq, $wres): ?int {
 };
 file_put_contents(MuDesk\Files::root($wu['id']) . '/other.bin', str_repeat('o', 1000));   // by other means
 check('shared quota: a list shows the counter; the folder counted again only when asked',
-    [$listUsage(''), $listUsage('&count=1'), $listUsage('')], [300 * 1024, 301 * 1024 + 1000 - 1024, 301 * 1024 + 1000 - 1024]);
+    [$listUsage(''), $listUsage('&count=1'), $listUsage('')], [300 * 1024, 300 * 1024 + MuDesk\Files::ENTRY, 300 * 1024 + MuDesk\Files::ENTRY]);
 unlink(MuDesk\Files::root($wu['id']) . '/other.bin');
 MuDesk\Files::remove(MuDesk\Files::root($wu['id']) . '/report.pdf');
+// each file uploaded counts 4 KB at least (Files::cost): empty ones past the quota refused (before, any number of them, for
+// nothing), a small one sent in pieces counted once, a larger one from there on by its bytes; the counter as the folder says.
+// A piece said to go where its file does not end refused as such, however far (its place is added to its size)
+$files('list', '', '&count=1');
+$fwUp = static function (string $name, int $at, string $body, bool $last = true) use ($wreq, $wres, $wu): array {
+    [$code, $b] = $wres($wreq("files.php?a=upload&p=$name&o=$at" . ($last ? '&last=1' : ''), $body));
+    clearstatcache();
+    return [$code, json_decode($b, true)['error'] ?? null, 1048576 - MuDesk\Files::quotaLeft($wu['id'])];
+};
+$fwSeen = [$fwUp('pad.bin', 0, str_repeat('p', 1048576 - 2 * 4096)), $fwUp('e0', 0, ''), $fwUp('e1', 0, ''), $fwUp('e2', 0, ''), is_file("$wroot/e2")];
+$files('delete', 'e0');
+$fwSeen[] = [$fwUp('s.bin', 0, str_repeat('s', 1000), false), $fwUp('s.bin', 1000, str_repeat('s', 3000), false), $fwUp('s.bin', PHP_INT_MAX, 'sss'),
+    $fwUp('s.bin', 4000, str_repeat('s', 97)), $fwUp('s.bin', 4000, str_repeat('s', 96)), (int)@filesize("$wroot/s.bin")];
+$files('delete', 'e1');
+$fwSeen[] = [$fwUp('s.bin', 0, 'new'), (string)@file_get_contents("$wroot/s.bin"), $fwUp('s.bin', 0, str_repeat('S', 8000)), $fwUp('s.bin', 0, str_repeat('S', 8193)),
+    (int)@filesize("$wroot/s.bin"), 1048576 - MuDesk\Files::quotaLeft($wu['id']) - MuDesk\Files::usage($wu['id'])];
+foreach (['pad.bin', 's.bin'] as $n) {
+    $files('delete', $n);
+}
+$fwSeen[] = [1048576 - MuDesk\Files::quotaLeft($wu['id']), MuDesk\Files::usage($wu['id'])];
+check('file manager: each file counts 4 KB at least in the quota (empty ones past it refused; one in pieces, a replacement and a delete counted right)', $fwSeen, [
+    [200, null, 1048576 - 2 * 4096], [200, null, 1048576 - 4096], [200, null, 1048576], [400, 'quota', 1048576], false,
+    [[200, null, 1048576], [200, null, 1048576], [400, 'offset', 1048576], [400, 'quota', 1048576], [200, null, 1048576], 4096],
+    [[200, null, 1048576 - 4096], 'new', [200, null, 1048576 - 192], [400, 'quota', 1048576 - 192], 8000, 0], [0, 0]]);
 MuDesk\Settings::save(['files_quota_mb' => 500]);
 
 // file manager over the web: moved (audited), folders created at once, a folder as a ZIP with its length, images shown as

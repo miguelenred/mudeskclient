@@ -708,18 +708,19 @@ final class Rdpdr implements Channel
             ++$this->count['drive_made'];
             $this->keep();
         }
-        if (!$exists && $this->count['drive_made'] > self::MAX_CREATED) {   // empty files cost no quota: not millions of them
+        if (!$exists && $this->count['drive_made'] > self::MAX_CREATED) {   // (with no quota, or a big one: not millions of them)
             $this->reply($cid, self::ACCESS_DENIED, $fail);
             return;
         }
         if (!$exists) {
-            // a folder counts Files::ENTRY against the quota, as in the file manager (before, none: folders without end)
-            if ($wantDir && !$this->charge(Files::ENTRY)) {
+            // a folder counts Files::ENTRY against the quota, as in the file manager, and so does a file from the start (see
+            // Files::cost; before, none: folders, then empty files, without end)
+            if (!$this->charge(Files::ENTRY)) {
                 $this->reply($cid, self::DISK_FULL, $fail);
                 return;
             }
             $ok   = $wantDir ? @mkdir($p) : @touch($p);
-            $wantDir && !$ok && $this->charge(-Files::ENTRY);
+            $ok || $this->charge(-Files::ENTRY);
             $info = 2;
             if ($wantDir) {
                 $this->audit('drive_mkdir', ['path' => $this->rel($p)], $ok);
@@ -734,7 +735,7 @@ final class Rdpdr implements Channel
                 clearstatcache(true, $p);
                 $was = (int)@filesize($p);
                 $ok  = @file_put_contents($p, '') !== false;
-                return $ok ? $was : 0;
+                return $ok ? Files::cost($was) - Files::cost(0) : 0;
             });
             if (!$ok) {
                 $this->reply($cid, self::ACCESS_DENIED, $fail);
@@ -799,7 +800,7 @@ final class Rdpdr implements Channel
                 $ok  = false;
                 Files::freed($this->uid, static function () use ($h, $dir, &$ok): int {
                     clearstatcache(true, $h['path']);
-                    $size = $dir ? Files::ENTRY : (int)@filesize($h['path']);   // (a folder: its Files::ENTRY)
+                    $size = $dir ? Files::ENTRY : Files::cost((int)@filesize($h['path']));   // (a folder: its Files::ENTRY)
                     $keep = $dir ? null : (@fopen($h['path'], 'r+b') ?: null);
                     $ok   = $dir ? @rmdir($h['path']) : @unlink($h['path']);
                     self::emptied($keep, $ok);
@@ -864,7 +865,7 @@ final class Rdpdr implements Channel
             return;
         }
         $was  = $fh === null ? 0 : (int)fstat($fh)['size'];
-        $grow = $fh === null ? 0 : max(0, $off + strlen($data) - $was);
+        $grow = $fh === null ? 0 : Files::cost(max($was, $off + strlen($data))) - Files::cost($was);
         if ($fh === null || !$this->charge($grow)) {
             if ($fh !== null && empty($this->handles[$id]['full'])) {   // once per file: a server repeating it wrote MB/s of log
                 $this->handles[$id]['full'] = true;
@@ -876,7 +877,7 @@ final class Rdpdr implements Channel
         $n = @fwrite($fh, $data);
         $this->handles[$id]['written'] += (int)$n;
         if ($n !== strlen($data)) {                         // (the host's disk full, say: before, said done, its quota kept)
-            $this->charge(-($grow - max(0, (int)fstat($fh)['size'] - $was)));
+            $this->charge(Files::cost(max($was, (int)fstat($fh)['size'])) - Files::cost($was) - $grow);
             $this->reply($cid, self::DISK_FULL, pack('VC', (int)$n, 0));
             return;
         }
@@ -940,12 +941,13 @@ final class Rdpdr implements Channel
                 Files::freed($this->uid, static function () use ($fh, $size, &$cut, &$cur): int {
                     $cur = (int)(fstat($fh)['size'] ?? 0);
                     $cut = $size < $cur ? ftruncate($fh, $size) : null;
-                    return $cut ? $cur - $size : 0;
+                    return $cut ? Files::cost($cur) - Files::cost($size) : 0;
                 });
-                if ($cut === null && $class === 20 && !$this->charge($size - $cur)) {
+                $grow = Files::cost($size) - Files::cost($cur);
+                if ($cut === null && $class === 20 && !$this->charge($grow)) {
                     $status = self::DISK_FULL;
                 } elseif ($cut === false || ($cut === null && $class === 20 && !ftruncate($fh, $size))) {
-                    $cut === null && $this->charge($cur - $size);   // not changed: the quota goes back, and said (before, as done)
+                    $cut === null && $this->charge(-$grow);   // not changed: the quota goes back, and said (before, as done)
                     $status = self::UNSUCCESSFUL;
                 }
                 break;
@@ -984,10 +986,10 @@ final class Rdpdr implements Channel
                     if (is_file($h['path']) && is_file($target) && !$same) {
                         Files::freed($this->uid, function () use ($h, $target, &$ok): int {   // a replaced file gives its quota back
                             clearstatcache(true, $target);
-                            $old  = (int)@filesize($target);
+                            $old  = Files::cost((int)@filesize($target));
                             // (not on Windows: there a rename over a file held open fails, and over one another stream holds
                             // open too, so no bytes are left behind)
-                            $keep = $old > 0 && PHP_OS_FAMILY !== 'Windows' ? (@fopen($target, 'r+b') ?: null) : null;
+                            $keep = PHP_OS_FAMILY !== 'Windows' ? (@fopen($target, 'r+b') ?: null) : null;
                             $ok   = Files::rename($this->uid, $h['path'], $target);
                             self::emptied($keep, $ok);
                             return $ok ? $old : 0;

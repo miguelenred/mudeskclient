@@ -354,14 +354,14 @@ final class Files
                 return;
             }
             if (!is_dir($path)) {
-                $out[] = [self::zipName($name) ?: '_', $path, (int)@filesize($path)];   // (gone meanwhile: 0, not a warning)
+                $out[] = [$name, $path, (int)@filesize($path)];   // (gone meanwhile: 0, not a warning)
                 return;
             }
-            $out[] = [(self::zipName($name) ?: '_') . '/', null, 0];
+            $out[] = ["$name/", null, 0];
             $names = array_values(array_diff(@scandir($path) ?: [], ['.', '..']));
             usort($names, 'strnatcasecmp');
-            foreach ($names as $n) {
-                $walk("$path/$n", "$name/$n", $depth + 1);
+            foreach (self::zipNames($names) as $i => $safe) {
+                $walk("$path/$names[$i]", "$name/$safe", $depth + 1);
             }
         };
         foreach ($names as $n) {
@@ -369,33 +369,72 @@ final class Files
             if ($n === null || $n === '' || str_contains($n, '/') || !file_exists("$root/$n")) {
                 return null;
             }
-            if (!isset($seen[$n])) {                           // (asked for twice, once: 300 times the same folder was walked 300 times)
-                $seen[$n] = true;
-                $walk("$root/$n", $n);
-            }
+            $seen["/$n"] = $n;                                // (asked for twice, once: 300 times the same folder was walked 300 times)
+        }
+        $seen = array_values($seen);
+        foreach (self::zipNames($seen) as $i => $safe) {
+            $walk("$root/$seen[$i]", $safe);
         }
         return $over ? false : $out;
     }
 
     /**
      * A path made safe as a name inside a ZIP, whatever unzips it and on whatever system: each name without control
-     * characters, without what Windows refuses (< > : " | ? *, a trailing dot or space, a device such as CON or COM1) and
-     * without the look-alikes of / \ : . (full-width and others) that unzippers using Windows' older text functions turn into
-     * the real ones, so that an extraction went outside its folder (reported against other RDP clients' clipboards); each
-     * of them made "_", "." and ".." left out, "/" between names. Used for the names a remote computer gives (clipboard
-     * files) and the shared folder's (which that computer writes too).
+     * characters, without what Windows refuses (< > : " | ? *, a trailing dot or space, a device such as CON or COM1),
+     * without the look-alikes of / \ : . that unzippers using Windows' older text functions turn into the real ones, so that
+     * an extraction went outside its folder (reported against other RDP clients' clipboards; all those of the code pages
+     * Windows gives to any language), and without the marks that change the text's direction (a name ending in "fdp.exe" read
+     * as ending in "exe.pdf"); each of them made "_", "." and ".." left out, "/" between names. Used, through zipNames, for the
+     * names a remote computer gives (clipboard files) and the shared folder's (which that computer writes too).
      */
     public static function zipName(string $path): string
     {
         $parts = [];
         foreach (preg_split('~[\\\\/]+~', $path, -1, PREG_SPLIT_NO_EMPTY) ?: [] as $p) {
-            $p = rtrim(preg_replace('~[\x00-\x1F\x7F<>:"|?*\x{FF0E}\x{FF0F}\x{FF3C}\x{FF1A}\x{2215}\x{2044}\x{FE68}\x{A5}\x{20A9}]~u', '_', $p) ?? '_', '. ');
+            $p = rtrim(preg_replace('~[\x00-\x1F\x7F<>:"|?*\x{A5}\x{B4}\x{589}\x{2024}\x{2026}\x{202A}-\x{202E}\x{2044}\x{2066}-\x{2069}\x{20A9}\x{2215}\x{2216}\x{2236}\x{FE68}\x{FF0E}\x{FF0F}\x{FF1A}\x{FF3C}]~u', '_', $p) ?? '_', '. ');
             if ($p !== '') {
                 // (spaces before its dot too, as clean() takes them: "nul .txt" is the device; before, it was left as it was)
                 $parts[] = preg_match('~^(CON|PRN|AUX|NUL|COM[0-9\x{B9}\x{B2}\x{B3}]|LPT[0-9\x{B9}\x{B2}\x{B3}]|CONIN\$|CONOUT\$|CLOCK\$) *(\..*)?$~iu', $p) ? "_$p" : $p;
             }
         }
         return implode('/', $parts);
+    }
+
+    /**
+     * The names $paths as zipName makes them ("_" when nothing is left), no two files with the same one: a name it had to
+     * change may be another's ("a…b" and "a_b"), and once unzipped one of them was lost. Those left alone keep theirs; a
+     * changed one that is taken, whatever its case, and one given twice take " (2)", " (3)"… before their extension.
+     * Folders ($dirs[i] true) with the same name are one.
+     * @param list<string> $paths
+     * @param array<int, bool> $dirs
+     * @return list<string> in the same order
+     */
+    public static function zipNames(array $paths, array $dirs = []): array
+    {
+        $out = $used = $again = [];
+        foreach ($paths as $i => $p) {
+            $out[$i] = $n = self::zipName($p) ?: '_';
+            if (empty($dirs[$i]) && (isset($used[$n]) || $n !== strtr($p, '\\', '/'))) {
+                $again[] = $i;
+            } else {
+                $used[$n] = 2;
+            }
+        }
+        $used = $again ? array_change_key_case($used) : [];
+        foreach ($again as $i) {
+            $name = $n = $out[$i];
+            $key  = strtolower($name);
+            if (isset($used[$key])) {
+                $at = preg_match('~(?<=[^/.])\.[a-z0-9]+$~iD', $name, $m, PREG_OFFSET_CAPTURE) ? $m[0][1] : strlen($name);
+                // (the number to go on with kept: thousands of the same name do not try them all again each time)
+                do {
+                    $n = substr_replace($name, ' (' . $used[$key]++ . ')', $at, 0);
+                } while (isset($used[strtolower($n)]));
+                $out[$i] = $n;
+            }
+            $used[strtolower($n)] = 2;
+        }
+        return $out;
     }
 
     /** Bytes of a file, or of all the files in a folder and ENTRY for each folder in it (not for itself). */

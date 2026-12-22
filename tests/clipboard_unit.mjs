@@ -406,6 +406,15 @@ check('remote image not sent back when the window gets the focus', uploads.lengt
   const text = new TextDecoder().decode(zip);
   check('clipboard ZIP: names safe whatever unzips it', JSON.stringify(names.map(zipName)) === JSON.stringify(['Startup/run.bat', '______evil.exe_Zone', 'a/_CON.txt/b_stream', 'x_y_z_.lnk', '', '\u65e5\u672c/a.txt'])
     && !text.includes('..') && text.includes('Startup/run.bat') && text.includes('a/_CON.txt/b_stream'), JSON.stringify(names.map(zipName)));
+  // every look-alike of / \ : . that a code page of Windows turns into the real one (six were left as they were), and the
+  // marks that change the text's direction; names of any language, accents, emoji and their joiners as they were
+  const bad = ['\u2024\u2024\\\u2024\u2024\\Startup\\run.bat', '..\u2216..\u2216x.bat', 'C\u2236\u2216Users\u2216x.bat', 'C\u0589x', '\u2026\u2026\\x', 'a\u00b4b',
+    'x\u202efdp.exe', '\u2067a\u2069', '..\u2216..', '\u2216\u2216192.0.2.1\u2216s'].map(zipName);
+  const odd = ['Informe a\u00f1o 2026 (\u00f1, \u00fc, \u00e7).pdf', '\u65e5\u672c\u8a9e\u30fb\u30c6\u30b9\u30c8.txt', '\u{1f469}\u200d\u{1f4bb} notes.md', '\u200f\u05e2\u05d1\u05e8\u05d9\u05ea.txt', 'e\u0301.txt',
+    'a \u2013 b \u2014 c.txt', 'it\'s \u00ab50 %\u00bb \u2022 #1 & co.txt', '\u540d'.repeat(255)];
+  check('ZIP names: none of the look-alikes Windows turns into / \\ : . and no change of the text\'s direction; any other name as it was',
+    JSON.stringify(bad) === JSON.stringify(['__/__/Startup/run.bat', '.._.._x.bat', 'C__Users_x.bat', 'C_x', '__/x', 'a_b', 'x_fdp.exe', '_a_', '.._', '__192.0.2.1_s'])
+    && JSON.stringify(odd.map(zipName)) === JSON.stringify(odd), JSON.stringify([bad, odd.map(zipName)]));
 }
 
 console.log(failed ? `\n${failed} failed` : '\nAll tests passed');

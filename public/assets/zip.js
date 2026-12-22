@@ -21,12 +21,13 @@ export const ZIP_MAX_ENTRIES = 0xffff;
 /**
  * A path made safe as a name inside a ZIP (as Files::zipName on the gateway, which already did it for a remote computer's
  * names: here once more): no control characters, nothing Windows refuses (< > : " | ? *, a trailing dot or space, a device
- * name), none of the look-alikes of / \ : . that unzippers using Windows' older text functions turn into the real ones;
- * each made "_", "." and ".." left out. A device name with spaces before its extension ("nul .txt") is one too: Windows drops
- * those spaces (before, it was left as it was).
+ * name), none of the look-alikes of / \ : . that unzippers using Windows' older text functions turn into the real ones, none
+ * of the marks that change the text's direction (a name ending in "fdp.exe" read as ending in "exe.pdf"); each made "_", "."
+ * and ".." left out. A device name with spaces before its extension ("nul .txt") is one too: Windows drops those spaces
+ * (before, it was left as it was).
  */
 export function zipName(path) {
-  return String(path).split(/[\\/]+/).map((p) => p.replace(/[\x00-\x1f\x7f<>:"|?*．／＼：∕⁄﹨¥₩]/g, '_').replace(/[. ]+$/, ''))
+  return String(path).split(/[\\/]+/).map((p) => p.replace(/[\x00-\x1f\x7f<>:"|?*\xa5\xb4\u0589\u2024\u2026\u202a-\u202e\u2044\u2066-\u2069\u20a9\u2215\u2216\u2236\ufe68\uff0e\uff0f\uff1a\uff3c]/g, '_').replace(/[. ]+$/, ''))
     .filter((p) => p !== '').map((p) => (/^(con|prn|aux|nul|com[0-9¹²³]|lpt[0-9¹²³]|conin\$|conout\$|clock\$) *(\..*)?$/i.test(p) ? '_' + p : p)).join('/');
 }
 

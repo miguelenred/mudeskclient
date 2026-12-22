@@ -336,10 +336,12 @@ final class Cliprdr implements Channel
             $raw           = $d->bytes(520);
             for ($end = 0; $end < 520 && substr($raw, $end, 2) !== "\0\0"; $end += 2) {
             }
-            // relative path inside the copy, as safe in the browser's ZIP (Files::zipName: no "..", drive letters, look-alikes
-            // of separators, names Windows refuses); the same index kept (the server's files are asked for by it)
-            $name          = str_replace('/', '\\', Files::zipName(Text::fromUtf16(substr($raw, 0, $end)))) ?: '_';
-            $this->files[] = ['name' => $name, 'size' => $hi * 4294967296 + $lo, 'dir' => (bool)($attr & 0x10)];
+            $this->files[] = ['name' => Text::fromUtf16(substr($raw, 0, $end)), 'size' => $hi * 4294967296 + $lo, 'dir' => (bool)($attr & 0x10)];
+        }
+        // relative paths inside the copy, as safe in the browser's ZIP (Files::zipNames: no "..", drive letters, look-alikes of
+        // separators, names Windows refuses, two files with one name); the same index kept (the server's files are asked for by it)
+        foreach (Files::zipNames(array_column($this->files, 'name'), array_column($this->files, 'dir')) as $i => $name) {
+            $this->files[$i]['name'] = strtr($name, '/', '\\');
         }
         $this->audit('clip_from_remote', ['type' => 'files'] + self::listed($this->files));
         $this->toBrowser('F' . json_encode($this->files, JSON_UNESCAPED_UNICODE));

@@ -18,6 +18,11 @@ final class WebAuthn
     /** Passkeys a user may have (each is offered and looked for at every sign-in of theirs, and kept in the users' file). */
     public const MAX_PASSKEYS = 20;
     private const TIMEOUT = 120000;
+    /**
+     * Bytes of an answer's client data or attestation, at most (a real one has some hundreds, a few thousand with its
+     * maker's certificates). Before, the 3 MB that fit in a request: 189 MB of memory as JSON lists, 69 MB as CBOR numbers.
+     */
+    private const ANSWER_MAX = 65536;
 
     public static function rpId(): string
     {
@@ -79,7 +84,7 @@ final class WebAuthn
     /** Verifies navigator.credentials.create() data; returns the passkey record or null. */
     public static function register(array $u, string $clientData, string $attestation): ?array
     {
-        if (!self::clientData($clientData, 'webauthn.create', 'create:' . $u['id'])) {
+        if (!self::clientData($clientData, 'webauthn.create', 'create:' . $u['id']) || strlen($attestation) > self::ANSWER_MAX) {
             return null;
         }
         $att = Cbor::decode($attestation);
@@ -135,7 +140,7 @@ final class WebAuthn
     /** Whether $json is the browser's data for a challenge of $purpose still waiting; that challenge is used once (taken away). */
     private static function clientData(string $json, string $type, string $purpose): bool
     {
-        $c  = json_decode($json, true);
+        $c  = strlen($json) > self::ANSWER_MAX ? null : json_decode($json, true);
         $wa = null;
         if (is_array($c) && is_string($c['challenge'] ?? null) && is_array($_SESSION['wa'] ?? null)) {   // (a list there: warnings)
             foreach ($_SESSION['wa'] as $i => $w) {

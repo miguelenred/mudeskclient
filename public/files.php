@@ -72,13 +72,16 @@ if ($a === 'download') {
     exit;
 }
 
+// the list of a request's body (null when it is no JSON, or has other lists in it: before, 4 MB of those took 245 MB)
+$list = static fn(): mixed => json_decode(Http::body(), true, 2);
+
 // ?p=folder&n[]=name...: those items of the folder (folders with all they hold) in one ZIP, made as it is sent. The page asks
 // first (check=1, the names in the body: hundreds of names do not fit in an address, IIS takes 2 KB) and gets an id kept in
 // the session for the download (z=id)
 if ($a === 'zip') {
     if (!empty($_GET['check'])) {
         Auth::checkCsrf();
-        $names = json_decode(Http::body(), true);
+        $names = $list();
     } elseif (isset($_SESSION['zips'][$q('z')])) {
         [$p, $names] = $_SESSION['zips'][$q('z')];
         unset($_SESSION['zips'][$q('z')]);                  // used once: kept, 8 lists of 10,000 names weighed on every request
@@ -131,7 +134,7 @@ switch ($a) {
             static fn($v) => $v !== null));
 
     case 'tree':      // body: JSON list of the folders open in the tree; their folders: [[folder, [names], more]...]
-        $open = json_decode(Http::body(), true);
+        $open = $list();
         if (!is_array($open) || !array_is_list($open) || count($open) > 200) {
             Http::fail('invalid_input');
         }
@@ -151,7 +154,7 @@ switch ($a) {
         Http::json(['ok' => true]);
 
     case 'mkdirs':    // body: JSON list of folders under ?p= (an uploaded folder), parents included; existing ones kept
-        $dirs = json_decode(Http::body(), true);
+        $dirs = $list();
         if (!is_array($dirs) || !array_is_list($dirs) || count($dirs) > 1000) {
             Http::fail('invalid_input');
         }

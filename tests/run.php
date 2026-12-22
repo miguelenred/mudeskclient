@@ -2591,6 +2591,15 @@ $wIdOf  = static function (int $n) use ($up, $wcd, $wBytes, $x, $y): ?array {
     return MuDesk\WebAuthn::register($up, $wcd('webauthn.create', $wo['challenge']), "\xa1\x68authData" . $wBytes($wad));
 };
 check('passkeys: a credential id of up to 1023 bytes', [is_array($wIdOf(1023)), $wIdOf(1024)], [true, null]);
+// an answer of 64 KB at most, in its client data and in its attestation: before, up to the 3 MB that fit in a request, read
+// whole into lists (189 MB of memory as "[0],[0]...", for one whose passkey is known; 69 MB as CBOR numbers)
+$wLong = static function (int $data, int $att) use ($up, $wcd, $wBytes, $x, $y): bool {
+    $wo  = MuDesk\WebAuthn::createOptions($up);
+    $wad = hash('sha256', 'localhost', true) . "\x45" . "\0\0\0\0" . str_repeat("\0", 16) . "\x00\x01i\xa5\x01\x02\x03\x26\x20\x01\x21\x58\x20" . $x . "\x22\x58\x20" . $y;
+    return MuDesk\WebAuthn::register($up, substr($wcd('webauthn.create', $wo['challenge']), 0, -1) . ',"more":"' . str_repeat('m', $data) . '"}',
+        "\xa2\x68authData" . $wBytes($wad) . "\x64more\x5a" . pack('N', $att) . str_repeat('m', $att)) !== null;
+};
+check('passkeys: an answer over 64 KB refused, in its client data or its attestation', [$wLong(60000, 60000), $wLong(70000, 10), $wLong(10, 70000)], [true, false, false]);
 unset($_SERVER['HTTP_HOST'], $_SERVER['HTTPS']);
 
 // server key on hostings that disable link()
@@ -5305,15 +5314,6 @@ $xc = new MuDesk\Rdp\Xcrush();
 $xc->decompress("\x02\x00" . str_repeat('a', 100), 0);
 check('XCRUSH: an early history reset refused', [$refused(static fn() => $xc->decompress("\x06\x00" . 'b', 0)),
     $refused(static fn() => (new MuDesk\Rdp\Xcrush())->decompress("\x06\x00" . 'b', 0))], ['protocol', 'taken']);
-// a desktop the browser could not hold (over 32766 a side, or over 8192 x 8192 pixels in all) ends the connection
-$da = static function (int $w, int $h): string {
-    $cap = pack('vv', 2, 28) . pack('vvvvvv', 32, 1, 1, 1, $w, $h) . str_repeat("\0", 12);
-    $c   = new Client(['width' => 800, 'height' => 600, 'bpp' => 32, 'orders' => false, 'kbd' => 0x409, 'perf' => 0, 'audio' => false,
-        'monitors' => [], 'compression' => false], static fn() => null);
-    try {
-        (new ReflectionMethod(Client::class, 'demandActive'))->invoke($c, new MuDesk\Rdp\Reader(pack('Vvv', 1, 4, 4 + strlen($cap)) . "RDP\0" . pack('vv', 1, 0) . $cap));
-    } catch (Throwable $e) {
-        return str_starts_with($e->getMessage(), 'Desktop of') ? 'refused' : 'past the check';   // (no connection to answer on)
 // the gateway reads each block as the browser does (tests/bulk_unit.mjs has the same). XCRUSH's level 2 flushed without
 // compression: its history starts again (a copy from before gave the old bytes, "ABC"; then 60 KB more, "history overflow").
 // Level 1 not compressed; MPPC literals below 0x80 are their own bytes; F8 80: a copy of 3 bytes from 4 back
@@ -5333,6 +5333,15 @@ $ncB = static fn(string $hex, int $flags = 0x22): string => (new MuDesk\Rdp\Ncru
 check('NCRUSH: a copy from before the history\'s start, and a block under 4 bytes, as the browser', [$ncB('e3274c9cb431c3f67f01'), $ncB('c4ff0500'),
     array_map(static fn(string $h): string => $refused(static fn() => $ncB($h)), ['', 'c4', 'c4ff05']), $ncB('c4', 0x02)],
     ["ABCDE\0\0\0\0\0\0\0ABCDE", "\0", ['protocol', 'protocol', 'protocol'], "\xc4"]);
+// a desktop the browser could not hold (over 32766 a side, or over 8192 x 8192 pixels in all) ends the connection
+$da = static function (int $w, int $h): string {
+    $cap = pack('vv', 2, 28) . pack('vvvvvv', 32, 1, 1, 1, $w, $h) . str_repeat("\0", 12);
+    $c   = new Client(['width' => 800, 'height' => 600, 'bpp' => 32, 'orders' => false, 'kbd' => 0x409, 'perf' => 0, 'audio' => false,
+        'monitors' => [], 'compression' => false], static fn() => null);
+    try {
+        (new ReflectionMethod(Client::class, 'demandActive'))->invoke($c, new MuDesk\Rdp\Reader(pack('Vvv', 1, 4, 4 + strlen($cap)) . "RDP\0" . pack('vv', 1, 0) . $cap));
+    } catch (Throwable $e) {
+        return str_starts_with($e->getMessage(), 'Desktop of') ? 'refused' : 'past the check';   // (no connection to answer on)
     }
     return 'past the check';
 };
@@ -12469,10 +12478,12 @@ $wmoved = [$files('move', 'web/in', '&to=' . rawurlencode('web/out')), $files('m
 $zl = preg_match('/Content-Length: (\d+)/i', $zh, $m) ? (int)$m[1] : -1;
 [$vc, $vh] = $wget('files.php?a=download&view=1&p=' . rawurlencode('web/out/p.png'));
 check('file manager over the web: moved and audited, folders at once, a ZIP with its length, bitmaps shown in a sandbox and SVG never',
-    [$wmoved, $tc, json_decode($tb, true)['dirs'][1] ?? null, $files('tree', '', '', '{"a":1}'), is_dir("$wroot/web/n1/n2"), MuDesk\Audit::search(['event' => 'file_move'])['total'] === $wmovesBefore + 1, $zc, $zl === strlen($zb),
+    [$wmoved, $tc, json_decode($tb, true)['dirs'][1] ?? null, $files('tree', '', '', '{"a":1}'),
+     $files('tree', '', '', '["",["web"]]'),          // (a list in the list: 4 MB of those, read whole, took 245 MB)
+     is_dir("$wroot/web/n1/n2"), MuDesk\Audit::search(['event' => 'file_move'])['total'] === $wmovesBefore + 1, $zc, $zl === strlen($zb),
      array_keys($unzip($zb)), $vc, (bool)preg_match('~Content-Type: image/png~i', $vh), (bool)preg_match("~Content-Security-Policy: default-src 'none'; sandbox~i", $vh),
      $wget('files.php?a=download&view=1&p=' . rawurlencode('web/s.svg'))[0], $wget('files.php?a=zip&p=web&n[]=nothing')[0]],
-    [[200, 400, 200, 400], 200, ['web', ['n1', 'n3', 'out'], false], 400, true, true, 200, true, ['out/', 'out/p.png', 'n1/', 'n1/n2/'], 200, true, true, 404, 404]);
+    [[200, 400, 200, 400], 200, ['web', ['n1', 'n3', 'out'], false], 400, 400, true, true, 200, true, ['out/', 'out/p.png', 'n1/', 'n1/n2/'], 200, true, true, 404, 404]);
 
 // the web session ending: the page asks how long its session has left without that counting as activity (it would keep
 // an idle session open), and a request on a session the gateway has just closed says why (idle, 12 hours), so the page
@@ -13656,6 +13667,17 @@ $wf5End = [$wf5Try([['files/u1/in /informe ', "$wf5/src/plain.txt"], ['files/u1/
     $wf5Try([['files/u1/.. /x', "$wf5/src/plain.txt"]]), MuDesk\Backup::allowed('secret.php '), MuDesk\Backup::allowed('users.json.')];
 check('backup: a name of Linux with a space at its end read on Windows too, without it; never another of the gateway\'s files', $wf5End,
     ['read', true, true, PHP_OS_FAMILY === 'Windows' ? 'backup_damaged' : 'read', false, false]);
+// ... and names of characters that look like "..", or that an older text function of Windows turns into dots (two-dot leader,
+// one-dot leaders, ellipsis, full-width dots): folders like any other, never a way out of the user's
+$wf5Dots = array_map(static fn(string $n): string => "files/u1/$n/x", ["\u{2025}", "\u{2024}\u{2024}", "\u{2026}", "\u{FF0E}\u{FF0E}"]);
+$wf5Read = $wf5Try(array_map(static fn(string $n): array => [$n, "$wf5/src/plain.txt"], $wf5Dots));
+$wf5Out  = [];
+foreach (new RecursiveIteratorIterator(new RecursiveDirectoryIterator("$wf5/out", FilesystemIterator::SKIP_DOTS)) as $f) {
+    $wf5Out[] = str_replace('\\', '/', substr($f->getPathname(), strlen("$wf5/out/")));
+}
+sort($wf5Dots);
+sort($wf5Out);
+check('backup: folders whose names look like ".." stay in the user\'s folder', [$wf5Read, $wf5Out], ['read', $wf5Dots]);
 MuDesk\Files::remove($wf5);
 
 // ... over the web, in an installation of its own (its users and sessions are restored): prepared with its password (10

@@ -23,7 +23,7 @@
 // is refused (400, "bad request"), as IIS does; bytes past an IN channel's length too ("in overrun": IIS reads them as a new
 // request), and that ends the connection.
 // Prints its port, then one line per event: "probe 404", "auth ok <in|out> <bindings ok|bindings bad|no bindings>",
-// "auth bad", "rpc auth ok", "bad signature", "tunnel caps <hex>", "authorize <name>", "message call", "channel <name>:<port>",
+// "auth bad", "rpc auth ok <its bindings, as above> <its target name>", "bad signature", "tunnel caps <hex>", "authorize <name>", "message call", "channel <name>:<port>",
 // "pipe", "ping", "recycled", "in recycled", "in recycle bad", "in lifetime bad", "in overrun", "in after its end",
 // "close channel", "close answered", and when a client's channel ends "relayed <bytes up> <bytes down>".
 declare(strict_types=1);
@@ -66,8 +66,8 @@ $challengeMsg = static function () use ($domain): array {
     return ["NTLMSSP\0" . pack('V', 2) . pack('vvV', strlen($target), strlen($target), 56) . pack('V', 0xE2898235) . $ch . str_repeat("\0", 8)
         . pack('vvV', strlen($info), strlen($info), 56 + strlen($target)) . "\x0a\x00\x63\x45\x00\x00\x00\x0f" . $target . $info, $ch];
 };
-// an AUTHENTICATE checked: [user, exported session key, channel binding] or null
-$verify = static function (string $auth, string $ch) use ($user, $password, $upper): ?array {
+// an AUTHENTICATE checked: [user, exported session key, how its channel binding is, target name] or null
+$verify = static function (string $auth, string $ch) use ($user, $password, $upper, $bindings): ?array {
     $field = static fn(int $off): string => strlen($auth) >= $off + 8 ? substr($auth, unpack('V', $auth, $off + 4)[1], unpack('v', $auth, $off)[1]) : '';
     $nt    = $field(20);
     $who   = Text::fromUtf16($field(36));
@@ -75,17 +75,18 @@ $verify = static function (string $auth, string $ch) use ($user, $password, $upp
     if (strlen($nt) < 48 || !hash_equals(hash_hmac('md5', $ch . substr($nt, 16), $ntowf, true), substr($nt, 0, 16)) || strcasecmp($who, $user) !== 0) {
         return null;
     }
-    $cbt = null;
+    [$cbt, $target] = [null, ''];
     for ($p = 44; $p + 4 <= strlen($nt);) {
         ['id' => $id, 'n' => $n] = unpack('vid/vn', $nt, $p);
         if ($id === 0) {
             break;
         }
         $id === 10 && $cbt = substr($nt, $p + 4, $n);
+        $id === 9 && $target = Text::fromUtf16(substr($nt, $p + 4, $n));
         $p += 4 + $n;
     }
     $base = hash_hmac('md5', substr($nt, 0, 16), $ntowf, true);
-    return [$who, (new Rc4($base))->crypt($field(52)), $cbt];
+    return [$who, (new Rc4($base))->crypt($field(52)), $cbt === null ? 'no bindings' : ($cbt === $bindings ? 'bindings ok' : 'bindings bad'), $target];
 };
 // the server's side of the session security: it signs with the server's keys, checks with the client's
 $serverNtlm = static function (string $exported) use ($user, $domain, $password): Ntlm {
@@ -379,7 +380,7 @@ for ($idle = microtime(true); microtime(true) - $idle < 60;) {
                     continue;
                 }
                 $c['kind'] = $method === 'RPC_IN_DATA' ? 'in' : 'out';
-                echo 'auth ok ', $c['kind'], ' ', $ok[2] === null ? 'no bindings' : ($ok[2] === $bindings ? 'bindings ok' : 'bindings bad'), "\n";
+                echo "auth ok $c[kind] $ok[2]\n";
                 $c['length'] = (int)($h['content-length'] ?? 0);
                 [$c['left'], $c['cookie']] = [min($c['length'], $inMax), $h['cookie'] ?? ''];
                 $more = true;
@@ -514,7 +515,7 @@ for ($idle = microtime(true); microtime(true) - $idle < 60;) {
                     echo "rpc auth bad\n";
                 } else {
                     $vc['srv'] = $serverNtlm($ok[1]);
-                    echo "rpc auth ok\n";
+                    echo "rpc auth ok $ok[2] $ok[3]\n";
                 }
             } elseif ($type === 0x00 && $vc['srv'] !== null) {
                 $request($vc, $p);

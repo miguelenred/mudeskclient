@@ -108,17 +108,27 @@ trait GatewayRpc
     }
 
     /**
+     * The user's NTLM for this gateway: each of its answers names it and the TLS certificate it goes over, so one passed on to
+     * another service is refused there (the bind's left both out: a hostile gateway could ask for RPC to get such an answer).
+     */
+    private function rpcNtlm(): Ntlm
+    {
+        [, $gwHost, , , $user, $domain, $password, $bindings] = $this->rpcHttp;
+        $ntlm           = new Ntlm($user, $domain, $password, 'HTTP/' . $gwHost);
+        $ntlm->bindings = $bindings;
+        return $ntlm;
+    }
+
+    /**
      * One channel signed in on $this->sock (NTLM, under the NTLM or the Negotiate scheme, with the channel binding): its
      * first request without a body, the gateway's challenge, then the request with its length and, right behind it, $body.
      */
     private function rpcSignIn(string $verb, int $length, string $body): void
     {
-        [, $gwHost, , , $user, $domain, $password, $bindings] = $this->rpcHttp;
         $this->rpcLeg = true;
         try {
             foreach (['NTLM', 'Negotiate'] as $scheme) {
-                $ntlm           = new Ntlm($user, $domain, $password, 'HTTP/' . $gwHost);
-                $ntlm->bindings = $bindings;
+                $ntlm = $this->rpcNtlm();
                 $this->write($this->rpcRequestLine($verb, 0, "$scheme " . base64_encode($ntlm->negotiate())));
                 [$status, $head] = $this->response();
                 [$challenge, $offered] = [null, []];
@@ -173,7 +183,7 @@ trait GatewayRpc
         $this->inSock = $in;
         $this->rpcAnswer();
         $this->rpcUntil(fn(): bool => $this->rpcState === 2, self::WAIT, 'its virtual connection');
-        $this->rpcBind($user, $domain, $password);
+        $this->rpcBind();
 
         // TsProxyCreateTunnel: version 1.1, NAP capabilities (idle timeout, consent and service messages, reauthentication),
         // then the MS-RPCE verification trailer (header signing; the interface and its transfer syntax), as Windows sends it
@@ -254,9 +264,9 @@ trait GatewayRpc
      * The bind to TsProxyRpcInterface 1.3 (NDR, and bind-time feature negotiation) with NTLM at packet integrity: the bind
      * with its NEGOTIATE, the bind_ack with the CHALLENGE, rpc_auth_3 with the AUTHENTICATE (not answered).
      */
-    private function rpcBind(string $user, string $domain, Secret $password): void
+    private function rpcBind(): void
     {
-        $ntlm = new Ntlm($user, $domain, $password);
+        $ntlm = $this->rpcNtlm();
         $neg  = $ntlm->negotiate();
         $tsgu = self::rpcUuid('44e265dd-7daf-42cd-8560-3cdb6e7a2729') . pack('V', 0x00030001);
         $body = pack('vvV', 0x0FF8, 0x0FF8, 0) . pack('CCv', 2, 0, 0)

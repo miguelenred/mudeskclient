@@ -10453,7 +10453,8 @@ check('RD Gateway: a tunnel authorization refused; the older transport\'s second
 
 // the gateway of the RPC transport (Windows Server 2008 and 2008 R2: MS-TSGU over RPC over HTTP), played by
 // tests/fixtures/rpc_gateway.php: the HTTP transport refused (404), both channels signed in with NTLM and the channel
-// binding, the bind with NTLM at packet integrity (every request's signature checked there), tunnel, authorization and
+// binding, the bind with NTLM at packet integrity (with the gateway's name and the channel binding too: without them, its
+// answer could be passed on to another service; every request's signature checked there), tunnel, authorization and
 // channel; 300 KB each way within its flow control; its consent message (accepted, and refused) and a service message; its
 // device policy; a user and a computer it refuses (their codes); the OUT channel made again in the middle of the stream
 // (OUT_R2: before, the old channel's end was taken as the tunnel's); Windows Server 2008 (no messages); a wrong password;
@@ -10530,7 +10531,7 @@ try {
 }
 proc_terminate($rpcEcho);
 proc_close($rpcEcho);
-$rpcOpen = ['probe 404', 'auth ok in bindings ok', 'auth ok out bindings ok', 'rpc auth ok'];
+$rpcOpen = ['probe 404', 'auth ok in bindings ok', 'auth ok out bindings ok', 'rpc auth ok bindings ok HTTP/127.0.0.1'];
 $rpcChan = ['authorize MuDesk', 'message call', 'channel pc.test:3389', 'pipe'];
 $rpcText = "Uso solo autorizado.\nTodo queda registrado.";
 check('RD Gateway, RPC transport: both channels and the bind signed in, tunnel, authorization, channel, 300 KB each way; consent and service messages; device policy; a user (also in a whole answer) and a computer refused, their codes',

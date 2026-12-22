@@ -13572,7 +13572,28 @@ $wf2Make("$wf2/b2");
 MuDesk\Backup::extract("$wf2/b2", 'Clave-wf2-123', "$wf2/out2");
 ini_set('error_log', "$wf2/errors.log");
 $wf2Seen[] = [MuDesk\Backup::restore("$wf2/out2"), is_file("$wf2Dir/secret.php"), count(glob("$wf2/data/audit-replaced-*") ?: [])];
+// ... the users' folders too, with a session that died without its end still registered: the restore gives the room of its
+// files back first, and lets go of the quota's counter before the folders move. Before, on Windows, none could be moved with
+// it open: nothing was restored
+MuDesk\Settings::save(['files_quota_mb' => 1]);
+file_put_contents(MuDesk\Files::root('u1') . '/kept.txt', 'in the backup');
+MuDesk\Files::usage('u1', true);
+$h = fopen("$wf2/b3", 'wb');
+MuDesk\Backup::write($h, $wf2Key, $wf2Salt, ['version' => MuDesk\VERSION], MuDesk\Backup::entries(['files']));
+fclose($h);
+MuDesk\Files::delete('u1', MuDesk\Files::root('u1') . '/kept.txt');
+@mkdir("$wf2/out3");
+MuDesk\Backup::extract("$wf2/b3", 'Clave-wf2-123', "$wf2/out3");
+$wf2Sid = bin2hex(random_bytes(16));
+@mkdir("$wf2/data/tmp/$wf2Sid", 0700, true);
+file_put_contents("$wf2/data/tmp/$wf2Sid/print-1", str_repeat('p', 1000));
+file_put_contents("$wf2/data/run/$wf2Sid.json", json_encode(['uid' => 'u1', 'sid' => $wf2Sid, 'token' => 't']));
+touch("$wf2/data/run/$wf2Sid.json", time() - 120);
+$wf2Seen3 = [MuDesk\Backup::restore("$wf2/out3", ['files']), (string)@file_get_contents(MuDesk\Files::root('u1') . '/kept.txt'), is_file("$wf2/data/run/$wf2Sid.json"),
+    1048576 - MuDesk\Files::quotaLeft('u1')];
 ini_set('error_log', (string)$wf2Elog);
+check('backup: the users\' folders restored while a session that died is still registered (its quota given back first, the counter closed)',
+    $wf2Seen3, [true, 'in the backup', false, MuDesk\Files::ENTRY]);
 MuDesk\Backup::$waitSessions = 70;
 MuDesk\Config::load("$tmp/config.php");
 MuDesk\Crypto::forgetAppKey();

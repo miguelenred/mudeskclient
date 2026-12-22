@@ -506,6 +506,9 @@ final class Backup
     private static function put(string $dir, array $with, string $live, string $old, string $flag): bool|string
     {
         @mkdir($old, 0700, true);
+        // (this request's own quota counter, open since restore() gave back the room of a session that died: before, on
+        // Windows, the users' folders could not be moved with it open, and nothing was restored)
+        Files::closeCounters(Config::dir('files'));
         $mv    = self::$move ?? static fn(string $from, string $to): bool => @rename($from, $to);
         $items = [];
         foreach ([...(scandir($dir) ?: []), ...(scandir($live) ?: [])] as $item) {

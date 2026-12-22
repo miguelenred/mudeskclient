@@ -693,8 +693,8 @@ final class Files
         }
     }
 
-    /** Closes the counters kept open under $path (Windows does not remove a folder with an open file). */
-    private static function closeCounters(string $path): void
+    /** Closes the counters kept open under $path (Windows neither removes nor moves a folder with an open file). */
+    public static function closeCounters(string $path): void
     {
         foreach (self::$counters as $file => $h) {
             if (str_starts_with($file, $path)) {

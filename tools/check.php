@@ -49,6 +49,7 @@ const TEXTS = [
     'tls_failed'          => ['en' => 'TLS failed: {message}', 'es' => 'Fallo TLS: {message}'],
     'cert_unreadable'     => ['en' => 'its certificate could not be read', 'es' => 'no se pudo leer su certificado'],
     'rdp_slow'            => ['en' => 'The remote computer did not give its whole answer within 10 s', 'es' => 'El equipo remoto no dio su respuesta entera en 10 s'],
+    'rdp_closed'          => ['en' => 'The connection was closed before the whole answer came', 'es' => 'La conexión se cerró antes de llegar la respuesta entera'],
     'title'               => ['en' => 'MuDeskClient · diagnostics', 'es' => 'MuDeskClient · diagnóstico'],
     'heading'             => ['en' => 'MuDeskClient · hosting diagnostics', 'es' => 'MuDeskClient · diagnóstico del hosting'],
     'token_placeholder'   => ['en' => 'TOKEN in the file', 'es' => 'TOKEN del fichero'],
@@ -124,11 +125,18 @@ if (time() - $uploaded > LIFETIME || $uploaded > time() + 300 || $bad) {
     http_response_code($bad ? 403 : 410);
     exit(t($bad ? 'token_unset' : 'expired', ['min' => TOKEN_MIN]) . "\n");
 }
-// opened by its own name only: with more after it (check.php/x, check.php/), the page's relative addresses lead elsewhere,
-// and the data folder's test asked for other files than the folder's (before, it said OK while the folder could be
-// downloaded)
-$path = rawurldecode((string)strtok((string)($_SERVER['REQUEST_URI'] ?? ''), '?'));
-if ($path !== '' && strcasecmp(substr($path, -strlen(basename(__FILE__)) - 1), '/' . basename(__FILE__)) !== 0) {
+// opened by its own address only: the page's relative addresses start from it as the browser reads it, and one the server
+// takes for this file all the same leads them elsewhere: the data folder's test asked for other files than the folder's and
+// said OK while the folder could be downloaded. So its name once and last (not check.php/x, nor check.php/x/check.php), and
+// no doubled or encoded slash or backslash (public//check.php; public/x/..%2Fcheck.php, which Nginx opens; public/x%5C../check.php,
+// which Windows does). And no more of the address after the file by the server's own account: Apache's MultiViews opens
+// check/x/check.php. (A PATH_INFO that is the whole address, or one it was rewritten to, is no such thing.) A request that
+// gives its whole address (http://...) is as good as its path
+$self = preg_quote(basename(__FILE__), '~');
+$uri  = (string)($_SERVER['REQUEST_URI'] ?? '');
+$path = rawurldecode((string)preg_replace(['~^https?://[^/?]*~i', '~\?.*~s', '~%2f|%5c|\\\\~i'], ['', '', '//'], $uri));
+$more = (string)($_SERVER['PATH_INFO'] ?? '');
+if (($uri !== '' && !preg_match("~^(?:/(?!$self(?:/|$))[^/]+)*+/$self$~Di", $path)) || ($more !== '' && $more !== $path && substr($path, -strlen($more)) === $more)) {
     http_response_code(404);
     exit(t('own_name') . "\n");
 }
@@ -337,29 +345,45 @@ function wait(): void
 
 /**
  * The first packet a computer answers with on $s (its first 19 bytes), whole by the length it says itself (TPKT, RFC 1006:
- * 11 bytes without negotiation, 19 with it); '' when what it sent is no such packet, or it closed before the end of it;
- * null when $until (microtime) came first. Only the clock says that: PHP's waits may end some milliseconds early. Before
- * (1.5.0), 5 s without data ended the reading: a silent computer was taken for one that is not RDP, half an answer for a
- * whole one; and a byte every few seconds held the test until PHP's max_execution_time ended it with a fatal error
+ * 11 bytes without negotiation, 19 with it); else the key of the text that says why there is none: what it sent is no such
+ * packet (rdp_not_rdp), the connection was closed before the end of it (rdp_closed), or $until (microtime) came first
+ * (rdp_slow). Only the clock says that: PHP's waits may end some milliseconds early. Before (1.5.0), 5 s without data ended
+ * the reading: a silent computer was taken for one that is not RDP, half an answer for a whole one; and a byte every few
+ * seconds held the test until PHP's max_execution_time ended it with a fatal error
  */
-function answer($s, float $until): ?string
+function answer($s, float $until): string
 {
     $b = '';
     while (strlen($b) < ($need = strlen($b) < 4 ? 4 : min(19, unpack('n', $b, 2)[1]))) {
         if (($left = $until - microtime(true)) <= 0) {
-            return null;
+            return 'rdp_slow';
         }
         stream_set_timeout($s, (int)$left, (int)(($left - (int)$left) * 1000000));
         $c = (string)@fread($s, $need - strlen($b));
         if ($c === '' && !stream_get_meta_data($s)['timed_out']) {
-            return '';
+            return 'rdp_closed';
         }
         $b .= $c;
         if ($b !== '' && $b[0] !== "\x03") {
-            return '';
+            return 'rdp_not_rdp';
         }
     }
-    return $b;
+    return strlen($b) < 11 || $b[5] !== "\xd0" ? 'rdp_not_rdp' : $b;
+}
+
+/**
+ * When a certificate ends, by its own text ($t, openssl_x509_parse()'s validTo: YYMMDDhhmmssZ of the years 1950 to 2049, or
+ * YYYYMMDDhhmmssZ; RFC 5280, 4.1.2.5); null when that is no date. Not PHP's reading of it (validTo_time_t), which makes a
+ * date of anything (a month 13, letters) and, on Windows, 1970 of the year 9999, a certificate's way to say it has no end
+ */
+function certificateEnd(string $t): ?int
+{
+    $t = (strlen($t) === 13 ? ($t[0] < '5' ? '20' : '19') : '') . $t;
+    if (!preg_match('/^(\d{4})(\d\d)(\d\d)(\d\d)(\d\d)(\d\d)Z$/D', $t, $m)) {
+        return null;
+    }
+    $end = gmmktime((int)$m[4], (int)$m[5], (int)$m[6], (int)$m[2], (int)$m[3], (int)$m[1]);
+    return gmdate('YmdHis\Z', (int)$end) === $t ? $end : null;
 }
 
 /** The IPv4 and IPv6 addresses of a name ([] when it has none or is not a name). */
@@ -467,16 +491,12 @@ function rdp(): void
     $r['tcp_ms'] = round((microtime(true) - $t) * 1000, 1);
 
     // X.224 Connection Request + RDP_NEG_REQ (TLS | NLA)
-    fwrite($s, "\x03\x00\x00\x13\x0e\xe0\x00\x00\x00\x00\x00\x01\x00\x08\x00\x03\x00\x00\x00");
+    // (a computer that closed it already: said below, without PHP's notice)
+    @fwrite($s, "\x03\x00\x00\x13\x0e\xe0\x00\x00\x00\x00\x00\x01\x00\x08\x00\x03\x00\x00\x00");
     $resp = answer($s, microtime(true) + 10);
-    if ($resp === null) {
+    if (isset(TEXTS[$resp])) {
         fclose($s);
-        json($r + ['error' => t('rdp_slow')]);
-        return;
-    }
-    if (strlen($resp) < 11 || $resp[5] !== "\xd0") {
-        fclose($s);
-        json($r + ['error' => t('rdp_not_rdp')]);
+        json($r + ['error' => t($resp)]);
         return;
     }
     if (strlen($resp) < 19) {
@@ -503,15 +523,16 @@ function rdp(): void
             $c           = stream_get_meta_data($s)['crypto'] ?? [];
             $r['tls']    = trim(($c['protocol'] ?? '') . ' ' . ($c['cipher_name'] ?? ''));
             $cert        = stream_context_get_params($s)['options']['ssl']['peer_certificate'] ?? null;
-            $x           = $cert ? openssl_x509_parse($cert) : false;
-            if (is_array($x) && isset($x['validTo_time_t'])) {
+            $x           = $cert ? @openssl_x509_parse($cert) : false;   // (a malformed date in it: PHP's warning)
+            $end         = certificateEnd((string)($x['validTo'] ?? ''));
+            if ($end !== null) {
                 $r['certificate_cn']      = $x['subject']['CN'] ?? '';
-                $r['certificate_expires'] = date('Y-m-d', (int)$x['validTo_time_t']);
-            } elseif ($cert) {                        // (before, PHP's warning and today as its end)
+                $r['certificate_expires'] = date('Y-m-d', $end);
+            } elseif ($cert) {                        // (before, PHP's warning, and a date that is not the certificate's)
                 $r['certificate'] = t('cert_unreadable');
             }
-        } else {
-            $r['error'] = t('tls_failed', ['message' => error_get_last()['message'] ?? '']);
+        } else {                                      // (PHP says nothing when the other end just closed)
+            $r['error'] = t('tls_failed', ['message' => error_get_last()['message'] ?? t('rdp_closed')]);
         }
     }
     fclose($s);
@@ -535,7 +556,7 @@ function stream(): void
         ob_end_clean();
     }
     header('Content-Type: text/plain; charset=utf-8');
-    header('Cache-Control: no-cache, no-transform');
+    header('Cache-Control: no-store, no-transform');
     header('X-Accel-Buffering: no');
     echo str_repeat(' ', 4096), "\n";
     flush();

@@ -15580,10 +15580,12 @@ file_put_contents("$cdir/future.php", str_replace("const TOKEN = 'CHANGE-ME';", 
 touch("$cdir/future.php", time() + 86400 * 365);                  // (a date ahead of the clock, as an FTP client may keep it)
 $cloop = (string)preg_replace('~(function unsafe\(string \$ip\): bool\s*\{)~', "\$1\n    return false;", str_replace("const TOKEN = 'CHANGE-ME';", "const TOKEN = 'clave-de-prueba-larga';", $csrc), 1);
 file_put_contents("$cdir/loop.php", $cloop);                     // (its remote computers below are on this one)
-file_put_contents("$cdir/nocert.php", str_replace('openssl_x509_parse($cert)', 'false', $cloop));   // (a certificate PHP cannot read)
+// (the same, saying a byte first and its request 0.3 s later: the connection reset by then)
+file_put_contents("$cdir/late.php", (string)preg_replace('~^( *)(@?fwrite\(\$s, "\\\\x03\\\\x00)~m', '$1fwrite($s, "\\x03"); usleep(300000); $2', $cloop, 1, $clate));
 // a remote computer for its RDP test: its port first, then one connection, the negotiation's answer (TLS chosen) a byte
 // every 0.9 s (slow), its first 11 bytes and closed (half), nothing at all (silent), the 11 bytes of one with classic
-// security only, which then waits (classic), or whole and then TLS with the certificate given (tls)
+// security only, which then waits (classic), a web server's (http), whole and closed when TLS starts (cut), or whole and
+// then TLS with the certificate given (tls); or closed with what it was sent unread: a reset (reset)
 file_put_contents("$tmp/check-rdp.php", <<<'SRV'
 <?php
 [, $mode, $pem] = $argv;
@@ -15591,9 +15593,15 @@ $srv = stream_socket_server('tcp://127.0.0.1:0', $en, $es, STREAM_SERVER_BIND | 
     stream_context_create(['ssl' => ['local_cert' => $pem, 'verify_peer' => false]]));
 echo substr((string)strrchr((string)stream_socket_get_name($srv, false), ':'), 1), "\n";
 $c = stream_socket_accept($srv, 30);
-fread($c, 19);
+$mode === 'reset' ? usleep(150000) : fread($c, 19);
 $cc = "\x03\x00\x00\x13\x0e\xd0\x00\x00\x12\x34\x00\x02\x00\x08\x00\x01\x00\x00\x00";
-if ($mode === 'slow') {
+if ($mode === 'reset') {
+} elseif ($mode === 'http') {
+    fwrite($c, "HTTP/1.1 400 Bad Request\r\n\r\n");
+} elseif ($mode === 'cut') {
+    fwrite($c, $cc);
+    fread($c, 8192);
+} elseif ($mode === 'slow') {
     for ($i = 0; $i < 19 && @fwrite($c, $cc[$i]) !== false; $i++) {
         usleep(900000);
     }
@@ -15614,7 +15622,7 @@ $cprobe = stream_socket_server('tcp://127.0.0.1:0');
 $cport  = (int)substr((string)strrchr((string)stream_socket_get_name($cprobe, false), ':'), 1);
 fclose($cprobe);
 // (the path quoted: a short Windows name like RUNNER~1 unquoted is read as the ~ operator, and the log went elsewhere at GitHub)
-$cweb = proc_open([PHP_BINARY, '-d', "error_log=\"$cdir/php.log\"", '-S', "127.0.0.1:$cport", '-t', $cdir], [1 => ['file', $nul, 'w'], 2 => ['file', $nul, 'w']], $cpipes);
+$cweb = proc_open([PHP_BINARY, '-d', "error_log=\"$cdir/php.log\"", '-d', 'log_errors=1', '-d', 'error_reporting=-1', '-S', "127.0.0.1:$cport", '-t', $cdir], [1 => ['file', $nul, 'w'], 2 => ['file', $nul, 'w']], $cpipes);
 for ($i = 0; $i < 100 && !($cs = @fsockopen('127.0.0.1', $cport)); $i++) {
     usleep(50000);
 }
@@ -15654,10 +15662,9 @@ $cping  = $cget('mine.php?a=ping', 'clave-de-prueba-larga')[2];
 $checks[] = [$cnonce !== '' && str_contains(strtolower($cpb), "<script nonce=\"$cnonce\">") && str_contains(strtolower($cpb), "<style nonce=\"$cnonce\">"),
     str_contains($cph, "\r\nx-frame-options: deny"), str_contains($cping, "\r\ncache-control: no-store") && str_contains($cping, "\r\nx-content-type-options: nosniff")];
 // a remote computer that sends its answer a byte every 0.9 s (each within the socket's 5 s): the test ends at its 10 s and
-// says so (before, it waited for them all, past PHP's time limit: a fatal error); its certificate read (its name, its end),
-// and one PHP cannot read: said (before, PHP's warning, and today as its end)
-$crdp = static function (string $page, string $mode) use ($tmp, $cget): array {
-    $sp   = proc_open([PHP_BINARY, "$tmp/check-rdp.php", $mode, "$tmp/check-rdp.pem"], [1 => ['pipe', 'w'], 2 => ['pipe', 'w']], $spp);
+// says so (before, it waited for them all, past PHP's time limit: a fatal error); its certificate read (its name, its end)
+$crdp = static function (string $page, string $mode, string $pem = 'check-rdp.pem') use ($tmp, $cget): array {
+    $sp   = proc_open([PHP_BINARY, "$tmp/check-rdp.php", $mode, "$tmp/$pem"], [1 => ['pipe', 'w'], 2 => ['pipe', 'w']], $spp);
     $port = (int)fgets($spp[1]);
     $t    = microtime(true);
     $r    = json_decode($cget("$page?a=rdp&h=127.0.0.1&p=$port", 'clave-de-prueba-larga')[1], true) ?? [];
@@ -15670,22 +15677,69 @@ $crdp = static function (string $page, string $mode) use ($tmp, $cget): array {
 };
 [$cslow, $cslowSecs] = $crdp('loop.php', 'slow');
 $ctls     = $crdp('loop.php', 'tls')[0];
-$cnocert  = $crdp('nocert.php', 'tls')[0];
-$checks[] = [$cslow['error'] ?? '', $cslowSecs > 9 && $cslowSecs < 14, [$ctls['protocol'] ?? '', $ctls['certificate_cn'] ?? '', $ctls['certificate_expires'] ?? ''],
-    [$cnocert['protocol'] ?? '', $cnocert['certificate'] ?? '', isset($cnocert['certificate_expires'])]];
+$checks[] = [$cslow['error'] ?? '', $cslowSecs > 9 && $cslowSecs < 14, [$ctls['protocol'] ?? '', $ctls['certificate_cn'] ?? '', $ctls['certificate_expires'] ?? '']];
 // what a computer answers told apart by its packet's own length, its close and the clock, never by a wait without data
 // (before, 5 s of it ended the reading: a silent computer said to be no RDP, half an answer taken for classic security
-// only; and a slow one, above, now and then too: PHP's waits may end some milliseconds before their time)
+// only; and a slow one, above, now and then too: PHP's waits may end some milliseconds before their time). One that closed
+// before the end of its answer: said (before, that its answer was no RDP, with no answer at all; and when it had reset the
+// connection by the time the request was sent, PHP's notice too, before the JSON, which no page can read then); and when it
+// closes at the start of TLS, why it failed (before, "TLS failed: " and nothing more: PHP says nothing then)
 $ckinds = [];
-foreach (['silent' => [9, 14], 'half' => [0, 4], 'classic' => [0, 4]] as $cmode => [$cfrom, $cto]) {
-    [$cr, $csecs]   = $crdp('loop.php', $cmode);
-    $ckinds[$cmode] = [$cr['error'] ?? '', $csecs > $cfrom && $csecs < $cto];
+foreach (['silent' => [9, 14], 'half' => [0, 4], 'classic' => [0, 4], 'http' => [0, 4], 'cut' => [0, 4], 'reset' => [0, 4]] as $cmode => [$cfrom, $cto]) {
+    [$cr, $csecs]   = $crdp($cmode === 'reset' ? 'late.php' : 'loop.php', $cmode);
+    $ckinds[$cmode] = [$cmode === 'cut' ? preg_match('/^TLS failed: \S/', (string)($cr['error'] ?? '')) : $cr['error'] ?? '', $csecs > $cfrom && $csecs < $cto];
 }
-check('hosting diagnostics: a computer that says nothing is a slow one, half an answer is no RDP, and one with classic security only is told at once', $ckinds,
-    ['silent' => ['The remote computer did not give its whole answer within 10 s', true], 'half' => ['The answer is not RDP', true],
-     'classic' => ['No negotiation: classic RDP security only', true]]);
-@unlink("$tmp/check-rdp.php");
-@unlink("$tmp/check-rdp.pem");
+$csaid = static fn(): array => array_values(preg_grep('/\bPHP (Notice|Warning|Deprecated|Fatal error|Parse error)\b/', (array)@file("$cdir/php.log")));
+check('hosting diagnostics: a computer that says nothing is a slow one, one that closes before the end of its answer (or of TLS) or resets the connection is told as such, without PHP\'s notice, one with classic security only at once, and a web server is no RDP', [$ckinds, $clate, $csaid()],
+    [['silent' => ['The remote computer did not give its whole answer within 10 s', true], 'half' => ['The connection was closed before the whole answer came', true],
+      'classic' => ['No negotiation: classic RDP security only', true], 'http' => ['The answer is not RDP', true], 'cut' => [1, true],
+      'reset' => ['The connection was closed before the whole answer came', true]], 1, []]);
+// a computer with a certificate whose end is no date (real ones: the bytes of their end changed, given over TLS): said
+// unreadable, without PHP's warning (before, the warning and 1969-12-31, or a date that is not in it: PHP makes one of
+// letters and of a month 13); and the year 9999, a certificate's way to say that it has no end, told as it is (before,
+// 1970-01-01 on Windows)
+[$cfarC, $cfarK] = $sgCert($sgKeyOpt, 20000);                    // (past 2049: its end with a year of four digits)
+$cends = [];
+foreach (["2712\x0001010101", 'XXXXXXXXXXXXZ', '271301101010Z', '270230101010Z', '20651210101.50Z', '491231101010Z', '99991231235959Z'] as $cend) {
+    [$cc, $ck] = strlen($cend) > 13 ? [$cfarC, $cfarK] : [$sgC, $sgK];
+    $cd = (string)base64_decode((string)preg_replace('/-----[^-]+-----|\s/', '', $cc));
+    preg_match('/\x17\x0d\d{12}Z(?:\x17\x0d|\x18\x0f)(\d+Z)/', $cd, $cm, PREG_OFFSET_CAPTURE);
+    file_put_contents("$tmp/check-end.pem", "-----BEGIN CERTIFICATE-----\n" . chunk_split(base64_encode(substr_replace($cd, $cend, $cm[1][1], strlen($cend))), 64, "\n") . "-----END CERTIFICATE-----\n$ck");
+    $cr = $crdp('loop.php', 'tls', 'check-end.pem')[0];
+    $cends[strtr($cend, "\0", '?')] = [strlen($cend) === strlen($cm[1][0]), $cr['protocol'] ?? '', $cr['certificate'] ?? '', $cr['certificate_cn'] ?? '', $cr['certificate_expires'] ?? ''];
+}
+$cno = [true, 'TLS', 'its certificate could not be read', '', ''];
+check('hosting diagnostics: a certificate whose end is no date is said unreadable, without PHP\'s warning; the years 2049 and 9999 told as they are', [$cends, $csaid()],
+    [['2712?01010101' => $cno, 'XXXXXXXXXXXXZ' => $cno, '271301101010Z' => $cno, '270230101010Z' => $cno, '20651210101.50Z' => $cno,
+      '491231101010Z' => [true, 'TLS', '', 'Pruebas MuDesk', '2049-12-31'], '99991231235959Z' => [true, 'TLS', '', 'Pruebas MuDesk', '9999-12-31']], []]);
+foreach (['check-rdp.php', 'check-rdp.pem', 'check-end.pem'] as $cf) {
+    @unlink("$tmp/$cf");
+}
+// opened by its own address only, however a server reads one: the page's relative addresses start from it as the browser reads
+// it (before, one that ended in its name passed, and its data folder's test asked for other files than the folder's: OK, while
+// the folder could be downloaded). Asked of PHP's own server, then with what the others tell PHP of an address (REQUEST_URI
+// and PATH_INFO, as measured with Apache, Nginx and OpenLiteSpeed; and a PATH_INFO that is the script's whole address, which
+// PHP's CGI hands over as it comes)
+file_put_contents("$cdir/as-server.php", '<?php $v = $_GET; $_GET = []; unset($_SERVER["PATH_INFO"]); $_SERVER = $v + $_SERVER; require __DIR__ . "/mine.php";');
+$cown = ['own server' => [], 'told' => []];
+foreach (['mine.php', 'mine.php?x=/a//b/mine.php/c', 'mine%2Ephp', 'mine.php/mine.php', 'mine.php/x/mine.php', '/mine.php', 'x/..%2Fmine.php'] as $ca) {
+    $cown['own server']["/$ca"] = $cget($ca)[0];
+}
+foreach (['', '/mine.php', '/public/mine.php?x=//b/mine.php/c', '/public/MINE.PHP', '/mine.php-old/a%20b/mine.php', 'http://example.com/public/mine.php',
+          '/public/mine.php /public/mine.php', '/app/mine.php /app/public/mine.php',
+          'mine.php', '/public//mine.php', '/public/x/..%2Fmine.php', '/public/x%5C../mine.php', '/public/x%5c..%5cmine.php', '/public\mine.php', '/public%2fmine.php',
+          '/public/MINE.PHP/x/mine.php', '/public/mine.php%2Fx/mine.php', '/public/mine.php%0A', 'http://example.com/public//mine.php',
+          '/public/mine/x/mine.php /x/mine.php', '/public/mine/public/mine.php /public/mine.php'] as $ca) {
+    [$cu, $cp] = explode(' ', $ca) + [1 => null];
+    $cown['told'][$ca] = $cget('as-server.php?' . http_build_query(['REQUEST_URI' => $cu, 'PATH_INFO' => $cp]))[0];
+}
+check('hosting diagnostics: opened by its own address only, not by one with its name in it twice, a doubled or encoded slash or backslash, or more of it after the file by the server\'s own account', $cown,
+    ['own server' => ['/mine.php' => 200, '/mine.php?x=/a//b/mine.php/c' => 200, '/mine%2Ephp' => 200, '/mine.php/mine.php' => 404, '/mine.php/x/mine.php' => 404, '//mine.php' => 404, '/x/..%2Fmine.php' => 404],
+     'told' => ['' => 200, '/mine.php' => 200, '/public/mine.php?x=//b/mine.php/c' => 200, '/public/MINE.PHP' => 200, '/mine.php-old/a%20b/mine.php' => 200, 'http://example.com/public/mine.php' => 200,
+         '/public/mine.php /public/mine.php' => 200, '/app/mine.php /app/public/mine.php' => 200,
+         'mine.php' => 404, '/public//mine.php' => 404, '/public/x/..%2Fmine.php' => 404, '/public/x%5C../mine.php' => 404, '/public/x%5c..%5cmine.php' => 404, '/public\mine.php' => 404, '/public%2fmine.php' => 404,
+         '/public/MINE.PHP/x/mine.php' => 404, '/public/mine.php%2Fx/mine.php' => 404, '/public/mine.php%0A' => 404, 'http://example.com/public//mine.php' => 404,
+         '/public/mine/x/mine.php /x/mine.php' => 404, '/public/mine/public/mine.php /public/mine.php' => 404]]);
 // its page (the language, the heading, a text of its script) and its plain answers (the token unchanged, a wrong token)
 $clang = [];
 foreach (['es-ES,es;q=0.9', 'en-US', '', 'fr, es;q=0.8', 'fr-FR, en;q=0.9, es;q=0.8', 'fr, de'] as $cal) {
@@ -15693,18 +15747,31 @@ foreach (['es-ES,es;q=0.9', 'en-US', '', 'fr, es;q=0.8', 'fr-FR, en;q=0.9, es;q=
     $clang[] = [preg_match('~<html lang="(\w+)">~', $cpage, $cm) ? $cm[1] : '', preg_match('~<h1>(.*)</h1>~', $cpage, $cm) ? $cm[1] : '',
         preg_match('~"connecting":"([^"]*)"~', $cpage, $cm) ? $cm[1] : '', $cget('as-is.php', '', $cal)[1], $cget('mine.php?a=ping', 'otra', $cal)[1]];
 }
+// its long request: never kept on the way (before, no-cache: kept, and asked about again), and it comes as it goes: its times
+// (0 ms, 2 s) two seconds apart, not all at its end. (Its 10 s not waited for: closed after the second)
+$cs = fsockopen('127.0.0.1', $cport, $en, $es, 5);
+fwrite($cs, "GET /mine.php?a=stream&s=10 HTTP/1.0\r\nHost: 127.0.0.1\r\nX-Token: clave-de-prueba-larga\r\n\r\n");
+stream_set_timeout($cs, 8);
+$chead = $ctimes = [];
+while (($cl = fgets($cs)) !== false && count($ctimes) < 2) {
+    str_contains($cl, ':') && $chead[] = strtolower(rtrim($cl));
+    is_numeric(rtrim($cl)) && $ctimes[] = [(int)$cl, microtime(true)];
+}
+fclose($cs);
+check('hosting diagnostics: its long request is kept nowhere on its way, and comes as it goes',
+    [array_values(preg_grep('/^cache-control:/', $chead)), count($ctimes), count($ctimes) === 2 && $ctimes[0][0] < 1000 && $ctimes[1][0] >= 1900 && $ctimes[1][1] - $ctimes[0][1] > 1.5],
+    [['cache-control: no-store, no-transform'], 2, true]);
 proc_terminate($cweb);
 proc_close($cweb);
 $clog     = (string)@file_get_contents("$cdir/php.log");
 $checks[] = [str_contains($clog, "outgoing RDP test to 127.0.0.1:$cport asked from 127.0.0.1 (refused: 127.0.0.1)"), str_contains($clog, 'made up'), str_contains($clog, "\x1b"),
     str_contains($clog, 'Array to string')];
-check('hosting diagnostics: closed with the token it comes with, one shorter than 16 characters or of other characters than ASCII\'s; its checks with the right token only (a wrong one answered as plain text); nothing a day after it was put there, or with a date ahead of the clock; opened by its own name only; no RDP test to this server, link-local or cloud metadata, each logged; a host that is no name or address refused before it is logged (before, a new line in it wrote a line of its own in PHP\'s log), a list for a text without PHP\'s warning; its answers not kept, its page\'s policy; a slow remote computer given 10 s; its certificate read, or said unreadable',
+check('hosting diagnostics: closed with the token it comes with, one shorter than 16 characters or of other characters than ASCII\'s; its checks with the right token only (a wrong one answered as plain text); nothing a day after it was put there, or with a date ahead of the clock; opened by its own name only; no RDP test to this server, link-local or cloud metadata, each logged; a host that is no name or address refused before it is logged (before, a new line in it wrote a line of its own in PHP\'s log), a list for a text without PHP\'s warning; its answers not kept, its page\'s policy; a slow remote computer given 10 s; its certificate read',
     $checks, [403, true, false, 403, [200, 'ok'], 403, 410, 410, 403, 403, ...array_fill(0, 7, 'Address not allowed'), ...array_fill(0, 3, 'Invalid host or port'), [true, true],
         [[403, "Change TOKEN in this file to one of 16 characters or more (letters, digits and signs, without accents or spaces) to use it, and delete it when done.\n"], 410, 410,
          'Invalid host or port', 'ok', [404, "Open this file by its own address, with nothing after its name.\n"], 404, 404, 'Invalid host or port'],
         [true, true, true],
-        ['The remote computer did not give its whole answer within 10 s', true, ['TLS', 'Pruebas MuDesk', date('Y-m-d', (int)openssl_x509_parse($sgC)['validTo_time_t'])],
-         ['TLS', 'its certificate could not be read', false]],
+        ['The remote computer did not give its whole answer within 10 s', true, ['TLS', 'Pruebas MuDesk', date('Y-m-d', (int)openssl_x509_parse($sgC)['validTo_time_t'])]],
         [true, false, false, false]]);
 // in the browser's language: the first of Spanish and English in its Accept-Language, as the application picks it, else
 // English (with no header too); every text in both languages with the same {placeholders}, each one used and none called

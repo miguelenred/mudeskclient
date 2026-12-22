@@ -2286,6 +2286,20 @@ check('audit: a line longer than 64 KB written cut (texts, lists, at any depth; 
     count($lcRows[2]['files'] ?? []), array_map(static fn(array $r) => [$r['user'] ?? null, $r['event'] ?? null, $r['ok'] ?? null], $lcRows),
     MuDesk\Audit::verify()['problems'] === $lcProblems],
     [[true, true, true], [1, null, 3], [true, true, false], [50, 515, false], 60, array_fill(0, 3, ['cut-test', 'test_cut', true]), true]);
+// ... past 64 KB only with the "h" put at its end: cut too. A list given as an iterator: its first texts that fit, as JSON
+// writes them, the line not cut
+$lcLast = static fn(): string => $back->invoke(null, MuDesk\Config::dir('audit/' . date('Y-m-d') . '.jsonl'), false)->current();
+MuDesk\Audit::log('test_cut', ['n' => 4, 'text' => ''], 'cut-test', true);
+$lcEdge = [];
+foreach ([0, 1] as $over) {
+    MuDesk\Audit::log('test_cut', ['n' => 4, 'text' => str_repeat('t', ($lcRoom ??= 65536 - strlen($lcLast())) + $over)], 'cut-test', true);
+    $lcEdge[] = [strlen($lcLast()), json_decode($lcLast(), true)['cut'] ?? null];
+}
+MuDesk\Audit::log('test_cut', ['n' => 5, 'files' => new ArrayIterator(["\0\1", '', ...array_fill(0, 9000, "\xFF\"")]), 'text' => 'x'], 'cut-test', true);
+$lcList = (array)json_decode($lcLast(), true);
+$lcSeen = [$lcEdge[0], $lcEdge[1][0] < 1000, $lcEdge[1][1], strlen($lcLast()) <= 65536 && strlen($lcLast()) > 65536 - 10, array_slice($lcList['files'], 0, 3), $lcList['text'], isset($lcList['cut'])];
+check('audit: a line of 64 KB whole, one of a byte more cut (its "h" counted); a list given as an iterator kept as far as the line holds it',
+    [$lcSeen, MuDesk\Audit::verify()['problems'] === $lcProblems], [[[65536, null], true, 65498, true, ["\0\1", '', "\u{FFFD}\""], 'x', false], true]);
 
 // shared folder: no file the web server or PHP reads as configuration (Apache, IIS, PHP-FPM), whatever the separator
 check('shared folder: configuration file names refused', array_map([MuDesk\Files::class, 'clean'],
@@ -6025,10 +6039,12 @@ $k->onData($flist(pack('V', 0xC0A0) . $lname('FileGroupDescriptorW')));
 $k->onData($resp(pack('V', 4) . implode('', array_map(static fn(string $n): string => $fdesc(Text::toUtf16($n)), ["..\u{2216}..\u{2216}evil.bat", 'd\a…b.txt', 'd\a_b.txt', "C\u{2236}\u{2216}x\u{202E}cod.exe"]))));
 check('clipboard: remote file names without any of the look-alikes of Windows\' code pages, each file with its own',
     array_column(json_decode(substr((string)$kf[count($kf) - 1], 1), true) ?? [], 'name'), ['.._.._evil.bat', 'd\a_b (2).txt', 'd\a_b.txt', 'C__x_cod.exe']);
-// ... a download's audit line, and a copy's from the browser: the first 50 names, each cut to 260 characters, and how many
-// there were. Before (1.5.0), every name: a hostile server's 55,000 (each of 259 characters) wrote a line of 40 MB, which
-// every sign-in then read back whole and ran out of memory on (see Audit::fit)
+// ... a copy's audit line (from the server or the browser) and a download's: how many files there were, and every name, each
+// cut to 260 characters, while the line holds them (64 KB); past it, the first that fit, to the last. Before (1.5.0), every
+// name: a hostile server's 55,000 (each of 259 characters) wrote a line of 40 MB, which every sign-in then read back whole
+// and ran out of memory on (see Audit::fit); a copy's from the server, the first 50
 $clFrom = MuDesk\Audit::search(['event' => 'clip_'], 0, 1)['total'];
+$clProblems = MuDesk\Audit::verify()['problems'];
 [$kc, $k, $kf] = $mkClip();
 $k->onData($flist(pack('V', 0xC0A0) . $lname('FileGroupDescriptorW')));
 $k->onData($resp(pack('V', 3000) . str_repeat($fdesc(Text::toUtf16(str_repeat('名', 259))), 3000)));
@@ -6043,9 +6059,21 @@ $k->fromBrowser('F' . json_encode(array_fill(0, 60, ['name' => str_repeat('é', 
 $clHad || MuDesk\Files::remove($clDir);
 $clRows = array_slice(MuDesk\Audit::search(['event' => 'clip_'], 0, 2)['rows'], 0, 2);
 $clLen  = static fn(array $r): array => [$r['event'] ?? null, $r['count'] ?? null, count($r['files'] ?? []), max(array_map(static fn($n) => strlen((string)preg_replace('/./su', '.', (string)$n)), $r['files'] ?? [''])), isset($r['cut'])];
-check('clipboard: a list of files audited by its first 50 names, each cut to 260 characters, and how many (from the server and from the browser)',
-    [MuDesk\Audit::search(['event' => 'clip_'], 0, 1)['total'] - $clFrom, array_map($clLen, $clRows)],
-    [3, [['clip_to_remote', 60, 50, 264, false], ['clip_files_download', 3000, 50, 259, false]]]);   // (264: 260 and " (1)", its size)
+$k->onData($flist(pack('V', 0xC0A0) . $lname('FileGroupDescriptorW')));
+$k->onData($resp(pack('V', 1500) . implode('', array_map(static fn(int $i): string => $fdesc(Text::toUtf16("folder\\report $i.pdf")), range(1, 1500)))));
+$k->fromBrowser('D');
+$clAll = MuDesk\Audit::search(['event' => 'clip_'], 0, 2)['rows'];
+$clBig = 0;                                                                     // the lines of the 3,000 names: nearly 64 KB, none over
+foreach ($back->invoke(null, MuDesk\Config::dir('audit/' . date('Y-m-d') . '.jsonl'), false) as $l) {
+    if (str_contains($l, '"count":3000')) {
+        $clBig += strlen($l) <= 65536 && strlen($l) > 65536 - 3 * 259 - 20 ? 1 : 100;
+    }
+}
+check('clipboard: a list of files audited with every name, each cut to 260 characters, and how many (from the server and from the browser); the first that fit in 64 KB',
+    [MuDesk\Audit::search(['event' => 'clip_'], 0, 1)['total'] - $clFrom, array_map($clLen, $clRows), $clBig, array_map(static fn(array $r): array => [$r['event'], $r['count'],
+        count($r['files']), end($r['files'])], $clAll), MuDesk\Audit::verify()['problems'] === $clProblems],
+    [5, [['clip_to_remote', 60, 60, 264, false], ['clip_files_download', 3000, 83, 260, false]], 2,   // (264: 260 and " (1)", its size)
+        [['clip_files_download', 1500, 1500, 'folder\\report 1500.pdf'], ['clip_from_remote', 1500, 1500, 'folder\\report 1500.pdf (3)']], true]);
 // ... the 2,000 lines of a session counted on from those of the connection before (made again in the same process: a guest
 // joining) and from what the session it replaces counted (Sessions::$counted), and kept in its registration 31 ahead: one
 // that replaces it while it still runs goes on from no fewer than it wrote. Before (1.5.0), from 0 at each connection

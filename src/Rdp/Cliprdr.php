@@ -106,14 +106,17 @@ final class Cliprdr implements Channel
     }
 
     /**
-     * A list of files as the audit takes it: how many, and the first 50, each its name, cut, and its size ($sized), or "/"
-     * for a folder. Before (1.5.0), only the server's list was cut so: a download's line held every name the server gave
-     * (55,000 of a hostile one: 40 MB), and a copy's from the browser too.
+     * A list of files as the audit takes it: how many, and all of them while its line holds them (64 KB: see Audit::log), each
+     * its name, cut, and its size ($sized), or "/" for a folder. Before (1.5.0), the server's list by its first 50, and a
+     * download's line held every name the server gave (55,000 of a hostile one: 40 MB), as a copy's from the browser.
      */
     private static function listed(array $files, bool $sized = true): array
     {
-        return ['count' => count($files), 'files' => array_map(static fn(array $f): string => Text::cut($f['name'], 260)
-            . (!empty($f['dir']) ? '/' : ($sized ? ' (' . $f['size'] . ')' : '')), array_slice($files, 0, 50))];
+        return ['count' => count($files), 'files' => (static function () use ($files, $sized): \Generator {
+            foreach ($files as $f) {
+                yield Text::cut($f['name'], 260) . (!empty($f['dir']) ? '/' : ($sized ? ' (' . $f['size'] . ')' : ''));
+            }
+        })()];
     }
 
     public function name(): string

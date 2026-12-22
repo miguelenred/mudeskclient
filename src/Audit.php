@@ -23,13 +23,16 @@ final class Audit
     private const ANON_ALL = 5000;                   // and from all addresses
     private const KEY_HEAD = "<?php exit; ?>\n";      // data/audit-key.php: PHP shows nothing even if the folder were served
     /**
-     * The longest line written (bytes; see fit()): far above any the code writes by design (the longest, a clipboard copy's
-     * first 50 file names, about 40 KB) and far below the 1 MB blocks the log is read back in.
+     * The longest line written (bytes; see fit()), a clipboard copy's file names as far as it holds them: far below the 1 MB
+     * blocks the log is read back in. SEAL: what log() adds to its end, its own "h".
      */
-    private const LINE_MAX = 65536;
+    private const LINE_MAX = 65536, SEAL = 39;
     private const JSON     = JSON_UNESCAPED_SLASHES | JSON_UNESCAPED_UNICODE | JSON_INVALID_UTF8_SUBSTITUTE | JSON_PARTIAL_OUTPUT_ON_ERROR;
 
-    /** $ok: outcome of the event (null when it is not a success/failure kind of event). */
+    /**
+     * $ok: outcome of the event (null when it is not a success/failure kind of event). In $data, a \Traversable is a list of
+     * texts (a copy's file names) of which the line keeps the first that fit in it.
+     */
     public static function log(string $event, array $data = [], ?string $user = null, ?bool $ok = null): void
     {
         $sid  = session_id();
@@ -37,7 +40,21 @@ final class Audit
         $lead = ['t' => (new \DateTimeImmutable())->format('Y-m-d\TH:i:s.vP'), 'ip' => Http::clientIp(), 'user' => $user === null ? null : substr($user, 0, 256), 'event' => $event]
               + ($ok === null ? [] : ['ok' => $ok]);
         $tail = ['ua' => substr((string)($_SERVER['HTTP_USER_AGENT'] ?? ''), 0, 160), 'ws' => $sid === '' || $sid === false ? '' : substr(hash('sha256', $sid), 0, 12)];
-        $rec  = $lead + $data + $tail;
+        $rec  = $lead + $data + $tail + ['p' => str_repeat('0', 32)];
+        foreach ($data as $k => $v) {
+            if ($v instanceof \Traversable) {
+                $rec[$k] = [];
+                $room    = self::LINE_MAX - self::SEAL - strlen((string)json_encode($rec, self::JSON));
+                foreach ($v as $text) {
+                    $room -= strlen((string)json_encode($text, self::JSON)) + 1;
+                    if ($room < 0) {
+                        break;
+                    }
+                    $rec[$k][] = $text;
+                }
+                $data[$k] = $rec[$k];
+            }
+        }
         $dir  = Config::dir('audit');
         $lock = Store::lockFile($dir . '/.lock');
         if ($lock === false || !flock($lock, LOCK_EX)) {
@@ -53,7 +70,7 @@ final class Audit
             $last = self::lastWritten($dir, $last, $trusted, $cut);
             $rec['p'] = substr($last, 0, 32);
             $body     = json_encode($rec, self::JSON);
-            if (strlen($body) > self::LINE_MAX) {
+            if (strlen($body) > self::LINE_MAX - self::SEAL) {
                 $body = self::fit($lead, $data, $tail, $rec['p'], strlen($body));
             }
             $h        = self::mac($body);
@@ -106,7 +123,7 @@ final class Audit
     {
         $head += ['cut' => $bytes];
         $body  = json_encode($head + self::shorten($data) + $tail + ['p' => $p], self::JSON);
-        return strlen($body) > self::LINE_MAX ? json_encode($head + $tail + ['p' => $p], self::JSON) : $body;
+        return strlen($body) > self::LINE_MAX - self::SEAL ? json_encode($head + $tail + ['p' => $p], self::JSON) : $body;
     }
 
     /**

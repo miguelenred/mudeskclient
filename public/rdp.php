@@ -813,6 +813,7 @@ try {
         } else {
             $to = [];
             foreach ($targets as $t) {
+                Transport::tick();           // (each name looked up may take seconds: see $connectTo)
                 if (($a = Access::resolveTarget($t)) !== null && !in_array($a, array_column($to, 1), true)) {
                     $to[] = [$t, $a, ''];
                 }
@@ -866,6 +867,10 @@ try {
             $drive?->release();
         };
         for ($hop = 0; ; ) {
+            // between a computer that does not answer and the next one it named (up to 32, 8 s each): the session kept alive,
+            // its page closed or its end seen. Before, after a minute it no longer counted for its user's limit, and nothing
+            // ended it before the last one
+            Transport::tick();
             try {
                 $client->connect($verify);
                 return;

@@ -1152,9 +1152,12 @@ final class Rdpdr implements Channel
             $names  = $dir !== null && is_dir($dir) ? (@scandir($dir) ?: []) : [];
             $this->listed -= count($this->handles[$id]['list']['names'] ?? []);
             $steps  = max(self::MATCH_STEPS, 100 * count($names));
+            $stars  = substr_count($mask, '*') + substr_count($mask, '<');
             if ($mask === '*' || $mask === '*.*') {
                 $list = $names;
-            } elseif (substr_count($mask, '*') + substr_count($mask, '<') <= 1) {   // (one: no backtracking past name × pattern)
+            } elseif ($stars === 0 || ($stars === 1 && strlen(implode('', $names)) * strlen(strpbrk($mask, '*<')) <= 10 * $steps)) {
+                // (one *: what follows it tried at each character of the name, about a tenth of a step's time each. Before,
+                // without limit: a hostile server's "*" and 250 ">" took a minute of 20,000 long names, each time it asked)
                 $regex = self::maskRegex($mask);
                 // (a name that is not UTF-8: compared byte by byte, ASCII letters in any case)
                 $list  = array_values(array_filter($names, static fn($n) => (bool)(@preg_match($regex . 'u', $n) ?: preg_match($regex, $n))));
@@ -1204,11 +1207,12 @@ final class Rdpdr implements Channel
      * and the DOS wildcards that Windows' own programs send (MS-FSCC 2.1.4.4: "*.txt" from cmd comes as "<.txt", "file?.doc"
      * as "file>.doc", "*." as '<"'): < any characters, > one that is not a dot (or none before a dot or the end), " a dot
      * (or none at the end). Before, those three were taken as themselves: "dir *.txt" or "del *.tmp" in the shared folder
-     * found nothing. Several * go to matches() instead: a regular expression of four took 150 ms for each long name.
+     * found nothing. Several * (or one and a long rest, on many long names: see queryDir) go to matches() instead: a regular
+     * expression of four took 150 ms for each long name.
      */
     private static function maskRegex(string $mask): string
     {
-        return '/^' . strtr(preg_quote($mask, '/'), ['\*' => '.*', '\?' => '.', '\<' => '.*', '\>' => '(?:[^.]|(?=\.|$))', '"' => '(?:\.|$)']) . '$/iD';
+        return '/^' . strtr(preg_quote($mask, '/'), ['\*' => '.*', '\?' => '.', '\<' => '.*', '\>' => '[^.]?+', '"' => '(?:\.|$)']) . '$/iD';
     }
 
     /**

@@ -5050,7 +5050,7 @@ check('drive: the devices announced again when the server starts the channel aga
 foreach (['a.txt', 'B.TXT', 'c.doc', 'file1.doc', 'file.doc', 'file12.doc', 'ÉTÉ.txt', 'noext', 'a.txt.bak'] as $chF) {
     touch(MuDesk\Files::root('chantest') . "/$chF");
 }
-$chNames = static function (string $mask) use ($c1, $chOut, $st, $dirp, $open, $fid): array {
+$chNames = static function (string $mask) use ($c1, $chOut, $st, $dirp, $open, $fid, &$chEnd): array {   // ($chEnd: the status it ended with)
     $st($c1, $dirp(0, 71, 0x00, $open('\\', 0x100001, 1, 0x21)));
     $f     = $fid();
     $p     = Text::toUtf16('\\' . $mask) . "\0\0";
@@ -5059,7 +5059,7 @@ $chNames = static function (string $mask) use ($c1, $chOut, $st, $dirp, $open, $
         $o  = $chOut($c1, pack('vv', 0x4472, 0x4952) . pack('VVVVV', 1, $f, 72, 0x0C, 1) . pack('VCV', 12, $i === 0 ? 1 : 0, $i === 0 ? strlen($p) : 0)
             . str_repeat("\0", 23) . ($i === 0 ? $p : ''));
         $at = (int)strrpos($o, pack('vv', 0x4472, 0x4943));
-        if (unpack('V', $o, $at + 12)[1] !== 0) {
+        if (($chEnd = unpack('V', $o, $at + 12)[1]) !== 0) {
             break;
         }
         $names[] = Text::fromUtf16(substr($o, $at + 32, unpack('V', $o, $at + 28)[1]));
@@ -5087,7 +5087,19 @@ $chMany[] = $chNames('*é*.T*');
 $chMany[] = $chNames('<.*t');
 check('drive: a listing\'s pattern of several * quick on long names; matched as one regular expression would', $chMany,
     [[], [], [], true, ['file1.doc', 'file12.doc'], ['ÉTÉ.txt'], ['B.TXT', 'a.txt', 'ÉTÉ.txt']]);
-foreach (range(0, 29) as $chI) {
+// ... and one of a single * with a long rest, on many long names: refused past the same steps (before, a regular expression
+// without limit: a minute of 20,000 names, each time the server asked); a short rest, or no *, as ever
+foreach (range(30, 399) as $chI) {
+    touch(MuDesk\Files::root('chantest') . '/' . str_repeat('a', 250) . sprintf('%03d', $chI) . 'bc');
+}
+$chOne = [];
+foreach (['*' . str_repeat('>', 210) . 'xc', '*' . str_repeat('a', 200) . 'xc', '*7bc', str_repeat('>', 250) . '377bc', '*>>>.doc'] as $chMask) {
+    $chFound = $chNames($chMask);
+    $chOne[] = [count($chFound), $chEnd ?: 0];
+}
+check('drive: a listing\'s pattern of one * and a long rest refused on many long names past its steps, as one of several', $chOne,
+    [[0, 0xC000011F], [0, 0xC000011F], [20, 0], [1, 0x80000006], [4, 0x80000006]]);
+foreach (range(0, 399) as $chI) {
     unlink(MuDesk\Files::root('chantest') . '/' . str_repeat('a', 250) . sprintf('%03d', $chI) . 'bc');
 }
 // ... with no quota, no file past the disk's free space less a reserve (before, any size: a file's end set at 500 GB filled the
@@ -12433,7 +12445,21 @@ $brokerRec     = $brokerRun('', null, null, $recBoth);
 $brokerRecLate = $brokerRun('late', null, null, $recBoth);
 $recDenied     = array_map(static fn(array $r): array => [$r['reason'] ?? null, $r['late'] ?? null],
     array_slice(MuDesk\Audit::search(['event' => 'rdp_denied', 'user' => 'webuser'])['rows'], 0, 2));
+// ... a computer none of whose addresses answers: an end asked for meanwhile seen before the next one is tried (before, only
+// after them all, minutes, the session no longer alive for its user's limit)
+MuDesk\Settings::save(['targets' => ['mode' => 'list', 'list' => ['127.0.0.0/24']]]);
+$deadP  = proc_open([PHP_BINARY, __DIR__ . '/fixtures/broker_server.php', $cnf, 'dead'], [1 => ['pipe', 'w'], 2 => ['file', $nul, 'w']], $deadPipes);
+$deadC  = MuDesk\Connections::save($wu['id'], ['host' => '127.0.0.1', 'port' => (int)trim((string)fgets($deadPipes[1])), 'user' => 'otro', 'security' => 'tls',
+    'clipboard' => false, 'drive' => false, 'printer' => false, 'audio' => false], null);
+$deadS  = $wreq('rdp.php?a=stream', json_encode(['c' => $deadC['id'], 'sid' => $deadSid = bin2hex(random_bytes(16)), 'w' => 800, 'h' => 600]));
+$deadSeen = [trim((string)fgets($deadPipes[1])), MuDesk\Sessions::kill($deadSid)];
+$deadSeen[] = $endsOf($wres($deadS)[1]);
+$deadSeen[] = count(array_filter(MuDesk\Audit::search(['event' => 'rdp_redirect', 'user' => 'webuser'])['rows'], static fn(array $r): bool => str_starts_with($r['to'] ?? '', '127.0.0.1'))) < 5;
+proc_close($deadP);
+MuDesk\Connections::delete($wu['id'], $deadC['id']);
 MuDesk\Settings::save(['targets' => ['mode' => 'list', 'list' => ['127.0.0.1']]]);
+check('connection broker: a session ended while the addresses it was sent to do not answer: at once, not after the last one', $deadSeen,
+    ['redirect sent', true, ['killed'], true]);
 // ... a redirection after the activation audited as late, one when connecting not; the computers a broker names that may
 // not be reached (the list holds the broker alone): refused, said so, the bytes of the broker's connection counted once in
 // the audit (before, twice: added when it redirected, and again at the end)

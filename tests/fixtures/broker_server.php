@@ -13,7 +13,9 @@
 //   elsewhere after the logon; rejoin: the target activates it and keeps it until the client connects again (a guest joining a
 //   shared session), which must come to the target, not the broker: three connections; loop: every connection a broker's,
 //   sending the client on, at most 6 connections; lateloop: the same once each session is activated; fqdn: the computer's
-//   name given too, TargetFQDN rdsh2.empresa.test; count: the broker alone, then "sent <bytes>", all it wrote to the client)
+//   name given too, TargetFQDN rdsh2.empresa.test; count: the broker alone, then "sent <bytes>", all it wrote to the client;
+//   dead: the broker alone, its computer's addresses 127.0.0.11 to .15, each taking seconds to fail: refused after two by
+//   Windows; elsewhere, where a refusal is immediate, a listener with its queue full, which takes no more)
 // Listens on 127.0.0.1 and 127.0.0.2 (the same port), prints the port, then "redirect sent" for the first connection and
 // "target <X.224 cookie> cluster=<flags> session=<id> user=<user> password=<password>" for the second (or "target gone" if it
 // left before its Client Info), and last "done".
@@ -49,6 +51,14 @@ $ctx = static fn() => stream_context_create(['ssl' => ['local_cert' => $pem, 've
 $one = stream_socket_server('tcp://127.0.0.1:0', $en, $es, STREAM_SERVER_BIND | STREAM_SERVER_LISTEN, $ctx());
 $port = (int)substr((string)strrchr((string)stream_socket_get_name($one, false), ':'), 1);
 $two = stream_socket_server("tcp://127.0.0.2:$port", $en, $es, STREAM_SERVER_BIND | STREAM_SERVER_LISTEN, $ctx());
+$dead = $mode === 'dead' ? array_map(static fn(int $i): string => "127.0.0.$i", range(11, 15)) : [];
+$full = [];
+foreach (PHP_OS_FAMILY === 'Windows' ? [] : $dead as $ip) {
+    $full[] = stream_socket_server("tcp://$ip:$port", $en, $es, STREAM_SERVER_BIND | STREAM_SERVER_LISTEN, stream_context_create(['socket' => ['backlog' => 1]]));
+    for ($i = 0; $i < 4; $i++) {
+        $full[] = @stream_socket_client("tcp://$ip:$port", $en, $es, 0.2, STREAM_CLIENT_CONNECT | STREAM_CLIENT_ASYNC_CONNECT);
+    }
+}
 echo $port, "\n";
 
 $tpkt = static fn(string $d): string => pack('CCn', 3, 0, 4 + strlen($d)) . $d;
@@ -86,7 +96,7 @@ $activate = static function ($c) use ($sdin, $read, $put): void {
 };
 
 $targets = 0;
-for ($n = 0, $max = $mode === 'rejoin' ? 3 : ($loop ? 6 : ($mode === 'count' ? 1 : 2)); $n < $max;) {
+for ($n = 0, $max = $mode === 'rejoin' ? 3 : ($loop ? 6 : ($mode === 'count' || $dead !== [] ? 1 : 2)); $n < $max;) {
     $r = [$one, $two];
     $w = $e = null;
     if (!@stream_select($r, $w, $e, $loop ? 3 : 30)) {   // (a client that stopped following: the end)
@@ -158,8 +168,9 @@ for ($n = 0, $max = $mode === 'rejoin' ? 3 : ($loop ? 6 : ($mode === 'count' ? 1
             $activate($c);
             echo "activated\n";
         }
-        $addrs  = pack('V', 2) . pack('V', strlen($u16('127.0.0.3'))) . $u16('127.0.0.3') . pack('V', strlen($u16('127.0.0.2'))) . $u16('127.0.0.2');
-        $to     = $u16($loop ? '127.0.0.2' : '127.0.0.3');      // (a loop: straight to the computer that answers)
+        $addrs  = $dead ?: ['127.0.0.3', '127.0.0.2'];
+        $to     = $u16($loop ? '127.0.0.2' : $addrs[0]);         // (a loop: straight to the computer that answers)
+        $addrs  = pack('V', count($addrs)) . implode('', array_map(static fn(string $a): string => pack('V', strlen($u16($a))) . $u16($a), $addrs));
         $tcert  = $u16(base64_encode(pack('VVV', 1, 1, 4) . 'xxxx' . pack('VVV', 32, 1, strlen($der)) . $der));
         $fields = '';
         $named  = $mode === 'fqdn' ? [$u16('rdsh2.empresa.test')] : [];

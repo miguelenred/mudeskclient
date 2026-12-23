@@ -107,7 +107,7 @@ const LEFT = { px: 'drawing: orders past 150 desktops, 4,096 new bitmaps or thei
 // pixel, or of none, went uncounted (65,535 pattern brushes of 1 x 1 in an update of 65 KB: 9 s of the page)
 const WORK = { fill: 4, invert: 4, copy: 12, mem: 10, pattern: 15, text: 5, rect: 5, window: 15, desktop: 15, pointer: 800 };
 const RAIL_RECTS = 1024;                                 // visible parts of a RemoteApp's windows, one by one, at most (then each window's whole)
-const REC_BACKLOG = 256 << 20;                           // bytes of a recording made in the page waiting to go, at most (27 minutes at 1080p)
+const REC_BACKLOG = 256 << 20;                           // bytes of a recording made in the page waiting to go, at most (27 minutes of the 1.3 Mbit/s asked at 1080p)
 const CAM_QUEUE = 30;                                    // the camera's H.264 pictures waiting to go at most (about a second)
 /** The desktop some monitors make: [left, top, right, bottom], where the server has them. */
 const layoutBox = (mons) => boundsOf(mons.map(({ vx = 0, vy = 0, w, h }) => [vx, vy, vx + w, vy + h]));

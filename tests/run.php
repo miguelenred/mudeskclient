@@ -4405,7 +4405,7 @@ $q->release();
 // without end past any quota (the hosting's limit of files, the disk's). A counter of 1.5.0's, without that, counted again
 $q    = new Rdpdr($client, 'costtest', true, false, $dir);
 $fcAt = static fn(): array => [1048576 - MuDesk\Files::quotaLeft('costtest'), MuDesk\Files::usage('costtest')];
-$fcDo = static function (string $name, int $access, int $disp, int $opts, string ...$then) use ($q, $st, $dirp, $open, $fid, $fcAt): array {
+$fcDo = static function (string $name, int $access, int $disp, int $opts, string ...$then) use (&$q, $st, $dirp, $open, $fid, $fcAt): array {
     $s = [$st($q, $dirp(0, 45, 0x00, $open($name, $access, $disp, $opts)))];
     $f = $fid();
     foreach ($then as $x) {
@@ -4416,7 +4416,7 @@ $fcDo = static function (string $name, int $access, int $disp, int $opts, string
 };
 $fcWrite = static fn(int $at, int $n): string => "\x04" . pack('VP', $n, $at) . str_repeat("\0", 20) . str_repeat('a', $n);
 $fcEnd   = static fn(int $size): string => "\x06" . pack('VV', 20, 8) . str_repeat("\0", 24) . pack('P', $size);
-$fcTo    = Text::toUtf16('\one') . "\0\0";
+$fcTo    = static fn(string $n, int $over): string => "\x06" . pack('VV', 10, 6 + strlen($n = Text::toUtf16($n) . "\0\0")) . str_repeat("\0", 24) . chr($over) . "\0" . pack('V', strlen($n)) . $n;
 $fcSeen  = [
     $fcDo('\one', 0x2, 2, 0x40),                                                // made, nothing written
     $fcDo('\one', 0x2, 1, 0x40, $fcWrite(0, 100), $fcWrite(100, 100)),
@@ -4424,7 +4424,7 @@ $fcSeen  = [
     $fcDo('\one', 0x2, 1, 0x40, $fcEnd(10), $fcEnd(4000)),
     $fcDo('\one', 0x2, 1, 0x40, $fcEnd(7000)),
     $fcDo('\one', 0x40000000, 5, 0x40),                                         // emptied
-    $fcDo('\two', 0x2, 2, 0x40, $fcWrite(0, 6000), "\x06" . pack('VV', 10, 6 + strlen($fcTo)) . str_repeat("\0", 24) . "\1\0" . pack('V', strlen($fcTo)) . $fcTo),
+    $fcDo('\two', 0x2, 2, 0x40, $fcWrite(0, 6000), $fcTo('\one', 1)),
     $fcDo('\one', 0x10000, 1, 0x1040),                                          // deleted
     $fcDo('\big', 0x2, 2, 0x40, $fcEnd(1048576 - 2 * 4096)),
     $fcDo('\e1', 0x2, 2, 0x40), $fcDo('\e2', 0x2, 2, 0x40), $fcDo('\e3', 0x2, 2, 0x40),
@@ -4439,6 +4439,35 @@ check('drive quota: each file counts 4 KB at least, whatever happens to it; empt
     [0, 4096, 4096], [0, 0, 0, 4096, 4096], [0, 0, 5000, 5000], [0, 0, 0, 4096, 4096], [0, 0, 7000, 7000], [0, 4096, 4096], [0, 0, 0, 6000, 6000], [0, 0, 0],
     [0, 0, 1048576 - 2 * 4096, 1048576 - 2 * 4096], [0, 1048576 - 4096, 1048576 - 4096], [0, 1048576, 1048576], [0xC000007F, 1048576, 1048576], false,
     [0, 'f1048576']]);
+// ... an Office document saved over (the owner's file, the new one apart, the old one renamed, the new one in its place, the old
+// one and the owner's deleted; or the new one renamed over it), and someone above the quota once each file counts 4 KB (300 of 10
+// bytes): theirs read, written, emptied and deleted as before, a new one once there is room
+$q      = new Rdpdr($client, 'costtest', true, false, $dir);
+$fcSeen = [
+    $fcDo('\d.docx', 0x2, 2, 0x40, $fcWrite(0, 20000)), $fcDo('\~$d.docx', 0x2, 2, 0x40, $fcWrite(0, 162)), $fcDo('\~WRD0.tmp', 0x2, 2, 0x40, $fcWrite(0, 25000), $fcWrite(25000, 5000)),
+    $fcDo('\d.docx', 0x10000, 1, 0x40, $fcTo('\~WRL1.tmp', 0)), $fcDo('\~WRD0.tmp', 0x10000, 1, 0x40, $fcTo('\d.docx', 0)), $fcDo('\~WRL1.tmp', 0x10000, 1, 0x1040), $fcDo('\~$d.docx', 0x10000, 1, 0x1040),
+    $fcDo('\4DA0E000', 0x2, 2, 0x40, $fcWrite(0, 100), $fcEnd(25000)), $fcDo('\4DA0E000', 0x10000, 1, 0x40, $fcTo('\d.docx', 1)),
+];
+$q->release();
+MuDesk\Files::removeAll('costtest');
+for ($i = 0; $i < 300; $i++) {
+    file_put_contents(MuDesk\Files::root('costtest') . "/$i", '0123456789');
+}
+file_put_contents("$tmp/data/files/costtest.quota", '3000');
+$q        = new Rdpdr($client, 'costtest', true, false, $dir);
+$fcSeen[] = [$fcDo('\1', 0x1, 1, 0x40, "\x03" . pack('VP', 10, 0) . str_repeat("\0", 20)), $fcDo('\1', 0x2, 1, 0x40, $fcWrite(0, 3000)), $fcDo('\2', 0x40000000, 5, 0x40, $fcWrite(0, 200)),
+    $fcDo('\new', 0x2, 2, 0x40), $fcDo('\3', 0x10000, 1, 0x40, $fcTo('\three', 0)), $fcDo('\4', 0x10000, 1, 0x1040)];
+for ($i = 5; $i < 50; $i++) {
+    $fcDo("\\$i", 0x10000, 1, 0x1040);
+}
+$fcSeen[] = $fcDo('\new', 0x2, 2, 0x40, $fcWrite(0, 5));
+$q->release();
+MuDesk\Files::removeAll('costtest');
+check('drive quota: an Office document saved over counts as what there is at every step; someone above the quota still reads, writes and deletes theirs', $fcSeen, [
+    [0, 0, 20000, 20000], [0, 0, 24096, 24096], [0, 0, 0, 54096, 54096], [0, 0, 54096, 54096], [0, 0, 54096, 54096], [0, 34096, 34096], [0, 30000, 30000],
+    [0, 0, 0, 55000, 55000], [0, 0, 25000, 25000],
+    [[0, 0, 1048576, 300 * 4096], [0, 0, 1048576, 300 * 4096], [0, 0, 1048576, 300 * 4096], [0xC000007F, 1048576, 300 * 4096], [0, 0, 1048576, 300 * 4096], [0, 1048576, 299 * 4096]],
+    [0, 0, 255 * 4096, 255 * 4096]]);
 MuDesk\Settings::save(['files_quota_mb' => 500]);
 $h  = new Rdpdr($client, 'aliastest', true, false, $dir);
 $hs = [];

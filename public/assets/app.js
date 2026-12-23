@@ -5,6 +5,7 @@
 import { t, setLang, getLang, browserLang, LANGS } from './i18n.js';
 import { qrSvg } from './qr.js';
 import { checkDataFolder } from './datacheck.js';
+import { fmtSize } from './gfx.js';
 import { RdpSession, sealPassword } from './session.js';
 import { ClipboardBridge } from './clipboard.js';
 import { AudioPlayer } from './audio.js';
@@ -124,7 +125,6 @@ const statsText = (fps, ms, kbs) => {
   const rate = kbs < 999.5 ? pad(Math.round(kbs), 4) + ' KB/s' : pad((kbs / 1024).toFixed(kbs < 10189 ? 1 : 0), 4) + ' MB/s';
   return `${pad(Math.min(999, Math.round(fps)), 3)} fps · ${pad(ms === null ? '–' : Math.min(9999, Math.round(ms)), 4)} ms · ${rate}`;
 };
-const fmtSize = (n) => n < 1024 ? n + ' B' : n < 1048576 ? (n / 1024).toFixed(1) + ' KB' : n < 1073741824 ? (n / 1048576).toFixed(1) + ' MB' : (n / 1073741824).toFixed(2) + ' GB';
 const fmtDate = (s) => s ? new Date(s).toLocaleString(getLang()) : t('never');
 
 /** The corner where notices appear (read out by screen readers). */
@@ -3480,7 +3480,7 @@ async function viewSession(id) {
     clip = opts.clipboard ? new ClipboardBridge(s, { toast, t, onChange: () => panelOpen === 'clip' && showClip() }, clipHistory,
       { clip: conn.clip_dir, files: conn.files_dir }) : null;   // (which way they may go: the administrator's)
     s.clipboard = clip;
-    s.audio = opts.audio ? new AudioPlayer() : null;
+    s.audio = opts.audio ? new AudioPlayer(s.maySound) : null;
     s.mic = opts.mic ? new MicCapture({ send: (data, max, frame, pcm) => s.sendMic(data, max, frame, pcm), onError: (k) => toast(t(k), true, 10000),
       onLive: (on) => { capturing.mic = on; drawCapture(); } }) : null;
     // the camera with the microphone (one option): a program there that uses it turns it on (an empty picture: it could not)
@@ -4075,7 +4075,7 @@ async function viewRecording(sid) {
   endRdp();                                              // a session left by a previous view of this page
   currentRdp = s;
   // its sound, at normal speed (the click that opened it lets the page play it; any other click or key too)
-  s.audio = info.sound ? new AudioPlayer() : null;
+  s.audio = info.sound ? new AudioPlayer(s.maySound) : null;
   if (s.audio) {
     s.audio.unlock();
     for (const type of ['pointerdown', 'pointerup', 'touchend', 'keydown']) root.addEventListener(type, () => s.audio.unlock(), true);

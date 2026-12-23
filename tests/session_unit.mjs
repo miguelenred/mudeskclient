@@ -2113,28 +2113,133 @@ const cutWatch = (s) => {
     fills === 150 && warned.filter((m) => /past 150 desktops/.test(m)).length === 1 && before === 0 && after === 1, JSON.stringify({ fills, warned, before, after }));
 }
 {
-  // the server's sound, 8 million bytes a second at most, 2,048 more a piece: 300 pieces of 64 KB, or 65,535 of a sample
-  // (before, all of them decoded and played), the rest left out, said once, with no picture asked for; the next second's,
-  // heard; 30 s of a real session's come at once after a cut in the network, whole; a recording's microphone, the same
+  // changes of the desktop's size, 150 a second at most: 1,000 of them cleared as many desktops, uncounted; past that, the
+  // last one a second later, and the picture asked for again. A first one much larger than the canvas there was, at once
+  const clock = testClock({ now: true });
+  const { s, wk, from } = await session();
+  await clock.advance(1100);
+  Object.assign(s.surface, { width: 300, height: 150 });
+  s.sctx = new El().getContext();
+  const size = (w, h) => wk.onmessage({ data: { t: 'gfx', ops: [{ op: 'reset', w, h }] } });
+  size(8192, 8192);
+  const first = [s.surface.width, s.surface.height];
+  for (let i = 1; i <= 1000; i++) size(8192, 8192 - i % 2);
+  size(1920, 1080);
+  const cleared = s.sctx.calls.filter(([k]) => k === 'fillRect').length, asked = () => events(from).filter((e) => e === 'msg6').length, before = asked();
+  await clock.advance(1000);
+  const after = [s.surface.width, s.surface.height, asked() - before];
+  clock.restore();
+  s.stop();
+  check('desktop sizes: 150 a second at most, the last one made a second later; the first at once', first.join() === '8192,8192' && cleared === 150 && after.join() === '1920,1080,1',
+    JSON.stringify({ first, cleared, after }));
+}
+{
+  // a recording stopped, its last piece on its way, and another one started and stopped before that piece is answered: said
+  // that it is being sent until the second's own last piece is there (before, no longer once the first's was, with the second
+  // still to go: its user told that all was sent, and a connection made again could cut it). And a piece of the first refused
+  // by the gateway while the second is made: it goes on (before, given up for it)
+  const { s, wk } = await session();
+  const status = (j) => wk.onmessage({ data: { t: 'frame', type: 3, d: new TextEncoder().encode(JSON.stringify(j)) } });
+  const said = [], fetch0 = globalThis.fetch;
+  let out = [], given = 0;
+  s.onRecording = (on, by, err, sending) => said.push(on ? 'on' : sending ? 'sending' : 'off');
+  globalThis.fetch = () => new Promise((r) => out.push(r));
+  const settle = async () => { for (let i = 0; i < 6; i++) await tick(); };
+  const answer = async (list, status = 200) => { for (const r of list) r({ ok: status === 200, status }); await settle(); };
+  const begin = async (gen) => {                         // (the page's recorder: a double in its place, with its own send)
+    status({ recording: true, record_by: 'owner', record_video: gen });
+    await settle();
+    const { send } = s.recorder, piece = (n, flags) => send(Uint8Array.of(22, gen, 0, n, 0, 0, 0, flags, 65));
+    s.lane.rec = [];
+    s.recorder = { gen, sentLast: false, done: false, dispose() {}, abandon() { given++; }, stop() { if (!this.done) { this.done = this.sentLast = true; piece(1, 2); } } };
+    return piece;
+  };
+  const first = await begin(1);
+  await answer(out.splice(0));
+  first(0, 1);
+  await answer(out.splice(0));
+  status({ recording: false });
+  await settle();
+  const last1 = out.splice(0);
+  const second = await begin(2);
+  second(0, 1);
+  status({ recording: false });
+  await settle();
+  await answer(last1);
+  const before = [said.at(-1), s.recLeft];
+  await answer(out.splice(0));
+  await answer(out.splice(0));
+  const after = [said.at(-1), s.recLeft];
+  const third = await begin(3);
+  await answer(out.splice(0));
+  third(0, 1);
+  await settle();
+  const old = out.splice(0);
+  (await begin(4))(0, 1);
+  given = 0;
+  await answer(old, 404);
+  await settle();
+  const going = [given, s.recorder.gen, out.length];
+  globalThis.fetch = fetch0;
+  s.stop();
+  check('recordings in the page one after the other: the second said until its own last piece is there, and not given up for a piece of the first',
+    before.join() === 'sending,true' && after.join() === 'off,false' && going.join() === '0,4,1', JSON.stringify({ before, after, going }));
+}
+{
+  // the server's sound, 8 million bytes decoded a second at most, 2,048 more a piece: of 65,535 pieces of a sample (before,
+  // all of them), said once, no picture asked for; 300 of 64 KB, of which only what is to be heard is decoded. 30 s of a
+  // session's come at once after a cut in the network, in pieces of 10 ms, and the live ones of that second: heard the same
+  // as with no limit (counted all as they came, a third of them were left out, the newest). And a list of formats come once
+  // the second is full: used from the next piece on (left out, what came later was played in the formats of before)
+  const { AudioPlayer } = await import('../public/assets/audio.js');
   const clock = testClock({ now: true }), warn0 = console.warn, warned = [];
   console.warn = (m) => warned.push(String(m));
   const { s, wk, from } = await session();
-  let got = 0;
-  s.audio = { onMessage: () => got++, micData: () => got++, setMuted() {} };
-  const give = async (type, n, size) => {
-    await clock.advance(1100);
-    got = 0;
-    for (let i = 0; i < n; i++) wk.onmessage({ data: { t: 'frame', type, d: new Uint8Array(size).fill(87) } });
-    return got;
+  const t0 = performance.now(), now = () => (performance.now() - t0) / 1000;
+  const player = (may) => {
+    const ctx = { state: 'running', destination: {}, made: [], bytes: 0, get currentTime() { return now(); }, close: async () => {},
+      createBuffer: (ch, n, rate) => ({ rate, duration: n / rate, copyToChannel() { ctx.bytes += n; } }),
+      createBufferSource() {
+        const src = { connect() {}, disconnect() { src.gone = true; }, start(at) { src.at = at; ctx.made.push(src); }, stop(at) { src.cut = at; } };
+        return src;
+      } };
+    return Object.assign(new AudioPlayer(may), { ctx });
   };
-  const heard = [await give(7, 300, 65535), await give(7, 65535, 7), await give(32, 300, 65535), await give(7, 1292, 4099)];
+  const formats = (rate, ch) => new Uint8Array([70, ...new TextEncoder().encode(JSON.stringify([{ tag: 1, ch, rate, bits: 16, align: 2 * ch }]))]);
+  const give = (d) => wk.onmessage({ data: { t: 'frame', type: 7, d } }), wave = (n) => { const d = new Uint8Array(3 + n); d[0] = 87; return d; };
+  const flood = async (d, n) => {
+    s.audio = player(s.maySound);
+    await clock.advance(1100);
+    give(formats(192000, 2));
+    for (let i = 0; i < n; i++) give(d);
+    return s.audio.ctx.made.length;
+  };
+  const tiny = await flood(wave(4), 65535);
+  give(formats(48000, 1));
   await clock.advance(1100);
+  give(wave(9600));
+  await clock.advance(300);
+  const list = s.audio.ctx.made.at(-1).buffer.rate, large = await flood(wave(65532), 300);
+  const heard = [];
+  for (const may of [s.maySound, undefined]) {
+    s.audio = player(may);
+    await clock.advance(1100);
+    give(formats(44100, 2));
+    const start = now(), d = wave(1764);
+    for (let i = 0; i < 100; i++) { give(d); await clock.advance(10); }
+    for (let i = 0; i < 3000; i++) give(d);
+    for (let i = 0; i < 100; i++) { give(d); await clock.advance(10); }
+    await clock.advance(300);
+    const live = s.audio.ctx.made.filter((x) => !x.gone && !(x.cut <= x.at));
+    heard.push([live.length, live.map((x) => (x.at - start).toFixed(3)).join()]);
+  }
   const asked = events(from).filter((e) => e === 'msg6').length, said = warned.filter((m) => /sound past 8 million/.test(m)).length;
   console.warn = warn0;
   clock.restore();
   s.stop();
-  check('sound: 8 million bytes a second at most, the rest left out, said once; 30 s of a session\'s at once, whole',
-    heard.join() === '118,3892,118,1292' && said === 1 && asked === 0, JSON.stringify({ heard, said, asked }));
+  check('sound: 8 million bytes decoded a second at most, the rest left out, said once; a burst after a cut heard as with no limit, nothing of the live sound lost; the formats kept',
+    tiny > 3000 && tiny <= 3900 && large <= 60 && list === 48000 && heard[0][1] === heard[1][1] && heard[0][0] >= 200 && heard[0][0] < 260 && asked === 0 && said === 1,
+    JSON.stringify({ tiny, large, list, heard: heard.map(([n]) => n), same: heard[0][1] === heard[1][1], asked, said }));
 }
 {
   // ... by the desktop as it is, from the moment its size comes: a RemoteApp's canvas is 300 x 150 until then, and in that
@@ -2161,7 +2266,9 @@ const cutWatch = (s) => {
   let px = 0;
   for (let i = 0; i < 400; i++) {
     const [w, h] = i % 2 ? [1920, 1080] : [1280, 720];
+    const was = s.surface.width;
     size(w, h);
+    if (s.surface.width !== was) px += w * h;             // (each size a desktop cleared: it counts too)
     const n = calls.filter((k) => k === 'fillRect').length;
     wk.onmessage({ data: { t: 'ops', cmds: [{ op: 'fill', x: 0, y: 0, w, h, color: 0 }] } });
     if (calls.filter((k) => k === 'fillRect').length > n) px += w * h;
@@ -2460,6 +2567,7 @@ const cutWatch = (s) => {
 
   // played on a double of Web Audio that does as the standard says: the last stop() of a source is the one that counts,
   // until it ends; `ended` once the clock is past its end
+  const timers0 = [globalThis.setTimeout, globalThis.clearTimeout];
   const player = (...f) => {
     const c = { state: 'running', currentTime: 0, destination: {}, made: [], live: new Set(),
       createBuffer: (ch, n, rate) => ({ bytes: ch * n * 4, duration: n / rate, copyToChannel() {} }),
@@ -2468,7 +2576,15 @@ const cutWatch = (s) => {
           stop(at) { if (c.live.has(src)) src.cut = at; }, get to() { return Math.min(src.from + src.buffer.duration, src.cut, src.off ?? Infinity); } };
         return src;
       },
-      at(t) { c.currentTime = t; for (const x of c.live) if (x.to <= t || x.cut <= x.from) { c.live.delete(x); x.onended?.(); } } };
+      // (its timers on the same clock)
+      at(t) {
+        for (let tm; (tm = timers.filter((x) => x.f && x.at <= t).sort((a, b) => a.at - b.at)[0]);) { c.currentTime = Math.max(c.currentTime, tm.at); const f = tm.f; tm.f = null; f(); }
+        c.currentTime = t;
+        for (const x of c.live) if (x.to <= t || x.cut <= x.from) { c.live.delete(x); x.onended?.(); }
+      } };
+    const timers = [];
+    globalThis.setTimeout = (f, ms) => { const tm = { f, at: c.currentTime + ms / 1000 }; timers.push(tm); return tm; };
+    globalThis.clearTimeout = (tm) => { if (tm) tm.f = null; };
     const p = new AudioPlayer();
     p.ctx = c;
     p.onMessage(new Uint8Array([70, ...new TextEncoder().encode(JSON.stringify(f))]));
@@ -2484,14 +2600,36 @@ const cutWatch = (s) => {
     const { p, c, give } = player(pcm);
     p.micFmt = pcm;
     for (let i = 0; i < 300; i++) { c.at(1 + i / 600); if (mic) p.micData(new Uint8Array(1600)); else give(0.1); }
-    const line = mic ? p.micLine : p.line, last = c.made.at(-1), left = line?.playing.size;
-    burst.push([together(c), left <= 16, +(last.to - last.from).toFixed(2), line?.next < 2.2]);
-    waiting.push(left);
+    const line = mic ? p.micLine : p.line, left = line.playing.size + line.waiting.length, decoded = c.made.length;
+    c.at(1.8);
+    const last = c.made.at(-1);
+    burst.push([together(c), left <= 16, decoded < 100, +(last.to - last.from).toFixed(2), line.next < 2.2]);
+    waiting.push(left, decoded);
+    for (let i = 0; i < 40; i++) if (mic) p.micData(new Uint8Array(1600)); else give(0.1);
     p.setMuted(true);
-    burst.push([c.made.filter((x) => x.to > 1.5).length, line?.playing.size]);
+    const made = c.made.length;
+    c.at(9);
+    burst.push([c.made.filter((x) => x.to > 1.8).length, line.playing.size + line.waiting.length, c.made.length - made]);
   }
   check('audio: a burst of sound heard once, the newest of it, little of it waiting; muted, silence at once; a recording\'s microphone too',
-    JSON.stringify(burst) === '[[1,true,0.1,true],[0,0],[1,true,0.1,true],[0,0]]', JSON.stringify({ burst, waiting }));
+    JSON.stringify(burst) === '[[1,true,true,0.1,true],[0,0,0],[1,true,true,0.1,true],[0,0,0]]', JSON.stringify({ burst, waiting }));
+  // such bursts over some 2 s, in 60 to 75 pieces of 0.4 s: what is heard, and when, as if each piece were given to be played
+  // as it comes (the timer of the cut before left as it was: the first piece after the last cut, late, and those after it)
+  const { turn, newLine } = await import('../public/assets/audio.js'), off = [];
+  for (let n = 60; n < 76; n++) {
+    const { c, give } = player(pcm), line = newLine(), asked = [];
+    for (let i = 0; i < n + 35; i++) {
+      const t = i < 10 ? 1 + i * 0.4 : i < n + 10 ? 35 + i * 0.027 : 38 + (i - n - 10) * 0.4;
+      c.at(t);
+      give(0.4);
+      if (turn(line, t, 0.4, 1, 0.02, 0.06) === 'late') for (const x of asked) x[1] = Math.min(x[1], line.next);
+      asked.push([line.next, line.next += 0.4]);
+    }
+    c.at(60);
+    const want = asked.filter(([a, b]) => b > a + 1e-6), got = spans(c);
+    off.push(want.length === got.length ? +Math.max(...want.map(([a, b], i) => Math.max(Math.abs(a - got[i][0]), Math.abs(b - got[i][1])))).toFixed(3) : 'other');
+  }
+  check('audio: a burst that takes 2 s heard at the times of its pieces, as if none waited to be decoded', off.every((x) => x === 0), off.join());
   // a sound sent ahead in pieces of seconds, with no cut in the network: whole, one after the other, its short end too
   // (before, the second over the first; then, one of 2 s cut at once by its end of 0.3 s)
   const ahead = [[2, 0.3], [2, 2, 0.3], [6, 6], [2, 0.3, 0.3, 0.3], [0.6, 0.6, 0.6, 0.6]].map((lens) => {
@@ -2500,6 +2638,22 @@ const cutWatch = (s) => {
     return [spans(c).every(([a, b], i) => Math.abs(b - a - lens[i]) < 1e-6 && (!i || Math.abs(a - spans(c)[i - 1][1]) < 1e-6)), c.made.length === lens.length];
   });
   check('audio: a sound sent ahead in long pieces heard whole, each after the one before', !ahead.flat().includes(false), JSON.stringify(ahead));
+  // pieces of a second sent as they sound, and a cut of 20 s in the network, whose sound comes at once: the newest of it, and
+  // what comes later in time (by how long the pieces are alone, all of it, 19 s late from then on). From a server that sends
+  // 3 s ahead, the same; one that sends its sounds of 10 s whole, every one of them whole, after a silence too
+  const paced = [0, 3].map((early) => {
+    const { p, c, give } = player(pcm);
+    for (let i = 1; i <= 90; i++) { const t = Math.max(1, i - early); c.at(t > 20 && t < 40 ? 40 : t); give(1); }
+    const left = p.line.next - c.currentTime;
+    c.at(200);
+    return [left <= early + 2.1, together(c), spans(c).filter(([a]) => a > 45).length >= 40];
+  });
+  const whole = player(pcm);
+  for (const t of [1, 15, 60, 300]) for (let i = 0; i < 10; i++) { whole.c.at(t + i / 100); whole.give(1); }
+  whole.c.at(400);
+  check('audio: long pieces sent as they sound: after a cut, the new in place of what is late; sent ahead, still whole',
+    JSON.stringify(paced) === '[[true,1,true],[true,1,true]]' && Math.round(spans(whole.c).reduce((a, [x, y]) => a + y - x, 0)) === 40 && together(whole.c) === 1,
+    JSON.stringify({ paced, whole: spans(whole.c).reduce((a, [x, y]) => a + y - x, 0) }));
   // a hostile server, 10 s of it: 200 pieces a second, of 16 MB (256 KB of each decoded), of 16 s, or of a sample
   const most = [[1, 16 << 20], [2, 65532], [3, 8]].map(([i, n]) => {
     const { p, c } = player(pcm, { tag: 6, ch: 1, rate: 8000, bits: 8, align: 1 }, { tag: 0x11, ch: 1, rate: 8000, bits: 4, align: 65532 }, { tag: 1, ch: 2, rate: 192000, bits: 16, align: 4 });
@@ -2509,6 +2663,7 @@ const cutWatch = (s) => {
     for (let k = 0; k < (i === 1 ? 64 : 2000); k++) { c.at(1 + k / 200); p.onMessage(d); bytes = Math.max(bytes, [...c.live].filter((x) => x.on).reduce((a, x) => a + x.buffer.bytes, 0)); }
     return +(bytes / 1048576).toFixed(1);
   });
+  [globalThis.setTimeout, globalThis.clearTimeout] = timers0;
   check('audio: a hostile server\'s sound, little of it in memory', most[0] <= 20 && most[1] <= 10 && most[2] <= 1, 'MB: ' + most.join());
 }
 
@@ -3031,7 +3186,7 @@ const cutWatch = (s) => {
   const sameKept = s.recorder?.gen === 3 && typeof s.recorder.onSound === 'function' && !fed.includes('stop');
   recStatus({ recording: false });
   const stopped = [fed.join(), s.recorder, s.micFormatMsg?.[0]];
-  const piece = (n) => { const m = new Uint8Array(12); m[0] = 22; new DataView(m.buffer).setUint32(3, n, true); return m; };
+  const piece = (n) => { const m = new Uint8Array(12), dv = new DataView(m.buffer); m[0] = 22; dv.setUint16(1, s.recGen, true); dv.setUint32(3, n, true); return m; };
   const l0 = recLane.length;
   realRec.send(piece(0));                            // out at once
   realRec.send(piece(1));                            // waits: one at a time

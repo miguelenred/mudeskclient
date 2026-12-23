@@ -229,6 +229,17 @@ const text = (u8, e) => new TextDecoder().decode(u8.subarray(e[1], e[1] + e[2]))
   check('sound line: a huge piece cut, its samples within a limit', room <= 48000 * 64 && given >= 48000 * 32 && given <= 48000 * 33, JSON.stringify({ room, given }));
 }
 
+{
+  // a recording whose times go back, twice, before any of its microphone's sound was placed: what is before the end reached
+  // is left out, and it goes on (it threw, and the video was not made)
+  const said = [];
+  const line = new SoundLine(() => {});
+  line.micFormat(Uint8Array.of(1, 0x80, 0xbb, 0, 0, 1));
+  line.upTo(10000);
+  for (const ms of [9000, 7000, 10100]) try { line.micData(new Uint8Array(9600), ms); said.push(line.mic.next); } catch (e) { said.push(e.message); }
+  check('sound line: times that go back twice before anything was placed', said.join() === `${436800},${340800},${489600}`, said.join());
+}
+
 // ------------------------------------------------------------ the user's microphone in it
 
 {

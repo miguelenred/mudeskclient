@@ -39,6 +39,12 @@ export function boundsOf(rects) {
 /** A canvas of w x h (in the page: not for its worker). */
 export const newCanvas = (w, h) => Object.assign(document.createElement('canvas'), { width: w, height: h });
 
+/** A canvas as a PNG file (Blob). */
+export const pngOf = (canvas) => new Promise((ok, ko) => canvas.toBlob((b) => (b ? ok(b) : ko(new Error('png'))), 'image/png'));
+
+/** A size as people read it: bytes, KB, MB, GB (with `gb` decimals). */
+export const fmtSize = (n, gb = 2) => (n < 1024 ? n + ' B' : n < 1048576 ? (n / 1024).toFixed(1) + ' KB' : n < 1073741824 ? (n / 1048576).toFixed(1) + ' MB' : (n / 1073741824).toFixed(gb) + ' GB');
+
 /** Some pieces of bytes, one after another in one. */
 export function join(parts) {
   const out = new Uint8Array(parts.reduce((n, p) => n + p.length, 0));

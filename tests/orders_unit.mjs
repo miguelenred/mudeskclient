@@ -341,9 +341,11 @@ const patBlt = [0x01, 0x0f, ...i16(1), ...i16(2), ...i16(3), ...i16(4)];   // no
   const pdu = (cmd, body) => [...le(cmd, 2), 0, 0, ...le(8 + body.length, 4), ...body];
   const gfxMsg = (...pdus) => [0xe0, 0x04, ...pdus.flat()];
   const reset = (w, h) => pdu(14, [...le(w, 4), ...le(h, 4), ...le(0, 4)]), surface = (w, h) => pdu(9, [1, 0, ...le(w, 2), ...le(h, 2), 0x20]);
+  const answer = globalThis.queueMicrotask;               // (the page's answers to the worker's marks, each once it gets to it)
+  const marks = (m) => { for (const o of m.ops || []) if (o.op === 'mark') { const f = globalThis.onmessage; answer(() => f({ data: { cmd: 'mark', at: o.at } })); } };
   const worker = async (tag, first, reads) => {           // what the worker posted, with the bytes it moved
     const posted = [];
-    globalThis.postMessage = (m, move = []) => posted.push([m, move.reduce((n, x) => n + (x.byteLength || 0), 0)]);
+    globalThis.postMessage = (m, move = []) => { posted.push([m, move.reduce((n, x) => n + (x.byteLength || 0), 0)]); marks(m); };
     await import(`../public/assets/stream-worker.js?${tag}`);
     for (const m of first) globalThis.onmessage({ data: m });
     globalThis.fetch = async () => ({ ok: true, body: { getReader: () => ({ read: async () => (reads.length ? { value: reads.shift(), done: false } : { done: true }) }) } });
@@ -398,8 +400,7 @@ const patBlt = [0x01, 0x0f, ...i16(1), ...i16(2), ...i16(3), ...i16(4)];   // no
   const stuck = [await deaf.wait(300), deaf.count()];
   globalThis.onmessage({ data: { cmd: 'stop' } });
   stuck.push(await deaf.wait(300));
-  const answer = globalThis.queueMicrotask;
-  const near = await flood('near', (m) => { for (const o of m.ops || []) if (o.op === 'mark') { const f = globalThis.onmessage; answer(() => f({ data: { cmd: 'mark', at: o.at } })); } });
+  const near = await flood('near', marks);
   const read = [await near.wait(3000), near.count()];
   eq('stream worker: a page that does not draw what it was given holds the reading, stopped or not; one that does, nothing lost', [stuck, read],
     [['waiting', 32, 'ended'], ['ended', 480]]);
@@ -415,6 +416,18 @@ const patBlt = [0x01, 0x0f, ...i16(1), ...i16(2), ...i16(3), ...i16(4)];   // no
   globalThis.onmessage({ data: { cmd: 'stop' } });
   await sizes.wait(300);
   eq('stream worker: the decoders started anew, or the desktop\'s size changed, count in what the page has to draw', [resets, cleared], [['waiting', 32], ['waiting', 1]]);
+  // the graphics pipeline's output changed once in each message (27 bytes), and RemoteApp's windows put together at each end
+  // of frame, for one pixel drawn (before, 8,188 desktops of 8192 x 8192 before the page answered, and 3,713 of the others)
+  const mapWin = (id, w, h) => pdu(0x15, [...le(id, 2), ...le(70 + id, 4), 0, 0, 0, 0, ...le(w, 4), ...le(h, 4)]), dot = pdu(4, [1, 0, 1, 2, 3, 255, 1, 0, 0, 0, 0, 0, 1, 0, 1, 0]);
+  const once = async (tag, parts, op) => {
+    const w = await flood(tag, null, parts), said = [await w.wait(300), w.posted.filter((m) => m.t === 'gfx').flatMap((m) => m.ops).filter((o) => o.op === op).length];
+    globalThis.onmessage({ data: { cmd: 'stop' } });
+    await w.wait(300);
+    return said;
+  };
+  const outputs = await once('outputs', Array.from({ length: 200 }, (_, i) => frame(9, gfxMsg(reset(8192, 8192 - i % 2)))), 'reset');
+  const wins = await once('wins', [...start, frame(9, gfxMsg(mapWin(1, 1920, 1080))), ...Array.from({ length: 500 }, (_, i) => frame(9, gfxMsg(dot, pdu(12, le(i, 4)))))], 'end');
+  eq('stream worker: the first change of output of each message, and RemoteApp\'s windows put together, count in what the page has to draw', [outputs, wins], [['waiting', 1], ['waiting', 16]]);
   // the server's sound counts by what it takes the page to decode and play: of 200 pieces of 64 KB, 2 MB given to a page
   // that does not get to them (before, all 200: a hostile server's waited in its memory)
   const noise = await flood('noise', null, Array.from({ length: 200 }, () => frame(7, new Uint8Array(65535).fill(87))));
@@ -431,6 +444,12 @@ const patBlt = [0x01, 0x0f, ...i16(1), ...i16(2), ...i16(3), ...i16(4)];   // no
   const dialog = [await held5.wait(100), held5.left() > 0, await held5.wait(300), held5.left(), held5.count()];
   globalThis.onmessage({ data: { cmd: 'mark', at: Infinity } });
   dialog.push(await held5.wait(1000), held5.count());
+  // (and with the page stopped then: nothing more of what was kept drawn, but the session's state, why it ended; before, all
+  // of it at once)
+  const told = frame(3, [...Buffer.from('{"end":"why"}')]), left5 = await flood('left5', null, [...start, ...fills(), told]);
+  await left5.wait(400);
+  globalThis.onmessage({ data: { cmd: 'stop' } });
+  const off = [await left5.wait(1000), left5.left(), left5.count(), left5.posted.filter((m) => m.type === 3).length];
   // (more than that; back for a moment, still far behind, and held again; and another dialog once the page got to what it
   // had: read on again, 8 more, what they take to look at counted too)
   const lots = Array(20).fill(frame(6, new Uint8Array(16 << 20))), full = await flood('full', null, [...start, ...fills(5), ...lots, ...fills(6), ...lots]);
@@ -443,6 +462,7 @@ const patBlt = [0x01, 0x0f, ...i16(1), ...i16(2), ...i16(3), ...i16(4)];   // no
   globalThis.onmessage({ data: { cmd: 'stop' } });
   await full.wait(300);
   globalThis.setTimeout = setTimeout0;
+  eq('stream worker: stopped with the stream read ahead: of what was kept, only the session\'s state', off, ['ended', 0, 32, 1]);
   eq('stream worker: a page held by a dialog of the browser: the stream read on, 128 MB of it at most, nothing lost once it is back', dialog,
     ['waiting', true, 'waiting', 0, 32, 'ended', 480, 'waiting', 38, 'waiting', 18]);
   globalThis.fetch = fetch0;

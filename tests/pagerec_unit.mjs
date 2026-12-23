@@ -60,7 +60,7 @@ globalThis.AudioContext = class {
   createMediaStreamDestination() { return { stream: new Stream([new Track('audio')]), name: 'dest' }; }
   createConstantSource() { const ctx = this; return { offset: { value: 1 }, connect(to) { this.to = to; }, start() { ctx.silent.push([this.offset.value, this.to?.name]); }, stop() { ctx.silent.push('stopped'); }, disconnect() {} }; }
   createBuffer(ch, n, rate) { return { duration: n / rate, copyToChannel() {} }; }
-  createBufferSource() { const ctx = this; return { connect(to) { this.to = to; }, start(at) { ctx.played.push([this.to?.name, +at.toFixed(3)]); } }; }
+  createBufferSource() { const ctx = this; return { connect(to) { this.to = to; }, start(at) { ctx.played.push([this.to?.name, +at.toFixed(3)]); }, stop() { ctx.stopped = (ctx.stopped ?? 0) + 1; }, disconnect() {} }; }
 };
 let timers = [];
 globalThis.setInterval = (f, ms) => { timers.push({ f, ms }); return timers.length; };
@@ -116,7 +116,7 @@ const read = (m) => {
   await settle();
   r.onSound(new Uint8Array([87, 0, 0, ...new Uint8Array(17640)]));   // (after it stopped: not played)
   const after = sent.slice(2).map((s) => [s.n, s.flags, s.bytes].join(':'));
-  const released = [track.stopped, ctx.closed, timers.every((x) => !x.f), ctx.played.length === sound.length, ctx.silent.join() === '0,dest,stopped'];
+  const released = [track.stopped, ctx.closed, timers.every((x) => !x.f), ctx.played.length === sound.length, ctx.silent.join() === '0,dest,stopped', ctx.stopped === 2];
   check('page recording: the desktop and pointer drawn into its own canvas, a picture only when something changed; sound and microphone on its own line; pieces in order, the first saying what it records, the rest with REC_LAST; all let go',
     JSON.stringify(first) === JSON.stringify([true, 1280, 800, 1000, 'video/webm;codecs=vp8,opus', pageBitrate(1280, 800), 64000, 'video,audio', 1])
       && ops0.join() === 'fill:0:0:1280:800,image:desktop:0:0:1280:800:0:0:1280:800,image:ptr:99:48:32:32' && still === 1 && pictures === 3

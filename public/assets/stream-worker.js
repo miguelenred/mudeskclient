@@ -216,7 +216,7 @@ function frame(type, d) {
       gfxOps.send();
       postMessage({ t: 'log', msg: 'gfx: ' + e.message });
     } finally {
-      given(gfx.spent + gfx.pieces * OP_PX);
+      given(gfx.cost);
       gfxHeld = false;
       gfxOps.send();
     }
@@ -273,7 +273,9 @@ async function read(reader) {
       }
       if (play.on && buf[q] === 0 && n === 3 && buf[q + 5] === 101) play.whole = true;   // "end": all of it was read
       if (behind()) await room(reader);
-      frame(buf[q], buf.slice(q + 5, q + 5 + n));
+      // (stopped: of what is left, only the session's state, why it ended among it. Before, all that was kept while a dialog
+      // held the page was decoded and given to it at once, up to 128 MB as they came)
+      if (!ctrl.signal.aborted || buf[q] === 3) frame(buf[q], buf.slice(q + 5, q + 5 + n));
       p += hs + n;
     }
     if (p) {                                             // a frame still arriving stays where it is

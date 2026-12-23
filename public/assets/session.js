@@ -2,7 +2,7 @@
 // RDP session in the browser: receives frames from rdp.php, draws them on a canvas and sends input back.
 'use strict';
 
-import { boundsOf, desktopFits, isTextCursor, LANE_ROOM, newCanvas, pointerDecode, soundCost } from './gfx.js';
+import { boundsOf, desktopFits, grow, isTextCursor, LANE_ROOM, newCanvas, noBox, pngOf, pointerDecode } from './gfx.js';
 import { SCANCODES, ev, typedText } from './keymap.js';
 import { GfxSurfaces } from './gfxsurfaces.js';
 import { drawPattern, drawRop, drawText, glyphPath } from './orders.js';
@@ -98,16 +98,17 @@ const DIAG_MAX = 300;                                    // browser notes per se
 // those of pixel-by-pixel ROPs (a whole getImageData and putImageData each). built: cached bitmaps made into canvases; bits:
 // of the glyphs made into paths (every cell offered, filled whole, is about 2 million); runs: of pixels, of the text's
 // glyphs, and 10 more each (a letter has some 11 in the fonts of consoles and windows: 950,000 letters, or 14 whole 4K
-// screens of a console); work: microseconds, by WORK; sound: bytes, by soundCost (some 30 s of a session's, come at once
-// after a cut in the network); logs: lines
-const MOST = { px: 150, rop: 20, built: 4096, bits: 8e6, runs: 2e7, work: 1e6, sound: 8e6, logs: 50 };
+// screens of a console); work: microseconds, by WORK; sound: bytes decoded, by soundCost (a session's, 1 million at
+// most as it sounds), and taped, those of a recording made in the page; logs: lines
+const MOST = { px: 150, rop: 20, built: 4096, bits: 8e6, runs: 2e7, work: 1e6, sound: 8e6, taped: 8e6, logs: 50 };
+const NOT_DRAWN = new Set(['sound', 'taped', 'logs']);   // (of those, nothing is missing in the picture)
 const LEFT = { px: 'drawing: orders past 150 desktops, 4,096 new bitmaps or their 1 s of work', rop: 'drawing: ROP operations past 20 desktops',
-  bits: 'drawing: glyphs past 8 million bits', runs: 'drawing: text past 20 million runs', sound: 'sound past 8 million bytes', logs: 'messages past 50' };
+  bits: 'drawing: glyphs past 8 million bits', runs: 'drawing: text past 20 million runs', sound: 'sound past 8 million bytes', taped: 'sound past 8 million bytes', logs: 'messages past 50' };
 // what each order takes whatever its size, in microseconds, measured on a slow computer (2 cores, both busy): orders of one
 // pixel, or of none, went uncounted (65,535 pattern brushes of 1 x 1 in an update of 65 KB: 9 s of the page)
 const WORK = { fill: 4, invert: 4, copy: 12, mem: 10, pattern: 15, text: 5, rect: 5, window: 15, desktop: 15, pointer: 800 };
 const RAIL_RECTS = 1024;                                 // visible parts of a RemoteApp's windows, one by one, at most (then each window's whole)
-const REC_BACKLOG = 256 << 20;                           // bytes of a recording made in the page waiting to go, at most (27 minutes of the 1.3 Mbit/s asked at 1080p)
+const REC_BACKLOG = 256 << 20;                           // bytes of a recording made in the page waiting to go, at most (measured at 1080p: 118 minutes of a still screen, 19 of text that moves, 12 of a video)
 const CAM_QUEUE = 30;                                    // the camera's H.264 pictures waiting to go at most (about a second)
 /** The desktop some monitors make: [left, top, right, bottom], where the server has them. */
 const layoutBox = (mons) => boundsOf(mons.map(({ vx = 0, vy = 0, w, h }) => [vx, vy, vx + w, vy + h]));
@@ -200,12 +201,17 @@ export class RdpSession {
     this.zoom = { z: 1, x: 0, y: 0 };
     this.clipboard = null;                               // set by the clipboard bridge
     this.audio = null;                                   // AudioPlayer when audio is enabled
+    // whether n bytes more of the server's sound may be decoded in this second: by that player, and by a recording made in the
+    // page (before, any amount: 8 s of a hostile server's, 570 MB in the page)
+    this.maySound = (n) => this.#may('sound', n);
+    this.mayTape = (n) => this.#may('taped', n);
     this.mic = null;                                     // MicCapture when the microphone is offered
     this.cam = null;                                     // CamCapture when the camera is offered (with the microphone)
     this.folder = null;                                  // LocalFolder: a folder of this computer shared in the session
     this.lane = newLane();
     this.recorder = null;                                // a recording started in the session, made in this page (pagerec.js)
     this.recLeft = false;                                // one stopped whose last piece is not in the gateway yet
+    this.recGen = 0;                                     // the last one's number
     this.#bindPointer(this.canvas, this.views[0]);
     this.#bindKeyboard(this.keyboard);
     this.#bindWindow();
@@ -297,7 +303,7 @@ export class RdpSession {
     // key's own state, see #syncShift: kept, Shift+Arrow went as Arrow)
     Object.assign(this, { sid: null, token: null, viaWs: false, seq: 0, inflight: 0, gen: (this.gen || 0) + 1, outbox: [], events: [], move: null, ack: null, ackOwed: false,
       locks: -1, inView: true, disp: false, ended: null, again: 0, down: new Set(), autoShift: false, cmd: null, bcache: new Map(), braw: new Map(), gcache: new Map(),
-      lane: newLane() });
+      lane: newLane(), lateSize: null });
     if (this.rail) {                                     // the server sends its windows again
       clearTimeout(this.rail.closing);
       Object.assign(this.rail, { active: 0, ready: false, seen: false, closing: 0, asked: 0 });
@@ -579,8 +585,7 @@ export class RdpSession {
       case 3: this.#status(JSON.parse(new TextDecoder().decode(d))); break;
       case 4: this.clipboard?.onMessage(d); break;
       case 5: this.disp = true; this.#checkSize(); break;
-      case 7:                                            // (before, any amount decoded: 8 s of a hostile server's, 570 MB in the page)
-        if (!this.#may('sound', soundCost(d.length))) break;
+      case 7:                                            // (counted by the players, see maySound)
         if (d[0] === 70) this.soundFormats = d;          // (its formats: a recording made in this page later needs them)
         this.audio?.onMessage(d, ms);
         this.recorder?.onSound(d);
@@ -591,7 +596,7 @@ export class RdpSession {
         if (this.replay) this.audio?.micFormat?.(d);
         this.recorder?.micFormat(d);
         break;
-      case 32: if (this.#may('sound', soundCost(d.length))) this.audio?.micData?.(d, ms); break;   // a recording: what the user's microphone sent (Recording::MIC)
+      case 32: this.audio?.micData?.(d, ms); break;   // a recording: what the user's microphone sent (Recording::MIC)
       case 16: this.cam?.onMessage(d); break;
       case 17: this.folder?.onRequest(d); break;
       case 14:                                           // connected again for a guest: everything is drawn anew
@@ -654,6 +659,7 @@ export class RdpSession {
       if (s.recording && s.record_video && this.recorder?.gen !== s.record_video) {
         this.recorder?.stop();
         this.lane.rec = [];                              // (the gateway closed the one before: its pieces no longer taken)
+        this.recGen = s.record_video;
         this.recorder = new PageRecorder({ session: this, gen: s.record_video, send: (m) => this.#sendRec(m), sound: !!(this.audio || this.mic) });
         this.recorder.start();
       } else if (!s.recording) {
@@ -690,6 +696,10 @@ export class RdpSession {
 
   #resize(w, h) {
     if (!w || !h || !desktopFits(w, h)) return;
+    // (150 a second, as whatever draws a whole desktop; past that, the last one once the second is over. Before, any number)
+    this.#desk(w, h);
+    this.lateSize = this.#may('px', w * h) ? null : [w, h];
+    if (this.lateSize) return;
     // the desktop's size, said by the server: the window's own size compared with it from now on (see #checkSize)
     if (!this.sized) {
       this.sized = true;
@@ -766,7 +776,7 @@ export class RdpSession {
    */
   #visibility() {
     // what waits for a frame of a window just hidden: asked again from one in view (the first to come draws it)
-    if (this.dirtyRect) this.#onFrame(() => this.#copyDirty());
+    if (this.dirtyBox) this.#onFrame(() => this.#copyDirty());
     if (this.rail?.soon) this.#onFrame(() => this.#railSoon());
     const seen = this.#seen();
     if (seen === this.inView) return;
@@ -817,19 +827,16 @@ export class RdpSession {
   #dirty(x, y, w, h) {
     if (!this.painted) { this.painted = true; requestAnimationFrame(() => { this.painted = false; this.counts.frames++; }); }
     if (!this.multi && !this.rail) return;
-    const d = this.dirtyRect;
-    if (d) { const r = Math.max(d.x + d.w, x + w), b = Math.max(d.y + d.h, y + h); d.x = Math.min(d.x, x); d.y = Math.min(d.y, y); d.w = r - d.x; d.h = b - d.y; }
-    else {
-      this.dirtyRect = { x, y, w, h };
-      this.#onFrame(() => this.#copyDirty());
-    }
+    const first = !this.dirtyBox;
+    grow(this.dirtyBox ??= noBox(), x, y, x + w, y + h);
+    if (first) this.#onFrame(() => this.#copyDirty());
   }
 
   /** The changed area, from the surface to each window it is in (once: it may have been asked from two windows). */
   #copyDirty() {
-    const r = this.dirtyRect;
-    if (!r) return;
-    this.dirtyRect = null;
+    if (!this.dirtyBox) return;
+    const [x, y, right, bottom] = this.dirtyBox, r = { x, y, w: right - x, h: bottom - y };
+    this.dirtyBox = null;
     if (this.rail) { this.#railCopy(r); return; }
     for (const v of this.views) {
       if (v.x === null) continue;                        // its monitor is not there yet
@@ -885,7 +892,7 @@ export class RdpSession {
     const [x, y, w, h] = area || [0, 0, this.surface.width, this.surface.height];
     const c = newCanvas(w, h);
     this.drawSeen(c.getContext('2d'), [x, y, w, h], [0, 0, w, h]);
-    return new Promise((ok, ko) => c.toBlob((b) => (b ? ok(b) : ko(new Error('png'))), 'image/png'));
+    return pngOf(c);
   }
 
   /** Scales the canvas (with several monitors, this window's one) to the container, letterboxed, 1:1 when sizes match. */
@@ -1168,18 +1175,19 @@ export class RdpSession {
    */
   #second(ms) {
     const b = this.spent, at = this.replay ? ms : performance.now();
-    if (at === undefined || (at >= b.at && at - b.at <= 1000)) return;   // (before: played again from an earlier point)
-    Object.assign(b, { at, over: false, px: 0, rop: 0, built: 0, bits: 0, runs: 0, work: 0, sound: 0, logs: 0, most: { ...MOST, px: 0, rop: 0 } });
+    if (at === undefined || (at >= b.at && at - b.at < 1000)) return;   // (before: played again from an earlier point)
+    Object.assign(b, { at, over: false, px: 0, rop: 0, built: 0, bits: 0, runs: 0, work: 0, sound: 0, taped: 0, logs: 0, most: { ...MOST, px: 0, rop: 0 } });
     this.#desk();
+    if (this.lateSize) this.#resize(...this.lateSize);
   }
 
   /**
-   * This second's budget by the desktop as it is now: a larger one raises it, and what was done stays done (a server that
-   * changes its size all the time gets no new one). Before, the second in which the size came went by the canvas it found
-   * (300 x 150): a fifth of the first picture of a 4K RemoteApp was left out.
+   * This second's budget by the desktop as it is now, or as it is to be: a larger one raises it, and what was done stays done
+   * (a server that changes its size all the time gets no new one). Before, the second in which the size came went by the
+   * canvas it found (300 x 150): a fifth of the first picture of a 4K RemoteApp was left out.
    */
-  #desk() {
-    const b = this.spent, w = b.w = this.surface.width, h = b.h = this.surface.height;
+  #desk(w = this.surface.width, h = this.surface.height) {
+    const b = Object.assign(this.spent, { w: this.surface.width, h: this.surface.height });
     for (const k of ['px', 'rop']) b.most[k] = Math.max(b.most[k], MOST[k] * w * h);
   }
 
@@ -1192,10 +1200,14 @@ export class RdpSession {
   #may(kind, n = 1) {
     const b = this.spent;
     if ((b[kind] += n) <= b.most[kind]) return true;
-    if (kind !== 'logs' && kind !== 'sound') {           // (of those, nothing is missing in the picture)
+    if (!NOT_DRAWN.has(kind)) {
       if (!b.over && !this.replay) b.at = performance.now();
       b.over = true;
-      this.late ||= setTimeout(() => { this.late = 0; if (this.sid) this.refresh(); }, 1000);
+      this.late ||= setTimeout(() => {
+        this.late = 0;
+        if (!this.replay) this.#second();                // (a size left for then)
+        if (this.sid) this.refresh();
+      }, 1000);
     }
     const what = LEFT[kind] ?? LEFT.px;
     if (!this.saidLeft.has(what)) { this.saidLeft.add(what); this.#say(`${what} a second left out`); }
@@ -1652,8 +1664,11 @@ export class RdpSession {
           this.lane.bytes -= payload.length;
           if (rec) {
             this.lane.recOut = false;
-            if (refused) this.#recGiveUp();
-            else if (!again && payload[7] & (REC_LAST | REC_FAILED)) this.#recSent();
+            // (one of the recording before, whose answer comes once another began: before, refused it gave that one up, and the
+            // last one said it sent, with its video still to go)
+            const old = (payload[1] | (payload[2] << 8)) !== this.recGen;
+            if (refused && !old) this.#recGiveUp();
+            else if (!again && !old && payload[7] & (REC_LAST | REC_FAILED)) this.#recSent();
             else if (again) {                            // (it waits ahead of the next ones: sent again with the next piece)
               this.lane.rec.unshift(payload);
               this.lane.recWait = true;

@@ -4,7 +4,7 @@
 
 import { RdpSession } from './session.js';
 import { WebmWriter } from './webm.js';
-import { decodeAudio, micFormat, turn } from './audio.js';
+import { decodeAudio, micFormat, newLine, turn } from './audio.js';
 import { newCanvas } from './gfx.js';
 import { drawPicture } from './pagerec.js';
 
@@ -101,10 +101,10 @@ export class SoundLine {
     this.backlog = [];                                   // what waits for the encoder: { planar (null: silence), n, first }
     this.pumping = null;                                 // (the promise of what gives it, while it runs)
     this.done = 0;                                       // samples final (given to the encoder, or waiting for it in order)
-    // each source: its formats, the format its resampler is for, the sample where its next piece goes on, its longest one
-    // (see turn), and what it placed, from `done` on (left and right)
-    this.remote = { formats: [], inUse: null, rs: null, next: 0, longest: 0, buf: null };
-    this.mic = { fmt: null, inUse: null, rs: null, next: 0, longest: 0, buf: null };
+    // each source: its line of sound (next: the sample where its next piece goes on), its formats, the format its resampler is
+    // for, and what it placed, from `done` on (left and right; null: nothing yet)
+    this.remote = { ...newLine(), formats: [], inUse: null, rs: null, buf: null };
+    this.mic = { ...newLine(), fmt: null, inUse: null, rs: null, buf: null };
   }
 
   /** Samples final from `first` on (planar: null for silence): to the encoder now, or after what waits for it. */
@@ -180,7 +180,7 @@ export class SoundLine {
     // picture is taken, held all of it otherwise)
     this.upTo(ms);
     if (how) v.next = at;
-    if (how === 'late') for (const b of v.buf) b.fill(0);   // (all that waited: `done` is this piece's time)
+    if (how === 'late') for (const b of v.buf ?? []) b.fill(0);   // (all that waited: `done` is this piece's time)
     this.#place(v, v.rs.push(chans));
   }
 

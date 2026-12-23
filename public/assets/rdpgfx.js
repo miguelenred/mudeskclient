@@ -2,7 +2,7 @@
 // Graphics pipeline (MS-RDPEGFX): ZGFX decompression, PDU parsing and codecs (AVC420 via WebCodecs, RemoteFX, RemoteFX progressive, ClearCodec, planar, uncompressed, alpha).
 'use strict';
 
-import { desktopFits, grow, join, noBox, planarDecode, SIDE_MAX } from './gfx.js';
+import { AREA_MAX, desktopFits, grow, join, noBox, planarDecode, SIDE_MAX } from './gfx.js';
 import { ProgressiveDecoder, RfxDecoder } from './rfx.js';
 
 // ------------------------------------------------------------------ ZGFX (RDP 8.0 bulk compression)
@@ -728,7 +728,11 @@ export class GfxPipeline {
     this.pieces = 0;                                // ... and its pieces (see PIECES_MAX)
     this.over = null;                               // past either: the error that said it
     this.lied = false;                              // a picture out far larger than its SPS said (see #over)
-    this.resets = 0;                                // the message's changes of output (the first one is free)
+    this.resets = 0;                                // the message's changes of output (the first one is let in whole)
+    this.more = 0;                                  // what else it takes the page, past no budget of its own (see cost)
+    this.puts = 0;                                  // the times it puts RemoteApp's windows together
+    this.wins = new Map();                          // surfaces that are a RemoteApp window's -> the pixels it is drawn in, and all of them
+    this.winPx = 0;
     this.videos = new Map();                        // surfaces with an H.264 decoder, the one used least lately first (AVC_MAX)
   }
 
@@ -745,6 +749,19 @@ export class GfxPipeline {
     if (!this.queue.length) for (const r of this.idlers.splice(0)) r();
   }
 
+  /**
+   * What the last message takes the page, in pixels (stream-worker.js's flow): what it spent, its pieces, its first change of
+   * output (a desktop cleared) and RemoteApp's windows put together. Before, without those two: a change of output a message
+   * (27 bytes) made 8,000 desktops of 8192 x 8192 before the page answered.
+   */
+  get cost() { return this.spent + this.more + this.pieces * OP_PX; }
+
+  /** Surface id drawn in px pixels as a RemoteApp window (0: no window's). */
+  #window(id, px) {
+    this.winPx += px - (this.wins.get(id) ?? 0);
+    if (px) this.wins.set(id, px); else this.wins.delete(id);
+  }
+
   /** A mark after every operation given so far: the page says when it gets to it (stream-worker.js's flow). */
   mark(at) { this.#out({ op: 'mark', at }); }
 
@@ -755,7 +772,7 @@ export class GfxPipeline {
 
   /** One message of the graphics channel (RDP_SEGMENTED_DATA). */
   onData(u8) {
-    this.spent = this.pieces = this.resets = 0;
+    this.spent = this.pieces = this.resets = this.more = this.puts = 0;
     this.over = null;
     const data = this.zgfx.decompress(u8);
     const dv = new DataView(data.buffer, data.byteOffset, data.byteLength);
@@ -785,7 +802,16 @@ export class GfxPipeline {
       }
       p += len;
     }
-    if (ends) this.#out({ op: 'end', frame: last, n: ends });
+    if (ends) this.#end({ op: 'end', frame: last, n: ends });
+  }
+
+  /**
+   * An end of frame. The page then puts RemoteApp's windows together again, the desktop cleared (GfxSurfaces.windows): once
+   * for a message, or at each one that waits for pictures still being decoded.
+   */
+  #end(op) {
+    if (this.wins.size && (!this.puts++ || this.queue.length)) this.more += this.outArea + this.winPx;
+    this.#out(op);
   }
 
   #rect(dv, o) {
@@ -817,12 +843,10 @@ export class GfxPipeline {
     const rects = [];
     for (let i = 0; i < Math.min(n, RECTS_MAX + 1); i++) rects.push(this.#rect(dv, o + i * 8));
     if (n <= RECTS_MAX) return rects;
-    const box = { l: 0xffff, t: 0xffff, r: 0, b: 0 };
-    for (let i = 0; i < n; i++) {
-      const r = this.#rect(dv, o + i * 8);
-      box.l = Math.min(box.l, r.l); box.t = Math.min(box.t, r.t); box.r = Math.max(box.r, r.r); box.b = Math.max(box.b, r.b);
-    }
-    return box.r > box.l && box.b > box.t ? [box] : [];
+    const box = noBox();
+    for (let i = 0; i < n; i++) { const r = this.#rect(dv, o + i * 8); grow(box, r.l, r.t, r.r, r.b); }
+    const [l, t, r, b] = box;
+    return r > l && b > t ? [{ l, t, r, b }] : [];
   }
 
   /**
@@ -855,6 +879,7 @@ export class GfxPipeline {
         this.prog.deleteSurface(id);                   // (an id used again: the progressive tiles of the surface before are not its)
         this.prog.fit(4 * this.#room());               // (its tile states within the surfaces' bound, see fit)
         this.sizes.set(id, [w, h]);
+        this.#window(id, 0);
         this.#out({ op: 'create', id, w, h });
         break;
       }
@@ -864,26 +889,30 @@ export class GfxPipeline {
         this.#closeVideo(id);
         this.videos.delete(id);
         this.prog.deleteSurface(id);
+        this.#window(id, 0);
         this.#out({ op: 'delete', id });
         break;
       }
       case 0x0015: case 0x0018: {                      // map surface to a RemoteApp window (scaled: its target size after)
         const id = dv.getUint16(0, true), win = dv.getUint32(2, true), w = dv.getUint32(10, true), h = dv.getUint32(14, true);
-        const scaled = cmd === 0x0018 && dv.byteLength >= 26;
+        const scaled = cmd === 0x0018 && dv.byteLength >= 26, tw = scaled ? dv.getUint32(18, true) : w, th = scaled ? dv.getUint32(22, true) : h;
         this.#spend(OP_PX);                            // (the windows are drawn once for the message: GfxSurfaces.applyAll)
-        this.#out({ op: 'mapWindow', id, win, w, h, tw: scaled ? dv.getUint32(18, true) : w, th: scaled ? dv.getUint32(22, true) : h });
+        if (this.sizes.has(id)) this.#window(id, Math.min(Math.max(tw * th, OP_PX), AREA_MAX));   // (never more than a desktop)
+        this.#out({ op: 'mapWindow', id, win, w, h, tw, th });
         break;
       }
       case 0x000f: case 0x0017: {                      // map surface to output (scaled: same fields first; it comes 1:1)
         const id = dv.getUint16(0, true), [sw, sh] = this.sizes.get(id) || [0, 0];
         this.#spend(Math.max(sw * sh, OP_PX));         // (all of it copied to the desktop)
+        this.#window(id, 0);
         this.#out({ op: 'map', id, x: dv.getUint32(4, true), y: dv.getUint32(8, true) });
         break;
       }
       case 0x000e: {
         const w = dv.getUint32(0, true), h = dv.getUint32(4, true);
         if (!desktopFits(w, h)) throw new Error(`GFX: output of ${w} x ${h}`);
-        if (this.resets++) this.#spend(Math.max(w * h, OP_PX));
+        const px = Math.max(w * h, OP_PX);
+        if (this.resets++) this.#spend(px); else this.more = px;
         this.outArea = w * h;
         this.budget = Math.max(this.budget, MSG_SCREENS * this.#room());   // (the output it said, from now on)
         this.prog.fit(4 * this.#room());
@@ -891,7 +920,7 @@ export class GfxPipeline {
         break;
       }
       case 0x000b: break;                              // start frame
-      case 0x000c: this.#out({ op: 'end', frame: dv.getUint32(0, true) }); break;
+      case 0x000c: this.#end({ op: 'end', frame: dv.getUint32(0, true) }); break;
       case 0x0004: {
         const id = dv.getUint16(0, true), [sw, sh] = this.sizes.get(id) || [0, 0];
         const color = (0xff000000 | (s[4] | (s[3] << 8) | (s[2] << 16))) >>> 0;   // after the surface id: B, G, R, XA

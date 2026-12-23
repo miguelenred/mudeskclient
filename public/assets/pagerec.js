@@ -141,7 +141,7 @@ export class PageRecorder {
       this.silence.offset.value = 0;
       this.silence.connect(this.dest);
       this.silence.start();
-      this.player = Object.assign(new AudioPlayer(), { ctx: this.actx, out: this.dest });
+      this.player = Object.assign(new AudioPlayer(this.s.mayTape), { ctx: this.actx, out: this.dest });
       if (this.s.soundFormats) this.player.onMessage(this.s.soundFormats);   // (the formats came at the start of the session)
       if (this.s.micFormatMsg) this.player.micFormat(this.s.micFormatMsg);
       for (const t of this.dest.stream.getAudioTracks()) stream.addTrack(t);
@@ -243,6 +243,7 @@ export class PageRecorder {
     try { this.silence?.stop(); } catch { /* already stopped */ }
     this.silence?.disconnect();
     for (const t of this.dest?.stream.getTracks() ?? []) t.stop();
+    this.player?.setMuted(true);                         // (what it had left to play, and to decode)
     if (this.ownCtx) this.actx?.close?.().catch?.(() => {});   // (the session's own goes on playing its sound)
     this.player = null;
   }

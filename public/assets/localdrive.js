@@ -16,7 +16,8 @@ const READ_MAX = 1 << 20;
 const LIST_BYTES = 3 << 20;                              // a listing sent whole with its first name up to this size (a message: 4 MB)
 const HANDLES_MAX = 1024;
 const HELD_MAX = 1 << 28;                                // bytes of the server's requests waiting their turn, at most (robocopy's most threads, 128, write 1 MB each)
-const MATCH_STEPS = 2e6;                                 // steps of a listing's pattern (or 1,000 a name: a real one takes some 2 a character)
+const MATCH_STEPS = 2e6;                                 // steps of a listing's pattern of several * (or 1,000 a name: a real one takes some 2 a character)
+const WILD_MAX = 32;                                     // its groups of > and its ", past which one of a single * takes those steps too (as Rdpdr's)
 const SLICE = 8;                                         // ms of the page's thread a listing takes at a time
 const WRITE_ACCESS = 0x40000000 | 0x2 | 0x4 | 0x10000;   // GENERIC_WRITE, FILE_WRITE_DATA, FILE_APPEND_DATA, DELETE
 const SIZE = 2 ** 40;                                    // the drive's size and free space: the browser cannot know them
@@ -27,15 +28,26 @@ const FT = (ms) => BigInt(Math.max(0, Math.floor(ms))) * 10000n + 11644473600000
 const enc = (s) => { const b = new Uint8Array(s.length * 2); for (let i = 0; i < s.length; i++) { b[2 * i] = s.charCodeAt(i) & 0xff; b[2 * i + 1] = s.charCodeAt(i) >> 8; } return b; };
 const dec = (b) => { let s = ''; for (let i = 0; i + 1 < b.length; i += 2) s += String.fromCharCode(b[i] | (b[i + 1] << 8)); return s.replace(/\0+$/, ''); };
 
-/** Bytes written little-endian, one field after another. */
+/** Bytes written little-endian, one field after another. (Before, an array for each: most of what a big listing took.) */
 class Out {
-  constructor() { this.parts = []; this.n = 0; }
-  u8(v) { return this.#put(1, (d) => d.setUint8(0, v)); }
-  u32(v) { return this.#put(4, (d) => d.setUint32(0, v >>> 0, true)); }
-  u64(v) { return this.#put(8, (d) => d.setBigUint64(0, BigInt(v), true)); }
-  bytes(b) { this.parts.push(b); this.n += b.length; return this; }
-  #put(n, f) { const b = new Uint8Array(n); f(new DataView(b.buffer)); return this.bytes(b); }
-  done() { const r = new Uint8Array(this.n); let o = 0; for (const p of this.parts) { r.set(p, o); o += p.length; } return r; }
+  constructor() { this.n = 0; this.#room(128); }
+  u8(v) { const at = this.#next(1); this.d.setUint8(at, v); return this; }
+  u32(v) { const at = this.#next(4); this.d.setUint32(at, v >>> 0, true); return this; }
+  u64(v) { const at = this.#next(8); this.d.setBigUint64(at, BigInt(v), true); return this; }
+  bytes(b) { const at = this.#next(b.length); this.b.set(b, at); return this; }
+  /** Where the next k bytes go (b and d may be others from here on). */
+  #next(k) {
+    const at = this.n;
+    if ((this.n += k) > this.b.length) this.#room(Math.max(this.n, 2 * at), at);
+    return at;
+  }
+  #room(size, used = 0) {
+    const b = new Uint8Array(size);
+    if (used) b.set(this.b.subarray(0, used));
+    this.b = b;
+    this.d = new DataView(b.buffer);
+  }
+  done() { return this.n === this.b.length ? this.b : this.b.slice(0, this.n); }
 }
 
 /** The status of an error of the browser's file system. */
@@ -142,12 +154,14 @@ class ListFs {
   async read(st, off, len) { return new Uint8Array(await st.node.file.slice(off, off + len).arrayBuffer()); }
 }
 
+/** Whether long work took SLICE ms since `at`: time to breathe. */
+const long = (at) => performance.now() - at >= SLICE;
+
 /**
- * For long work: once it took SLICE ms since `at`, the page draws and takes its user's keys before it goes on. The time to
- * count the next ones from. (By a message: a timer waits up to a second in a page that is not seen.)
+ * The page draws and takes its user's keys before long work goes on. The time to count the next SLICE ms from. (By a
+ * message: a timer waits up to a second in a page that is not seen.)
  */
-async function breathe(at) {
-  if (performance.now() - at < SLICE) return at;
+async function breathe() {
   const { port1, port2 } = new MessageChannel();
   await new Promise((r) => { port1.onmessage = r; port2.postMessage(0); });
   port1.close();
@@ -164,25 +178,46 @@ const emptyAnswer = (cid, status) => answerTo(cid, status).u32(0).u8(0).done();
  * four .* took half a second for each long name: a hostile server's listing froze the page for minutes). * and ?, and the
  * DOS wildcards Windows' own programs send (MS-FSCC 2.1.4.4: "*.txt" from cmd comes as "<.txt", "file?.doc" as
  * "file>.doc"): < any characters, > one that is not a dot (or none before a dot or the end), " a dot (or none at the end).
- * Before, those three were taken as themselves: "dir *.txt" in the folder found nothing (as in Rdpdr::maskRegex).
- * steps: {left} for all the names of a listing, as the gateway's; past it, refused (before, a * and 200 letters over 20,000
- * long names held the page for 12 s, at each request of the server).
+ * Before, those three were taken as themselves: "dir *.txt" in the folder found nothing (as in Rdpdr::maskRegex). What
+ * follows the last * is looked for only where the name may end with it: "*" and 200 letters take one try of each name, not
+ * one from each of its characters (20,000 long names held the page for 12 s, at each request of the server). steps: {left}
+ * for all the names of a listing; past it, refused (several *, see allowance).
  */
 export function matches(name, mask, steps = { left: Infinity }) {
   if (mask === '*' || mask === '*.*') return true;
-  const n = name.toLowerCase(), m = mask.toLowerCase();
-  let i = 0, j = 0, star = -1, back = 0;
-  while (i < n.length) {
-    if (--steps.left < 0) throw fail(ST.TOO_MANY_FILES);
-    const c = j < m.length ? m[j] : '';
-    if (c === '?' || (c === '>' && n[i] !== '.') || (c === '"' && n[i] === '.') || (c !== '' && c === n[i] && !'*<>"'.includes(c))) { i++; j++; }
-    else if (c === '>') j++;                         // (none before a dot)
-    else if (c === '*' || c === '<') { star = j++; back = i; }
-    else if (star >= 0) { j = star + 1; i = ++back; }
-    else return false;
+  if (!/[*?<>"]/.test(mask)) return name.toLowerCase() === mask.toLowerCase();   // (one name looked for)
+  const n = name.toLowerCase(), m = mask.toLowerCase(), last = Math.max(m.lastIndexOf('*'), m.lastIndexOf('<'));
+  const runs = [];                                   // where the > of each one end
+  if (m.includes('>')) for (let k = m.length; k--;) runs[k] = m[k] !== '>' ? k : runs[k + 1] ?? k + 1;
+  let i = 0, j = 0, star = -1, back = 0, until = n.length, left = steps.left;
+  while (i < n.length && left-- > 0) {
+    const c = j < m.length ? m.charCodeAt(j) : 0, dot = n.charCodeAt(i) === 46;
+    if (c === 62) {                                  // > (as many of them as come: all the characters up to a dot, at most)
+      const end = dot ? i : n.indexOf('.', i);
+      i = Math.min(i + runs[j] - j, end < 0 ? n.length : end);
+      j = runs[j];
+    } else if (c === 42 || c === 60) {               // * <
+      star = j++;
+      if (star === last) {                           // (what follows is as long as its characters at most, less its > and " at least)
+        i = Math.max(i, n.length - (m.length - j));
+        for (let k = j; k < m.length; k++) if (m[k] !== '>' && m[k] !== '"') until--;
+      }
+      back = i;
+    } else if (c === 63 || (c === 34 ? dot : c === n.charCodeAt(i))) { i++; j++; }   // ? "
+    else if (star >= 0 && back < until) { j = star + 1; i = ++back; }
+    else break;
   }
+  steps.left = left;
+  if (left < 0) throw fail(ST.TOO_MANY_FILES);
+  if (i < n.length) return false;
   while (j < m.length && '*<>"'.includes(m[j])) j++;   // (none at the end)
   return j === m.length;
+}
+
+/** The steps a listing of n names may take with a pattern: any with one * at most is answered, as the gateway's (Rdpdr::queryDir). */
+function allowance(mask, n) {
+  const count = (re) => (mask.match(re) || []).length;
+  return { left: count(/[*<]/g) < 2 && count(/>+|"/g) <= WILD_MAX ? Infinity : Math.max(MATCH_STEPS, 1000 * n) };
 }
 
 export class LocalFolder {
@@ -289,9 +324,9 @@ export class LocalFolder {
     const v = new DataView(d.buffer, d.byteOffset, d.byteLength);
     const file = v.getUint32(4, true), cid = v.getUint32(8, true), major = v.getUint32(12, true), minor = v.getUint32(16, true);
     const head = (status) => answerTo(cid, status);
-    const pad5 = (status) => emptyAnswer(cid, status);
-    const c = { fs: this.fs, gen, head };                // (the folder of when it came, all through)
-    if (!c.fs) { this.send(no, pad5(0xC000000E)); return; }   // NO_SUCH_DEVICE: no longer shared
+    const none = (status) => emptyAnswer(cid, status);
+    const c = { fs: this.fs, gen, head, none };          // (the folder of when it came, all through)
+    if (!c.fs) { this.send(no, none(0xC000000E)); return; }   // NO_SUCH_DEVICE: no longer shared
     let reply;
     try {
       reply = await ({
@@ -303,12 +338,12 @@ export class LocalFolder {
         0x06: () => this.#setInfo(c, v, d, file),
         0x0A: () => this.#volumeInfo(c, v),
         0x0C: () => (minor === 1 ? this.#queryDir(c, v, d, file) : null),
-        0x11: () => pad5(ST.OK),
+        0x11: () => none(ST.OK),
         0x0E: () => head(ST.NOT_SUPPORTED).u32(0).done(),
-      }[major] ?? (() => pad5(ST.NOT_SUPPORTED)))();
+      }[major] ?? (() => none(ST.NOT_SUPPORTED)))();
     } catch (e) {
       const status = statusOf(e);
-      reply = major === 0x03 || major === 0x05 || major === 0x06 || major === 0x0A ? head(status).u32(0).done() : pad5(status);
+      reply = major === 0x03 || major === 0x05 || major === 0x06 || major === 0x0A ? head(status).u32(0).done() : none(status);
     }
     if (gen !== this.gen) return;                        // (another folder, or another connection, meanwhile: not waited for)
     if (reply?.rest && this.list) await this.list(no, reply.answer, reply.rest);   // (the listing's other names with its first one)
@@ -399,14 +434,14 @@ export class LocalFolder {
     if (f) {
       f.delete ||= h.delete;
       this.#let(f);
-      if (f.users > 0) return c.head(status).u32(0).u8(0).done();
+      if (f.users > 0) return c.none(status);
       if (!f.delete) await this.#save(f);
       else if (f.writer) { try { await f.writer.abort(); } catch { /* (deleted all the same) */ } f.writer = null; }
     }
     if (h && (f ? f.delete : h.delete)) {
       try { await c.fs.remove(h.parts); } catch (e) { status = statusOf(e); }
     }
-    return c.head(status).u32(0).u8(0).done();
+    return c.none(status);
   }
 
   async #read(c, v, file) {
@@ -510,29 +545,28 @@ export class LocalFolder {
    */
   async #queryDir(c, v, d, file) {
     const h = this.handles.get(file), cls = v.getUint32(20, true), initial = d[24] !== 0, plen = v.getUint32(25, true);
-    const none = (status) => c.head(status).u32(0).u8(0).done();
-    if (!h) return none(ST.UNSUCCESSFUL);
+    if (!h) return c.none(ST.UNSUCCESSFUL);
     let fresh = false, at = performance.now();
     if (initial || !h.list) {
       const path = dec(d.subarray(52, 52 + plen)), i = path.lastIndexOf('\\');
       const mask = path.slice(i + 1) || '*';
-      if (mask.length > 255 || (mask.match(/[*<]/g) || []).length > 4) { h.list = { names: [], i: 0 }; return none(ST.NO_MORE_FILES); }
+      if (mask.length > 255 || (mask.match(/[*<]/g) || []).length > 4) { h.list = { names: [], i: 0 }; return c.none(ST.NO_MORE_FILES); }
       const dir = LocalFolder.parts(path.slice(0, Math.max(0, i)));
       const all = [{ name: '.', dir: true, size: 0, time: c.fs.at }, { name: '..', dir: true, size: 0, time: c.fs.at }, ...await c.fs.list(dir)];
-      const steps = { left: Math.max(MATCH_STEPS, 1000 * all.length) }, names = [];
+      const steps = allowance(mask, all.length), names = [];
       for (const x of all) {
         const f = !x.dir && this.files.size ? this.files.get([...dir, x.name].join('\\').toLowerCase()) : null;
         if (f?.writer) x.size = f.size;
         if (matches(x.name, mask, steps)) names.push(x);
-        at = await breathe(at);
+        if (long(at)) at = await breathe();
       }
       h.list = { names, i: 0 };
       fresh = true;
     }
     const x = h.list.names[h.list.i++];
-    if (!x) return none(ST.NO_MORE_FILES);
+    if (!x) return c.none(ST.NO_MORE_FILES);
     const buf = this.#entry(c, x, cls);
-    if (!buf) return none(ST.NOT_SUPPORTED);
+    if (!buf) return c.none(ST.NOT_SUPPORTED);
     const answer = c.head(ST.OK).u32(buf.length).bytes(buf).done();
     if (!fresh || h.list.names.length < 2) return answer;
     const out = new Out().u32(file).u32(cls).u32(h.list.names.length - 1);
@@ -540,7 +574,7 @@ export class LocalFolder {
       const b = this.#entry(c, y, cls);
       out.u32(b.length).bytes(b);
       if (out.n > LIST_BYTES) return answer;             // (a huge folder: one by one, as before)
-      at = await breathe(at);
+      if (long(at)) at = await breathe();
     }
     return { answer, rest: out.done() };
   }

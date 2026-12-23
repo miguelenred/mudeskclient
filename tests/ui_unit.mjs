@@ -33,6 +33,7 @@ class El extends Node0 {
     super();
     Object.assign(this, { tagName: tag.toUpperCase(), childNodes: [], parentNode: null, attrs: {}, l: {}, style: {}, value: '', checked: false });
     if (this.tagName === 'VIDEO') this.play = async () => {};   // (a media element: played by the browser)
+    if (this.tagName === 'CANVAS') { this.width = 300; this.height = 150; }   // (a canvas of no size said)
     this.dataset = new Proxy({}, { get: (_, k) => this.attrs['data-' + String(k)], set: (_, k, v) => { this.attrs['data-' + String(k)] = String(v); return true; } });
   }
   get className() { return this.attrs.class || ''; }

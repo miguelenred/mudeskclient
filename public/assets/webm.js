@@ -99,10 +99,8 @@ export class WebmRemux {
     this.parts.push(bytes.slice());
     this.have += bytes.length;
     if (this.have < this.need) return;                   // (waiting for an element whole: not joined again for each piece)
-    const b = new Uint8Array(this.have);
+    const b = join(this.parts);
     let o = 0;
-    for (const p of this.parts) { b.set(p, o); o += p.length; }
-    o = 0;
     for (;;) {
       const used = this.#step(b, o);
       if (used <= 0) break;

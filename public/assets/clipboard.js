@@ -2,7 +2,7 @@
 // Clipboard bridge between the local browser and the remote session (text, formatted text, images and files).
 'use strict';
 
-import { newCanvas } from './gfx.js';
+import { fmtSize, newCanvas, pngOf } from './gfx.js';
 import { crc32, zipBlob, ZIP_MAX_ENTRIES } from './zip.js';
 
 const enc = new TextEncoder();
@@ -19,9 +19,6 @@ export const PASTE_WAIT = 10000;
 const SETTLE = 3000;                                       // ms from a connection's start: the remote lists that come are not copies made now
 const READY = 60000;                                       // ms, at most, that what goes with a connection being made again waits for it
 const fits = (text) => text.length <= HISTORY_TEXT / 3 || enc.encode(text).length <= HISTORY_TEXT;
-
-/** A size as people read it: bytes, KB, MB, GB. */
-const size = (n) => (n < 1024 ? n + ' B' : n < 1048576 ? (n / 1024).toFixed(1) + ' KB' : n < 1073741824 ? (n / 1048576).toFixed(1) + ' MB' : (n / 1073741824).toFixed(1) + ' GB');
 
 /** BITMAPINFO (DIB) -> PNG Blob */
 async function dibToPng(u8) {
@@ -66,7 +63,7 @@ async function dibToPng(u8) {
   }
   const c = newCanvas(w, h);
   c.getContext('2d').putImageData(img, 0, 0);
-  return new Promise((resolve, reject) => c.toBlob((b) => (b ? resolve(b) : reject(new Error('png'))), 'image/png'));
+  return pngOf(c);
 }
 
 /** Image Blob -> 32-bit bottom-up DIB */
@@ -413,7 +410,7 @@ export class ClipboardBridge {
     list.className = 'small';
     s.files.slice(0, 50).forEach((f) => {
       const li = document.createElement('li');
-      li.textContent = `${f.name} (${size(f.size)})` + (s.state === 'uploading' ? (f.done ? ' ✓' : ' …') : '');
+      li.textContent = `${f.name} (${fmtSize(f.size, 1)})` + (s.state === 'uploading' ? (f.done ? ' ✓' : ' …') : '');
       list.append(li);
     });
     if (s.files.length > 50) list.append(Object.assign(document.createElement('li'), { textContent: `+${s.files.length - 50}` }));

@@ -182,8 +182,9 @@ check('a folder listed one name at a time (FileBothDirectoryInformation: ".", ".
     JSON.stringify(got) === JSON.stringify([['a.txt', 'B.TXT', 'ÉTÉ.txt'], ['file1.doc', 'file.doc'], names, ['ÉTÉ.txt'], ['a.txt', 'B.TXT']]) && hits === 0 && ms < 200,
     JSON.stringify({ got, ms: Math.round(ms) }));
 }
-// ... and with its steps counted for all of a listing's names (as the gateway's): * and 200 letters over 20,000 names of 250
-// held the page for 12 s; now refused at once, a real pattern's never
+// ... and with its steps counted for all of a listing's names (as the gateway's): several * with 100 letters between them over
+// 20,000 names of 250 held the page for seconds; now refused at once, a real pattern's never, nor any with one *, as in the
+// gateway: * and 200 letters held the page for 12 s, then were refused, now are answered (one try of each name, by its end)
 {
   const made = [];
   const many = { readonly: true, name: 'Many', at: 0, list: async () => made };
@@ -196,15 +197,19 @@ check('a folder listed one name at a time (FileBothDirectoryInformation: ".", ".
     return [hex(a.status), performance.now() - t0, f.handles.get(5).list?.names.length];
   };
   const long = Array.from({ length: 20000 }, (_, i) => 'a'.repeat(244) + String(i).padStart(6, '0'));
-  const hostile = await list(long, '*' + 'a'.repeat(200) + 'b'), real = await list(long, '*a*9*9.*'), txt = await list(long.map((n) => n + '.txt'), '*.txt');
-  check('a listing\'s pattern: its steps within a limit for all the names, never reached by a real one',
-    hostile[0] === '0xc000011f' && real[0] === '0x80000006' && txt[0] === '0x0' && txt[2] === 20000, JSON.stringify([hostile, real, txt]));
+  const hostile = await list(long, '*' + 'a'.repeat(100) + 'b*'), real = await list(long, '*a*9*9.*'), txt = await list(long.map((n) => n + '.txt'), '*.txt');
+  const one = [await list(long, '*' + 'a'.repeat(200) + 'b'), await list(long, '*' + 'a'.repeat(200) + '000007'), await list(long, 'a'.repeat(120) + '<' + 'a>'.repeat(31) + 'a>>>>>7')].flatMap((x) => [x[0], x[2]]);
+  const steps = { left: 1e6 };                          // (one try of a name: from each of its characters, some 10,000)
+  matches(long[0], '*' + 'a'.repeat(200) + 'b', steps);
+  one.push(1e6 - steps.left < 600);
+  check('a listing\'s pattern: its steps within a limit for all the names, never reached by a real one nor by any with one *',
+    hostile[0] === '0xc000011f' && real[0] === '0x80000006' && txt[0] === '0x0' && txt[2] === 20000 && one.join() === '0x80000006,0,0x0,1,0x0,2000,true', JSON.stringify([hostile, real, txt, one]));
   // the page goes on during it (before, held for all of it, at each request of a hostile server): 6 of them
   let turns = 0, on = true;
   const turn = () => { turns++; if (on) setImmediate(turn); };
   setImmediate(turn);
   made.splice(0, Infinity, ...long.map((name) => ({ name, dir: false, size: 1, time: 0 })));
-  for (let i = 0; i < 6; i++) f.onRequest(irp(5, ++cid, 0x0C, dir(3, '\\*' + 'a'.repeat(200) + 'b'), 1));
+  for (let i = 0; i < 6; i++) f.onRequest(irp(5, ++cid, 0x0C, dir(3, '\\*' + 'a'.repeat(100) + 'b*'), 1));
   await f.queue;
   const during = turns, answers = new Set(out.splice(0).map(([, r]) => hex(new DataView(r.buffer, r.byteOffset).getUint32(8, true))));
   // a folder too large for its names to go with the first one: all of them, one by one

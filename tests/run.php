@@ -93,6 +93,62 @@ function notRun(array $src, array $ran, array $notHere): array
         array_values(array_diff($checks, array_map($of, array_keys($ran)))));
 }
 
+$webServers = [];   // PHP's web servers of these tests: port => [process, its log]
+/**
+ * PHP's own web server on a free port of 127.0.0.1, seen to answer there: [its process, its port]. $args: its options and its
+ * folder (-t) or script; $log: its messages (else a file of its own in the tests' folder); $env: its environment, of its
+ * port. That something takes a connection there does not tell: before the server listens, a connection can reach itself (its
+ * own port the one it looks for), and on Windows the server starts on a port another program listens at, which answers
+ * instead. Both passed for the server, and the next request was refused. So its log has to say that it took ours
+ */
+function webServer(array $args, ?string $log = null, ?string $dir = null, ?callable $env = null): array
+{
+    global $tmp, $webServers;
+    $said = '';
+    for ($try = 1; $try <= 3; $try++) {                     // (one that ended, or whose port is another's: on another port)
+        $free = stream_socket_server('tcp://127.0.0.1:0');
+        $port = (int)substr((string)strrchr((string)stream_socket_get_name($free, false), ':'), 1);
+        fclose($free);
+        $to   = $log ?? "$tmp/web-$port.log";
+        $p    = proc_open([PHP_BINARY, '-S', "127.0.0.1:$port", ...$args], [1 => ['file', PHP_OS_FAMILY === 'Windows' ? 'NUL' : '/dev/null', 'w'], 2 => ['file', $to, 'w']],
+            $pipes, $dir, $env === null ? null : $env($port));
+        $wait = static function (string $line, int $secs) use ($p, $to): bool {
+            for ($end = microtime(true) + $secs; !($is = str_contains((string)@file_get_contents($to), $line)) && proc_get_status($p)['running'] && microtime(true) < $end; usleep(20000)) {
+            }
+            return $is;
+        };
+        $s    = $wait(') started', 60) ? @fsockopen('127.0.0.1', $port, $en, $es, 10) : false;
+        $ours = $s && $wait(stream_socket_get_name($s, false) . ' Accepted', 30);
+        $s && fclose($s);
+        if ($ours) {
+            $webServers[$port] = [$p, $to];
+            return [$p, $port];
+        }
+        $said .= webState($port, $p, $to);
+        proc_terminate($p);
+        proc_close($p);
+    }
+    echo "FAIL a web server for the tests, which end here: none in three tries\n$said";
+    exit(1);
+}
+/** How a web server of these tests is, and the last it said */
+function webState(int $port, $p, string $log): string
+{
+    $st = is_resource($p) ? proc_get_status($p) : null;
+    return "the tests' web server at $port: " . ($st === null ? 'stopped by them' : ($st['running'] ? 'running' : "ended, exit code {$st['exitcode']}")) . "; its last lines:\n"
+        . implode("\n", array_slice(explode("\n", trim((string)@file_get_contents($log))), -12)) . "\n";
+}
+// what ends the tests before their end: said as a failure, with how their web servers are (a request refused by one ended them
+// with PHP's "fwrite(): Argument #1 ($stream) must be of type resource", and nothing about the server)
+set_exception_handler(static function (Throwable $e): void {
+    global $webServers;
+    echo 'FAIL the tests, ended at line ', $e->getLine(), ': ', get_class($e), ': ', $e->getMessage(), "\n", $e->getTraceAsString(), "\n";
+    foreach ($webServers as $port => [$p, $log]) {
+        echo is_resource($p) ? webState($port, $p, $log) : '';
+    }
+    exit(1);
+});
+
 // MS-NLMP 4.2.4 NTLMv2 test vectors
 $u16  = static fn($s) => Text::toUtf16($s);
 $info = pack('vv', 2, 12) . $u16('Domain') . pack('vv', 1, 12) . $u16('Server') . "\0\0\0\0";
@@ -7494,27 +7550,19 @@ $tsid = str_repeat('ab', 16);
 file_put_contents("$tmp/data/run/$tsid.json", json_encode(['uid' => 'u1', 'token' => hash('sha256', 'secret-token')]));
 file_put_contents("$tmp/data/run/$tsid.mode", 'file');
 file_put_contents("$tmp/data/run/$tsid.q", '');
-$probe = stream_socket_server('tcp://127.0.0.1:0');
-$wport = (int)substr((string)strrchr((string)stream_socket_get_name($probe, false), ':'), 1);
-fclose($probe);
 $nul = PHP_OS_FAMILY === 'Windows' ? 'NUL' : '/dev/null';
-$web = proc_open([PHP_BINARY, '-S', "127.0.0.1:$wport", '-t', "$app/public"], [1 => ['file', $nul, 'w'], 2 => ['file', "$tmp/web.log", 'w']], $wpipes);
+[$web, $wport] = webServer(['-t', "$app/public"], "$tmp/web.log");
 // all a request to it gets; none at all said on the standard error, with how long it took and what the server said last (seen
 // twice in some twenty runs of the suite: the check after it then fails with nothing to tell why)
-$webSaid = static function ($s) use ($web, $tmp): string {
+$webSaid = static function ($s) use ($web, $wport, $tmp): string {
     $t = microtime(true);
     $r = (string)stream_get_contents($s);
     if ($r === '') {
-        $st = proc_get_status($web);
-        fwrite(STDERR, sprintf("no answer from the test's web server at %s, after %.1f s (timed out: %s; running: %s, exit code %d); its last lines:\n%s\n", date('H:i:s'), microtime(true) - $t,
-            json_encode(stream_get_meta_data($s)['timed_out']), json_encode($st['running']), $st['exitcode'], implode("\n", array_slice(explode("\n", trim((string)@file_get_contents("$tmp/web.log"))), -12))));
+        fwrite(STDERR, sprintf("no answer at %s, after %.1f s (timed out: %s): %s", date('H:i:s'), microtime(true) - $t,
+            json_encode(stream_get_meta_data($s)['timed_out']), webState($wport, $web, "$tmp/web.log")));
     }
     return $r;
 };
-for ($i = 0; $i < 100 && !($ws = @fsockopen('127.0.0.1', $wport)); $i++) {
-    usleep(50000);
-}
-fclose($ws);
 $status = static function (string $query, string $header) use ($wport): int {
     $s    = fsockopen('127.0.0.1', $wport, $en, $es, 5);
     $body = pack('V', 0) . "\x06";                                                  // sequence 0, refresh
@@ -12989,18 +13037,7 @@ file_put_contents("$expoRoot/raced.php", '<?php if (!str_ends_with($_SERVER["REQ
     . ' MuDesk\Exposure::proof((string)file_get_contents(' . var_export("$tmp/data/web-check.txt", true) . ')); http_response_code(404);');
 $expoSrv = [];
 foreach (['open', 'closed', 'raced'] as $k) {
-    $probe = stream_socket_server('tcp://127.0.0.1:0');
-    $expoPort[$k] = (int)substr((string)strrchr((string)stream_socket_get_name($probe, false), ':'), 1);
-    fclose($probe);
-    $expoSrv[$k] = proc_open([PHP_BINARY, '-S', "127.0.0.1:{$expoPort[$k]}", '-t', "$expoRoot/$k", ...($k === 'raced' ? ["$expoRoot/raced.php"] : [])], [1 => ['file', $nul, 'w'], 2 => ['file', $nul, 'w']], $expoPipes);
-}
-// (both up before the first look: 1.5.0's waited for the second only, and on a slower computer, 1.5.0's CI on an Intel Mac,
-// the first was not yet listening once: its look said unknown)
-foreach ($expoPort as $expoUp) {
-    for ($i = 0; $i < 100 && !($ws = @fsockopen('127.0.0.1', $expoUp)); $i++) {
-        usleep(50000);
-    }
-    $ws && fclose($ws);
+    [$expoSrv[$k], $expoPort[$k]] = webServer(['-t', "$expoRoot/$k", ...($k === 'raced' ? ["$expoRoot/raced.php"] : [])]);
 }
 $st0 = MuDesk\Exposure::save('ok', 'server');
 file_put_contents("$expoRoot/open/data/web-check.txt", (string)file_get_contents("$tmp/data/web-check.txt"));
@@ -13150,15 +13187,7 @@ check('data folder readable from the web: asked for with the site\'s own name, n
 $xrRoot = "$tmp/xr";
 @mkdir("$xrRoot/public/assets", 0700, true);
 copy(__DIR__ . '/../public/assets/datacheck.js', "$xrRoot/public/assets/datacheck.js");
-$xrSock = stream_socket_server('tcp://127.0.0.1:0');
-$xrPort = (int)substr((string)strrchr((string)stream_socket_get_name($xrSock, false), ':'), 1);
-fclose($xrSock);
-$xrSrv  = proc_open([PHP_BINARY, '-S', "127.0.0.1:$xrPort", '-t', $xrRoot], [1 => ['file', DIRECTORY_SEPARATOR === '\\' ? 'NUL' : '/dev/null', 'w'],
-    2 => ['file', DIRECTORY_SEPARATOR === '\\' ? 'NUL' : '/dev/null', 'w']], $xrPipes);
-for ($i = 0; $i < 100 && !($xrUp = @fsockopen('127.0.0.1', $xrPort)); $i++) {
-    usleep(50000);
-}
-$xrUp && fclose($xrUp);
+[$xrSrv, $xrPort] = webServer(['-t', $xrRoot]);
 $xrCfg = static function (string $dataDir) use ($xrRoot, $xrPort): void {
     file_put_contents("$xrRoot.php", '<?php return ["data_dir" => ' . var_export($dataDir, true) . ', "public_url" => "http://127.0.0.1:' . $xrPort . '/public"];');
     MuDesk\Config::load("$xrRoot.php");
@@ -13856,15 +13885,8 @@ $baSess = static function (array $u) use ($ba, $ser): array {
 MuDesk\Config::load("$tmp/config.php");
 MuDesk\Crypto::forgetAppKey();
 MuDesk\Settings::forget();
-$probe = stream_socket_server('tcp://127.0.0.1:0');
-$baPort = (int)substr((string)strrchr((string)stream_socket_get_name($probe, false), ':'), 1);
-fclose($probe);
 // (post_max_size above the 8 MB piece refused below: with PHP's 8M, PHP itself answers first, before backup.php runs)
-$baWeb = proc_open([PHP_BINARY, '-d', 'post_max_size=16M', '-S', "127.0.0.1:$baPort", '-t', "$ba/public"], [1 => ['file', $nul, 'w'], 2 => ['file', $nul, 'w']], $baPipes);
-for ($i = 0; $i < 100 && !($ws = @fsockopen('127.0.0.1', $baPort)); $i++) {
-    usleep(50000);
-}
-$ws && fclose($ws);
+[$baWeb, $baPort] = webServer(['-d', 'post_max_size=16M', '-t', "$ba/public"]);
 $baReq = static function (array $who, string $method, string $path, string $body = '') use ($baPort): array {   // [status, body, cookies set]
     $s = fsockopen('127.0.0.1', $baPort, $en, $es, 30);
     fwrite($s, "$method /$path HTTP/1.0\r\nHost: 127.0.0.1\r\nUser-Agent: test\r\nCookie: MUDESKSID={$who[0]}" . ($who[2] ?? '') . "\r\nX-CSRF: {$who[1]}\r\n"
@@ -14062,15 +14084,8 @@ check('yes/no fields: true or false (1 or 0), anything else refused and nothing 
 $idpDir = "$tmp/idp";
 mkdir($idpDir);
 openssl_pkey_export_to_file(openssl_pkey_new(['private_key_bits' => 2048, 'config' => $cnf]), "$idpDir/key.pem", null, ['config' => $cnf]);
-$probe = stream_socket_server('tcp://127.0.0.1:0');
-$iport = (int)substr((string)strrchr((string)stream_socket_get_name($probe, false), ':'), 1);
-fclose($probe);
-$idp = proc_open([PHP_BINARY, '-S', "127.0.0.1:$iport", __DIR__ . '/fixtures/oidc_provider.php'], [1 => ['file', $nul, 'w'], 2 => ['file', $nul, 'w']], $ipipes, $idpDir,
-    ['IDP_KEY' => "$idpDir/key.pem", 'IDP_ISS' => "http://127.0.0.1:$iport", 'IDP_CLIENT' => 'mudesk', 'IDP_SECRET' => 'secreto-idp'] + getenv());
-for ($i = 0; $i < 100 && !($ws = @fsockopen('127.0.0.1', $iport)); $i++) {
-    usleep(50000);
-}
-fclose($ws);
+[$idp, $iport] = webServer([__DIR__ . '/fixtures/oidc_provider.php'], null, $idpDir,
+    static fn(int $port): array => ['IDP_KEY' => "$idpDir/key.pem", 'IDP_ISS' => "http://127.0.0.1:$port", 'IDP_CLIENT' => 'mudesk', 'IDP_SECRET' => 'secreto-idp'] + getenv());
 MuDesk\Settings::save(['oidc_issuer' => "http://127.0.0.1:$iport", 'oidc_client_id' => 'mudesk', 'oidc_secret' => 'secreto-idp', 'oidc_label' => 'Prueba',
     'oidc_create' => false, 'oidc_domains' => ['empresa.com'], 'totp_required' => true]);
 $get = static function (string $path, array $cookies = [], string $more = '') use ($wport): array {   // [status, headers: name => [values], body]
@@ -15163,14 +15178,9 @@ check('session with a hostile computer that copies over and over and ends the se
 // was to replace stays as it was (before, the cut one took its place). Here the server says 500 bytes more than it got
 file_put_contents("$tmp/cut.php", '<?php $_SERVER["CONTENT_LENGTH"] = (string)((int)($_SERVER["CONTENT_LENGTH"] ?? 0) + (int)($_GET["cut"] ?? 0)); '
     . '$_SERVER["SCRIPT_NAME"] = "/files.php"; require ' . var_export("$app/public/files.php", true) . ';');
-$cuF  = stream_socket_server('tcp://127.0.0.1:0');
-$cuPt = (int)substr((string)strrchr((string)stream_socket_get_name($cuF, false), ':'), 1);
-fclose($cuF);
-$cuP  = proc_open([PHP_BINARY, '-S', "127.0.0.1:$cuPt", "$tmp/cut.php"], [1 => ['file', $nul, 'w'], 2 => ['file', $nul, 'w']], $cuPipes);
+[$cuP, $cuPt] = webServer(["$tmp/cut.php"]);
 $cuUp = static function (string $body, int $cut) use ($cuPt, $wsid, $wcsrf): ?array {
-    for ($i = 0; $i < 100 && !($s = @fsockopen('127.0.0.1', $cuPt, $en, $es, 2)); $i++) {
-        usleep(50000);
-    }
+    $s = fsockopen('127.0.0.1', $cuPt, $en, $es, 30);
     fwrite($s, "POST /files.php?a=upload&p=informe.txt&o=0&last=1&cut=$cut HTTP/1.0\r\nHost: 127.0.0.1\r\nUser-Agent: test\r\nCookie: MUDESKSID=$wsid\r\nX-CSRF: $wcsrf\r\n"
         . "Content-Type: application/octet-stream\r\nContent-Length: " . strlen($body) . "\r\n\r\n$body");
     $r = (string)stream_get_contents($s);
@@ -15832,15 +15842,7 @@ foreach (['bad' => "$papp/bad/blocker/data", 'ok' => "$papp/ok/data"] as $copy =
 file_put_contents("$papp/bad/blocker", '');
 file_put_contents("$papp/ok/public/boom.php", '<?php require __DIR__ . "/../src/bootstrap.php"; throw new RuntimeException("secret detail");');
 file_put_contents("$papp/ok/public/oom.php", '<?php require __DIR__ . "/../src/bootstrap.php"; ini_set("memory_limit", "16M"); $s = str_repeat("x", 64 << 20);');
-$probe = stream_socket_server('tcp://127.0.0.1:0');
-$pport = (int)substr((string)strrchr((string)stream_socket_get_name($probe, false), ':'), 1);
-fclose($probe);
-$pweb = proc_open([PHP_BINARY, '-d', 'display_errors=1', '-d', 'error_reporting=-1', '-d', 'log_errors=0', '-S', "127.0.0.1:$pport", '-t', $papp],
-    [1 => ['file', $nul, 'w'], 2 => ['file', "$papp/server.log", 'w']], $ppipes);
-for ($i = 0; $i < 100 && !($ws = @fsockopen('127.0.0.1', $pport)); $i++) {
-    usleep(50000);
-}
-fclose($ws);
+[$pweb, $pport] = webServer(['-d', 'display_errors=1', '-d', 'error_reporting=-1', '-d', 'log_errors=0', '-t', $papp], "$papp/server.log");
 $page = static function (string $method, string $path, string $accept, string $lang = '') use ($pport, $papp): array {   // [status, body]
     $s = @fsockopen('127.0.0.1', $pport, $en, $es, 5);
     if ($s === false) {                     // the test server gone: its log in the failed check, not a fatal error
@@ -15923,17 +15925,10 @@ check('error page: the "PHP too old" one loads nothing written for PHP 8', $epOu
 file_put_contents("$papp/ok/public/dropped.php", '<?php @trigger_error("PHP Request Startup: POST data can\'t be buffered; all data discarded", E_USER_WARNING);'
     . ' require __DIR__ . "/../src/bootstrap.php"; echo "went on";');
 file_put_contents("$papp/ok/public/tmpini.php", '<?php echo json_encode([ini_get("upload_tmp_dir"), ini_get("sys_temp_dir"), sys_get_temp_dir(), ini_get("display_startup_errors")]);');
-$probe = stream_socket_server('tcp://127.0.0.1:0');
-$tport = (int)substr((string)strrchr((string)stream_socket_get_name($probe, false), ':'), 1);
-fclose($probe);
 // (the paths quoted: unquoted, a short Windows name like RUNNER~1 is read as the ~ operator of php.ini values, which cut the
 // path and dropped the settings after it at GitHub)
-$tweb = proc_open([PHP_BINARY, '-d', "upload_tmp_dir=\"$papp/no-such-folder\"", '-d', "sys_temp_dir=\"$papp/no-such-folder\"", '-d', 'display_errors=1', '-d', 'display_startup_errors=0',
-    '-d', 'error_reporting=-1', '-d', 'log_errors=0', '-S', "127.0.0.1:$tport", '-t', $papp], [1 => ['file', $nul, 'w'], 2 => ['file', "$papp/tmp-server.log", 'w']], $tpipes);
-for ($i = 0; $i < 100 && !($ws = @fsockopen('127.0.0.1', $tport)); $i++) {
-    usleep(50000);
-}
-fclose($ws);
+[$tweb, $tport] = webServer(['-d', "upload_tmp_dir=\"$papp/no-such-folder\"", '-d', "sys_temp_dir=\"$papp/no-such-folder\"", '-d', 'display_errors=1', '-d', 'display_startup_errors=0',
+    '-d', 'error_reporting=-1', '-d', 'log_errors=0', '-t', $papp], "$papp/tmp-server.log");
 $tpost = static function (string $body, string $path = 'ok/public/api.php') use ($tport): array {   // [status, body]
     $s = fsockopen('127.0.0.1', $tport, $en, $es, 5);
     fwrite($s, "POST /$path HTTP/1.0\r\nHost: 127.0.0.1\r\nAccept: */*\r\nContent-Type: application/json\r\nContent-Length: "
@@ -16041,15 +16036,8 @@ if ($mode === 'reset') {
 fclose($c);
 SRV);
 file_put_contents("$tmp/check-rdp.pem", $sgC . $sgK);
-$cprobe = stream_socket_server('tcp://127.0.0.1:0');
-$cport  = (int)substr((string)strrchr((string)stream_socket_get_name($cprobe, false), ':'), 1);
-fclose($cprobe);
 // (the path quoted: a short Windows name like RUNNER~1 unquoted is read as the ~ operator, and the log went elsewhere at GitHub)
-$cweb = proc_open([PHP_BINARY, '-d', "error_log=\"$cdir/php.log\"", '-d', 'log_errors=1', '-d', 'error_reporting=-1', '-S', "127.0.0.1:$cport", '-t', $cdir], [1 => ['file', $nul, 'w'], 2 => ['file', $nul, 'w']], $cpipes);
-for ($i = 0; $i < 100 && !($cs = @fsockopen('127.0.0.1', $cport)); $i++) {
-    usleep(50000);
-}
-fclose($cs);
+[$cweb, $cport] = webServer(['-d', "error_log=\"$cdir/php.log\"", '-d', 'log_errors=1', '-d', 'error_reporting=-1', '-t', $cdir]);
 $cget = static function (string $path, string $token = '', string $lang = '') use ($cport): array {
     $s = fsockopen('127.0.0.1', $cport, $en, $es, 5);
     fwrite($s, "GET /$path HTTP/1.0\r\nHost: 127.0.0.1\r\n" . ($token !== '' ? "X-Token: $token\r\n" : '') . ($lang !== '' ? "Accept-Language: $lang\r\n" : '') . "\r\n");

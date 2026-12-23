@@ -454,8 +454,9 @@ export class RdpSession {
    * The hosting ends this connection's PHP process in about ms (the time it let the last ones last: the gateway's renew_in):
    * connected again before then, quietly, at the first moment its user leaves keyboard and mouse alone from RENEW_FROM of
    * that time on, or RENEW_LAST before it whatever the user does (see the constants). Never while a recording is made in
-   * this page or guests watch: a new connection ends them, and the limit seen may be no limit (the cut, if it comes, as
-   * without this). Before, they were ended at three quarters of the time, the owner only away from the keyboard.
+   * this page, or the rest of one waits to go, or guests watch: a new connection ends them, and the limit seen may be no
+   * limit (the cut, if it comes, as without this). Before, they were ended at three quarters of the time, the owner only
+   * away from the keyboard.
    */
   #planRenew(ms) {
     clearTimeout(this.renewTimer);
@@ -464,7 +465,7 @@ export class RdpSession {
       if (this.stopped || !this.token) return;
       const now = Date.now();
       // (nor while files go through the clipboard or this computer's folder: before, a transfer was cut halfway)
-      if (this.recorder || this.viewers > 0 || this.clipboard?.busy || this.folder?.busy) {   // (looked at again while the cut has not come)
+      if (this.recorder || this.lane.rec.length || this.viewers > 0 || this.clipboard?.busy || this.folder?.busy) {   // (looked at again while the cut has not come)
         if (now < t0 + ms) this.renewTimer = setTimeout(look, 1000);
         return;
       }
@@ -1581,8 +1582,8 @@ export class RdpSession {
    * for them), then the recording's next piece (one at a time: they go in order), then the newest picture. A folder's
    * answer lost on the way (the network, the gateway busy) is sent again, up to 3 times: else the program there waited for
    * it for ever (the gateway takes only the first of two). A piece of the recording that did not get there (the network,
-   * the gateway busy: not refused) waits ahead of the next ones and goes again with the next piece the recorder makes,
-   * about a second later, REC_TRIES times at most (a network gone for a few seconds loses nothing); then, or refused, the
+   * the gateway busy: not refused) waits ahead of the next ones and goes again with the next piece the recorder makes (or
+   * by itself, once it stopped), about a second later, REC_TRIES times at most (a network gone for a few seconds loses nothing); then, or refused, the
    * recording is given up: one missing would make the rest unreadable. Through the WebSocket service the same: one is out
    * until the worker's socket has room again (its `laneOut`, see stream-worker.js). Before, each one went to the socket at
    * once: with a slow upload, or a server that does not read, all of it waited there, and every key and click behind it.
@@ -1634,6 +1635,8 @@ export class RdpSession {
             else if (again) {                            // (it waits ahead of the next ones: sent again with the next piece)
               this.lane.rec.unshift(payload);
               this.lane.recWait = true;
+              // (stopped, no next piece comes: a second later. Before, one lost then kept there all that waited after it)
+              if (!this.recorder || this.recorder.done) setTimeout(() => { if (gen === this.gen) { this.lane.recWait = false; this.#lanePump(); } }, 1000);
             }
             this.#lanePump();
             return;

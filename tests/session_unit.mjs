@@ -659,20 +659,22 @@ const leftHeld = (ev) => ev.filter((e) => e === 'mouse:9000').length > ev.filter
         seen.push(`cap@${Math.round(m.ms)}`);
         setTimeout(() => { seen.push('ack'); globalThis.onmessage({ data: { cmd: 'ack' } }); }, 30);   // (the page takes a while)
       }
-      if (m.t === 'pos' && m.done) seen.push('done');
+      if (m.t === 'pos' && m.done) { seen.push('done'); ms = Math.round(performance.now() - t0); }
     };
-    const t0 = performance.now();
-    await Promise.race([globalThis.onmessage({ data: { url: 'https://gateway.test/rdp.php?a=replay', headers: {}, body: '', timed: true, ...o } }),
-      new Promise((r) => setTimeout(r, 3000))]);
+    const tc = testClock({ now: true }), t0 = performance.now();   // (its own clock: the acks' 90 ms, and none of the recording's pace)
+    let ms = -1;
+    globalThis.onmessage({ data: { url: 'https://gateway.test/rdp.php?a=replay', headers: {}, body: '', timed: true, ...o } });
+    await tc.advance(3000);
+    tc.restore();
     globalThis.onmessage({ data: { cmd: 'stop' } });
     globalThis.postMessage = (m) => posted.push(m);
-    return { seen, ms: performance.now() - t0 };
+    return { seen, ms };
   };
   const vid = await videoRun({ from: 0, speed: 1, exp: true });
   const fromPoint = (await videoRun({ from: 100, speed: 1 })).seen.filter((x) => x.startsWith('f7') || x.startsWith('f32'));
   check('worker: a recording made into a video at once, its pictures asked for in time and waited for (not for sound or the microphone), each frame with its time; played from a point its sound and microphone left out up to there',
     vid.seen.join() === 'f2@0,cap@0,ack,f1@10,f7@20,f32@25,f15@30,cap@67,ack,f1@200,cap@200,ack,f3@210,f7@215,f32@216,done'
-      && vid.ms < 1000 && fromPoint.join() === 'f7@215,f32@216', JSON.stringify({ vid, fromPoint }));
+      && vid.ms === 90 && fromPoint.join() === 'f7@215,f32@216', JSON.stringify({ vid, fromPoint }));
 
   // a recording's drawing goes with its time (the page measures by it what it draws in a second, however fast it is played),
   // and a pointer of 256 colours with the palette of then
@@ -2897,6 +2899,7 @@ const cutWatch = (s) => {
   // one that did not get there waits ahead of the next ones, sent again with each next piece (about a second apart)
   const flush = async () => { for (let i = 0; i < 6; i++) { await tick(); hold.splice(0).forEach((r) => r({ ok: true })); } };
   const l1 = recLane.length;
+  s.recorder = { gen: 3, stop() {}, dispose() {}, unlock() {} };
   recFail = 2;
   realRec.send(piece(2));
   await flush();
@@ -2906,6 +2909,17 @@ const cutWatch = (s) => {
   realRec.send(piece(4));
   await flush();
   const resent = recLane.slice(l1).map((x) => x[1]).join();
+  // ... or, the recorder stopped, by itself a second later: no next piece comes (before, all that waited stayed there)
+  s.recorder = null;
+  const l3 = recLane.length, tc = testClock();
+  recFail = 2;
+  for (const n of [40, 41, 42]) realRec.send(piece(n));
+  await flush();
+  const rest = [recLane.slice(l3).map((x) => x[1]).join(), s.lane.rec.length];
+  await tc.advance(1000); await flush();
+  await tc.advance(1000); await flush();
+  tc.restore();
+  rest.push(recLane.slice(l3).map((x) => x[1]).join(), s.lane.rec.length);
   // ... 10 times at most: then given up, the waiting ones left out (the recorder told: its REC_FAILED next)
   const abandoned = [];
   const rec0 = s.recorder;
@@ -2953,9 +2967,9 @@ const cutWatch = (s) => {
   check('recording made in this page: begun with the gateway\'s number (with sound; a browser that cannot record says so at once), the sound and microphone given to it, stopped when told; its pieces one at a time in order on the lane (after the folder\'s answers, before a picture), one that did not get there sent again with each next piece (10 times at most), then given up, as one refused or more than 32 MB waiting; let go with the session, and when the page leaves it (no longer said: a new connection is not recorded unless started again); never for a guest',
     JSON.stringify(begun) === JSON.stringify([3, true, '22:0:5', 70]) && sameKept && JSON.stringify(stopped) === JSON.stringify(['sound87,micfmt1,mic4,stop', null, 1])
       && JSON.stringify(order1) === JSON.stringify(['22:0:0', '20:70:0']) && JSON.stringify(order2) === JSON.stringify(['22:1:0', '18:4:0'])
-      && JSON.stringify(waited) === '["2",1]' && resent === '2,2,2,3,4' && JSON.stringify(gaveUp) === '[10,"abandon",0,2,0,3,0]'
+      && JSON.stringify(waited) === '["2",1]' && resent === '2,2,2,3,4' && JSON.stringify(rest) === '["40",3,"40,40,40,41,42",0]' && JSON.stringify(gaveUp) === '[10,"abandon",0,2,0,3,0]'
       && JSON.stringify(left) === '["disposed on stop",null,"disposed on dispose",null]' && JSON.stringify(ended) === JSON.stringify(['ended,said false', null, 0]) && guestNone,
-    JSON.stringify({ begun, sameKept, stopped, order1, order2, waited, resent, gaveUp, left, ended, guestNone }));
+    JSON.stringify({ begun, sameKept, stopped, order1, order2, waited, resent, rest, gaveUp, left, ended, guestNone }));
   s.stop();
 }
 

@@ -16934,18 +16934,18 @@ check('a computer that sends its data unsigned: asked what it gets before anythi
     [$unNew, $unGot], [[[['end' => 'cert_new'] + $unEnd[0]], [$unCh], []],
         [[$unEnd, [$unCh], []], [$unEnd, [$unCh], []], [$unEnd, [$unCh], []], [$unEnd, [$unCh], []]]]);
 $unNone = $unGo($unSrv, $unC, ['unsigned' => [$unFp => []]]);
-$unTwo  = $unGo($unSrv, $unC, ['unsigned' => [$unKept => [], $unFp => ['local_folder', 'clipboard', 'root', ['mic'], 7]]], ['dvc mic refused', 'dvc camera refused', 'clipboard']);
-$unRest = $unGo($unSrv, $unC, ['unsigned' => [$unFp => ['server_folder', 'printer', 'mic', 'camera'], $unKept => []]], ['dvc mic opened', 'dvc camera opened', 'devices MUDESK PRN2']);
+$unTwo  = $unGo($unSrv, $unC, ['unsigned' => [$unKept => [], $unFp => ['mic', 'local_folder', 'clipboard', 'root', ['camera'], 7]]], ['dvc mic opened', 'dvc camera refused', 'clipboard']);
+$unRest = $unGo($unSrv, $unC, ['unsigned' => [$unFp => ['server_folder', 'printer', 'camera'], $unKept => []]], ['dvc mic refused', 'dvc camera opened', 'devices MUDESK PRN2']);
 $unSaid = static fn(int $n): array => array_map(static fn(array $r): array => [$r['host'] ?? null, $r['fingerprint'] ?? null, $r['shared'] ?? null, $r['refused'] ?? null],
     array_reverse(array_slice(MuDesk\Audit::search(['event' => 'unsigned_consent', 'user' => 'webuser'])['rows'], 0, $n)));
 check('a computer that sends its data unsigned: gets what was ticked for it and nothing else, though it goes for it (its channels neither announced nor taken); connected again when another answer was offered first; the page told what it gets; audited',
     [$unNone, $unTwo, $unRest, $unSaid(4)],
     [[[[], 'connected', 'no folder', ['end' => 'killed']], ['drdynvc'], ['dvc camera refused', 'dvc mic refused', 'info ana Clave-XP-1']],
-     [[['clipboard', 'local_folder'], 'connected', ['end' => 'killed']], [$unCh], ['clipboard', 'devices LOCAL', 'dvc camera refused', 'dvc mic refused', 'info ana Clave-XP-1']],
-     [[[], ['server_folder', 'printer', 'mic', 'camera'], 'connected', 'no folder', ['end' => 'killed']], ['drdynvc', 'rdpdr rdpsnd drdynvc'],
-      ['devices MUDESK PRN2', 'dvc camera opened', 'dvc mic opened', 'info ana Clave-XP-1']],
-     [['127.0.0.1', $unFp, [], $unAll], ['127.0.0.1', $unFp, ['clipboard', 'local_folder'], ['server_folder', 'printer', 'mic', 'camera']],
-      ['127.0.0.1', $unFp, ['server_folder', 'printer', 'mic', 'camera'], ['clipboard', 'local_folder']]]]);
+     [[['clipboard', 'local_folder', 'mic'], 'connected', ['end' => 'killed']], [$unCh], ['clipboard', 'devices LOCAL', 'dvc camera refused', 'dvc mic opened', 'info ana Clave-XP-1']],
+     [[[], ['server_folder', 'printer', 'camera'], 'connected', 'no folder', ['end' => 'killed']], ['drdynvc', 'rdpdr rdpsnd drdynvc'],
+      ['devices MUDESK PRN2', 'dvc camera opened', 'dvc mic refused', 'info ana Clave-XP-1']],
+     [['127.0.0.1', $unFp, [], $unAll], ['127.0.0.1', $unFp, ['clipboard', 'local_folder', 'mic'], ['server_folder', 'printer', 'camera']],
+      ['127.0.0.1', $unFp, ['server_folder', 'printer', 'camera'], ['clipboard', 'local_folder', 'mic']]]]);
 $unHigh = $unStart(2);
 $unHC   = $unConn($unHigh[2]);
 $unWait = ['dvc mic opened', 'dvc camera opened', 'clipboard', 'devices MUDESK PRN2'];

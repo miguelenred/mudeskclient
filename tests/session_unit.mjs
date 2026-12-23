@@ -658,6 +658,24 @@ const leftHeld = (ev) => ev.filter((e) => e === 'mouse:9000').length > ev.filter
     vid.seen.join() === 'f2@0,cap@0,ack,f1@10,f7@20,f32@25,f15@30,cap@67,ack,f1@200,cap@200,ack,f3@210,f7@215,f32@216,done'
       && vid.ms < 1000 && fromPoint.join() === 'f7@215,f32@216', JSON.stringify({ vid, fromPoint }));
 
+  // a recording's drawing goes with its time (the page measures by it what it draws in a second, however fast it is played),
+  // and a pointer of 256 colours with the palette of then
+  {
+    const at = (ms, type, ...d) => { const u = new Uint8Array(9 + d.length), v = new DataView(u.buffer); v.setUint32(0, ms, true); u[4] = type; v.setUint32(5, d.length, true); u.set(d, 9); return u; };
+    const pal = Array.from({ length: 768 }, (_, i) => i & 255);
+    const parts = [at(5, 2, 0, 4, 0, 3, 8), at(10, 1, 2, 0, 0, 0, 1, 0, 0, ...pal), at(20, 1, 0, 1, 0, 0x09, 0x0a, 0x1f, 0, 0, 0, 0, 5, 0, 5, 0, 7),
+      at(30, 1, 1, 1, 0, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1, 0, 1, 0, 8, 0, 0, 0, 4, 0, 1, 2, 3, 4), at(40, 1, 11, 8, 0, 0, 0, 0, 0, 0, 0, 1, 0, 1, 0, 2, 0, 2, 0, 0, 0, 9, 0), at(50, 0, 101, 110, 100)];
+    const got = [];
+    const pm0 = globalThis.postMessage;
+    globalThis.postMessage = (m) => got.push(m);
+    globalThis.fetch = async () => ({ ok: true, body: { getReader: () => ({ read: async () => (parts.length ? { value: parts.shift(), done: false } : { done: true }) }) } });
+    await globalThis.onmessage({ data: { url: 'https://gateway.test/rdp.php?a=replay', headers: {}, body: '', timed: true, from: 0, speed: 100 } });
+    globalThis.postMessage = pm0;
+    const times = got.filter((m) => ['ops', 'rects', 'frame'].includes(m.t)).map((m) => `${m.t}@${m.ms}`).join(), ptr = got.find((m) => m.pal);
+    check('worker: what a recording draws goes with its time; a pointer of 256 colours with its palette', times === 'frame@5,ops@20,rects@30,frame@40' && ptr?.pal.length === 256 && ptr.d[0] === 11 && ptr.ms === 40,
+      JSON.stringify({ times, ptr: ptr && [ptr.pal.length, ptr.ms], logs: got.filter((m) => m.t === 'log') }));
+  }
+
   // the WebSocket service, when the page found it: the session's request as its first message ({csrf, body}), the frames
   // from its binary messages as over HTTP, the input and the token sent on it, the end as over HTTP; a refusal before the
   // frames (a text message) ends the session with it; a service that does not open: HTTP at once

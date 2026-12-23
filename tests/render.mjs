@@ -40,7 +40,7 @@ export class Screen {
     }, max);
     else if (code === 0) { if (!this.parser.parse(body, this.bpp, (o) => this.#order(o), this.palette, max)) this.bad++; }
     else if (code === 2) paletteUpdate(body, this.palette);
-    else if (code === 9 || code === 11 || code === 12) { pointerDecode(body, code); this.pointers++; }
+    else if (code === 9 || code === 11 || code === 12) { pointerDecode(body, code, this.palette); this.pointers++; }
   }
 
   /** The desktop as a binary PPM image. */

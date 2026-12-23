@@ -300,10 +300,11 @@ export function paletteUpdate(u8, palette) {
 }
 
 /**
- * Decodes a pointer (color/new/large). kind: 9 color (24bpp), 11 new, 12 large.
+ * Decodes a pointer (color/new/large). kind: 9 color (24bpp), 11 new, 12 large; palette: the session's, for one of 4 or 8
+ * bits a pixel (before, all black).
  * Returns {index, x, y, w, h, rgba} with top-down RGBA words.
  */
-export function pointerDecode(u8, kind) {
+export function pointerDecode(u8, kind, palette = null) {
   const dv = new DataView(u8.buffer, u8.byteOffset, u8.byteLength);
   let p = 0, xorBpp = 24;
   if (kind !== 9) { xorBpp = dv.getUint16(0, true); p = 2; }
@@ -333,8 +334,9 @@ export function pointerDecode(u8, kind) {
       const o = sy * xorStride;
       if (xorBpp === 32) { b = xor[o + x * 4]; g = xor[o + x * 4 + 1]; r = xor[o + x * 4 + 2]; if (hasAlpha) a = xor[o + x * 4 + 3]; }
       else if (xorBpp === 24) { b = xor[o + x * 3]; g = xor[o + x * 3 + 1]; r = xor[o + x * 3 + 2]; }
-      else if (xorBpp === 16) {
-        const c = toRgba(xor[o + x * 2] | (xor[o + x * 2 + 1] << 8), 16, null);   // as bitmaps: white is 255,255,255
+      else if (xorBpp === 16 || xorBpp === 15 || (palette && (xorBpp === 8 || xorBpp === 4))) {   // as bitmaps: white is 255,255,255
+        const v = xorBpp > 8 ? xor[o + x * 2] | (xor[o + x * 2 + 1] << 8) : xorBpp === 8 ? xor[o + x] : (xor[o + (x >> 1)] >> (x & 1 ? 0 : 4)) & 15;
+        const c = toRgba(v, xorBpp, palette);
         r = c & 0xff; g = (c >> 8) & 0xff; b = (c >>> 16) & 0xff;
       } else if (xorBpp === 1) {
         r = g = b = (xor[o + (x >> 3)] >> (7 - (x & 7))) & 1 ? 255 : 0;

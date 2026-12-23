@@ -93,6 +93,34 @@ const bmp = (w, h, bpp) => { try { bitmapUpdate(update(w, h, bpp), new Uint32Arr
 msg = [bmp(64, 64, 16), bmp(65, 64, 16), bmp(4, 4, 5376)].join(' | ');
 check('bitmap: larger than the desktop or of no RDP depth refused', msg === 'drawn | bad size or depth (65 x 64 at 16 bpp) | bad size or depth (4 x 4 at 5376 bpp)', msg);
 
+// ... a pointer of 15 bits, and of 8 and 4 with the session's palette, which the worker gives (before, all black)
+{
+  const pal = Uint32Array.from({ length: 256 }, (_, i) => 0xff000000 | i);
+  const at = (bpp, xor, p) => pointerDecode(ptr(bpp, 2, 1, xor), 11, p).rgba.join();
+  msg = [at(15, [0xff, 0x7f, 0, 0]), at(8, [7, 200], pal), at(4, [0x5c, 0], pal), at(8, [7, 200])].join(' | ');
+  check('pointer: 15 bits a pixel, and 8 and 4 with the palette', msg === [[0xffffffff, 0xff000000], [0xff000007, 0xff0000c8], [0xff000005, 0xff00000c], [0xff000000, 0xff000000]].map((x) => x.join()).join(' | '), msg);
+}
+// what an update may decode: four desktops, and what its bitmaps' own bytes could hold up to 16 in all; not the bytes after
+// them (before, 16 MB of those gave room for 134 million pixels: 570 MB)
+{
+  const one = (w, h, extra) => {                         // a run of one colour, and bytes its picture does not need
+    const rle = [0xf3, w * h & 255, w * h >> 8, 1, 0], u = new Uint8Array(18 + rle.length + extra), dv = new DataView(u.buffer);
+    [0, 0, w - 1, h - 1, w, h, 16, 0x401, rle.length + extra].forEach((v, i) => dv.setUint16(i * 2, v, true));
+    u.set(rle, 18);
+    return u;
+  };
+  const drawn = (n, extra, after) => {
+    const b = one(64, 64, extra), u = new Uint8Array(4 + n * b.length + after);
+    new DataView(u.buffer).setUint16(2, n, true);
+    for (let i = 0; i < n; i++) u.set(b, 4 + i * b.length);
+    let k = 0;
+    try { bitmapUpdate(u, new Uint32Array(256), () => k++, 64 * 64); } catch { /* (past it) */ }
+    return k;
+  };
+  msg = [drawn(100, 0, 0), drawn(100, 0, 1 << 20), drawn(100, 1000, 0)].join();
+  check('bitmap update: four desktops, 16 with the bytes for them, those after its bitmaps not counted', msg === '4,4,16', msg);
+}
+
 // bitmaps decoded exactly as before the decoders were rewritten for speed (no closures, reused scratch buffers, one pass for
 // raw data and planar): random interleaved RLE at 8, 15, 16 and 24 bpp (every order, data cut anywhere), planar (raw and
 // RLE planes, with and without alpha) and raw rectangles at every depth, one after another (a bitmap after a larger one must

@@ -74,6 +74,10 @@ final class RdGateway
     // 8.1's client behind IIS sent its IN 21 to 36 seconds after its OUT, whose answer the web server held some 10 seconds.
     // Before, PRE_TIME from the OUT's answer: the OUT was closed first, and that client never connected
     public const PAIR_TIME = 60;
+    // native clients' connections of one address (an IPv6 one: its /64) not told yet whose they are, at once: in the WebSocket
+    // service (the older transport's sign-ins apart) and in the gateway's own HTTPS port (all of them). Room for an office's
+    // that open at the same moment, two each with the older transport. Before, 10: twenty at once, and most were refused
+    public const PRE_PER_IP = 40;
     private const REJOIN  = 300;      // seconds after a tunnel closed in which its identifier opens the client's next (automatic reconnection)
     private const LIFE    = 86400;    // seconds after its first use past which an identifier opens nothing, its reconnections either
     private const CLAIMED = 60;       // seconds a tunnel that took its identifier has to register (meanwhile it is in use)
@@ -648,16 +652,16 @@ final class RdGateway
     /**
      * Of connections not told whose they are yet ($of: each one's client address by its key, the oldest first), the oldest
      * of the address that has the most of them (an IPv6 one by its /48): the one let go for a new one when they are all that
-     * may wait, so that a few addresses' idle ones never keep everybody else out.
+     * may wait, so that a few addresses' idle ones never keep everybody else out. null: no address has $least of them.
      */
-    public static function crowding(array $of): int|string|null
+    public static function crowding(array $of, int $least = 1): int|string|null
     {
         $by = [];
         foreach ($of as $k => $ip) {
             $a = self::addrKey($ip);
             $by[str_ends_with($a, '::/64') ? substr($a, 0, 12) : $a][] = $k;
         }
-        $most = max([0, ...array_map('count', array_values($by))]);
+        $most = max([$least, ...array_map('count', array_values($by))]);
         foreach ($by as $keys) {
             if (count($keys) === $most) {
                 return $keys[0];

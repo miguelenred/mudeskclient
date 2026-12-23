@@ -29,7 +29,6 @@ require_once __DIR__ . '/../src/bootstrap.php';
 
 const HEAD_MAX = 8192;          // bytes of a request's head (the service's own limit: see ws-server.php HANDSHAKE_MAX)
 const OPEN_TIME = 10;           // seconds for the TLS handshake and the head together (the service's HANDSHAKE_TIME)
-const PRE_PER_IP = 10;          // connections of one address (an IPv6 one: its /64) not past their head yet, at once
 const MAX_CONNS = 240;          // connections at once (each two descriptors: select() sees 1024)
 const PRE_MAX = 120;            // of them not past their head yet: the rest of the room is for tunnels (one more: the oldest
                                 // of the address that has the most let go)
@@ -172,7 +171,12 @@ function closing(array &$c): void
     $c['b'] = null;
 }
 
-/** The oldest connection that only waits for its client to close it (what it was sent last went), its place for a new one when full; null: none */
+/**
+ * The connection whose place a new one takes when full; null: none. The oldest that only waits for its client to close it
+ * (what it was sent last went); else, of those that may be no tunnel ('doubt'), the oldest of the address that has the most,
+ * three or more. Past their head they are the service's to count, each of its processes on its own: before 1.6.0 was
+ * released, one address's, held there without an identifier, could take every place here, and nobody else came in
+ */
 function leaving(array $conns): ?int
 {
     foreach ($conns as $k => $c) {
@@ -180,7 +184,8 @@ function leaving(array $conns): ?int
             return $k;
         }
     }
-    return null;
+    $now = microtime(true);
+    return RdGateway::crowding(array_map(static fn(array $o): string => $o['ip'], array_filter($conns, static fn(array $o): bool => $o['doubt'] > $now)), 3);
 }
 
 while (!$stop || $conns !== []) {
@@ -235,7 +240,7 @@ while (!$stop || $conns !== []) {
         while ((count($conns) < MAX_CONNS || ($old = leaving($conns)) !== null) && ($s = @stream_socket_accept($srv, 0, $peer)) !== false) {
             $ip  = addrOf((string)$peer);
             $key = RdGateway::addrKey($ip);
-            if (count(array_filter($pre, static fn(string $a): bool => RdGateway::addrKey($a) === $key)) >= PRE_PER_IP) {
+            if (count(array_filter($pre, static fn(string $a): bool => RdGateway::addrKey($a) === $key)) >= RdGateway::PRE_PER_IP) {
                 fclose($s);                           // (too many of its own still opening)
                 continue;
             }
@@ -250,7 +255,7 @@ while (!$stop || $conns !== []) {
             stream_set_blocking($s, false);
             stream_set_read_buffer($s, 0);
             $conns[get_resource_id($s)] = ['c' => $s, 'b' => null, 'st' => 'shake', 'ip' => $ip, 'since' => $now, 'past' => false, 'buf' => '',
-                'toB' => '', 'toC' => '', 'closeAt' => 0.0, 'drained' => 0, 'again' => null];
+                'toB' => '', 'toC' => '', 'closeAt' => 0.0, 'drained' => 0, 'again' => null, 'in' => false, 'doubt' => INF, 'told' => 0];
         }
     }
     foreach ($conns as $id => &$c) {
@@ -278,6 +283,7 @@ while (!$stop || $conns !== []) {
                     refuse($c, $status);
                 } else {
                     [$c['toB'], $c['buf'], $c['again']] = [$head, (string)substr($c['buf'], $end + 4), signIn($head)];
+                    $c['in'] = $c['again'] !== null;
                     pass($c);                         // (what came with it: the tunnel's, or a sign-in's next request)
                 }
                 if ($c['st'] === 'head') {
@@ -325,14 +331,20 @@ while (!$stop || $conns !== []) {
                 }
             }
             // past its head (the one after its sign-in, if it signed in): the rest is its tunnel's
-            $c['past'] = $c['past'] || $c['again'] === null;
+            // (it may be none for as long as the service waits for its identifier (an OUT channel, for its IN too), or until
+            // the service sent more than it says before one)
+            if (!$c['past'] && $c['again'] === null) {
+                [$c['past'], $c['doubt']] = [true, $now + RdGateway::PRE_TIME + ($c['in'] ? 0 : RdGateway::PAIR_TIME)];
+            }
             if ($c['st'] === 'relay' && $room && strlen($c['toC']) < HIGH && $total < BUFFERS && isset($rs[get_resource_id($c['b'])])) {
                 $d = take($c['b'], min(READ_MAX, BUFFERS - $total));
                 if ($d === false) {
                     closing($c);
                 } else {
-                    $c['toC'] .= $d;
-                    $total    += strlen($d);
+                    $c['toC']  .= $d;
+                    $total     += strlen($d);
+                    $c['told'] += strlen($d);
+                    $c['doubt'] = $c['told'] > RdGateway::PRE_MAX ? 0.0 : $c['doubt'];
                 }
             }
         }

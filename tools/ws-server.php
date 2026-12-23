@@ -45,7 +45,6 @@ const FIRST_MAX = 65536;             // bytes of a message before the session is
 const OUT_HIGH = 2 << 20;
 const IN_HIGH = 8 << 20;             // bytes of the browser's waiting for the session past which the browser is not read
 const RDG_MESSAGE_MAX = 262144;      // bytes of a native client's message through the gateway (its data packets are 64 KB at most)
-const RDG_PRE_PER_IP = 10;           // native clients from one address not yet past their identifier, at once
 const RDG_PRE_FRAMES = 16;           // messages and control frames of one before its tunnel (its handshake and request: two)
 const CLOSE_TIME = 5;                // seconds a closing connection has to take its last bytes
 const DRAIN_MAX = 16 << 20;          // bytes read and dropped from a closing connection, at most
@@ -1771,8 +1770,9 @@ for (;;) {
                 $c['kind'] = $g !== null && $g[0] !== false ? $g[0] : null;
                 // one client address takes PER_IP connections at most (before, one could take all MAX_CONNS: everybody else
                 // went over HTTP); refused as busy: its page goes over HTTP. Native clients not past their identifier yet:
-                // RDG_PRE_PER_IP of them from one address (and as many of the older transport's IN channels past their sign-in
-                // only: each client has one of each), and only good identifiers from one refused too often
+                // RdGateway::PRE_PER_IP of them from one address, a quarter of what this process takes at most (and as many of
+                // the older transport's IN channels past their sign-in only: each client has one of each), and only good
+                // identifiers from one refused too often
                 // (an IPv6 address counted by its /64, which one host may have whole: see RdGateway::addrKey)
                 $c['server'] = [];                    // (its sign-in, answered before this one: not counted against it)
                 $key  = \MuDesk\RdGateway::addrKey($server !== false ? ($server['REMOTE_ADDR'] ?? '') : '');
@@ -1783,7 +1783,8 @@ for (;;) {
                 $wait = $server !== false ? waits(['server' => $server] + $c) : null;
                 $page = $wait === 'page';
                 if ($server !== false && (count($from) >= PER_IP || ($c['kind'] !== 'probe' && memoryShort($now))
-                    || ($wait !== null && !$page && count(array_filter($from, static fn(array $o): bool => waits($o) === $wait)) >= RDG_PRE_PER_IP))) {
+                    || ($wait !== null && !$page && count(array_filter($from, static fn(array $o): bool => waits($o) === $wait))
+                        >= min(\MuDesk\RdGateway::PRE_PER_IP, MAX_CONNS >> 2)))) {
                     [$server, $answer] = [false, "HTTP/1.1 503 Service Unavailable\r\nConnection: close\r\nContent-Length: 0\r\n\r\n"];
                 } elseif ($wait !== null && count($waiting = array_filter($conns, static fn(array $o): bool => $o['sock'] !== null && !$o['closing']
                     && ($w = waits($o)) !== null && ($w === 'page') === $page)) >= MAX_CONNS * PRE_MAX) {

@@ -200,7 +200,7 @@ check('a folder listed one name at a time (FileBothDirectoryInformation: ".", ".
   check('a listing\'s pattern: its steps within a limit for all the names, never reached by a real one',
     hostile[0] === '0xc000011f' && real[0] === '0x80000006' && txt[0] === '0x0' && txt[2] === 20000, JSON.stringify([hostile, real, txt]));
 }
-// one answer at a time given to the session, the next one made when it takes it; the requests waiting within 128 MB, one
+// one answer at a time given to the session, the next one made when it takes it; the requests waiting within 256 MB, one
 // past them refused (a hostile server's writes, or its reads of 1 MB, were all held here)
 {
   const out = [];
@@ -214,12 +214,12 @@ check('a folder listed one name at a time (FileBothDirectoryInformation: ".", ".
   take();
   await new Promise((r) => setTimeout(r, 20));
   first.push(reads, out.length);
-  const big = new Uint8Array(24 + (48 << 20));
-  big.set(irp(5, 300, 0x04, rw(48 << 20, 0)));
+  const big = new Uint8Array(24 + (96 << 20));
+  big.set(irp(5, 300, 0x04, rw(96 << 20, 0)));
   out.length = 0;
   for (let i = 0; i < 4; i++) f.onRequest(big);
   const refused = out.map(([no, b]) => [no, new DataView(b.buffer).getUint32(4, true), hex(new DataView(b.buffer).getUint32(8, true))].join());
-  check('the folder makes an answer when the session takes the one before; requests past 128 MB refused', first.join() === '1,1,2,2' && refused.join('|') === '1300,300,0xc000009a|1300,300,0xc000009a' && f.held < 1 << 27,
+  check('the folder makes an answer when the session takes the one before; requests past 256 MB refused', first.join() === '1,1,2,2' && refused.join('|') === '1300,300,0xc000009a|1300,300,0xc000009a' && f.held < 1 << 28,
     JSON.stringify({ first, refused, held: f.held }));
   f.stop();
 }

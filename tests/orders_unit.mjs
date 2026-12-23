@@ -86,7 +86,7 @@ eq('fragment add and use', r.out[1].glyphs, [517, 100, 42, 517, 110, 42, 517, 14
 }
 
 // 11c) ... and an update's orders, each index counted, also one with no glyph: a fragment of 250 indexes never sent, used 125
-// times by an order repeated with one byte, went through 65,535 x 31,250 of them (the worker for minutes); past 262,144 the
+// times by an order repeated with one byte, went through 65,535 x 31,250 of them (the worker for minutes); past 1,048,576 the
 // rest of the update is left out
 {
   const p = new OrderParser();
@@ -94,7 +94,7 @@ eq('fragment add and use', r.out[1].glyphs, [517, 100, 42, 517, 110, 42, 517, 14
   const uses = gi(Array.from({ length: 125 }, () => [0xfe, 3]).flat());
   uses[5] = 0; uses[6] = 0x20; uses[7] = 8;                // (fixed pitch: no deltas in the data)
   r = run({ count: 65535, data: [...uses, ...Array.from({ length: 65534 }, () => [0xc1]).flat()] }, 32, p);
-  eq('an update\'s orders go through 262,144 glyph indexes at most, those never sent too', [r.ok, p.placed], [false, 262145]);
+  eq('an update\'s orders go through 1,048,576 glyph indexes at most, those never sent too', [r.ok, p.placed], [false, 1048577]);
   r = run({ count: 1, data: gi([5, 0, 5, 10]) }, 32, p);
   eq('... the next update as always', [r.ok, r.out.length], [true, 1]);
 }

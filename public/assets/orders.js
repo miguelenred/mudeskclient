@@ -24,8 +24,8 @@ const GLYPH_MAX = 2048;                                    // largest glyph cach
 // order of 260 bytes (a line of text has a few hundred at most)
 const GLYPHS_PER_ORDER = 1024;
 // ... and an update's orders, each glyph index counted, also one with no glyph (a whole 4K screen of small text has some
-// 170,000): 65,535 orders of a byte or two, each 32,000 indexes of glyphs never sent, took the worker minutes
-const GLYPHS_PER_UPDATE = 1 << 18;
+// 170,000, and there may be several): 65,535 orders of a byte or two, each 32,000 indexes of glyphs never sent, took the worker minutes
+const GLYPHS_PER_UPDATE = 1 << 20;
 // the glyph caches as the gateway offers them (Client.php, capability 16): [entries, bytes of bitmap a cell holds]
 const GLYPH_CACHES = [[254, 4], [254, 4], [254, 8], [254, 8], [254, 16], [254, 32], [254, 64], [254, 128], [254, 256], [64, 2048]];
 const SOLID = [0, 0, 0, 0, 0, 0, 0, 0];                   // solid brush as a pattern: all in the clear colour (foreground field)

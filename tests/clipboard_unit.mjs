@@ -412,7 +412,8 @@ check('remote image not sent back when the window gets the focus', uploads.lengt
   const bad = { '\u2024\u2024\\\u2024\u2024\\Startup\\run.bat': '__/__/Startup/run.bat', '..\u2216..\u2216x.bat': '.._.._x.bat', 'a\xb4..\xb4..\xb4x.bat': 'a_.._.._x.bat', '.\u2026': '._', '\u2026': '_',
     '\u2026\u2026\\x': '__/x', '..\u2216..': '.._', 'C\u2236\u2216Users\u2216x.bat': 'C__Users_x.bat', 'C\u0589x': 'C_x', 'C\u2026\\x.bat': 'C_/x.bat', '\u2216\u2216192.0.2.1\u2216s': '__192.0.2.1_s',
     'x.pdf\u2236Zone.Identifier': 'x.pdf_Zone.Identifier', 'nul\u2026txt': 'nul_txt', 'a\u2216con\u2024txt': 'a_con_txt', 'NUL\u3000.txt': '_NUL\u3000.txt', 'x\u202efdp.exe': 'xfdp.exe', '\u2067a\u2069': 'a',
-    '.\u202a.\\\u202e..\\x': 'x', 'C\u2066ON': '_CON' };
+    '.\u202a.\\\u202e..\\x': 'x', 'C\u2066ON': '_CON',
+    'x.exe\u2026Zone.Identifier': 'x.exe_Zone.Identifier', 'x\u2026zone\u2024identifier': 'x_zone_identifier' };
   const odd = ['Informe a\u00f1o 2026 (\u00f1, \u00fc, \u00e7).pdf', '\u65e5\u672c\u8a9e\u30fb\u30c6\u30b9\u30c8.txt', '\u{1f469}\u200d\u{1f4bb} notes.md', '\u200f\u05e2\u05d1\u05e8\u05d9\u05ea.txt', 'e\u0301.txt',
     'a \u2013 b \u2014 c.txt', 'it\'s \u00ab50 %\u00bb \u2022 #1 & co.txt', '\u540d'.repeat(255), 'Informe final\u2026.pdf', 'D\xb4Angelo.docx', 'M\xfasica de los 90\xb4', '\u2026y m\xe1s.txt',
     '\u0532\u0561\u0580\u0587\u0589.txt', 'v1\u20242 notes.txt'];

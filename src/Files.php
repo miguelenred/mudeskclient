@@ -15,11 +15,18 @@ final class Files
     public const ENTRY = 4096;
 
     /**
+     * Windows' device names, as part of an expression (case aside): CON, PRN, AUX, NUL, COM and LPT with a digit (its three
+     * superscripts too), CONIN$, CONOUT$, CLOCK$. What may come after one is each use's.
+     */
+    private const DEVICES = 'con|prn|aux|nul|com[0-9\x{B9}\x{B2}\x{B3}]|lpt[0-9\x{B9}\x{B2}\x{B3}]|conin\$|conout\$|clock\$';
+
+    /**
      * The quota counter last used, kept open until the request ends (a session's drive updates it all along): opening the
      * file right after it was written is slow where an antivirus scans it (10 ms against 0.2 ms).
      * @var array<string, resource>
      */
     private static array $counters = [];
+    private static ?string $inside = null;          // the one whose lock this process has now (see locked())
 
     public static function root(string $uid): string
     {
@@ -51,7 +58,7 @@ final class Files
             }
             if ($p === '..' || strlen($p) > 255 || preg_match('~[\x00-\x1f:*?"<>|]~', $p)
                 || preg_match('~^(?:\.ht|(?:\.user\.ini|web\.config)$)~i', rtrim($p, '. '))
-                || preg_match('~^(?:con|prn|aux|nul|com[0-9\x{b9}\x{b2}\x{b3}]|lpt[0-9\x{b9}\x{b2}\x{b3}]|conin\$|conout\$|clock\$) *(?:\.|$)~iu', rtrim($p, '. '))) {   // ("nul .txt" is the device too)
+                || preg_match('~^(?:' . self::DEVICES . ') *(?:\.|$)~iu', rtrim($p, '. '))) {   // ("nul .txt" is the device too)
                 return null;
             }
             if ($windows && ($p = rtrim($p, '. ')) === '') {
@@ -107,7 +114,7 @@ final class Files
                 str_starts_with($p, $real) && $in[] = substr($p, strlen($real));
             }
         }
-        if (!@rename($src, $dst)) {
+        if (self::replace($uid, $src, $dst) !== null) {       // (a file there, replaced by a folder too: its room goes back)
             return false;
         }
         clearstatcache();
@@ -321,14 +328,16 @@ final class Files
             }
             return $n;
         };
-        $need = $missing();
-        if ($need > 0 && !self::charge($uid, $need * self::ENTRY)) {
-            return 'quota';
-        }
-        $made = @mkdir($path, 0777, true) || is_dir($path);   // (made by another request at once: there)
-        $left = $missing();
-        $left > 0 && self::charge($uid, -min($need, $left) * self::ENTRY);
-        return $made ? null : (file_exists($path) ? 'exists' : 'invalid_name');
+        return self::alone($uid, static function () use ($uid, $path, $missing): ?string {   // (one made by two requests at once: counted once)
+            $need = $missing();
+            if ($need > 0 && !self::charge($uid, $need * self::ENTRY)) {
+                return 'quota';
+            }
+            $made = @mkdir($path, 0777, true) || is_dir($path);
+            $left = $missing();
+            $left > 0 && self::charge($uid, -min($need, $left) * self::ENTRY);
+            return $made ? null : (file_exists($path) ? 'exists' : 'invalid_name');
+        });
     }
 
     /**
@@ -412,7 +421,7 @@ final class Files
     private const ODD = '~[' . self::MARKS . self::UNFIT . '\x{B4}\x{589}\x{2024}\x{2026}\x{2216}\x{2236}]~u';
 
     /** A device's name for Windows (spaces before its dot too, as clean() takes them: "nul .txt" is the device; those its code pages make one too). */
-    private const DEVICE = '~^(CON|PRN|AUX|NUL|COM[0-9\x{B9}\x{B2}\x{B3}]|LPT[0-9\x{B9}\x{B2}\x{B3}]|CONIN\$|CONOUT\$|CLOCK\$)[ \x{2000}-\x{200A}\x{3000}]*(\..*)?$~iu';
+    private const DEVICE = '~^(' . self::DEVICES . ')[ \x{2000}-\x{200A}\x{3000}]*(\..*)?$~iu';
 
     /** What the code pages Windows gives to any language turn these into, where they have not got them (measured with its own function). */
     private const ALIKE = ["\u{B4}" => '/', "\u{2216}" => '/', "\u{589}" => ':', "\u{2236}" => ':', "\u{2024}" => '.', "\u{2026}" => '.'];
@@ -420,7 +429,8 @@ final class Files
     /**
      * Whether the name $p of a file or folder, its look-alikes turned into the real ones, leaves its folder ("..", a "/" at its
      * start, a drive), writes in another stream of a file or is a device. "…" is ":" in the older Russian and Serbian pages:
-     * looked at for a drive alone, as the stream it makes there of "Informe final….pdf" stays with that file. A ":" next to
+     * looked at for a drive and for the stream that says a file came from another computer (Zone.Identifier: one so written
+     * took that warning away) alone, as the one it makes there of "Informe final….pdf" stays with that file. A ":" next to
      * Armenian letters (whose full stop is one of them) writes nothing: no page has those, and "?", which they turn into, is
      * in no file's name.
      */
@@ -431,7 +441,7 @@ final class Files
             return false;
         }
         // (a drive: one letter, or what a page turns into one)
-        if ($real[0] === '/' || preg_match('~^[A-Za-z\x{A9}\x{AE}\x{B0}\x{B5}\x{C0}-\x{24F}\x{2122}\x{221A}\x{266A}\x{266B}\x{FF21}-\x{FF5A}][\x{589}\x{2026}\x{2236}]~u', $p)) {
+        if ($real[0] === '/' || preg_match('~\x{2026}Zone[.\x{2024}]Identifier~iu', $p) || preg_match('~^[A-Za-z\x{A9}\x{AE}\x{B0}\x{B5}\x{C0}-\x{24F}\x{2122}\x{221A}\x{266A}\x{266B}\x{FF21}-\x{FF5A}][\x{589}\x{2026}\x{2236}]~u', $p)) {
             return true;
         }
         foreach (explode('/', $real) as $n) {
@@ -443,51 +453,87 @@ final class Files
     }
 
     /**
-     * The names $paths as zipName makes them ("_" when nothing is left), no two files with the same one: a name it had to
-     * change may be another's ("a：b" and "a_b"), and once unzipped one of them was lost. Those left alone keep theirs; a
-     * changed one that is taken, whatever its case, and one given twice take " (2)", " (3)"… before their extension.
-     * Folders ($dirs[i] true) with the same name are one.
+     * The names $paths as zipName makes them ("_" when nothing is left), no two files with the same one, nor a file with a
+     * folder's: a name it had to change may be another's ("a：b" and "a_b"), and once unzipped one of them was lost. Those left
+     * alone keep theirs; a changed one that is taken, whatever its case (as Windows compares names: "É：" and "é_"), one given
+     * twice and a file with a folder's name take " (2)", " (3)"… before their extension. Folders with the same name are one.
      * @param list<string> $paths
-     * @param array<int, bool> $dirs
+     * @param array<int, bool> $dirs true for those that are folders; those of the files' paths are too
      * @return list<string> in the same order
      */
     public static function zipNames(array $paths, array $dirs = []): array
     {
-        $out = $used = $again = [];
+        $out     = $used = $again = [];
+        $changed = false;
         foreach ($paths as $i => $p) {
-            $out[$i] = $n = self::zipName($p) ?: '_';
-            if (empty($dirs[$i]) && (isset($used[$n]) || $n !== strtr($p, '\\', '/'))) {
-                $again[] = $i;
+            $n       = self::zipName($p);
+            $out[$i] = $n = $n === '' ? '_' : $n;
+            $other   = $n !== strtr($p, '\\', '/');
+            $changed = $changed || $other;
+            if (empty($dirs[$i]) && ($other || isset($used[$n]))) {
+                $again[$i] = true;
             } else {
-                $used[$n] = 2;
+                $used[$n] = true;
             }
         }
-        $used = $again ? array_change_key_case($used) : [];
-        foreach ($again as $i) {
-            $name = $n = $out[$i];
-            $key  = strtolower($name);
-            if (isset($used[$key])) {
+        if (!$changed && !$again) {
+            return $out;
+        }
+        // each name in capitals (by lots: Text::upper goes through its whole table every time), and the folders of them in order,
+        // to find whether a name is one's or leads to one (every folder of each path kept as a key took too much with paths
+        // made long on purpose)
+        $used = $folders = $caps = [];
+        foreach (array_chunk($out, 1024) as $lot) {
+            array_push($caps, ...explode("\n", Text::upper(implode("\n", $lot))));
+        }
+        foreach ($caps as $i => $key) {
+            $folders[(empty($dirs[$i]) ? substr($key, 0, (int)strrpos($key, '/')) : $key) . '/'] = true;
+        }
+        unset($folders['/']);
+        $folders = array_keys($folders);
+        sort($folders, SORT_STRING);
+        $isFolder = static function (string $key) use ($folders): bool {
+            for ($lo = 0, $hi = count($folders); $lo < $hi;) {
+                $mid = ($lo + $hi) >> 1;
+                strcmp($folders[$mid], "$key/") < 0 ? $lo = $mid + 1 : $hi = $mid;
+            }
+            return str_starts_with($folders[$lo] ?? '', "$key/");
+        };
+        foreach ($caps as $i => $key) {
+            if (!isset($again[$i])) {
+                $used[$key] = 2;
+                if (empty($dirs[$i]) && $isFolder($key)) {
+                    $again[$i] = true;
+                }
+            }
+        }
+        foreach (array_keys($again) as $i) {
+            [$name, $key] = [$out[$i], $k = $caps[$i]];
+            if (isset($used[$key]) || $isFolder($key)) {
+                $used[$key] ??= 2;
                 $at = preg_match('~(?<=[^/.])\.[a-z0-9]+$~iD', $name, $m, PREG_OFFSET_CAPTURE) ? $m[0][1] : strlen($name);
                 // (the number to go on with kept: thousands of the same name do not try them all again each time)
                 do {
                     $n = substr_replace($name, ' (' . $used[$key]++ . ')', $at, 0);
-                } while (isset($used[strtolower($n)]));
+                    $k = Text::upper($n);
+                } while (isset($used[$k]) || $isFolder($k));
                 $out[$i] = $n;
             }
-            $used[strtolower($n)] = 2;
+            $used[$k] = 2;
         }
         return $out;
     }
 
-    /** Takes back what a request wrote at the end of $file, which had $at bytes before it (none: made by it, it goes). */
-    public static function cutBack(string $file, int $at): void
+    /** Takes back what a request wrote at the end of $file, which had $at bytes before it (none: made by it, it goes); false: it could not. */
+    public static function cutBack(string $file, int $at): bool
     {
         if ($at === 0) {
-            @unlink($file);
-        } elseif (($h = @fopen($file, 'r+')) !== false) {
-            ftruncate($h, $at);
-            fclose($h);
+            return @unlink($file);
         }
+        $h  = @fopen($file, 'r+');
+        $ok = $h !== false && ftruncate($h, $at);
+        $h !== false && fclose($h);
+        return $ok;
     }
 
     /** What a file of $size bytes counts in the quota. */
@@ -572,14 +618,16 @@ final class Files
 
     /**
      * Charges $bytes to the user's quota if that many are left (false: nothing charged); negative bytes give them back.
-     * $beyond: bytes the quota may be passed by, the size of a file being replaced (files.php), whose room comes back only
-     * once its replacement takes its place.
+     * $old: what a file being replaced counts (files.php), whose room comes back only once its replacement, which counts $new
+     * with these bytes, takes its place: the quota may be passed by it, and one that counts no more than it is always taken,
+     * also from someone above the quota (it was made smaller, or their files count more since an update). Before, nobody above
+     * it could save a file again, not even a shorter one.
      */
-    public static function charge(string $uid, int $bytes, int $beyond = 0): bool
+    public static function charge(string $uid, int $bytes, int $old = 0, int $new = PHP_INT_MAX): bool
     {
         $limit = self::limit($uid);
-        return $limit === 0 || $bytes === 0 || self::counter($uid, static function (int &$used) use ($bytes, $limit, $beyond): bool {
-            if ($bytes > 0 && $used + $bytes > $limit + max(0, $beyond)) {
+        return $limit === 0 || $bytes === 0 || self::counter($uid, static function (int &$used) use ($bytes, $limit, $old, $new): bool {
+            if ($bytes > 0 && $used + $bytes > $limit + $old && $new > $old) {
                 return false;
             }
             $used = max(0, $used + $bytes);
@@ -588,13 +636,76 @@ final class Files
     }
 
     /**
-     * Whether the bytes counted stay within the quota once $freed more are given back (true without a quota): a replacement
-     * at its last chunk (files.php), $freed what it really replaces.
+     * Puts $src, a file or a folder, at $dst, in the place of the user's file there, if any, whose room goes back to the quota
+     * as it goes, in one go (see freed(); the same file under another name is no other); its bytes too, those a stream still
+     * open on it held (emptied()). $new: $src is an upload's part, which counts that and could pass the quota by what $dst
+     * counted when it came (charge()): refused when $dst counts less now (moved away or emptied meanwhile) and the quota would
+     * be left passed. Null when done, else the error key; then $dst is as it was.
      */
-    public static function fits(string $uid, int $freed): bool
+    public static function replace(string $uid, string $src, string $dst, ?int $new = null): ?string
     {
-        $limit = self::limit($uid);
-        return $limit === 0 || self::counter($uid, static fn(int &$used): bool => $used - $freed <= $limit);
+        $err = 'move_failed';
+        self::freed($uid, static function (int $used) use ($src, $dst, $new, &$err): int {
+            clearstatcache(true, $dst);
+            $was = self::sameEntry($dst, $src) ? 0 : self::counts($dst);
+            if ($new !== null && $new > $was && ($limit = self::quota()) !== 0 && $used - $was > $limit) {
+                $err = 'quota';
+                return 0;
+            }
+            // (not on Windows: there a file another stream holds open is not replaced, so no bytes are left behind)
+            $keep = $was > 0 && PHP_OS_FAMILY !== 'Windows' ? self::keep($dst) : null;
+            $ok   = @rename($src, $dst);
+            self::emptied($keep, $ok);
+            $err  = $ok ? null : $err;
+            return $ok ? $was : 0;
+        });
+        return $err;
+    }
+
+    /** What the entry $path itself counts in the quota: a file its cost(), a folder ENTRY, a link nothing (what it leads to is another entry). */
+    private static function counts(string $path): int
+    {
+        clearstatcache(true, $path);
+        return match (true) {
+            self::isLink($path) => 0,
+            is_dir($path)       => self::ENTRY,
+            is_file($path)      => self::cost((int)@filesize($path)),
+            default             => 0,
+        };
+    }
+
+    /**
+     * A handle on a file about to be deleted or replaced, for emptied(); none when the file stays under another name (a hard
+     * link: a copy the server's administrator made with them, say). Never asked for a symbolic link. Before, one of either
+     * kind deleted or replaced emptied the file that stayed.
+     *
+     * @return resource|null
+     */
+    private static function keep(string $path)
+    {
+        $h = is_file($path) && @filesize($path) ? (@fopen($path, 'r+b') ?: null) : null;
+        if ($h && (fstat($h)['nlink'] ?? 1) > 1) {
+            fclose($h);
+            return null;
+        }
+        return $h;
+    }
+
+    /**
+     * A file deleted or replaced ($gone), emptied through a handle opened on it before (keep()): its bytes freed for every stream
+     * still open on it (a session's drive, another request), as its quota is given back. Before, a file deleted while another
+     * handle kept it open held its bytes on the disk with its quota given back: open, write to the quota, delete through a
+     * second handle, again with another name: 64 times the quota a session, until the disk was full. On Windows too: there a
+     * file deleted while open is only marked, its bytes stayed.
+     *
+     * @param resource|null $keep
+     */
+    private static function emptied($keep, bool $gone): void
+    {
+        if ($keep) {
+            $gone && ftruncate($keep, 0);
+            fclose($keep);
+        }
     }
 
     /** Bytes of the longest path under $dir, from it on (looked for up to $most), no link followed. $tick: called meanwhile. */
@@ -614,12 +725,13 @@ final class Files
     /**
      * Runs $fn, which makes something of the user's smaller or takes it away and returns the bytes that gave back, under the
      * quota counter's lock: measured, done and given back in one go. Before, two sessions emptying one file at the same moment
-     * both gave its size back, and so round after round past the quota. $fn never comes back to the counter.
+     * both gave its size back, and so round after round past the quota. $fn (told the bytes counted now) never comes back to
+     * the counter.
      */
     public static function freed(string $uid, callable $fn): int
     {
-        return self::limit($uid) === 0 ? $fn() : self::counter($uid, static function (int &$used) use ($fn): int {
-            $n    = $fn();
+        return self::limit($uid) === 0 ? $fn(0) : self::counter($uid, static function (int &$used) use ($fn): int {
+            $n    = $fn($used);
             $used = max(0, $used - $n);
             return $n;
         });
@@ -656,24 +768,29 @@ final class Files
 
     private static function deleteIn(string $uid, string $path): void
     {
-        if (!is_dir($path) || self::isLink($path)) {
-            self::freed($uid, static function () use ($path): int {
-                $count = static function () use ($path): int {
-                    clearstatcache(true, $path);
-                    return is_file($path) && !self::isLink($path) ? self::cost((int)@filesize($path)) : 0;
-                };
-                $size = $count();
-                self::remove($path, true);
-                return $size - $count();                     // (what could not be removed still counts)
-            });
-            return;
-        }
-        foreach (@scandir($path) ?: [] as $n) {
+        foreach (is_dir($path) && !self::isLink($path) ? (@scandir($path) ?: []) : [] as $n) {
             if ($n !== '.' && $n !== '..') {
                 self::deleteIn($uid, "$path/$n");
             }
         }
-        self::freed($uid, static fn(): int => @rmdir($path) ? self::ENTRY : 0);
+        self::drop($uid, $path);
+    }
+
+    /**
+     * Deletes the entry $path of the user's, a file, an empty folder or a link (never what it leads to), its room given back as
+     * it goes (freed()); whether it went. (Later writes through a stream still open on it count again from nothing.)
+     */
+    public static function drop(string $uid, string $path): bool
+    {
+        $ok = false;
+        self::freed($uid, static function () use ($path, &$ok): int {
+            $n    = self::counts($path);
+            $keep = $n > 0 ? self::keep($path) : null;
+            $ok   = is_dir($path) ? @rmdir($path) || ($n === 0 && @unlink($path)) : @unlink($path);   // (on Linux a link to a folder is a file)
+            self::emptied($keep, $ok);
+            return $ok ? $n : 0;
+        });
+        return $ok;
     }
 
     /** Bytes of the quota of each user's folder, 0 without one. */
@@ -707,17 +824,7 @@ final class Files
      */
     private static function counter(string $uid, callable $fn): mixed
     {
-        $file = self::counterFile($uid);
-        if (!isset(self::$counters[$file])) {
-            self::closeCounters('');                 // one kept: a request works for one user (tests go through many)
-            self::$counters[$file] = Store::lockFile($file, 'c+');   // (this account's only: its lock held by another, every write waited)
-        }
-        $h = self::$counters[$file];
-        if ($h === false || !flock($h, LOCK_EX)) {
-            unset(self::$counters[$file]);
-            throw new \RuntimeException('Cannot lock the quota counter');
-        }
-        try {
+        return self::locked($uid, static function ($h) use ($uid, $fn): mixed {
             rewind($h);
             $old  = (string)stream_get_contents($h);
             $used = preg_match('/^f(\d+)$/D', $old, $m) ? (int)$m[1] : self::size(self::root($uid));
@@ -728,7 +835,40 @@ final class Files
                 fwrite($h, "f$used");
             }
             return $out;
+        });
+    }
+
+    /**
+     * Runs $fn, which measures a file of the user's, charges what it is to take (charge()) and writes it, with nobody else
+     * writing it or making it smaller meanwhile: all under the quota counter's lock. Before, a session that had measured a
+     * file and not yet written it while another one emptied it wrote it again uncounted: past the quota, round after round.
+     */
+    public static function alone(string $uid, callable $fn): mixed
+    {
+        return self::quota() === 0 ? $fn() : self::locked($uid, $fn);
+    }
+
+    /** Runs $fn (given its handle) under the lock of the user's quota counter: this process has it already inside alone(). */
+    private static function locked(string $uid, callable $fn): mixed
+    {
+        $file = self::counterFile($uid);
+        if (self::$inside === $file) {
+            return $fn(self::$counters[$file]);
+        }
+        if (!isset(self::$counters[$file])) {
+            self::closeCounters('');                 // one kept: a request works for one user (tests go through many)
+            self::$counters[$file] = Store::lockFile($file, 'c+');   // (this account's only: its lock held by another, every write waited)
+        }
+        $h = self::$counters[$file];
+        if ($h === false || !flock($h, LOCK_EX)) {
+            unset(self::$counters[$file]);
+            throw new \RuntimeException('Cannot lock the quota counter');
+        }
+        self::$inside = $file;
+        try {
+            return $fn($h);
         } finally {
+            self::$inside = null;
             flock($h, LOCK_UN);
         }
     }
@@ -768,12 +908,7 @@ final class Files
             }
             @rmdir($path);
         } else {
-            $keep = $free && @filesize($path) ? (@fopen($path, 'r+b') ?: null) : null;
-            $gone = @unlink($path);
-            if ($keep) {
-                $gone && ftruncate($keep, 0);  // (Windows too: a file deleted while open is only marked, its bytes stayed)
-                fclose($keep);
-            }
+            self::emptied($free ? self::keep($path) : null, @unlink($path));
         }
     }
 

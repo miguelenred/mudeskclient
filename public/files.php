@@ -106,7 +106,8 @@ if ($a === 'zip') {
         Http::json(['size' => $length, 'id' => $id]);
     }
     Auth::release();
-    $name   = count($names) === 1 ? (string)Files::clean((string)reset($names)) : (basename(Files::clean($p) ?: '') ?: 'MuDesk');
+    $name   = count($names) === 1 ? (string)Files::clean((string)reset($names)) : basename((string)Files::clean($p));
+    $name   = $name === '' ? 'MuDesk' : $name;
     @set_time_limit(0);
     header('Content-Type: application/zip');
     header('Content-Length: ' . $length);
@@ -224,13 +225,16 @@ switch ($a) {
         if ($offset !== 0 && (!is_file($dest) || filesize($dest) !== $offset)) {
             Http::fail('offset');
         }
-        $counts = static fn(): int => is_file($path) ? Files::cost((int)filesize($path)) : 0;   // what the file there counts
-        $old  = $over ? $counts() : 0;                            // the file replaced: the quota may be passed by it (see $partOf)
+        $old  = $over && is_file($path) ? Files::cost((int)filesize($path)) : 0;   // the file replaced: the quota may be passed by it
         $had  = $offset === 0 ? 0 : Files::cost($offset);         // (what came of this one before, counted already)
-        $left = Files::quotaLeft($u['id'], $old);
+        $left = max(Files::quotaLeft($u['id'], $old), $old - $had);   // (one that counts no more than it: always, see Files::charge)
         $room = $left === PHP_INT_MAX ? $left : $left + $had - $offset;   // bytes that fit: the first 4 KB are counted at once
-        if ($left < Files::ENTRY - $had || $size > $room) {
+        $full = static function () use ($offset, $over, $path, $dropPart): never {   // (of a replacement nothing stays: the old file does)
+            $offset > 0 && $over && $dropPart($path);
             Http::fail('quota');
+        };
+        if ($left < Files::ENTRY - $had || $size > $room) {
+            $full();
         }
         if ($offset === 0 && !$last) {                            // recorded from the first chunk, whatever the client sends later
             Audit::log('file_upload_start', ['path' => $p, 'size' => $size], null, true);
@@ -249,44 +253,22 @@ switch ($a) {
             Http::fail('offset');
         }
         // charged once written (a session may have taken the room meanwhile); over the quota what this request wrote is dropped
-        // (of a replacement, all of it: the old file stays, counted again)
-        if ($n === false || $n > $room || !Files::charge($u['id'], Files::cost($offset + $n) - $had, $old)) {
+        $new = Files::cost($offset + (int)$n);
+        if ($n === false || $n > $room || !Files::charge($u['id'], $new - $had, $old, $new)) {
             Files::cutBack($dest, $offset);
-            $offset > 0 && $over && $dropPart($path);
-            Http::fail('quota');
+            $full();
         }
         if ($last && $over) {
             // in its place; a file another process has open (Windows) cannot be replaced: tried again for half a second (a
-            // thumbnail read), then the old one stays as it was (said as a file that could not be moved: open remotely)
-            clearstatcache(true, $path);
-            // the quota was let be passed by the old file's size because that room comes back now: what is really replaced
-            // must give it back. Before, an old file moved away (or emptied) before the last chunk gave less, or nothing, and
-            // the new one took its place all the same: the quota passed for good, by up to its size (twice the quota kept)
-            if (!Files::fits($u['id'], $counts())) {
-                $dropPart($path);
-                Http::fail('quota');
-            }
-            for ($i = 0, $ok = false; !$ok; $i++) {
-                // the old file's room given back as it goes (Files::freed: a session may be emptying it at this moment)
-                Files::freed($u['id'], static function () use ($path, $dest, $counts, &$ok): int {
-                    clearstatcache(true, $path);
-                    $was  = $counts();
-                    // (elsewhere a stream still open on the old file kept its bytes on the disk once replaced, its room given
-                    // back: emptied through a handle of its own, as Files::remove does. Not on Windows: there a file open
-                    // cannot be replaced)
-                    $keep = $was > 0 && PHP_OS_FAMILY !== 'Windows' ? (@fopen($path, 'r+b') ?: null) : null;
-                    $ok   = @rename($dest, $path);
-                    if ($keep) {
-                        $ok && ftruncate($keep, 0);
-                        fclose($keep);
-                    }
-                    return $ok ? $was : 0;
-                });
-                if (!$ok && $i >= 50) {
+            // thumbnail read), then the old one stays as it was (said as a file that could not be moved: open remotely).
+            // Before, an old file moved away (or emptied) before the last chunk gave less room back, or none, and the new one
+            // took its place all the same: the quota passed for good, by up to its size (twice the quota kept)
+            for ($i = 0; ($err = Files::replace($u['id'], $dest, $path, $new)) !== null; $i++) {
+                if ($err === 'quota' || $i >= 50) {
                     $dropPart($path);
-                    Http::fail('move_failed');
+                    Http::fail($err);
                 }
-                $ok || usleep(10000);
+                usleep(10000);
             }
             $dest = $path;
             clearstatcache(true, $path);

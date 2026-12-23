@@ -18,17 +18,17 @@ export function crc32(u8, crc = 0) {
 /** Entries a ZIP holds (without ZIP64, which this writer does not make; the gateway's ZipStream has the same limits). */
 export const ZIP_MAX_ENTRIES = 0xffff;
 
-/** A device's name for Windows; with spaces before its extension ("nul .txt") too, as Windows drops them (those its code pages make one too). */
-const DEVICE = /^(con|prn|aux|nul|com[0-9¹²³]|lpt[0-9¹²³]|conin\$|conout\$|clock\$)[ \u2000-\u200a\u3000]*(\..*)?$/i;
+/** A device's name for Windows; with spaces before its extension ("nul .txt") too, as Windows drops them (those its code pages make one too): the only list of them in the page. */
+export const DEVICE = /^(con|prn|aux|nul|com[0-9¹²³]|lpt[0-9¹²³]|conin\$|conout\$|clock\$)[ \u2000-\u200a\u3000]*(\..*)?$/i;
 
-/** What Windows' code pages turn these into, where they have not got them. */
+/** What the code pages Windows gives to any language turn these into, where they have not got them. */
 const ALIKE = { '\xb4': '/', '\u2216': '/', '\u0589': ':', '\u2236': ':', '\u2024': '.', '\u2026': '.' };
 const ALIKES = /[\xb4\u0589\u2024\u2026\u2216\u2236]/g;
 
 /** Whether a name leaves its folder, writes in another stream or is a device once its look-alikes are the real ones (Files::astray). */
 function astray(p) {
   const real = p.replace(ALIKES, (c) => ALIKE[c]);
-  return real !== p && (real[0] === '/' || /^[A-Za-z\xa9\xae\xb0\xb5\xc0-\u024f\u2122\u221a\u266a\u266b\uff21-\uff5a][\u0589\u2026\u2236]/.test(p)
+  return real !== p && (real[0] === '/' || /\u2026Zone[.\u2024]Identifier/i.test(p) || /^[A-Za-z\xa9\xae\xb0\xb5\xc0-\u024f\u2122\u221a\u266a\u266b\uff21-\uff5a][\u0589\u2026\u2236]/.test(p)
     || real.split('/').some((n) => /^[. ]*\.[. ]*$/.test(n) || DEVICE.test(n) || (n.includes(':') && !/[\u0531-\u0588]/.test(n))));
 }
 

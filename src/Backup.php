@@ -197,13 +197,14 @@ final class Backup
      * user's file or a recording (OPTIONAL) that grows shorter: what is missing of it is written as zeros (its user deleted or
      * emptied it meanwhile). Before, that made the whole backup fail: a user could keep every backup from being taken.
      * It throws too when a restore puts other data in place meanwhile (one waits for the requests in progress, not for ever):
-     * before, the backup went on with some files of each, the keys of one and what the other had encrypted.
+     * before, the backup went on with some files of each, the keys of one and what the other had encrypted. $mark: mark() from
+     * before $entries were listed, so that a restore that came while they were stops it too.
      */
-    public static function write($out, string $key, string $salt, array $manifest, array $entries): int
+    public static function write($out, string $key, string $salt, array $manifest, array $entries, ?string $mark = null): int
     {
         $total = (int)fwrite($out, self::MAGIC . $salt . pack('N', self::ROUNDS));
         [$buf, $index] = ['', 0];
-        $before = self::restored();
+        $before = $mark ?? self::restored();
         $emit   = static function (string $plain, bool $last) use ($out, $key, $before, &$index, &$total): void {
             if (self::restored() !== $before) {
                 throw new \RuntimeException('a backup was restored meanwhile');
@@ -596,6 +597,17 @@ final class Backup
     {
         $t = (int)@file_get_contents(Config::dir('run/restoring'));
         return $t > 0 && time() - $t < 300;
+    }
+
+    /**
+     * For write(), taken before entries(): what says that no restore has moved the data since; null while one does. Before,
+     * write() took it itself, with the files listed already: a list made as a restore moved them, some of its folders empty
+     * then, gave a backup without them that was taken for whole.
+     */
+    public static function mark(): ?string
+    {
+        $mark = self::restored();                    // (first: one that has just ended is not taken for none)
+        return self::restoring() ? null : $mark;
     }
 
     /** What says that a restore has begun to move the data: another each time ('' when none has). */

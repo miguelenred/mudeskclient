@@ -61,6 +61,11 @@ final class Rdpdr implements Channel
     private array $accepted = [];
     private int $minor = 0x000C;             // the protocol's minor version in use: ours (1.12), or the server's when older
     private int $quota;                  // bytes this session took in advance and may still write (PHP_INT_MAX: no quota)
+    /**
+     * What each file open made smaller gave back, still counted in the quota: that file's until it is closed (see grow()).
+     * @var array<string, int> path => bytes
+     */
+    private array $rooms = [];
     private int $device = self::DRIVE;
     private array $jobs = [];
     private int $jobNo = 0;
@@ -228,16 +233,13 @@ final class Rdpdr implements Channel
      */
     public function closeAll(): void
     {
-        foreach ($this->handles as $h) {
-            if ($h['fh']) {
-                fclose($h['fh']);
-            }
-            if ($h['read'] || $h['written'] || $h['new'] || $h['truncated']) {
-                $this->audit('drive_file', ['path' => $this->rel($h['path']), 'created' => $h['new'], 'overwritten' => $h['truncated'],
-                                            'read' => $h['read'], 'written' => $h['written'], 'size' => (int)@filesize($h['path'])]);
-            }
+        foreach ($this->handles as &$h) {
+            $this->shut($h);
+            $this->closed($h);
         }
+        unset($h);
         [$this->handles, $this->listed] = [[], 0];
+        $this->giveRooms();
     }
 
     /**
@@ -542,6 +544,9 @@ final class Rdpdr implements Channel
                 $this->quota += $need + self::BATCH;
             } elseif (Files::charge($this->uid, $need)) {        // the last bytes of the quota
                 $this->quota += $need;
+            } elseif ($this->rooms !== [] && Files::quotaLeft($this->uid, array_sum($this->rooms)) >= $need) {
+                $this->giveRooms();                              // (enough with what files made smaller left: theirs no longer)
+                return $this->charge($bytes);
             } else {
                 return false;
             }
@@ -551,6 +556,63 @@ final class Rdpdr implements Channel
             $this->release(self::BATCH);
         }
         return true;
+    }
+
+    /** $fn, which measures a file, charges and changes it, with no other session doing so meanwhile (Files::alone; no quota: as it is). */
+    private function alone(callable $fn): mixed
+    {
+        return $this->quota === PHP_INT_MAX ? $fn() : Files::alone($this->uid, $fn);
+    }
+
+    /**
+     * Counts a file open made smaller by $fn (which returns by how many bytes of the quota) under the counter's lock. They stay
+     * counted, kept for that file until it is closed: a program that saves over a file empties it first, and what it then
+     * writes, if it counts no more than what was there, always fits. Before, someone above the quota (it was made smaller, or
+     * their files count more since an update) lost the file: emptied, its room given back, and every write refused.
+     */
+    private function shrink(string $path, callable $fn): void
+    {
+        Files::freed($this->uid, function () use ($path, $fn): int {
+            $n = $fn();
+            if ($this->quota === PHP_INT_MAX || $n <= 0) {
+                return $n;
+            }
+            $this->rooms[$path] = ($this->rooms[$path] ?? 0) + $n;
+            return 0;
+        });
+    }
+
+    /** Quota for $bytes more of the file $path (< 0: not used after all): first what it left when it was made smaller, then as charge(). */
+    private function grow(string $path, int $bytes): bool
+    {
+        if ($this->quota === PHP_INT_MAX) {
+            return $this->charge($bytes);
+        }
+        $room = $this->rooms[$path] ?? 0;
+        $own  = min($bytes, $room);
+        if ($own !== 0) {                                    // (taken first: charge() may lend what the others left)
+            $this->rooms[$path] = $room - $own;
+        }
+        $ok = $bytes <= $own || $this->charge($bytes - $own);
+        if (!$ok && $own !== 0) {
+            $this->rooms[$path] = ($this->rooms[$path] ?? 0) + $own;
+        }
+        return $ok;
+    }
+
+    /** What files made smaller left, given back to the user's quota: $path's once no handle has it open, or everyone's. */
+    private function giveRooms(?string $path = null): void
+    {
+        if ($path === null) {
+            $n = array_sum($this->rooms);
+            $this->rooms = [];
+        } elseif (!isset($this->rooms[$path]) || in_array($path, array_column($this->handles, 'path'), true)) {
+            return;
+        } else {
+            $n = $this->rooms[$path];
+            unset($this->rooms[$path]);
+        }
+        Files::charge($this->uid, -$n);
     }
 
     private static function filetime(int $t): int
@@ -581,7 +643,7 @@ final class Rdpdr implements Channel
             return;
         }
         $h      = $this->handles[$fileId] ?? null;
-        if ($major !== 0x00 && $this->way($major, null, null, $major === 0x06 && $r->left() >= 4 ? unpack('V', $r->data, $r->pos)[1] : 0,
+        if ($major !== 0x00 && $this->filesDir !== 'both' && $this->way($major, null, null, $major === 0x06 && $r->left() >= 4 ? unpack('V', $r->data, $r->pos)[1] : 0,
                 $h === null ? '' : $this->rel($h['path']), $cid)) {
             return;                                     // (a create is looked at once its file is known: see create())
         }
@@ -653,8 +715,10 @@ final class Rdpdr implements Channel
         return '/' . ltrim(substr($p, strlen($this->root)), '/');
     }
 
-    private function create(Reader $r, int $cid): void
+    /** $again: how many times more it is looked at anew when another session made, or deleted, the same file or folder meanwhile. */
+    private function create(Reader $r, int $cid, int $again = 3): void
     {
+        $at = $r->pos;
         if (count($this->handles) >= self::MAX_HANDLES) {   // a process has some 8000 file handles for all its sessions
             $this->reply($cid, self::TOO_MANY_FILES, str_repeat("\0", 5));
             return;
@@ -714,13 +778,28 @@ final class Rdpdr implements Channel
         }
         if (!$exists) {
             // a folder counts Files::ENTRY against the quota, as in the file manager, and so does a file from the start (see
-            // Files::cost; before, none: folders, then empty files, without end)
-            if (!$this->charge(Files::ENTRY)) {
+            // Files::cost; before, none: folders, then empty files, without end), and is made only if it is still not there: two
+            // sessions making one file at once both counted it
+            $ok = $this->alone(function () use ($p, $wantDir): ?bool {        // (null: no room for it)
+                if (!$this->charge(Files::ENTRY)) {
+                    return null;
+                }
+                $made = $wantDir ? @mkdir($p) : @fopen($p, 'xb');
+                is_resource($made) && fclose($made);
+                $made === false && $this->charge(-Files::ENTRY);
+                return $made !== false;
+            });
+            if ($ok === null) {
                 $this->reply($cid, self::DISK_FULL, $fail);
                 return;
             }
-            $ok   = $wantDir ? @mkdir($p) : @touch($p);
-            $ok || $this->charge(-Files::ENTRY);
+            clearstatcache(true, $p);
+            if (!$ok && $again > 0 && file_exists($p)) {
+                $this->count['drive_made']--;
+                $r->pos = $at;
+                $this->create($r, $cid, $again - 1);
+                return;
+            }
             $info = 2;
             if ($wantDir) {
                 $this->audit('drive_mkdir', ['path' => $this->rel($p)], $ok);
@@ -730,13 +809,21 @@ final class Rdpdr implements Channel
                 return;
             }
         } elseif (!$isDir && in_array($disposition, [0, 4, 5], true)) {
-            $ok = false;                                   // emptied first, then its size given back (a file that could not be
-            Files::freed($this->uid, static function () use ($p, &$ok): int {   // emptied gave it back on every open: the quota went to 0)
+            $ok = null;                                    // emptied first, then its room kept for it (a file that could not be
+            $this->shrink($p, static function () use ($p, &$ok): int {   // emptied gave it back on every open: the quota went to 0)
                 clearstatcache(true, $p);
+                if (!is_file($p)) {                         // (another session deleted it: made again here, it was never counted)
+                    return 0;
+                }
                 $was = (int)@filesize($p);
                 $ok  = @file_put_contents($p, '') !== false;
                 return $ok ? Files::cost($was) - Files::cost(0) : 0;
             });
+            if ($ok === null && $again > 0) {
+                $r->pos = $at;
+                $this->create($r, $cid, $again - 1);
+                return;
+            }
             if (!$ok) {
                 $this->reply($cid, self::ACCESS_DENIED, $fail);
                 return;
@@ -753,12 +840,11 @@ final class Rdpdr implements Channel
     {
         if ($h['fh'] === null || ($write && !$h['write'])) {
             if ($h['fh']) {
-                fclose($h['fh']);
+                $this->shut($h);
             } elseif (count(array_filter($this->handles, static fn($x) => $x['fh'] !== null)) >= self::MAX_STREAMS) {
                 foreach ($this->handles as &$o) {            // the stream opened first is closed (it opens again when used)
                     if ($o['fh'] !== null && $o !== $h) {
-                        fclose($o['fh']);
-                        $o['fh'] = null;
+                        $this->shut($o);
                         break;
                     }
                 }
@@ -767,24 +853,40 @@ final class Rdpdr implements Channel
             $h['write'] = $h['write'] || $write;
             // (never made again here: a file gone meanwhile was, uncounted, past MAX_CREATED)
             $h['fh']    = @fopen($h['path'], $h['write'] ? 'r+b' : 'rb') ?: null;
+            $h['links'] = $h['fh'] ? (int)(fstat($h['fh'])['nlink'] ?? 0) : 0;       // (its names on the disk: see shut())
         }
         return $h['fh'];
     }
 
     /**
-     * A file deleted or replaced ($gone), emptied through a handle opened on it before: its bytes freed for every stream still
-     * open on it (another handle of the server's, of this session or another), as its quota is given back. Before, a file
-     * deleted while another handle kept it open held its bytes on the disk with its quota given back: open, write to the
-     * quota, delete through a second handle, again with another name: 64 times the quota a session, until the disk was full.
-     * Later writes through such a stream count again from nothing (see write()).
-     *
-     * @param resource|null $keep
+     * Closes a handle's stream. A file deleted while open (emptied, its room given back: Files::emptied) goes with the last
+     * stream on it: what was written to it since gives its room back then. Before, it stayed counted against the user's quota
+     * until the file manager counted the folder again. (Told by its names on the disk, one when it was opened and none now: a
+     * file system that says none of every file never has one emptied here.)
      */
-    private static function emptied($keep, bool $gone): void
+    private function shut(array &$h): void
     {
-        if ($keep) {
-            $gone && ftruncate($keep, 0);
-            fclose($keep);
+        [$fh, $h['fh']] = [$h['fh'], null];
+        if (!$fh) {
+            return;
+        }
+        $s = fstat($fh);
+        if ($h['links'] > 0 && ($s['nlink'] ?? 1) === 0 && $s['size'] > 0
+            && array_filter($this->handles, static fn($o) => $o['fh'] && $o['fh'] !== $fh && fstat($o['fh'])['ino'] === $s['ino']) === []) {
+            Files::freed($this->uid, static function () use ($fh): int {
+                $was = (int)fstat($fh)['size'];
+                return ftruncate($fh, 0) ? Files::cost($was) - Files::cost(0) : 0;
+            });
+        }
+        fclose($fh);
+    }
+
+    /** The audit of a file closed: read, written, made or emptied (one only looked at, as Explorer does all along, is not logged). */
+    private function closed(array $h): void
+    {
+        if ($h['read'] || $h['written'] || $h['new'] || $h['truncated']) {
+            $this->audit('drive_file', ['path' => $this->rel($h['path']), 'created' => $h['new'], 'overwritten' => $h['truncated'],
+                                        'read' => $h['read'], 'written' => $h['written'], 'size' => (int)@filesize($h['path'])]);
         }
     }
 
@@ -792,29 +894,19 @@ final class Rdpdr implements Channel
     {
         $h = $this->handles[$id] ?? null;
         if ($h) {
-            if ($h['fh']) {
-                fclose($h['fh']);
-            }
+            $this->shut($h);
             if ($h['delete']) {
                 $dir = is_dir($h['path']);
-                $ok  = false;
-                Files::freed($this->uid, static function () use ($h, $dir, &$ok): int {
-                    clearstatcache(true, $h['path']);
-                    $size = $dir ? Files::ENTRY : Files::cost((int)@filesize($h['path']));   // (a folder: its Files::ENTRY)
-                    $keep = $dir ? null : (@fopen($h['path'], 'r+b') ?: null);
-                    $ok   = $dir ? @rmdir($h['path']) : @unlink($h['path']);
-                    self::emptied($keep, $ok);
-                    return $ok ? $size : 0;
-                });
+                $ok  = Files::drop($this->uid, $h['path']);
                 // (one this session made: no longer counted in MAX_CREATED; before, a session's temporary files used it up)
                 $ok && $h['made'] && $this->count['drive_made'] = max(0, $this->count['drive_made'] - 1);
                 $this->audit($dir ? 'drive_rmdir' : 'drive_delete', ['path' => $this->rel($h['path'])], $ok);
-            } elseif ($h['read'] || $h['written'] || $h['new'] || $h['truncated']) {   // metadata-only opens (Explorer browsing) are not logged
-                $this->audit('drive_file', ['path' => $this->rel($h['path']), 'created' => $h['new'], 'overwritten' => $h['truncated'],
-                                            'read' => $h['read'], 'written' => $h['written'], 'size' => (int)@filesize($h['path'])]);
+            } else {
+                $this->closed($h);
             }
             $this->listed -= count($h['list']['names'] ?? []);
             unset($this->handles[$id]);
+            $this->giveRooms($h['path']);
         }
         $this->reply($cid, self::OK, str_repeat("\0", 5));
     }
@@ -858,27 +950,42 @@ final class Rdpdr implements Channel
         $r->skip(20);
         $data = $r->bytes(min($len, $r->left()));
         $fh   = isset($this->handles[$id]) ? $this->fh($this->handles[$id], true) : null;
-        // its end past 2^63 (no integer: the session ended with a TypeError), or a position the system refuses (Linux, past
-        // the largest file it holds: fwrite() then wrote where the file was, after charging the quota)
-        if ($fh !== null && ($off > PHP_INT_MAX - strlen($data) || fseek($fh, $off) !== 0)) {
+        if ($fh === null) {
+            $this->reply($cid, self::ACCESS_DENIED, pack('VC', 0, 0));
+            return;
+        }
+        // false: its end past 2^63 (no integer: the session ended with a TypeError), or a position the system refuses (Linux,
+        // past the largest file it holds: fwrite() then wrote where the file was, after charging the quota); null: no room for it
+        $n = $off > PHP_INT_MAX - strlen($data) ? false : $this->alone(function () use ($fh, $id, $off, $data): int|false|null {
+            $was = fseek($fh, 0, SEEK_END) === 0 ? (int)ftell($fh) : 0;   // (its size: half the time of fstat(), what the lock takes)
+            if (fseek($fh, $off) !== 0) {
+                return false;
+            }
+            $grow = Files::cost(max($was, $off + strlen($data))) - Files::cost($was);
+            if (!$this->grow($this->handles[$id]['path'], $grow)) {
+                return null;
+            }
+            $n = @fwrite($fh, $data);
+            if ($n !== strlen($data)) {                     // (the host's disk full, say: before, said done, its quota kept)
+                $this->grow($this->handles[$id]['path'], Files::cost(max($was, (int)fstat($fh)['size'])) - Files::cost($was) - $grow);
+            }
+            return (int)$n;
+        });
+        if ($n === false) {
             $this->reply($cid, self::INVALID_PARAMETER, pack('VC', 0, 0));
             return;
         }
-        $was  = $fh === null ? 0 : (int)fstat($fh)['size'];
-        $grow = $fh === null ? 0 : Files::cost(max($was, $off + strlen($data))) - Files::cost($was);
-        if ($fh === null || !$this->charge($grow)) {
-            if ($fh !== null && empty($this->handles[$id]['full'])) {   // once per file: a server repeating it wrote MB/s of log
+        if ($n === null) {
+            if (empty($this->handles[$id]['full'])) {   // once per file: a server repeating it wrote MB/s of log
                 $this->handles[$id]['full'] = true;
                 $this->audit('drive_quota_full', ['path' => $this->rel($this->handles[$id]['path'])], false);
             }
-            $this->reply($cid, $fh === null ? self::ACCESS_DENIED : self::DISK_FULL, pack('VC', 0, 0));
+            $this->reply($cid, self::DISK_FULL, pack('VC', 0, 0));
             return;
         }
-        $n = @fwrite($fh, $data);
-        $this->handles[$id]['written'] += (int)$n;
-        if ($n !== strlen($data)) {                         // (the host's disk full, say: before, said done, its quota kept)
-            $this->charge(Files::cost(max($was, (int)fstat($fh)['size'])) - Files::cost($was) - $grow);
-            $this->reply($cid, self::DISK_FULL, pack('VC', (int)$n, 0));
+        $this->handles[$id]['written'] += $n;
+        if ($n !== strlen($data)) {
+            $this->reply($cid, self::DISK_FULL, pack('VC', $n, 0));
             return;
         }
         $this->reply($cid, self::OK, pack('VC', $n, 0));
@@ -936,20 +1043,24 @@ final class Rdpdr implements Channel
                     $status = $size < 0 ? self::DISK_FULL : ($class === 20 ? self::UNSUCCESSFUL : self::OK);
                     break;
                 }
-                $cut = null;                               // made smaller (an allocation does no more): whether it was
-                $cur = 0;
-                Files::freed($this->uid, static function () use ($fh, $size, &$cut, &$cur): int {
-                    $cur = (int)(fstat($fh)['size'] ?? 0);
-                    $cut = $size < $cur ? ftruncate($fh, $size) : null;
-                    return $cut ? Files::cost($cur) - Files::cost($size) : 0;
+                $status = $this->alone(function () use ($fh, $size, $class, $h): int {
+                    $cut = null;                           // made smaller (an allocation does no more): whether it was
+                    $cur = 0;
+                    $this->shrink($h['path'], static function () use ($fh, $size, &$cut, &$cur): int {
+                        $cur = (int)(fstat($fh)['size'] ?? 0);
+                        $cut = $size < $cur ? ftruncate($fh, $size) : null;
+                        return $cut ? Files::cost($cur) - Files::cost($size) : 0;
+                    });
+                    $grow = Files::cost($size) - Files::cost($cur);
+                    if ($cut === null && $class === 20 && !$this->grow($h['path'], $grow)) {
+                        return self::DISK_FULL;
+                    }
+                    if ($cut === false || ($cut === null && $class === 20 && !ftruncate($fh, $size))) {
+                        $cut === null && $this->grow($h['path'], -$grow);   // not changed: the quota goes back, and said (before, as done)
+                        return self::UNSUCCESSFUL;
+                    }
+                    return self::OK;
                 });
-                $grow = Files::cost($size) - Files::cost($cur);
-                if ($cut === null && $class === 20 && !$this->charge($grow)) {
-                    $status = self::DISK_FULL;
-                } elseif ($cut === false || ($cut === null && $class === 20 && !ftruncate($fh, $size))) {
-                    $cut === null && $this->charge(-$grow);   // not changed: the quota goes back, and said (before, as done)
-                    $status = self::UNSUCCESSFUL;
-                }
                 break;
             case 13: // disposition (delete)
                 $del = $len === 0 || $r->u8() !== 0;
@@ -978,27 +1089,14 @@ final class Rdpdr implements Channel
                 } elseif (file_exists($target) && !$same && !$replace) {
                     $status = self::COLLISION;
                 } else {
-                    if ($h['fh']) {
-                        fclose($h['fh']);
-                        $this->handles[$id]['fh'] = null;
-                    }
-                    $ok = false;
-                    if (is_file($h['path']) && is_file($target) && !$same) {
-                        Files::freed($this->uid, function () use ($h, $target, &$ok): int {   // a replaced file gives its quota back
-                            clearstatcache(true, $target);
-                            $old  = Files::cost((int)@filesize($target));
-                            // (not on Windows: there a rename over a file held open fails, and over one another stream holds
-                            // open too, so no bytes are left behind)
-                            $keep = PHP_OS_FAMILY !== 'Windows' ? (@fopen($target, 'r+b') ?: null) : null;
-                            $ok   = Files::rename($this->uid, $h['path'], $target);
-                            self::emptied($keep, $ok);
-                            return $ok ? $old : 0;
-                        });
-                    } else {
-                        $ok = Files::rename($this->uid, $h['path'], $target, static fn() => Transport::tick());
-                    }
+                    $this->shut($this->handles[$id]);
+                    // (a file there replaced gives its room back: Files::replace)
+                    $ok = Files::rename($this->uid, $h['path'], $target, static fn() => Transport::tick());
                     $this->audit('drive_rename', ['from' => $this->rel($h['path']), 'to' => $this->rel($target)], $ok);
                     if ($ok) {
+                        $room = $this->rooms[$h['path']] ?? 0;            // (what it left when made smaller goes on with it)
+                        unset($this->rooms[$h['path']]);                 // (first: renamed to its own name, it is the same one)
+                        $room > 0 && $this->rooms[$target] = ($this->rooms[$target] ?? 0) + $room;
                         $this->handles[$id]['path'] = $target;
                     } else {
                         $status = self::ACCESS_DENIED;
@@ -1023,7 +1121,7 @@ final class Rdpdr implements Channel
     {
         $class = $r->u32();
         $limit = $this->quota === PHP_INT_MAX ? 0 : Settings::get('files_quota_mb') * 1048576;
-        $free  = max(0, (int)min($limit === 0 ? (int)@disk_free_space($this->root) : $this->quota + Files::quotaLeft($this->uid), 1 << 50));
+        $free  = max(0, (int)min($limit === 0 ? (int)@disk_free_space($this->root) : $this->quota + Files::quotaLeft($this->uid, array_sum($this->rooms)), 1 << 50));
         // the folder's bytes counted again at most every 30 s (each count walks it: 7-17 s with 20,000 files, and the server
         // asks for the volume's size as often as it likes)
         if ($limit === 0 && ($this->usage === null || microtime(true) - $this->usage[0] > 30)) {
@@ -1062,10 +1160,8 @@ final class Rdpdr implements Channel
         }
         if ($initial || $this->handles[$id]['list'] === null) {
             $norm   = str_replace('\\', '/', $pattern);
-            $mask   = basename($norm) ?: '*';
-            if (strlen($mask) > 255) {
-                $mask = "\0";
-            }
+            $mask   = basename($norm);
+            $mask   = $mask === '' ? '*' : (strlen($mask) > 255 ? "\0" : $mask);
             $dir    = $this->local(dirname($norm) === '.' ? '' : dirname($norm));
             $names  = $dir !== null && is_dir($dir) ? (@scandir($dir) ?: []) : [];
             $this->listed -= count($this->handles[$id]['list']['names'] ?? []);

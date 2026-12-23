@@ -2,7 +2,7 @@
 // MuDeskClient - https://miguelenred.es/mudeskclient - Apache License 2.0
 declare(strict_types=1);
 
-use MuDesk\{Audit, Auth, Backup, Config, Files, Http};
+use MuDesk\{Audit, Auth, Backup, Config, ErrorPage, Files, Http};
 
 require __DIR__ . '/../src/bootstrap.php';
 
@@ -31,6 +31,7 @@ if ($q('a') === 'download') {
         Http::fail('not_found', 404);
     }
     @set_time_limit(0);
+    $mark    = Backup::mark() ?? ErrorPage::send(503, 'restoring');
     $entries = Backup::entries((array)$job['with']);
     header('Content-Type: application/octet-stream');
     header('Content-Disposition: attachment; filename="mudesk-' . date('Ymd-His') . '.mudeskbackup"');
@@ -38,7 +39,7 @@ if ($q('a') === 'download') {
     $out = fopen('php://output', 'wb');
     try {
         $n = Backup::write($out, $key, (string)base64_decode((string)$job['salt']),
-            ['version' => MuDesk\VERSION, 'created' => date('c'), 'by' => $u['username'], 'with' => (array)$job['with']], $entries);
+            ['version' => MuDesk\VERSION, 'created' => date('c'), 'by' => $u['username'], 'with' => (array)$job['with']], $entries, $mark);
     } catch (RuntimeException $e) {                // (a file that could not be read: the backup ends unfinished, refused if restored)
         error_log('MuDeskClient: a backup was cut short: ' . $e->getMessage());
         Audit::log('backup_download', ['with' => (array)$job['with'], 'error' => $e->getMessage()], null, false);

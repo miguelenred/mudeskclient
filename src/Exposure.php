@@ -17,10 +17,12 @@ namespace MuDesk;
  * that loads proves it again while it is still readable). The code changes each time it is looked at; on PHP's built-in
  * server, which never asks itself, every 10 minutes (before, it never had one there, and no browser could stop it).
  *
- * Where this site answered, or was found readable (the address, port, name and folder), is kept, and asked again with the
- * request's: a request with another name or path (another of the server's names, a path after the script's) never finds it
- * protected alone (before, only where it was found readable: with the name of a neighbour's site that gives a copy of OURS,
- * a folder that had just become readable went on as protected).
+ * Where this site answered, or was found readable (the address, port, name and folder), is kept, KEPT places of them, and each
+ * asked again with the request's: a request with another name or path (another of the server's names, a path after the
+ * script's) never finds it protected alone (before, only where it was found readable: with the name of a neighbour's site that
+ * gives a copy of OURS, a folder that had just become readable went on as protected). The first ones stay: with all of them
+ * taken, a new one takes only the last one's room, and that one takes it back if it answers, so requests that name one place
+ * after another do not push out where this site really is; one that does not answer goes after an hour of it (GONE).
  *
  * What a request names can steer where the server asks (a web server builds its name from the request's Host; its port is
  * never taken from the request, see target), so only this site's answers count: readable only with the file's code now (no other site has it), protected only where
@@ -29,6 +31,7 @@ namespace MuDesk;
 final class Exposure
 {
     public const AGAIN_OK = 600, AGAIN_EXPOSED = 30, PROOF_FOR = 300;
+    private const KEPT = 3, GONE = 3600;
 
     /** A line of public/assets/datacheck.js, read beside the page: the server asked is this site, not another one. */
     private const OURS = 'export async function checkDataFolder(';
@@ -40,7 +43,7 @@ final class Exposure
         // (a session run by the WebSocket service is no web request: what is known is only read; the web server's own
         // requests look again, and a 'unknown' saved from there would have let the application work while exposed)
         if (self::due($s, time()) && Http::$serviceIn === null) {
-            $s = PHP_SAPI === 'cli' || PHP_SAPI === 'cli-server' ? self::save('unknown', 'server', null, 0, $s['token']) : (self::probe($_SERVER, $s['token']) ?? $s);
+            $s = PHP_SAPI === 'cli' || PHP_SAPI === 'cli-server' ? self::save('unknown', 'server', [], 0, $s['token']) : (self::probe($_SERVER, $s['token']) ?? $s);
         }
         if ($s['state'] === 'exposed') {
             ErrorPage::send(503, 'data_exposed');
@@ -49,13 +52,41 @@ final class Exposure
 
     /**
      * What is known: ['state' => 'ok'|'exposed'|'unknown', 'at' => when, 'by' => 'server'|'browser', 'token' => the file's code,
-     * 'where' => where this site answered or was found readable (see target), or null, 'seen' => when the server last found it readable].
+     * 'where' => the places where this site answered (see target), 'gone' in each since when it does not (0: it does),
+     * the one where it was found readable first, 'seen' => when the server last found it readable].
      */
     public static function state(): array
     {
-        $none = ['state' => 'unknown', 'at' => 0, 'by' => 'server', 'token' => '', 'where' => null, 'seen' => 0];
+        $none = ['state' => 'unknown', 'at' => 0, 'by' => 'server', 'token' => '', 'where' => [], 'seen' => 0];
         $s    = json_decode((string)@file_get_contents(Config::dir('run/exposure.json')), true);
-        return is_array($s) && in_array($s['state'] ?? '', ['ok', 'exposed', 'unknown'], true) ? $s + $none : $none;
+        if (!is_array($s) || !in_array($s['state'] ?? '', ['ok', 'exposed', 'unknown'], true)) {
+            return $none;
+        }
+        $w = (array)($s['where'] ?? []);                       // (1.5.0 kept one place, or none)
+        return ['where' => isset($w['SERVER_ADDR']) ? [$w] : array_values(array_filter($w, 'is_array'))] + $s + $none;
+    }
+
+    /**
+     * The places $kept after $place was asked and said $state (see look): there when this site answered, the first one when the
+     * folder is readable there; one that did not answer, out when that has lasted GONE.
+     */
+    private static function keep(array $kept, array $place, string $state): array
+    {
+        $i = 0;
+        while ($i < count($kept) && ['gone' => 0] + $kept[$i] !== ['gone' => 0] + $place) {
+            $i++;
+        }
+        if ($state === 'unknown') {
+            if (isset($kept[$i])) {
+                $gone     = (int)($kept[$i]['gone'] ?? 0) ?: time();
+                $kept[$i] = ['gone' => $gone] + $place;
+                time() - $gone >= self::GONE && array_splice($kept, $i, 1);
+            }
+            return $kept;
+        }
+        $i        = min($i, self::KEPT - 1);
+        $kept[$i] = ['gone' => 0] + $place;
+        return $state === 'exposed' ? [...array_splice($kept, $i, 1), ...$kept] : $kept;
     }
 
     /**
@@ -139,17 +170,20 @@ final class Exposure
                 $was  = self::save($was['state'], $was['by'], $was['where'], $seenAt, $was['token']);
                 $code = $was['token'];
             }
-            // here, and where this site answered before: protected only when that place says so too. A place that no longer is
-            // this site is forgotten, unless it was found readable there
+            // here, and at every place kept: protected only when each one that is this site says so too, and the one where it was
+            // found readable (the first) too. Before, one place alone was kept while it answered: a neighbour's kept first, or
+            // this one's lost by an answer that failed once, and it was never asked at its own again with the other's name
             [$here, $own] = [self::target($srv), self::ownPath($srv)];
             $state = self::look($here, $own, $code);
-            $where = $state === 'unknown' ? null : $here;
-            if ($state !== 'exposed' && is_array($was['where']) && $was['where'] != $here) {
-                $there = self::look($was['where'], $own, $code);
-                if ($there !== 'unknown' || $was['state'] === 'exposed') {
-                    $state = $there === 'ok' ? $state : $there;
-                    $where = $was['where'];
+            $where = self::keep($was['where'], $here, $state);
+            foreach ($was['where'] as $i => $w) {
+                $w = ['gone' => 0] + $w;
+                if ($state === 'exposed' || $w === ['gone' => 0] + $here) {
+                    continue;
                 }
+                $there = self::look($w, $own, $code, true);
+                $where = self::keep($where, $w, $there);
+                $state = $there === 'exposed' || ($there === 'unknown' && $i === 0 && $was['state'] === 'exposed') ? $there : $state;
             }
             if ($state === 'unknown' && $was['state'] === 'exposed' && $was['by'] === 'server' && time() - $seenAt < self::AGAIN_OK) {
                 return self::save('exposed', 'server', $was['where'], $seenAt, $was['token']);
@@ -163,13 +197,17 @@ final class Exposure
 
     /**
      * Whether the file with $code can be read at $w (see target), beside the page's folder, one above it or at $own (ownPath):
-     * 'exposed', 'ok' (this site is there and does not give it) or 'unknown'.
+     * 'exposed', 'ok' (this site is there and does not give it) or 'unknown'. $once: one that does not answer is not asked more
+     * (a place kept: each question may take 2 s).
      */
-    private static function look(array $w, ?string $own, string $code): string
+    private static function look(array $w, ?string $own, string $code, bool $once = false): string
     {
         $seen = [];
         foreach (array_unique(array_filter([self::path("{$w['dir']}/../data/web-check.txt"), self::path("{$w['dir']}/data/web-check.txt"), $own])) as $path) {
-            $seen[] = self::fetch($w, $path, Config::WEB_CHECK . "\n" . $code);
+            $seen[] = $got = self::fetch($w, $path, Config::WEB_CHECK . "\n" . $code);
+            if ($got === null && $once) {
+                return 'unknown';
+            }
         }
         return in_array(true, $seen, true) ? 'exposed'
             : (in_array(false, $seen, true) && self::fetch($w, self::path("{$w['dir']}/assets/datacheck.js"), self::OURS) === true ? 'ok' : 'unknown');
@@ -186,15 +224,15 @@ final class Exposure
             return false;
         }
         // (the page's place: where its browser read it)
-        return self::save('exposed', 'browser', self::target($srv ?? $_SERVER), 0, $token)['state'] === 'exposed';
+        return self::save('exposed', 'browser', self::keep(self::state()['where'], self::target($srv ?? $_SERVER), 'exposed'), 0, $token)['state'] === 'exposed';
     }
 
     /**
      * Keeps what was found and writes the file again with a new code (the old one no longer proves anything); $seen: when
      * the server found it readable. With $token, only while the code is still that one, the one what was found is about: else
-     * another request has said something since, and that stands. What is known now.
+     * another request has said something since, and that stands. $where: the places, as state() has them. What is known now.
      */
-    public static function save(string $state, string $by, ?array $where = null, int $seen = 0, ?string $token = null): array
+    public static function save(string $state, string $by, array $where = [], int $seen = 0, ?string $token = null): array
     {
         $lock = @Store::lockFile(Config::dir('run/exposure-save.lock'));   // (held for these writes alone; exposure.lock, for a whole look)
         $lock && flock($lock, LOCK_EX);

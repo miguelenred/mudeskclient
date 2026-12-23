@@ -797,8 +797,7 @@ const leftHeld = (ev) => ev.filter((e) => e === 'mouse:9000').length > ev.filter
   let took = 0;
   while (s6.readyState !== 3 && took < 40) { s6.onmessage({ data: chunk }); took++; }
   const held6 = [took, posted.filter((m) => m.t === 'log').map((m) => m.msg).join()];
-  globalThis.onmessage({ data: { cmd: 'mark' } });
-  for (let i = 0; i < 40; i++) globalThis.onmessage({ data: { cmd: 'mark' } });
+  globalThis.onmessage({ data: { cmd: 'mark', at: Infinity } });
   await Promise.race([w6, new Promise((r) => setTimeout(r, 1000))]);
   held6.push(posted.at(-1).t, posted.at(-1).err, posted.at(-1).end);
   check('worker: what a WebSocket gives while the page is behind kept to 128 MB, then closed as a network cut', drawnThen > 0 && JSON.stringify(held6) === '[8,"stream: 128 MB waiting to be drawn","end",null,null]', JSON.stringify({ drawnThen, held6 }));
@@ -1468,6 +1467,14 @@ const leftHeld = (ev) => ev.filter((e) => e === 'mouse:9000').length > ev.filter
   const back = sent.slice(f).filter((r) => r.payload[0] === 3).map((r) => r.payload[1]);
   check('screens: the server keeps drawing while one window of the session is seen; stops when none is',
     JSON.stringify([whileOther, allHidden, back]) === JSON.stringify([[], [0], [0, 1]]), JSON.stringify([whileOther, allHidden, back]));
+  // the page about to be held by the browser's print dialog: the server told before it, and after it (a picture asked anew)
+  const f2 = sent.length;
+  s.setHeld(true);
+  const told = sent.slice(f2).filter((r) => r.payload[0] === 3).map((r) => r.payload[1]);
+  s.setHeld(false);
+  await tick();
+  const after = sent.slice(f2).filter((r) => r.payload[0] === 3 || r.payload[0] === 6).map((r) => r.payload.slice(0, 2).join(':'));
+  check('visibility: the server does not draw while the print dialog holds the page', told.join() === '0' && after[0] === '3:0' && after[1] === '3:1' && after[2]?.startsWith('6'), JSON.stringify({ told, after }));
   s.stop();
 }
 {
@@ -2832,12 +2839,12 @@ const cutWatch = (s) => {
     // the worker's mark (see its flow): answered once the page gets to it, all before it drawn; not one of a graphics
     // pipeline let go (the connection made again: the worker began its count anew)
     const h = await session(), wk = h.s.worker, told = [], gone = h.s.gfx;
-    wk.postMessage = (m) => told.push(m.cmd);
-    wk.onmessage({ data: { t: 'gfx', ops: [{ op: 'mark' }, { op: 'mark' }] } });
+    wk.postMessage = (m) => told.push(m.cmd + (m.at ?? ''));
+    wk.onmessage({ data: { t: 'gfx', ops: [{ op: 'mark', at: 4 }, { op: 'mark', at: 9 }] } });
     const seen = told.join();
     wk.onmessage({ data: { t: 'frame', type: 14, d: new Uint8Array(0) } });
-    gone.applyAll([{ op: 'mark' }]);
-    check('stream: the worker\'s marks answered as the page gets to them, none of a pipeline let go', seen === 'mark,mark' && gone !== h.s.gfx && told.filter((c) => c === 'mark').length === 2,
+    gone.applyAll([{ op: 'mark', at: 12 }]);
+    check('stream: the worker\'s marks answered as the page gets to them, none of a pipeline let go', seen === 'mark4,mark9' && gone !== h.s.gfx && told.filter((c) => c.startsWith('mark')).length === 2,
       JSON.stringify({ told, same: gone === h.s.gfx }));
     h.s.stop();
   }

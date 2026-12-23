@@ -3424,7 +3424,8 @@ async function viewSession(id) {
       const b = await printJob(job);
       if (!b) return;
       const f = h('iframe', { style: 'position:fixed;width:1px;height:1px;opacity:0;border:0', src: URL.createObjectURL(b) });
-      f.addEventListener('load', () => { try { f.contentWindow.focus(); f.contentWindow.print(); } catch { window.open(f.src); } });
+      // (the dialog holds this page until it is closed)
+      f.addEventListener('load', () => { s.setHeld(true); try { f.contentWindow.focus(); f.contentWindow.print(); } catch { window.open(f.src); } finally { s.setHeld(false); } });
       document.body.append(f);
       setTimeout(() => { f.remove(); URL.revokeObjectURL(f.src); }, 600000);
     };

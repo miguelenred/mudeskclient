@@ -425,7 +425,7 @@ export class RdpSession {
       log: (msg) => this.#log(msg),
       note: (msg) => this.diag({ note: msg }),
       refresh: () => { if (g === this.gfx) this.refresh(); },   // (a video decoder lost or behind: a whole picture asked for)
-      mark: () => { if (g === this.gfx) this.worker?.postMessage({ cmd: 'mark' }); },   // (all before it drawn: the worker reads on)
+      mark: (at) => { if (g === this.gfx) this.worker?.postMessage({ cmd: 'mark', at }); },   // (all before it drawn: the worker reads on)
     });
   }
 
@@ -786,9 +786,18 @@ export class RdpSession {
     if (seen) this.refresh();
   }
 
+  /**
+   * The page is about to be held by a window of the browser's (its print dialog), or is back: the server does not draw
+   * meanwhile, as while no window of the session is seen. Before, all it drew waited in this page.
+   */
+  setHeld(on) {
+    this.held = on;
+    this.#visibility();
+  }
+
   /** Whether any window of the session is seen (this page's, or another screen's). */
   #seen() {
-    return [document, ...this.views.map((v) => v.canvas.ownerDocument || document)].some((d) => !d.hidden);
+    return !this.held && [document, ...this.views.map((v) => v.canvas.ownerDocument || document)].some((d) => !d.hidden);
   }
 
   #viewsChanged() {
@@ -2085,6 +2094,8 @@ export class RdpSession {
   #bindWindow() {
     const signal = (this.leaveWindow = new AbortController()).signal;
     document.addEventListener('visibilitychange', () => this.#visibility(), { signal });
+    globalThis.addEventListener?.('beforeprint', () => this.setHeld(true), { signal });
+    globalThis.addEventListener?.('afterprint', () => this.setHeld(false), { signal });
     // the network back while waiting to connect again (quietly, or between the tries): tried now
     globalThis.addEventListener?.('online', () => {
       if (this.stopped || this.worker || !this.again || !this.connectedOnce) return;

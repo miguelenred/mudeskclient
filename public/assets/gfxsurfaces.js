@@ -273,7 +273,7 @@ export class GfxSurfaces {
         if (this.batch) this.ended = true; else if (this.winsDirty) this.windows();
         this.ack(o.frame, this.decoded += o.n ?? 1);      // (n: that many in one, see GfxPipeline.onData)
         break;
-      case 'mark': this.mark?.(); break;
+      case 'mark': this.mark?.(o.at); break;
       case 'log': this.log(o.msg); break;
       case 'note': this.note(o.msg); break;
       case 'refresh': this.refresh?.(); break;

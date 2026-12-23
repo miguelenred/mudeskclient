@@ -53,23 +53,32 @@ let gfx = new GfxPipeline(gfxOut);
 // what went to the page and it has not drawn yet, in pixels, or in what takes it as long (some 1 ns each): a mark goes every
 // FLOW_MARK, answered once the page gets to it, and past FLOW_MAX in all nothing more is read until it does (the server waits,
 // as for any reader). Before, all of it waited in the page's memory: 2.7 MB of a hostile server's fills held the page for
-// minutes, and a page slower than its server fell further and further behind
+// minutes, and a page slower than its server fell further and further behind. Counted from the start, and a mark says up to
+// where: a reset of the decoders loses the marks they held, never what the page has yet to draw (each one let 64 million more)
 const FLOW_MAX = 1 << 26, FLOW_MARK = 1 << 22;
 const ORDER_PX = 4096, GLYPH_PX = 2048;                  // an order (or a piece of a graphics message), and each glyph of a text
-const flow = { load: 0, fresh: 0, marks: [], wake: null };
+const flow = { given: 0, marked: 0, drawn: 0, wake: null };
 function given(px) {
-  flow.load += px;
-  if ((flow.fresh += px) < FLOW_MARK) return;
-  flow.marks.push(flow.fresh);
-  flow.fresh = 0;
-  gfx.mark();
+  flow.given += px;
+  if (flow.given - flow.marked >= FLOW_MARK) mark();
 }
-function drawn() {                                       // (the page got to the oldest mark; or everything ends: read on)
-  flow.load -= flow.marks.shift() ?? 0;
+function mark() { gfx.mark(flow.marked = flow.given); }
+function drawn(upTo) {                                   // (the page got to that mark)
+  flow.drawn = Math.max(flow.drawn, upTo);
   flow.wake?.();
 }
-async function room() {
-  while (flow.load > FLOW_MAX && !ctrl.signal.aborted) await new Promise((r) => { flow.wake = r; });
+const behind = () => flow.given - flow.drawn > FLOW_MAX;
+// A page that answers nothing for STUCK ms is not slow but held, by a window of the browser's (its print dialog): the stream
+// is read on then, what comes waiting as it came (see unread). Before, nothing was read until the dialog closed, and the
+// web server ends an answer nobody takes in about a minute, the session with it
+const STUCK = 5000;
+async function room(reader) {
+  while (behind() && !ctrl.signal.aborted) {
+    const held = setTimeout(() => reader.ahead?.(true), STUCK);
+    await new Promise((r) => { flow.wake = r; });
+    clearTimeout(held);
+    reader.ahead?.(false);
+  }
   flow.wake = null;
   watch.data = Date.now();                               // (what came meanwhile was not looked at: no cut)
 }
@@ -126,12 +135,12 @@ function playCmd({ cmd, v }) {
 /** The gateway connected again (a guest joined a shared session): every decoder starts anew, as on a new connection. */
 function reset() {
   gfx.dispose();                                         // (AVC444's decoders too: their late pictures went to the new one)
-  Object.assign(flow, { load: 0, fresh: 0, marks: [] });   // (its marks went with it)
   // (the desktop the page asked for, too: before, lost here, the surfaces were measured against the output the server
   // declares alone once the connection was made again, a late redirection's or a guest's: four of 8192 x 8192 passed)
   const { stats, software, asked } = gfx;
   gfx = new GfxPipeline(gfxOut);
   Object.assign(gfx, { stats, software, asked });
+  mark();                                                // (one for all that went to the page: the old one's marks went with it)
   orders = new OrderParser();
   bulk = new CompressedStream();
   palette.fill(0);
@@ -214,6 +223,7 @@ function frame(type, d) {
   } else if (type !== 0 && type !== 6) {
     if (type === 2) {                                    // a Demand Active (also a reactivation): the orders' history starts anew
       bpp = d[4];
+      given((d[0] | (d[1] << 8)) * (d[2] | (d[3] << 8)));   // (the page clears a desktop of that size)
       maxBitmap = Math.min(1 << 26, (((d[0] | (d[1] << 8)) + 63) & ~63) * (((d[2] | (d[3] << 8)) + 63) & ~63));   // (desktops past that are refused)
       orders.resetState();
     }
@@ -259,7 +269,7 @@ async function read(reader) {
         if (![3, 6, 7, 13, 32].includes(buf[q])) Object.assign(play, { dirty: true, drawn: last });   // (not the state, a ping or sound)
       }
       if (play.on && buf[q] === 0 && n === 3 && buf[q + 5] === 101) play.whole = true;   // "end": all of it was read
-      if (flow.load > FLOW_MAX) await room();
+      if (behind()) await room(reader);
       frame(buf[q], buf.slice(q + 5, q + 5 + n));
       p += hs + n;
     }
@@ -287,36 +297,63 @@ function openWs(url, csrf, body) {
   });
 }
 
+/** What came of the stream and waits to be read ({value, done} or {error}), as a stream reader; `held`: its bytes. */
+function unread() {
+  const chunks = [];
+  let waiting = null;
+  const out = (x) => { if (x.error) throw x.error; return x; };
+  return {
+    held: 0,
+    give(x) {
+      if (waiting) { waiting(x); waiting = null; return; }
+      this.held += x.value?.length ?? 0;
+      chunks.push(x);
+    },
+    async read() {
+      if (!chunks.length) return out(await new Promise((r) => { waiting = r; }));
+      const x = chunks.shift();
+      this.held -= x.value?.length ?? 0;
+      return out(x);
+    },
+    clear() { chunks.length = this.held = 0; },
+  };
+}
+
+/** The answer's stream, read when read() asks, and on by itself while ahead(true), until MAX_FRAME waits. */
+function httpReader(body) {
+  const r = unread();
+  let on = false, asked = null, going = null;
+  const next = () => (asked ??= body.read().catch((error) => ({ error, done: true })).then((x) => { asked = null; r.give(x); return x; }));
+  return {
+    read() { if (!r.held) next(); return r.read(); },
+    ahead(yes) {
+      on = yes;
+      if (on) going ??= (async () => { while (on && r.held <= MAX_FRAME && !(await next()).done); })().then(() => { going = null; });
+    },
+  };
+}
+
 /**
  * The service's messages as a stream reader, for read(): binary ones are the frames, as over HTTP; a text one, the session
  * refused before its first frame (its answer, as HTTP would have given it: refusal), ends it. got: whether a frame came.
  */
 function wsReader(s) {
-  const chunks = [], waiting = [];
-  let held = 0;
-  const r = { refusal: null, got: false };
-  const give = (x) => (waiting.length ? waiting.shift()(x) : (held += x.value?.length ?? 0, chunks.push(x)));
+  const r = Object.assign(unread(), { refusal: null, got: false }), give = (x) => r.give(x);
   s.onmessage = (e) => {
     if (typeof e.data === 'string') { try { r.refusal = JSON.parse(e.data); } catch { r.refusal = {}; } give({ done: true }); return; }
-    if (held > MAX_FRAME) return;                        // (closing)
+    if (r.held > MAX_FRAME) return;                      // (closing)
     r.got = true;
     give({ value: new Uint8Array(e.data), done: false });
     // a WebSocket cannot be told to wait: more than MAX_FRAME not read yet (the page far behind, see FLOW_MAX), and it is
     // closed, as a network cut (connected again, the screen as it is now). Before, it all stayed here, without end
-    if (held > MAX_FRAME) {
+    if (r.held > MAX_FRAME) {
       postMessage({ t: 'log', msg: 'stream: 128 MB waiting to be drawn' });
-      chunks.length = 0;
+      r.clear();
       s.close();
       give({ done: true });
     }
   };
   s.onclose = s.onerror = () => give({ done: true });
-  r.read = () => {
-    if (!chunks.length) return new Promise((res) => waiting.push(res));
-    const x = chunks.shift();
-    held -= x.value?.length ?? 0;
-    return Promise.resolve(x);
-  };
   return r;
 }
 
@@ -339,7 +376,7 @@ function laneLook() {
 let ws = null;                                           // the session's WebSocket, when it came through the service
 
 onmessage = async ({ data }) => {
-  if (data.cmd === 'mark') { drawn(); return; }
+  if (data.cmd === 'mark') { drawn(data.at); return; }
   if (data.cmd === 'stop') { ctrl?.abort(); ws?.close(); play.ack?.(); flow.wake?.(); for (const r of gfx.idlers.splice(0)) r(); clearInterval(diag); clearInterval(rate); clearInterval(watch.timer); return; }
   if (data.cmd === 'watch') { watch.ms = data.ms; watch.look = Date.now(); watch.timer ||= setInterval(look, 500); return; }
   if (data.cmd === 'send') { send(data); return; }       // (input, through the service)
@@ -387,7 +424,7 @@ onmessage = async ({ data }) => {
         ({ error: end, reason } = await res.json().catch(() => ({})));   // the gateway's refusal: 'auth', 'csrf', 'pending'... (and why)
         throw new Error('http ' + res.status);
       }
-      await read(res.body.getReader());
+      await read(httpReader(res.body.getReader()));
     }
   } catch (e) {
     err = String(e.message || e);

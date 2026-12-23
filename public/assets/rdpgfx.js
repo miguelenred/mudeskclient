@@ -747,7 +747,7 @@ export class GfxPipeline {
   }
 
   /** A mark after every operation given so far: the page says when it gets to it (stream-worker.js's flow). */
-  mark() { this.#out({ op: 'mark' }); }
+  mark(at) { this.#out({ op: 'mark', at }); }
 
   /** Once every operation given so far went out (the video frames being decoded among them). */
   idle() {

@@ -380,11 +380,11 @@ const patBlt = [0x01, 0x0f, ...i16(1), ...i16(2), ...i16(3), ...i16(4)];   // no
   // held it for minutes, its memory growing); answered, it reads on, to the end, all drawn; stopped while it waits, it ends;
   // the wait is no cut of the network
   const fill = pdu(4, [1, 0, 1, 2, 3, 255, ...le(1, 2), 0, 0, 0, 0, ...le(1920, 2), ...le(1080, 2)]);
-  const flood = async (tag, page) => {
-    const posted = [], start = [frame(9, gfxMsg(reset(1920, 1080), surface(1920, 1080)))], fills = Array.from({ length: 60 }, () => frame(9, gfxMsg(...Array(8).fill(fill))));
+  const start = [frame(9, gfxMsg(reset(1920, 1080), surface(1920, 1080)))], fills = (n = 60) => Array.from({ length: n }, () => frame(9, gfxMsg(...Array(8).fill(fill))));
+  const flood = async (tag, page, parts = [...start, ...fills()]) => {
+    const posted = [];
     globalThis.postMessage = (m) => { posted.push(m); page?.(m); };
     await import(`../public/assets/stream-worker.js?${tag}`);
-    const parts = [...start, ...fills];
     globalThis.fetch = async (u, o) => ({ ok: true, body: { getReader: () => ({ read: () => new Promise((res, rej) => {
       if (o.signal.aborted) return rej(new Error('aborted'));
       return res(parts.length ? { value: parts.shift(), done: false } : { done: true });
@@ -392,17 +392,52 @@ const patBlt = [0x01, 0x0f, ...i16(1), ...i16(2), ...i16(3), ...i16(4)];   // no
     const done = globalThis.onmessage({ data: { url: 'https://gateway.test/rdp.php?a=stream', headers: {}, body: '' } });
     const wait = (ms) => Promise.race([done.then(() => 'ended'), new Promise((r) => setTimeout(() => r('waiting'), ms))]);
     const count = () => posted.filter((m) => m.t === 'gfx').flatMap((m) => m.ops).filter((o) => o.op === 'fill').length;
-    return { posted, wait, count };
+    return { posted, wait, count, left: () => parts.length };
   };
   const deaf = await flood('deaf');
   const stuck = [await deaf.wait(300), deaf.count()];
   globalThis.onmessage({ data: { cmd: 'stop' } });
   stuck.push(await deaf.wait(300));
   const answer = globalThis.queueMicrotask;
-  const near = await flood('near', (m) => { for (const o of m.ops || []) if (o.op === 'mark') { const f = globalThis.onmessage; answer(() => f({ data: { cmd: 'mark' } })); } });
+  const near = await flood('near', (m) => { for (const o of m.ops || []) if (o.op === 'mark') { const f = globalThis.onmessage; answer(() => f({ data: { cmd: 'mark', at: o.at } })); } });
   const read = [await near.wait(3000), near.count()];
   eq('stream worker: a page that does not draw what it was given holds the reading, stopped or not; one that does, nothing lost', [stuck, read],
     [['waiting', 32, 'ended'], ['ended', 480]]);
+  // the decoders started anew again and again (frame 14: a hostile computer that sends its client elsewhere all the time),
+  // or a new size of the desktop, 64 million pixels to clear: what the page has not drawn yet counts all the same (before,
+  // each reset let 64 million more of pixels in, and a new size was nothing)
+  const again = await flood('again', null, Array.from({ length: 20 }, () => [...start, ...fills(1), frame(14, [])]).flat());
+  const resets = [await again.wait(300), again.count()];
+  globalThis.onmessage({ data: { cmd: 'stop' } });
+  await again.wait(300);
+  const sizes = await flood('sizes', null, Array.from({ length: 50 }, () => frame(2, [...le(8192, 2), ...le(8192, 2), 16, 0])));
+  const cleared = [await sizes.wait(300), sizes.posted.filter((m) => m.type === 2).length];
+  globalThis.onmessage({ data: { cmd: 'stop' } });
+  await sizes.wait(300);
+  eq('stream worker: the decoders started anew, or the desktop\'s size changed, count in what the page has to draw', [resets, cleared], [['waiting', 32], ['waiting', 1]]);
+  // a page held by a window of the browser's (its print dialog) answers nothing: the stream read on 5 s later, kept as it
+  // came, 128 MB at most, and drawn once the page is back, nothing lost. Before, it was not read until then, and the web
+  // server ended it, and the session, in about a minute
+  const setTimeout0 = globalThis.setTimeout;
+  globalThis.setTimeout = (f, ms, ...a) => setTimeout0(f, ms === 5000 ? 150 : ms, ...a);
+  const held5 = await flood('held5');
+  const dialog = [await held5.wait(100), held5.left() > 0, await held5.wait(300), held5.left(), held5.count()];
+  globalThis.onmessage({ data: { cmd: 'mark', at: Infinity } });
+  dialog.push(await held5.wait(1000), held5.count());
+  // (more than that; back for a moment, still far behind, and held again; and another dialog once the page got to what it
+  // had: read on again, 8 more, what they take to look at counted too)
+  const lots = Array(20).fill(frame(6, new Uint8Array(16 << 20))), full = await flood('full', null, [...start, ...fills(5), ...lots, ...fills(6), ...lots]);
+  const until = async (left) => { for (let i = 0; i < 100 && full.left() !== left; i++) await full.wait(100); return [await full.wait(300), full.left()]; };
+  dialog.push(...await until(38));
+  globalThis.onmessage({ data: { cmd: 'mark', at: 1 } });
+  await full.wait(400);
+  globalThis.onmessage({ data: { cmd: 'mark', at: full.posted.flatMap((m) => m.ops || []).findLast((o) => o.op === 'mark').at } });
+  dialog.push(...await until(18));
+  globalThis.onmessage({ data: { cmd: 'stop' } });
+  await full.wait(300);
+  globalThis.setTimeout = setTimeout0;
+  eq('stream worker: a page held by a dialog of the browser: the stream read on, 128 MB of it at most, nothing lost once it is back', dialog,
+    ['waiting', true, 'waiting', 0, 32, 'ended', 480, 'waiting', 38, 'waiting', 18]);
   globalThis.fetch = fetch0;
 }
 process.exit(fail ? 1 : 0);

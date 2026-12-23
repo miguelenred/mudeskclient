@@ -589,7 +589,8 @@ const leftHeld = (ev) => ev.filter((e) => e === 'mouse:9000').length > ev.filter
     JSON.stringify(resets) === JSON.stringify([['1:5,7,7,7,9,9'], ['14:', '1:5,9,9']]), JSON.stringify(resets));
 
   // a recording played (frames with their time, [u32 ms][u8 type][u32 length][payload]): at its pace, times the speed; what
-  // comes before `from` at once; paused and played again from the page; its position told, and its end
+  // comes before `from` at once; paused and played again from the page; its position told, and its end. On the test's own
+  // clock (in real time, a busy computer was always late)
   const timed = (list) => {
     const parts = list.map(([ms, json]) => {
       const d = new TextEncoder().encode(json), u = new Uint8Array(9 + d.length), dv = new DataView(u.buffer);
@@ -602,44 +603,37 @@ const leftHeld = (ev) => ev.filter((e) => e === 'mouse:9000').length > ev.filter
   const playFor = async (o, during) => {
     globalThis.fetch = async () => timed([[0, '{"a":0}'], [100, '{"a":100}'], [200, '{"a":200}']]);
     posted.length = 0;
+    const clock = testClock({ now: true });
     const t0 = performance.now(), at = [];
     const seen = new Proxy(posted, { set: (a, k, v) => { if (v?.t === 'frame') at.push(Math.round(performance.now() - t0)); a[k] = v; return true; } });
     globalThis.postMessage = (m) => seen.push(m);
     const done = globalThis.onmessage({ data: { url: 'https://gateway.test/rdp.php?a=replay', headers: {}, body: '', timed: true, ...o } });
-    await during?.();
-    await Promise.race([done, new Promise((r) => setTimeout(r, 3000))]);   // (a worker that never ends: said, not waited for)
+    await during?.(clock);
+    let over = false;
+    done.then(() => { over = true; });
+    for (let i = 0; i < 300 && !over; i++) await clock.advance(10);   // (a worker that never ends: said, not waited for)
+    const ended = Math.round(performance.now() - t0);
     globalThis.onmessage({ data: { cmd: 'stop' } });
+    clock.restore();
     globalThis.postMessage = (m) => posted.push(m);
-    return { at, frames: posted.filter((m) => m.t === 'frame').length, end: posted.filter((m) => m.t === 'pos').at(-1) };
+    return { at, ended, end: posted.filter((m) => m.t === 'pos').at(-1) };
   };
-  // (times measured on a busy computer can come late: measured again, up to 3 times; a pace that is wrong fails all of them)
-  const paced = async () => ({
-    normal: await playFor({ from: 0, speed: 1 }),
-    fast: await playFor({ from: 0, speed: 4 }),
-    jump: await playFor({ from: 150, speed: 1 }),
-    paused: (await playFor({ from: 0, speed: 1 }, async () => {
-      await new Promise((r) => setTimeout(r, 20));
-      globalThis.onmessage({ data: { cmd: 'pause' } });
-      await new Promise((r) => setTimeout(r, 300));
-      globalThis.onmessage({ data: { cmd: 'play' } });
-    })).at,
-  });
-  const onPace = ({ normal, fast, jump, paused }) => normal.frames === 3 && normal.at[2] >= 190 && normal.at[2] < 400 && fast.at[2] >= 45
-    && fast.at[2] < 150 && jump.at[1] < 40 && jump.at[2] >= 40 && jump.at[2] < 150 && paused[2] >= 480 && normal.end?.done === true && normal.end?.ms === 200;
-  let pacing = await paced();
-  for (let i = 1; i < 3 && !onPace(pacing); i++) pacing = await paced();
-  let stoppedIn = null;
-  const stopped = await playFor({ from: 0, speed: 1 }, async () => {
-    await new Promise((r) => setTimeout(r, 20));
+  const normal = await playFor({ from: 0, speed: 1 }), fast = await playFor({ from: 0, speed: 4 }), jump = await playFor({ from: 150, speed: 1 });
+  const paused = await playFor({ from: 0, speed: 1 }, async (clock) => {
+    await clock.advance(20);
     globalThis.onmessage({ data: { cmd: 'pause' } });
-    const t = performance.now();
-    globalThis.onmessage({ data: { cmd: 'stop' } });   // the page left the player while paused
-    stoppedIn = t;
+    await clock.advance(300);
+    globalThis.onmessage({ data: { cmd: 'play' } });
   });
-  stoppedIn = performance.now() - stoppedIn;
-  check('worker: a recording stopped while paused ends at once (its worker went on for ever)', stopped.frames === 1 && stoppedIn < 500, JSON.stringify({ stopped, stoppedIn }));
+  const stopped = await playFor({ from: 0, speed: 1 }, async (clock) => {
+    await clock.advance(20);
+    globalThis.onmessage({ data: { cmd: 'pause' } });
+    globalThis.onmessage({ data: { cmd: 'stop' } });   // the page left the player while paused
+  });
+  check('worker: a recording stopped while paused ends at once (its worker went on for ever)', stopped.at.length === 1 && stopped.ended < 500, JSON.stringify(stopped));
   check('worker: a recording at its pace (times the speed), from a point at once, paused and played again; its end told',
-    onPace(pacing), JSON.stringify(pacing));
+    [normal, fast, jump, paused].map((x) => x.at.join()).join(' | ') === '0,100,200 | 0,25,50 | 0,0,50 | 0,400,500' && normal.end?.done === true && normal.end?.ms === 200,
+    JSON.stringify({ normal, fast, jump, paused }));
 
   // made into a video: as fast as it goes; a picture asked for (at the time of the last thing drawn, 1/15 s after the one
   // before at least, the first at 0) before a frame when something was drawn since, the next frames only once the page took

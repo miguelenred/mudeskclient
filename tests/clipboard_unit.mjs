@@ -406,15 +406,19 @@ check('remote image not sent back when the window gets the focus', uploads.lengt
   const text = new TextDecoder().decode(zip);
   check('clipboard ZIP: names safe whatever unzips it', JSON.stringify(names.map(zipName)) === JSON.stringify(['Startup/run.bat', '______evil.exe_Zone', 'a/_CON.txt/b_stream', 'x_y_z_.lnk', '', '\u65e5\u672c/a.txt'])
     && !text.includes('..') && text.includes('Startup/run.bat') && text.includes('a/_CON.txt/b_stream'), JSON.stringify(names.map(zipName)));
-  // every look-alike of / \ : . that a code page of Windows turns into the real one (six were left as they were), and the
-  // marks that change the text's direction; names of any language, accents, emoji and their joiners as they were
-  const bad = ['\u2024\u2024\\\u2024\u2024\\Startup\\run.bat', '..\u2216..\u2216x.bat', 'C\u2236\u2216Users\u2216x.bat', 'C\u0589x', '\u2026\u2026\\x', 'a\u00b4b',
-    'x\u202efdp.exe', '\u2067a\u2069', '..\u2216..', '\u2216\u2216192.0.2.1\u2216s'].map(zipName);
+  // a look-alike of / \ : . that a code page of Windows turns into the real one leads no name out of its folder, to a drive,
+  // another stream or a device, and the marks that change the text's direction go; any other name as it was, of any language,
+  // with accents, emoji and their joiners, and with those same characters where they do no harm (as Files::zipName)
+  const bad = { '\u2024\u2024\\\u2024\u2024\\Startup\\run.bat': '__/__/Startup/run.bat', '..\u2216..\u2216x.bat': '.._.._x.bat', 'a\xb4..\xb4..\xb4x.bat': 'a_.._.._x.bat', '.\u2026': '._', '\u2026': '_',
+    '\u2026\u2026\\x': '__/x', '..\u2216..': '.._', 'C\u2236\u2216Users\u2216x.bat': 'C__Users_x.bat', 'C\u0589x': 'C_x', 'C\u2026\\x.bat': 'C_/x.bat', '\u2216\u2216192.0.2.1\u2216s': '__192.0.2.1_s',
+    'x.pdf\u2236Zone.Identifier': 'x.pdf_Zone.Identifier', 'nul\u2026txt': 'nul_txt', 'a\u2216con\u2024txt': 'a_con_txt', 'NUL\u3000.txt': '_NUL\u3000.txt', 'x\u202efdp.exe': 'xfdp.exe', '\u2067a\u2069': 'a',
+    '.\u202a.\\\u202e..\\x': 'x', 'C\u2066ON': '_CON' };
   const odd = ['Informe a\u00f1o 2026 (\u00f1, \u00fc, \u00e7).pdf', '\u65e5\u672c\u8a9e\u30fb\u30c6\u30b9\u30c8.txt', '\u{1f469}\u200d\u{1f4bb} notes.md', '\u200f\u05e2\u05d1\u05e8\u05d9\u05ea.txt', 'e\u0301.txt',
-    'a \u2013 b \u2014 c.txt', 'it\'s \u00ab50 %\u00bb \u2022 #1 & co.txt', '\u540d'.repeat(255)];
-  check('ZIP names: none of the look-alikes Windows turns into / \\ : . and no change of the text\'s direction; any other name as it was',
-    JSON.stringify(bad) === JSON.stringify(['__/__/Startup/run.bat', '.._.._x.bat', 'C__Users_x.bat', 'C_x', '__/x', 'a_b', 'x_fdp.exe', '_a_', '.._', '__192.0.2.1_s'])
-    && JSON.stringify(odd.map(zipName)) === JSON.stringify(odd), JSON.stringify([bad, odd.map(zipName)]));
+    'a \u2013 b \u2014 c.txt', 'it\'s \u00ab50 %\u00bb \u2022 #1 & co.txt', '\u540d'.repeat(255), 'Informe final\u2026.pdf', 'D\xb4Angelo.docx', 'M\xfasica de los 90\xb4', '\u2026y m\xe1s.txt',
+    '\u0532\u0561\u0580\u0587\u0589.txt', 'v1\u20242 notes.txt'];
+  const got = Object.fromEntries(Object.keys(bad).map((n) => [n, zipName(n)]));
+  check('ZIP names: no look-alike Windows turns into / \\ : . leads one elsewhere, and no change of the text\'s direction; any other name as it was',
+    JSON.stringify(got) === JSON.stringify(bad) && JSON.stringify(odd.map(zipName)) === JSON.stringify(odd), JSON.stringify([got, odd.map(zipName)]));
 }
 
 console.log(failed ? `\n${failed} failed` : '\nAll tests passed');

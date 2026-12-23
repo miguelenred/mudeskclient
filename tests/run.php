@@ -2383,28 +2383,35 @@ check('ZIP names: device names with spaces before the extension made harmless to
     array_map([MuDesk\Files::class, 'zipName'], ['nul .txt', 'CON  .log', 'com1 .txt', 'NUL.txt', 'a/aux .c/b', 'nula .txt', 'console.txt']),
     ['_nul .txt', '_CON  .log', '_com1 .txt', '_NUL.txt', 'a/_aux .c/b', 'nula .txt', 'console.txt']);
 // every look-alike of / \ : . that a code page of Windows turns into the real one: six were left as they were, and an unzipper
-// using Windows' older text functions wrote "..∖..∖x.bat" two folders up. The marks that change the text's direction too
-// ("x\u{202E}fdp.exe" read as "xexe.pdf"). Names of any language, accents, emoji and their joiners as they were
-$znOdd = ['Informe año 2026 (ñ, ü, ç).pdf', '日本語・テスト.txt', '👩‍💻 notes.md', "\u{200F}עברית.txt", "e\u{301}.txt", 'a – b — c.txt', "it's «50 %» • #1 & co.txt", str_repeat('名', 255)];
-check('ZIP names: none of the look-alikes Windows turns into / \ : . and no change of the text\'s direction; any other name as it was',
-    [array_map([MuDesk\Files::class, 'zipName'], ["\u{2024}\u{2024}\\\u{2024}\u{2024}\\Startup\\run.bat", "..\u{2216}..\u{2216}x.bat", "C\u{2236}\u{2216}Users\u{2216}x.bat",
-        "C\u{589}x", "\u{2026}\u{2026}\\x", "a\u{B4}b", "x\u{202E}fdp.exe", "\u{2067}a\u{2069}", "..\u{2216}..", "\u{2216}\u{2216}192.0.2.1\u{2216}s"]),
-        array_map([MuDesk\Files::class, 'zipName'], $znOdd)],
-    [['__/__/Startup/run.bat', '.._.._x.bat', 'C__Users_x.bat', 'C_x', '__/x', 'a_b', 'x_fdp.exe', '_a_', '.._', '__192.0.2.1_s'], $znOdd]);
-// ... and a name changed so never takes another's: "a…b.txt" and "a_b.txt" of one folder were one file once unzipped, the other lost
+// using Windows' older text functions wrote "..∖..∖x.bat" two folders up; a drive, another stream of a file, a device and the
+// folder itself the same way. The marks that change the text's direction go ("x\u{202E}fdp.exe" was read as "xexe.pdf")
+$znBad = ["\u{2024}\u{2024}\\\u{2024}\u{2024}\\Startup\\run.bat" => '__/__/Startup/run.bat', "..\u{2216}..\u{2216}x.bat" => '.._.._x.bat', "a\u{B4}..\u{B4}..\u{B4}x.bat" => 'a_.._.._x.bat',
+    "a\u{2216}\u{2026}\u{2024}\u{2216}x" => 'a____x', ".\u{2026}" => '._', "\u{2026}" => '_', "\u{2026}\u{2026}\\x" => '__/x', "..\u{2216}.." => '.._', "x\u{2216}. \u{2024}\u{2216}y" => 'x_. __y',
+    "C\u{2236}\u{2216}Users\u{2216}x.bat" => 'C__Users_x.bat', "C\u{589}x" => 'C_x', "C\u{2026}\\Users\\x.bat" => 'C_/Users/x.bat', "\u{FF23}\u{2026}x.bat" => "\u{FF23}_x.bat",
+    "\u{2216}\u{2216}192.0.2.1\u{2216}s" => '__192.0.2.1_s', "\u{B4}x.bat" => '_x.bat', "x.pdf\u{2236}Zone.Identifier" => 'x.pdf_Zone.Identifier', "x.exe\u{589}\u{589}\$DATA" => 'x.exe__$DATA',
+    "nul\u{2026}txt" => 'nul_txt', "a\u{2216}con\u{2024}txt" => 'a_con_txt', "NUL\u{3000}.txt" => "_NUL\u{3000}.txt",
+    "x\u{202E}fdp.exe" => 'xfdp.exe', "\u{2067}a\u{2069}" => 'a', ".\u{202A}.\\\u{202E}..\\x" => 'x', "C\u{2066}ON" => '_CON', "\u{202E}" => '', "a\xFF\u{2026}" => '_'];
+check('ZIP names: no look-alike Windows turns into / \ : . leads one out of its folder, to a drive, a stream or a device, nor any mark changes the text\'s direction',
+    array_combine(array_keys($znBad), array_map([MuDesk\Files::class, 'zipName'], array_keys($znBad))), $znBad);
+// ... and any other name as it was: of any language, with accents, emoji and their joiners, and with those same characters where
+// they do no harm (for a while they were always changed: "Informe final_.pdf", "D_Angelo.docx")
+$znOdd = ['Informe año 2026 (ñ, ü, ç).pdf', '日本語・テスト.txt', '👩‍💻 notes.md', "\u{200F}עברית.txt", "e\u{301}.txt", 'a – b — c.txt', "it's «50 %» • #1 & co.txt", str_repeat('名', 255),
+    'Informe final….pdf', 'D´Angelo.docx', 'Música de los 90´', 'Capítulo 1… el inicio', 'Отчёт….xlsx', '…y más.txt', '.config…', 'Բարև։.txt', 'v1․2 notes.txt', 'n´t… (2).tar.gz', 'constancia….pdf'];
+check('ZIP names: any other name as it was, those of any language and "Informe final….pdf" or "D´Angelo.docx" too', array_map([MuDesk\Files::class, 'zipName'], $znOdd), $znOdd);
+// ... and a name changed so never takes another's: "a：b.txt" and "a_b.txt" of one folder were one file once unzipped, the other lost
 check('ZIP names: no two files with the same one, those left alone keep theirs',
-    [MuDesk\Files::zipNames(['a…b.txt', 'a_b.txt', 'A´B.txt', 'a_b (2).txt', 'x…', '1', 'x_', "\x01", '…', 'C', 'c', 'n.tar.gz', 'n.tar.gz', '.a…', '.a_']),
-     MuDesk\Files::zipNames(['d…', 'd…\a…b.txt', 'd_', 'd_\a_b.txt', 'd_\a_b.txt', 'd´'], [true, false, true, false, false, false])],
+    [MuDesk\Files::zipNames(['a：b.txt', 'a_b.txt', 'A／B.txt', 'a_b (2).txt', 'x：', '1', 'x_', "\x01", '…', 'C', 'c', 'n.tar.gz', 'n.tar.gz', '.a：', '.a_']),
+     MuDesk\Files::zipNames(['d：', 'd：\a：b.txt', 'd_', 'd_\a_b.txt', 'd_\a_b.txt', 'd／'], [true, false, true, false, false, false])],
     [['a_b (3).txt', 'a_b.txt', 'A_B (4).txt', 'a_b (2).txt', 'x_ (2)', '1', 'x_', '_', '_ (2)', 'C', 'c', 'n.tar.gz', 'n.tar (2).gz', '.a_ (2)', '.a_'],
      ['d_', 'd_/a_b (2).txt', 'd_', 'd_/a_b.txt', 'd_/a_b (3).txt', 'd_ (2)']]);
 mkdir("$fr/a/odd/in∖..∖up", 0700, true);
-foreach (['..∖..∖x.bat', 'a…b.txt', 'a_b.txt', 'in∖..∖up/y.txt', 'in_.._up'] as $znF) {
+foreach (['..∖..∖x.bat', 'a：b.txt', 'a_b.txt', 'in∖..∖up/y.txt', 'in_.._up', 'D´Angelo….docx'] as $znF) {
     file_put_contents("$fr/a/odd/$znF", $znF);
 }
 $znE = MuDesk\Files::zipEntries('fxtest', 'a', ['odd']) ?: [];
 check('file manager: a ZIP\'s names clean of look-alikes at every level, each with its own file',
     array_map(static fn(array $e): ?string => $e[1] === null ? null : file_get_contents($e[1]), array_column($znE, null, 0)),
-    ['odd/' => null, 'odd/.._.._x.bat' => '..∖..∖x.bat', 'odd/a_b.txt' => 'a_b.txt', 'odd/a_b (2).txt' => 'a…b.txt', 'odd/in_.._up' => 'in_.._up',
+    ['odd/' => null, 'odd/.._.._x.bat' => '..∖..∖x.bat', 'odd/a_b.txt' => 'a_b.txt', 'odd/a_b (2).txt' => 'a：b.txt', 'odd/D´Angelo….docx' => 'D´Angelo….docx', 'odd/in_.._up' => 'in_.._up',
      'odd/in_.._up (2)/' => null, 'odd/in_.._up (2)/y.txt' => 'in∖..∖up/y.txt']);
 MuDesk\Files::delete('fxtest', "$fr/a/odd");
 file_put_contents("$fr/a/up/one/two/ñ.bin", random_bytes(70000));
@@ -6033,12 +6040,12 @@ MuDesk\Rdp\Cliprdr::$filesMax = 65535;
 check('clipboard: remote file names safe in a ZIP (look-alikes, streams, devices, what Windows refuses); at most what a ZIP holds',
     [$kNames, count(json_decode(substr((string)$kf[count($kf) - 1], 1), true) ?? [])],
     [['______evil.exe_Zone', 'a\_CON.txt\b_stream', 'x_y_z_.lnk', '_'], 3]);
-// ... all those a code page of Windows turns into the real ones (six were left as they were); two files never with one name
+// ... all those a code page of Windows turns into the real ones, where they lead elsewhere (six were left as they were); two files never with one name
 [$kc, $k, $kf] = $mkClip();
 $k->onData($flist(pack('V', 0xC0A0) . $lname('FileGroupDescriptorW')));
-$k->onData($resp(pack('V', 4) . implode('', array_map(static fn(string $n): string => $fdesc(Text::toUtf16($n)), ["..\u{2216}..\u{2216}evil.bat", 'd\a…b.txt', 'd\a_b.txt', "C\u{2236}\u{2216}x\u{202E}cod.exe"]))));
-check('clipboard: remote file names without any of the look-alikes of Windows\' code pages, each file with its own',
-    array_column(json_decode(substr((string)$kf[count($kf) - 1], 1), true) ?? [], 'name'), ['.._.._evil.bat', 'd\a_b (2).txt', 'd\a_b.txt', 'C__x_cod.exe']);
+$k->onData($resp(pack('V', 5) . implode('', array_map(static fn(string $n): string => $fdesc(Text::toUtf16($n)), ["..\u{2216}..\u{2216}evil.bat", 'd\a：b.txt', 'd\a_b.txt', "C\u{2236}\u{2216}x\u{202E}cod.exe", 'D´Angelo….docx']))));
+check('clipboard: no remote file name led elsewhere by the look-alikes of Windows\' code pages, each file with its own',
+    array_column(json_decode(substr((string)$kf[count($kf) - 1], 1), true) ?? [], 'name'), ['.._.._evil.bat', 'd\a_b (2).txt', 'd\a_b.txt', 'C__xcod.exe', 'D´Angelo….docx']);
 // ... a copy's audit line (from the server or the browser) and a download's: how many files there were, and every name, each
 // cut to 260 characters, while the line holds them (64 KB); past it, the first that fit, to the last. Before (1.5.0), every
 // name: a hostile server's 55,000 (each of 259 characters) wrote a line of 40 MB, which every sign-in then read back whole

@@ -382,29 +382,69 @@ final class Files
 
     /**
      * A path made safe as a name inside a ZIP, whatever unzips it and on whatever system: each name without control
-     * characters, without what Windows refuses (< > : " | ? *, a trailing dot or space, a device such as CON or COM1),
+     * characters, without what Windows refuses (< > : " | ? *, a trailing dot or space, a device such as CON or COM1) and
      * without the look-alikes of / \ : . that unzippers using Windows' older text functions turn into the real ones, so that
-     * an extraction went outside its folder (reported against other RDP clients' clipboards; all those of the code pages
-     * Windows gives to any language), and without the marks that change the text's direction (a name ending in "fdp.exe" read
-     * as ending in "exe.pdf"); each of them made "_", "." and ".." left out, "/" between names. Used, through zipNames, for the
-     * names a remote computer gives (clipboard files) and the shared folder's (which that computer writes too).
+     * an extraction went outside its folder (reported against other RDP clients' clipboards); each of them made "_", "." and
+     * ".." left out, "/" between names. The look-alikes people write (ALIKE: "Informe final….pdf") only where the name would
+     * go astray with them. The marks that change the text's direction are taken out (a name ending in "fdp.exe" read as ending
+     * in "exe.pdf"). Used, through zipNames, for the names a remote computer gives (clipboard files) and the shared folder's
+     * (which that computer writes too).
      */
     public static function zipName(string $path): string
     {
         $parts = [];
-        foreach (preg_split('~[\\\\/]+~', $path, -1, PREG_SPLIT_NO_EMPTY) ?: [] as $p) {
-            $p = rtrim(preg_replace('~[\x00-\x1F\x7F<>:"|?*\x{A5}\x{B4}\x{589}\x{2024}\x{2026}\x{202A}-\x{202E}\x{2044}\x{2066}-\x{2069}\x{20A9}\x{2215}\x{2216}\x{2236}\x{FE68}\x{FF0E}\x{FF0F}\x{FF1A}\x{FF3C}]~u', '_', $p) ?? '_', '. ');
+        foreach (explode('/', strtr($path, '\\', '/')) as $p) {
+            $odd = preg_match(self::ODD, $p) !== 0;            // (most names have none; false: not UTF-8)
+            $p   = rtrim($odd ? preg_replace(self::NEVER, ['', '_'], $p) ?? '_' : $p, '. ');
             if ($p !== '') {
-                // (spaces before its dot too, as clean() takes them: "nul .txt" is the device; before, it was left as it was)
-                $parts[] = preg_match('~^(CON|PRN|AUX|NUL|COM[0-9\x{B9}\x{B2}\x{B3}]|LPT[0-9\x{B9}\x{B2}\x{B3}]|CONIN\$|CONOUT\$|CLOCK\$) *(\..*)?$~iu', $p) ? "_$p" : $p;
+                $p = $odd && self::astray($p) ? str_replace(array_keys(self::ALIKE), '_', $p) : $p;
+                $parts[] = preg_match(self::DEVICE, $p) ? "_$p" : $p;
             }
         }
         return implode('/', $parts);
     }
 
+    /** The marks that change the text's direction, and what else a name in a ZIP never has (made "_"), as an expression's class. */
+    private const MARKS = '\x{202A}-\x{202E}\x{2066}-\x{2069}';
+    private const UNFIT = '\x00-\x1F\x7F<>:"|?*\x{A5}\x{2044}\x{20A9}\x{2215}\x{FE68}\x{FF0E}\x{FF0F}\x{FF1A}\x{FF3C}';
+    private const NEVER = ['~[' . self::MARKS . ']~u', '~[' . self::UNFIT . ']~u'];
+    /** All of them and ALIKE's, looked for at once. */
+    private const ODD = '~[' . self::MARKS . self::UNFIT . '\x{B4}\x{589}\x{2024}\x{2026}\x{2216}\x{2236}]~u';
+
+    /** A device's name for Windows (spaces before its dot too, as clean() takes them: "nul .txt" is the device; those its code pages make one too). */
+    private const DEVICE = '~^(CON|PRN|AUX|NUL|COM[0-9\x{B9}\x{B2}\x{B3}]|LPT[0-9\x{B9}\x{B2}\x{B3}]|CONIN\$|CONOUT\$|CLOCK\$)[ \x{2000}-\x{200A}\x{3000}]*(\..*)?$~iu';
+
+    /** What the code pages Windows gives to any language turn these into, where they have not got them (measured with its own function). */
+    private const ALIKE = ["\u{B4}" => '/', "\u{2216}" => '/', "\u{589}" => ':', "\u{2236}" => ':', "\u{2024}" => '.', "\u{2026}" => '.'];
+
+    /**
+     * Whether the name $p of a file or folder, its look-alikes turned into the real ones, leaves its folder ("..", a "/" at its
+     * start, a drive), writes in another stream of a file or is a device. "…" is ":" in the older Russian and Serbian pages:
+     * looked at for a drive alone, as the stream it makes there of "Informe final….pdf" stays with that file. A ":" next to
+     * Armenian letters (whose full stop is one of them) writes nothing: no page has those, and "?", which they turn into, is
+     * in no file's name.
+     */
+    private static function astray(string $p): bool
+    {
+        $real = strtr($p, self::ALIKE);
+        if ($real === $p) {
+            return false;
+        }
+        // (a drive: one letter, or what a page turns into one)
+        if ($real[0] === '/' || preg_match('~^[A-Za-z\x{A9}\x{AE}\x{B0}\x{B5}\x{C0}-\x{24F}\x{2122}\x{221A}\x{266A}\x{266B}\x{FF21}-\x{FF5A}][\x{589}\x{2026}\x{2236}]~u', $p)) {
+            return true;
+        }
+        foreach (explode('/', $real) as $n) {
+            if (preg_match('~^[. ]*\.[. ]*$~', $n) || preg_match(self::DEVICE, $n) || str_contains($n, ':') && !preg_match('~[\x{531}-\x{588}]~u', $n)) {
+                return true;
+            }
+        }
+        return false;
+    }
+
     /**
      * The names $paths as zipName makes them ("_" when nothing is left), no two files with the same one: a name it had to
-     * change may be another's ("a…b" and "a_b"), and once unzipped one of them was lost. Those left alone keep theirs; a
+     * change may be another's ("a：b" and "a_b"), and once unzipped one of them was lost. Those left alone keep theirs; a
      * changed one that is taken, whatever its case, and one given twice take " (2)", " (3)"… before their extension.
      * Folders ($dirs[i] true) with the same name are one.
      * @param list<string> $paths

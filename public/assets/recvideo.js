@@ -4,7 +4,7 @@
 
 import { RdpSession } from './session.js';
 import { WebmWriter } from './webm.js';
-import { decodeAudio, micFormat } from './audio.js';
+import { decodeAudio, micFormat, turn } from './audio.js';
 import { drawPicture } from './pagerec.js';
 
 const RATE = 48000;                                      // Opus's own rate: the sound is taken to it
@@ -83,9 +83,9 @@ export class Resampler {
 /**
  * The recording's sound on one line of time at 48 kHz, stereo: the session's (frame 7) and the user's microphone (frames 13
  * and 32), each piece placed at its time, right after the one before of its own while it comes in time (as the session's
- * page plays them, see audio.js), apart from it after a pause or a lag; what is placed over something adds up, as it
- * would sound. What lies before the time the pictures (or the sound) reached is final: given to the encoder (silence
- * where there was none).
+ * page plays them, see `turn` in audio.js), at its own after a pause, and in place of what waited when it comes late
+ * (before, over it: a burst of sound was in the video several times at once). The two add up. What lies before the time the
+ * pictures (or the sound) reached is final: given to the encoder (silence where there was none).
  *
  * Given as the encoder takes it: while it holds SOUND_QUEUE seconds (queued(), its encodeQueueSize), the rest waits here
  * in order (silence as its length only) and goes on by itself as the encoder takes some (wait(): until it did); drain()
@@ -100,11 +100,10 @@ export class SoundLine {
     this.backlog = [];                                   // what waits for the encoder: { planar (null: silence), n, first }
     this.pumping = null;                                 // (the promise of what gives it, while it runs)
     this.done = 0;                                       // samples final (given to the encoder, or waiting for it in order)
-    this.end = 0;                                        // the furthest sample placed (a piece placed apart may end before it)
-    this.buf = [new Float32Array(RATE), new Float32Array(RATE)];   // from `done` on
-    // each source: its formats, the format its resampler is for, the sample where its next piece goes on
-    this.remote = { formats: [], inUse: null, rs: null, next: 0 };
-    this.mic = { fmt: null, inUse: null, rs: null, next: 0 };
+    // each source: its formats, the format its resampler is for, the sample where its next piece goes on, its longest one
+    // (see turn), and what it placed, from `done` on (left and right)
+    this.remote = { formats: [], inUse: null, rs: null, next: 0, longest: 0, buf: null };
+    this.mic = { fmt: null, inUse: null, rs: null, next: 0, longest: 0, buf: null };
   }
 
   /** Samples final from `first` on (planar: null for silence): to the encoder now, or after what waits for it. */
@@ -169,41 +168,45 @@ export class SoundLine {
       return;
     }
     if (!chans[0]?.length) return;
-    const at = Math.round(ms * RATE / 1000);
-    const apart = v.next < at || v.next > at + RATE / 2;   // a pause, or too far ahead: placed at its own time
-    if (fmt !== v.inUse || !v.rs) {
-      this.#place(v, v.rs?.flush());                   // (the end of the piece before, where it goes on)
+    const at = Math.round(ms * RATE / 1000), before = v.next, how = turn(v, at, chans[0].length * RATE / fmt.rate, RATE);
+    if (how) v.next = before;
+    if (how || fmt !== v.inUse) this.#place(v, v.rs?.flush());   // (the end of the piece before, where it goes on)
+    if (fmt !== v.inUse) {
       v.rs = new Resampler(fmt.rate);
       v.inUse = fmt;
-    } else if (apart) this.#place(v, v.rs.flush());
+    }
     // what lies before this piece's time is final now: no later piece goes before it (sound on a still screen, where no
     // picture is taken, held all of it otherwise)
     this.upTo(ms);
-    if (apart) v.next = at;
+    if (how) v.next = at;
+    if (how === 'late') for (const b of v.buf) b.fill(0);   // (all that waited: `done` is this piece's time)
     this.#place(v, v.rs.push(chans));
   }
 
-  /** Samples (one or two channels) at the source's `next`, added to what is there; before what was given to the encoder, left out. */
+  /** Samples (one or two channels) at the source's `next`; those before what was given to the encoder, left out. */
   #place(v, out) {
     if (!out?.[0]?.length) return;
     const l = out[0], r = out[1] ?? out[0];
     const skip = Math.max(0, this.done - v.next);
-    this.#room(v.next + l.length);
-    for (let i = skip; i < l.length; i++) {
-      this.buf[0][v.next - this.done + i] += l[i];
-      this.buf[1][v.next - this.done + i] += r[i];
+    this.#room(v, v.next + l.length);
+    if (skip < l.length) {
+      v.buf[0].set(l.subarray(skip), v.next - this.done + skip);
+      v.buf[1].set(r.subarray(skip), v.next - this.done + skip);
     }
     v.next += l.length;
-    this.end = Math.max(this.end, v.next);
   }
 
-  #room(end) {
-    const need = end - this.done;
-    if (need <= this.buf[0].length) return;
-    let n = this.buf[0].length;
+  /** Room for what a source places up to `end`. */
+  #room(v, end) {
+    const need = end - this.done, has = v.buf?.[0].length ?? 0;
+    if (need <= has) return;
+    let n = has || RATE;
     while (n < need) n *= 2;
-    this.buf = this.buf.map((b) => { const a = new Float32Array(n); a.set(b); return a; });
+    v.buf = [0, 1].map((c) => { const a = new Float32Array(n); if (has) a.set(v.buf[c]); return a; });
   }
+
+  /** The furthest sample placed. */
+  get end() { return Math.max(this.remote.next, this.mic.next); }
 
   /** Everything before ms is final: to the encoder, in pieces of a second at most (see #give). */
   upTo(ms) {
@@ -215,13 +218,19 @@ export class SoundLine {
         this.done += n;
         continue;
       }
-      this.#room(this.done + n);
       const planar = new Float32Array(n * 2);
-      planar.set(this.buf[0].subarray(0, n));
-      planar.set(this.buf[1].subarray(0, n), n);
+      for (const v of [this.remote, this.mic]) {
+        const used = v.next - this.done;
+        if (used <= 0) continue;
+        const k = Math.min(n, used);
+        for (const [c, b] of v.buf.entries()) {
+          if (v === this.remote) planar.set(b.subarray(0, k), c * n);
+          else for (let i = 0; i < k; i++) planar[c * n + i] += b[i];
+          b.copyWithin(0, k, used);                      // (what was placed: moved to the start, the rest silence again)
+          b.fill(0, used - k, used);
+        }
+      }
       this.#give(planar, n, this.done);
-      const used = Math.max(n, this.end - this.done);   // (what was placed: moved to the start, the rest silence again)
-      for (const b of this.buf) { b.copyWithin(0, n, used); b.fill(0, used - n, used); }
       this.done += n;
     }
   }

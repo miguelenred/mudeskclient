@@ -95,14 +95,32 @@ export function micFormat(d) {
   return ch >= 1 && ch <= 2 && rate >= 8000 && rate <= 192000 ? { tag: 1, ch, rate, bits: 16, align: 2 * ch } : null;
 }
 
+/**
+ * When a piece of `dur` seconds of sound that comes at `now` is heard, on a line of them ({next: where its last one ends,
+ * longest: its longest since it was silent}): after the one before; `lead` from now once the line is silent (within `gap`);
+ * and late, `lead` from now too, in place of what waits: after a cut in the network the pieces of all of it come together,
+ * more than half a second of them, or than two. One of over half a second is not sent as it sounds but ahead, and so may the
+ * rest of its sound be: heard whole, up to 30 s waiting. (By the piece that came alone, one of 2 s was cut at once by its
+ * end of 0.3 s.) `sec`: the line's units in a second. Moves line.next to where it goes; returns 'late', 'silent' or ''.
+ */
+const LATE = 0.5, AHEAD = 30;
+export function turn(line, now, dur, sec = 1, gap = 0, lead = 0) {
+  const longest = Math.max(line.longest, dur), most = longest > LATE * sec ? AHEAD * sec : Math.max(LATE * sec, 2 * longest);
+  const how = line.next < now + gap ? 'silent' : line.next > now + most ? 'late' : '';
+  line.longest = how ? dur : longest;
+  if (how) line.next = now + lead;
+  return how;
+}
+
+const newLine = () => ({ next: 0, longest: 0, playing: new Map() });   // (playing: its pieces not ended yet, source => { from, to })
+
 export class AudioPlayer {
   constructor() {
     this.ctx = null;
     this.formats = [];
-    this.next = 0;                                       // each line: when its next piece starts,
-    this.micFmt = null;                                  // (a recording played: the user's microphone, heard with the session)
-    this.micNext = 0;
-    this.playing = { next: new Map(), micNext: new Map() };   // and its pieces not ended yet: source => when it starts
+    this.line = newLine();
+    this.micFmt = null;                                  // (a recording played: the user's microphone, heard with the session,
+    this.micLine = newLine();                            // on a line of its own)
     this.out = null;                                     // where it plays (a recording made in the page: its own line), else the speakers
     this.muted = false;
   }
@@ -122,23 +140,22 @@ export class AudioPlayer {
     const fmt = this.formats[d[1] | (d[2] << 8)];
     // the gateway only takes formats the page plays (1-2 channels, 8-192 kHz); a chunk of any other is dropped, never thrown
     if (!fmt || !(fmt.ch >= 1 && fmt.ch <= 2) || !(fmt.rate >= 8000 && fmt.rate <= 192000)) return;
-    this.#play(fmt, d.subarray(3), 'next');
+    this.#play(fmt, d.subarray(3), this.line);
   }
 
   /** A recording played: the microphone's format (frame 13), then what it sent (frame 32, see Recording::MIC). */
   micFormat(d) { this.micFmt = micFormat(d); }
 
   micData(d) {
-    if (this.micFmt && !this.muted && this.ctx?.state === 'running') this.#play(this.micFmt, d, 'micNext');
+    if (this.micFmt && !this.muted && this.ctx?.state === 'running') this.#play(this.micFmt, d, this.micLine);
   }
 
   /**
-   * Decoded and played right after the piece before on its own line (`cursor`), or soon after a lag; when half a second
-   * waits already (or two pieces as long as this one: some servers send them of seconds), in place of it. Before, over it:
-   * a burst of sound was heard several times at once, and all of it stayed in memory until it ended (128 MB from a hostile
-   * server, 512 MB).
+   * Decoded and played in its turn on its line (see turn). Before, one that came late was played over what waited: a burst
+   * of sound was heard several times at once, and all of it stayed in memory until it ended (128 MB from a hostile server,
+   * 512 MB).
    */
-  #play(fmt, bytes, cursor) {
+  #play(fmt, bytes, line) {
     let buf;
     try {
       const chans = decodeAudio(fmt, bytes);
@@ -148,35 +165,37 @@ export class AudioPlayer {
     } catch {
       return;
     }
-    const now = this.ctx.currentTime;
-    if (this[cursor] < now + 0.02) this[cursor] = now + 0.06;   // start or resync after lag
-    else if (this[cursor] > now + Math.max(0.5, 2 * buf.duration)) this.#cut(cursor, this[cursor] = now + 0.06);
-    const src = this.ctx.createBufferSource(), line = this.playing[cursor];
+    if (turn(line, this.ctx.currentTime, buf.duration, 1, 0.02, 0.06) === 'late') this.#cut(line, line.next);
+    const src = this.ctx.createBufferSource(), from = line.next;
     src.buffer = buf;
     src.connect(this.out ?? this.ctx.destination);
-    src.onended = () => line.delete(src);
-    src.start(this[cursor]);
-    line.set(src, this[cursor]);
-    this[cursor] += buf.duration;
+    src.onended = () => line.playing.delete(src);
+    src.start(from);
+    line.next = from + buf.duration;
+    line.playing.set(src, { from, to: line.next });
   }
 
-  /** What a line has left to play, left out from `at` on (its context's time). */
-  #cut(cursor, at) {
-    const line = this.playing[cursor];
-    for (const [src, start] of line) {
-      src.stop(at);
-      if (start < at) continue;                          // (it plays: until then)
+  /**
+   * What a line has left to play, left out from `at` on (its context's time). One cut before is let end when it was to: the
+   * last stop() is the one that counts, so at each cut of a burst all of those sounded on (13 at once; before, 500 MB of
+   * them in 10 s of a hostile server's).
+   */
+  #cut(line, at) {
+    for (const [src, p] of line.playing) {
+      if (p.to <= at) continue;
+      src.stop(p.to = at);
+      if (p.from < at) continue;                         // (it plays: until then)
       src.disconnect();
-      line.delete(src);
+      line.playing.delete(src);
     }
   }
 
   setMuted(m) {
     this.muted = m;
     if (!m) return;
-    for (const cursor of ['next', 'micNext']) {
-      this.#cut(cursor, 0);
-      this[cursor] = 0;
+    for (const line of [this.line, this.micLine]) {
+      this.#cut(line, 0);
+      line.next = 0;
     }
   }
 

@@ -163,7 +163,7 @@ const text = (u8, e) => new TextDecoder().decode(u8.subarray(e[1], e[1] + e[2]))
   line.upTo(1150);                                       // the pictures reached 1.15 s: up to there final
   const first = given.splice(0);
   line.onMessage(wave(48000, 8192), 3000);               // after a pause: at its own time (a second of it)
-  line.onMessage(wave(2400, 8192), 3000);                // the next one comes over 0.5 s before its turn: at its own time, over it
+  line.onMessage(wave(2400, 16384), 3000);               // its end of 50 ms, sent with it: after it (before, over it)
   line.finish(3100);
   const rest = given.splice(0);
   const total = [...first, ...rest].reduce((n, g) => n + g[1], 0);
@@ -171,9 +171,19 @@ const text = (u8, e) => new TextDecoder().decode(u8.subarray(e[1], e[1] + e[2]))
   check('sound line: pieces placed one after the other, silence where there was none, given in order up to where the pictures reached; mono on both sides',
     first.reduce((n, g) => n + g[1], 0) === 55200 && first.every((g, i) => i === 0 || g[0] === first[i - 1][0] + first[i - 1][1])
     && level(500) === 0 && level(1100) === 0.5 && +Math.abs(right[1100 * 48]).toFixed(2) === 0.5, JSON.stringify({ first, rest }));
-  check('sound line: after a pause at its own time; one too far ahead placed at its time (both heard together); to the end of what was placed',
-    level(2500) === 0 && level(3020) === 0.5 && level(3500) === 0.25 && level(3990) === 0.25 && total === 192000 && rest.every((g, i) => i === 0 || g[0] === rest[i - 1][0] + rest[i - 1][1]),
-    JSON.stringify({ rest, total, l: [level(2500), level(3020), level(3500), level(3990)] }));
+  check('sound line: after a pause at its own time; a long one and what was sent with it, one after the other; to the end of what was placed',
+    level(2500) === 0 && level(3020) === 0.25 && level(3500) === 0.25 && level(3990) === 0.25 && level(4040) === 0.5 && total === 194400 && rest.every((g, i) => i === 0 || g[0] === rest[i - 1][0] + rest[i - 1][1]),
+    JSON.stringify({ rest, total, l: [level(2500), level(3020), level(3500), level(3990), level(4040)] }));
+  // a burst of 3 s in pieces of 0.1 s, each louder than the one before, that come at 1 s (after a cut in the network): the
+  // last half a second of it once, as the page plays it, the microphone's meanwhile whole (before, all of it at once)
+  const out = new Float32Array(48000 * 3), burst = new SoundLine((planar, n, first) => out.set(planar.subarray(0, n), first));
+  burst.onMessage(fmtMsg, 0);
+  burst.micFormat(Uint8Array.of(1, 0x80, 0xbb, 0, 0, 1));
+  burst.micData(wave(48000, 1024).subarray(3), 1000);
+  for (let i = 1; i <= 30; i++) burst.onMessage(wave(4800, i * 512), 1000);
+  burst.finish(2500);
+  const heard = Array.from({ length: 15 }, (_, i) => Math.round((out[Math.round((1 + (i + 0.5) / 10) * 48000)] * 32768 - (i < 10 ? 1024 : 0)) / 512));
+  check('sound line: a burst after a cut in the network heard once, the newest of it; the microphone\'s own line whole', heard.slice(0, 6).join() === '25,26,27,28,29,30' && !heard.slice(6).some(Boolean), heard.join());
   // the sound made final at its own time, not only when a picture is taken: a long one on a still screen is given as it comes
   const parts = [];
   const still = new SoundLine((planar, n, first) => parts.push([first, n]));
@@ -214,7 +224,7 @@ const text = (u8, e) => new TextDecoder().decode(u8.subarray(e[1], e[1] + e[2]))
   const huge = new Uint8Array(2 << 20);
   huge.set([87, 0, 0]);
   for (let i = 0; i < 4; i++) line.onMessage(huge, i);
-  const room = line.buf[0].length;
+  const room = line.remote.buf[0].length;
   line.finish(0);
   check('sound line: a huge piece cut, its samples within a limit', room <= 48000 * 64 && given >= 48000 * 32 && given <= 48000 * 33, JSON.stringify({ room, given }));
 }

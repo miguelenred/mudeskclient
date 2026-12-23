@@ -2356,7 +2356,7 @@ const cutWatch = (s) => {
   q.setMuted(true);
   q.micData(new Uint8Array(8820));
   check('audio: a recording\'s microphone played on a line of its own, after its format; none of a bad format or muted',
-    heard.join() === '0.06,0.06,0.16' && starts.length === 3 && badFmt === null && q.micNext === 0, JSON.stringify({ starts, badFmt, micNext: q.micNext }));
+    heard.join() === '0.06,0.06,0.16' && starts.length === 3 && badFmt === null && q.micLine?.next === 0, JSON.stringify({ starts, badFmt, micNext: q.micLine?.next }));
 
   // a piece of 16 MB from a hostile server: 256 KB of it decoded (before, 128 MB of samples until 35 minutes of sound
   // ended); the longest of a recording's microphone, whole
@@ -2364,40 +2364,58 @@ const cutWatch = (s) => {
   const mic = decodeAudio({ tag: 1, ch: 2, rate: 48000, bits: 16, align: 4 }, new Uint8Array(225000))[0].length;
   check('audio: a huge piece of sound cut, a real one never', huge === 262144 && mic === 56250, JSON.stringify({ huge, mic }));
 
-  // a burst of 3 s of sound in pieces of 0.1 s (after a lag): never two pieces of a line at once, half a second of it kept at
-  // most, the last one heard whole; muted, silence at once. Before, six at once. Two of 6 s in a row: both whole, one after
-  // the other (before, the second over the first). 64 pieces of 16 MB from a hostile server: two kept, 256 KB of each
-  // (before, 4 GB of samples until 35 minutes of sound ended)
-  const made = [];
-  ctx.createBuffer = (ch, n, rate) => ({ n, duration: n / rate, copyToChannel() {} });
-  ctx.createBufferSource = () => {
-    const src = { connect() { src.on = true; }, start(at) { src.from = at; src.to = at + src.buffer.duration; }, stop(at) { src.to = Math.min(src.to, at); }, disconnect() { src.on = false; } };
-    made.push(src);
-    return src;
+  // played on a double of Web Audio that does as the standard says: the last stop() of a source is the one that counts,
+  // until it ends; `ended` once the clock is past its end
+  const player = (...f) => {
+    const c = { state: 'running', currentTime: 0, destination: {}, made: [], live: new Set(),
+      createBuffer: (ch, n, rate) => ({ bytes: ch * n * 4, duration: n / rate, copyToChannel() {} }),
+      createBufferSource() {
+        const src = { cut: Infinity, connect() { src.on = true; }, disconnect() { src.on = false; src.off = c.currentTime; }, start(at) { src.from = at; c.made.push(src); c.live.add(src); },
+          stop(at) { if (c.live.has(src)) src.cut = at; }, get to() { return Math.min(src.from + src.buffer.duration, src.cut, src.off ?? Infinity); } };
+        return src;
+      },
+      at(t) { c.currentTime = t; for (const x of c.live) if (x.to <= t || x.cut <= x.from) { c.live.delete(x); x.onended?.(); } } };
+    const p = new AudioPlayer();
+    p.ctx = c;
+    p.onMessage(new Uint8Array([70, ...new TextEncoder().encode(JSON.stringify(f))]));
+    return { p, c, give: (secs, i = 0) => p.onMessage(new Uint8Array([87, i, 0, ...new Uint8Array(Math.round(secs * f[i].rate) * f[i].align)])) };
   };
-  const b = new AudioPlayer();
-  b.ctx = ctx;
-  b.onMessage(new Uint8Array([70, ...new TextEncoder().encode(JSON.stringify([fmts[0], { tag: 6, ch: 1, rate: 8000, bits: 8, align: 1 }]))]));
-  for (let i = 0; i < 30; i++) b.onMessage(new Uint8Array([87, 0, 0, ...new Uint8Array(17640)]));
-  const plays = (t) => made.filter((x) => x.on && x.from <= t && t < x.to).length;
-  const most = Math.max(...Array.from({ length: 400 }, (_, i) => plays(i / 100 + 0.005)));
-  const kept = b.playing?.next.size, last = made.at(-1), whole = last.on && last.to - last.from > 0.099;
-  b.setMuted(true);
-  const muted = [Math.max(...Array.from({ length: 400 }, (_, i) => plays(i / 100 + 0.005))), b.playing?.next.size];
-  b.setMuted(false);
-  made.length = 0;
-  for (let i = 0; i < 2; i++) b.onMessage(new Uint8Array([87, 1, 0, ...new Uint8Array(48000)]));
-  const long = made.map((x) => x.on && [x.from, x.to].map((t) => +t.toFixed(2)));
-  b.setMuted(true);
-  b.setMuted(false);
-  made.length = 0;
-  const vast = new Uint8Array(16 << 20);
-  vast.set([87, 1, 0]);
-  for (let i = 0; i < 64; i++) b.onMessage(vast);
-  const held = [Math.max(...made.map((x) => x.buffer.n)), b.playing?.next.size];
-  check('audio: a burst of sound heard once, the last of it; little of it kept, and of a hostile server\'s; two long pieces both heard',
-    most === 1 && kept <= 6 && whole && muted.join() === '0,0' && JSON.stringify(long) === '[[0.06,6.06],[6.06,12.06]]' && held[0] === 262144 && held[1] <= 3,
-    JSON.stringify({ most, kept, whole, muted, long, held }));
+  const spans = (c) => c.made.filter((x) => x.to > x.from).map((x) => [x.from, x.to]);
+  const together = (c) => Math.max(...spans(c).map(([a]) => spans(c).filter(([x, y]) => x <= a + 1e-6 && a + 1e-6 < y).length));
+  // 30 s of sound that come in half a second, in pieces of 0.1 s (after a cut in the network): never two at once, half a
+  // second of it waiting at most, the last one heard whole; muted, silence at once (the first version of this let those cut
+  // before sound on: 13 at once). The microphone of a recording the same
+  const pcm = { tag: 1, ch: 1, rate: 8000, bits: 16, align: 2 }, burst = [], waiting = [];
+  for (const mic of [false, true]) {
+    const { p, c, give } = player(pcm);
+    p.micFmt = pcm;
+    for (let i = 0; i < 300; i++) { c.at(1 + i / 600); if (mic) p.micData(new Uint8Array(1600)); else give(0.1); }
+    const line = mic ? p.micLine : p.line, last = c.made.at(-1), left = line?.playing.size;
+    burst.push([together(c), left <= 16, +(last.to - last.from).toFixed(2), line?.next < 2.2]);
+    waiting.push(left);
+    p.setMuted(true);
+    burst.push([c.made.filter((x) => x.to > 1.5).length, line?.playing.size]);
+  }
+  check('audio: a burst of sound heard once, the newest of it, little of it waiting; muted, silence at once; a recording\'s microphone too',
+    JSON.stringify(burst) === '[[1,true,0.1,true],[0,0],[1,true,0.1,true],[0,0]]', JSON.stringify({ burst, waiting }));
+  // a sound sent ahead in pieces of seconds, with no cut in the network: whole, one after the other, its short end too
+  // (before, the second over the first; then, one of 2 s cut at once by its end of 0.3 s)
+  const ahead = [[2, 0.3], [2, 2, 0.3], [6, 6], [2, 0.3, 0.3, 0.3], [0.6, 0.6, 0.6, 0.6]].map((lens) => {
+    const { c, give } = player(pcm);
+    lens.forEach((n, i) => { c.at(1 + i / 50); give(n); });
+    return [spans(c).every(([a, b], i) => Math.abs(b - a - lens[i]) < 1e-6 && (!i || Math.abs(a - spans(c)[i - 1][1]) < 1e-6)), c.made.length === lens.length];
+  });
+  check('audio: a sound sent ahead in long pieces heard whole, each after the one before', !ahead.flat().includes(false), JSON.stringify(ahead));
+  // a hostile server, 10 s of it: 200 pieces a second, of 16 MB (256 KB of each decoded), of 16 s, or of a sample
+  const most = [[1, 16 << 20], [2, 65532], [3, 8]].map(([i, n]) => {
+    const { p, c } = player(pcm, { tag: 6, ch: 1, rate: 8000, bits: 8, align: 1 }, { tag: 0x11, ch: 1, rate: 8000, bits: 4, align: 65532 }, { tag: 1, ch: 2, rate: 192000, bits: 16, align: 4 });
+    const d = new Uint8Array(3 + n);
+    d.set([87, i, 0]);
+    let bytes = 0;
+    for (let k = 0; k < (i === 1 ? 64 : 2000); k++) { c.at(1 + k / 200); p.onMessage(d); bytes = Math.max(bytes, [...c.live].filter((x) => x.on).reduce((a, x) => a + x.buffer.bytes, 0)); }
+    return +(bytes / 1048576).toFixed(1);
+  });
+  check('audio: a hostile server\'s sound, little of it in memory', most[0] <= 20 && most[1] <= 10 && most[2] <= 1, 'MB: ' + most.join());
 }
 
 { // microphone: the gateway's word passed to the capture; audio joined to the piece still waiting (at most max bytes, whole

@@ -700,7 +700,7 @@ function startGateway(array &$c): void
             takeStdout($pout[1]);
             asNewProcess($mem);
             stream_set_blocking($pin[1], false);
-            \MuDesk\RdGateway::serve($pin[1], $ctx);
+            \MuDesk\RdGateway::serve($pin[1], $ctx, fopen('php://stdout', 'w'));
             exit(0);
         }
         if ($pid > 0) {

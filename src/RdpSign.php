@@ -127,8 +127,8 @@ final class RdpSign
         if ((openssl_pkey_get_details($pk)['type'] ?? -1) !== OPENSSL_KEYTYPE_RSA) {
             return 'sign_cert_kind';
         }
-        $info = openssl_x509_parse($x);
-        if (!is_array($info) || (int)($info['validTo_time_t'] ?? 0) < time()) {
+        $info = Certificate::read($x);
+        if (($info['end'] ?? 0) < time()) {
             return 'sign_cert_expired';
         }
         openssl_x509_export($x, $certPem);
@@ -142,7 +142,7 @@ final class RdpSign
         }
         $name = static fn(array $n): string => (string)($n['CN'] ?? $n['O'] ?? '');
         return ['cert' => $certPem . ($chain !== '' ? "\n" . $chain : ''), 'key' => $keyPem, 'subject' => Text::cut($name((array)($info['subject'] ?? [])), 200),
-            'issuer' => Text::cut($name((array)($info['issuer'] ?? [])), 200), 'until' => (int)$info['validTo_time_t'],
+            'issuer' => Text::cut($name((array)($info['issuer'] ?? [])), 200), 'until' => $info['end'],
             'sha1' => strtoupper((string)openssl_x509_fingerprint($x, 'sha1'))];
     }
 

@@ -104,7 +104,16 @@ final class Http
     public static function isHttps(): bool
     {
         return ($_SERVER['HTTPS'] ?? '') !== '' && $_SERVER['HTTPS'] !== 'off'
-            || (self::fromProxy() && strtolower($_SERVER['HTTP_X_FORWARDED_PROTO'] ?? '') === 'https');
+            || (self::fromProxy() && self::protoHttps((string)($_SERVER['HTTP_X_FORWARDED_PROTO'] ?? '')));
+    }
+
+    /**
+     * Whether an X-Forwarded-Proto says HTTPS: every proxy that added to it ("https, https"), as clientOf() reads theirs.
+     * Before, the page took a list as plain HTTP and the WebSocket service its last value: "http, https" was HTTPS to it only.
+     */
+    public static function protoHttps(string $xfp): bool
+    {
+        return preg_match('/^\s*https\s*(,\s*https\s*)*$/iD', $xfp) === 1;
     }
 
     /**

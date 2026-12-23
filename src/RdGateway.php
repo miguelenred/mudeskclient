@@ -894,13 +894,14 @@ final class RdGateway
 
     /**
      * A tunnel, from its client's first bytes to its end; $in brings the client's bytes as they come (non-blocking; its end:
-     * the client left), its answers go to the standard output (echo: the WebSocket service frames them). $ctx: 'ip' (the
-     * client's address, as the proxy gave it), 'agent' (its User-Agent, for the audit). Never trusts what the service checked:
-     * everything is read and checked again here.
+     * the client left), its answers go to $to as it takes them (null: echo), and the WebSocket service frames them. $ctx: 'ip'
+     * (the client's address, as the proxy gave it), 'agent' (its User-Agent, for the audit). Never trusts what the service
+     * checked: everything is read and checked again here.
      *
-     * @param resource $in
+     * @param resource      $in
+     * @param resource|null $to
      */
-    public static function serve(mixed $in, array $ctx): void
+    public static function serve(mixed $in, array $ctx, mixed $to = null): void
     {
         set_time_limit(0);
         // the service stopping it (see $stop): what it sends taken as an end, said in the audit
@@ -933,9 +934,30 @@ final class RdGateway
         // message, select and write was doubled)
         stream_set_read_buffer($in, 0);
         $sent = 0.0;                                   // when something was last sent, once a channel was opened (see $keep)
-        $out  = static function (string $b) use (&$sent): void {
-            echo $b;
-            flush();
+        $over = null;                                  // what ends it, once it is registered (see below)
+        $to !== null && stream_set_blocking($to, false);
+        // (while its client does not take it, $over is looked at. Before, held in the write: with a slow client its
+        // registration went stale in a minute, not counted nor listed any more, and no end nor revocation reached it)
+        $out  = static function (string $b) use (&$to, &$sent, &$over): void {
+            if ($to === null) {
+                echo $b;
+                flush();
+            }
+            for ($at = 0, $len = $to ? strlen($b) : 0; $at < $len; $at += $n) {
+                $n = @fwrite($to, $at === 0 ? $b : substr($b, $at));
+                if ($n === 0 && !feof($to)) {
+                    $r = $e = null;
+                    $w = [$to];
+                    @stream_select($r, $w, $e, 1) === false && usleep(50000);
+                    if ($over !== null && ($why = $over()) !== null) {
+                        self::$stop = $why;
+                    }
+                }
+                if (!$n && (self::$stop !== '' || $n === false || feof($to))) {
+                    $to = false;                       // (it ends, or the service is gone: nothing after a packet cut)
+                    break;
+                }
+            }
             $sent > 0 && $sent = microtime(true);
         };
         $keep = static function () use (&$sent, $out): void {
@@ -1058,10 +1080,26 @@ final class RdGateway
             // reconnection with it ended)
             return $sess->heartbeat() ? self::policy($rec, $ip, $user, $conn, $since) : 'lost';
         };
+        // what ends it: an end its session was told (an administrator's, a sign-out), and every $every seconds $alive: after its
+        // messages, so that a sign-out (which revokes first, then says so) is said as such, not as a revocation. $ready: the
+        // streams found readable (null: any may be)
+        $beat = microtime(true);
+        $over = static function (?array $ready = null, int $every = self::RECHECK) use ($sess, $alive, &$beat): ?string {
+            foreach ($sess->read($ready) as $m) {
+                if (($m[0] ?? '') === "\x09") {
+                    return in_array(substr($m, 1), self::TOLD, true) ? substr($m, 1) : 'killed';
+                }
+            }
+            if (microtime(true) - $beat <= $every && self::$stop === '') {
+                return null;
+            }
+            $beat = microtime(true);
+            return $alive();
+        };
         // handshake and tunnel accepted: no capability of the client's taken (no consent, service messages, reauthentication)
         $out(($shook ? '' : self::handshakeOk()) . self::packet(self::TUNNEL_RESPONSE, pack('vVvvVV', 0, 0, 0x0003, 0, random_int(1, 0x7FFFFFFF), 0)));
         // the client's name (for the audit), then the redirections this connection forbids
-        $pkt = self::next($buf, $read, microtime(true) + self::AUTH_TIME, $sess, $alive);
+        $pkt = self::next($buf, $read, microtime(true) + self::AUTH_TIME, $over);
         if (!is_array($pkt) || $pkt[0] !== self::TUNNEL_AUTH || strlen($pkt[1]) < 4) {
             $end(is_string($pkt) ? $pkt : 'protocol');
             return;
@@ -1075,7 +1113,7 @@ final class RdGateway
         // tunnel, CHANNELS_MAX at most, each one checked as the first (Windows 8.1's client without CredSSP closes its first as
         // soon as it has the computer's certificate, and asks for the next one in the same tunnel at once: before, the tunnel
         // ended with its first channel, and that client never connected)
-        $pkt = self::next($buf, $read, microtime(true) + self::CHANNEL_TIME, $sess, $alive);
+        $pkt = self::next($buf, $read, microtime(true) + self::CHANNEL_TIME, $over);
         for ($channel = 1;; $channel++) {
             if (!is_array($pkt) || $pkt[0] !== self::CHANNEL_CREATE) {
                 $end(is_string($pkt) ? $pkt : 'protocol');
@@ -1111,7 +1149,6 @@ final class RdGateway
             // the relay: the client's data to the computer, the computer's to the client, until one of them ends
             $toTarget = '';
             $reason   = 'client_left';
-            $beat     = microtime(true);
             for (;;) {
                 $r = [...$sess->streams()];
                 strlen($toTarget) < self::BUF_MAX && strlen($buf) < self::BUF_MAX && $r[] = $in;
@@ -1123,23 +1160,10 @@ final class RdGateway
                     $r = [];
                     $w = null;
                 }
-                foreach ($sess->read($r) as $m) {          // an administrator's end, a sign-out
-                    if (($m[0] ?? '') === "\x09") {
-                        $out(self::packet(self::CLOSE_CHANNEL, pack('V', self::CONNECTION_ABORTED)));
-                        $reason = in_array(substr($m, 1), self::TOLD, true) ? substr($m, 1) : 'killed';
-                        break 2;
-                    }
-                }
-                // alive, not revoked, still allowed (see $alive): after its messages, so that a sign-out (which revokes first, then
-                // says so) is said as such, not as a revocation. Before, only the first two: one kept relaying after the gateway
-                // was turned off or its connection deleted, unmarked or sent to another computer
-                if (microtime(true) - $beat > self::RECHECK || self::$stop !== '') {
-                    $beat = microtime(true);
-                    if (($why = $alive()) !== null) {
-                        $out(self::packet(self::CLOSE_CHANNEL, pack('V', self::CONNECTION_ABORTED)));
-                        $reason = $why;
-                        break;
-                    }
+                if (($why = $over($r)) !== null) {
+                    $out(self::packet(self::CLOSE_CHANNEL, pack('V', self::CONNECTION_ABORTED)));
+                    $reason = $why;
+                    break;
                 }
                 if (in_array($in, $r, true)) {
                     $d = @fread($in, 65536);
@@ -1227,7 +1251,7 @@ final class RdGateway
             if ($reason !== 'client_closed' || $channel >= self::CHANNELS_MAX) {
                 break;
             }
-            $pkt = self::next($buf, $read, microtime(true) + self::NEXT_TIME, $sess, $alive);
+            $pkt = self::next($buf, $read, microtime(true) + self::NEXT_TIME, $over);
             if ($pkt === 'client_left' || $pkt === 'timeout') {
                 break;                                 // (it closed its channel, then left: as it closed it)
             }
@@ -1237,12 +1261,11 @@ final class RdGateway
 
     /**
      * The client's next whole packet [type, body] before $until (its keep-alives skipped), or why there is none: 'client_left',
-     * 'timeout', 'protocol', 'killed', 'signed_out' (its sign-in ended: before, said as an administrator's end), or what
-     * $alive says every CHECK seconds meanwhile.
+     * 'timeout', 'protocol', or what $over (see serve) says meanwhile, looked at every CHECK seconds.
      */
-    private static function next(string &$buf, callable $read, float $until, Sessions $sess, callable $alive): array|string
+    private static function next(string &$buf, callable $read, float $until, callable $over): array|string
     {
-        for ($checked = microtime(true);;) {
+        for (;;) {
             for ($at = 0; ($p = self::take($buf, $at)) !== null;) {
                 if ($p === false) {
                     return 'protocol';
@@ -1253,16 +1276,8 @@ final class RdGateway
                 }
             }
             $at > 0 && $buf = (string)substr($buf, $at);
-            foreach ($sess->read() as $m) {
-                if (($m[0] ?? '') === "\x09") {
-                    return in_array(substr($m, 1), self::TOLD, true) ? substr($m, 1) : 'killed';
-                }
-            }
-            if (microtime(true) - $checked > self::CHECK || self::$stop !== '') {
-                $checked = microtime(true);
-                if (($why = $alive()) !== null) {
-                    return $why;
-                }
+            if (($why = $over(null, self::CHECK)) !== null) {
+                return $why;
             }
             if (microtime(true) > $until) {
                 return 'timeout';

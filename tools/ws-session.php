@@ -164,7 +164,7 @@ if ($direct !== null) {
     require __DIR__ . '/../public/rdp.php';
     exit(0);
 }
-if ($mode === '--back') {
+if ($mode === '--back' && $rdg === null) {
     // the frames to the service through an output buffer of a byte (each echo goes at once), which rdp.php leaves in place;
     // the service reading slowly makes the session wait, as a pipe would
     ob_start(static function (string $out) use ($sock): string {
@@ -187,7 +187,7 @@ if ($mode === '--back') {
 }
 if ($rdg !== null) {
     stream_set_blocking($sock, false);
-    MuDesk\RdGateway::serve($sock, $rdg);
+    MuDesk\RdGateway::serve($sock, $rdg, $mode === '--back' ? $sock : STDOUT);
     exit(0);
 }
 MuDesk\WebSocket::endOnStop();                        // (told to end by the service: through rdp.php's end, audited)

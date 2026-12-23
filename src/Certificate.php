@@ -1,0 +1,37 @@
+<?php
+// MuDeskClient - https://miguelenred.es/mudeskclient - Apache License 2.0
+declare(strict_types=1);
+
+namespace MuDesk;
+
+/** What an X.509 certificate says (a computer's, a gateway's, the administrator's for signing .rdp files). */
+final class Certificate
+{
+    /**
+     * What openssl_x509_parse() reads in it ([] when it is none), without PHP's warning for a date that is none (any
+     * computer's certificate may bring one), and 'end': when it ends (end()), to use instead of validTo_time_t.
+     *
+     * @return array<string, mixed>
+     */
+    public static function read(\OpenSSLCertificate|string $cert): array
+    {
+        $x = @openssl_x509_parse($cert);
+        return is_array($x) ? $x + ['end' => self::end((string)($x['validTo'] ?? ''))] : [];
+    }
+
+    /**
+     * When a certificate ends, by its own text (validTo: YYMMDDhhmmssZ of the years 1950 to 2049, or YYYYMMDDhhmmssZ; RFC
+     * 5280, 4.1.2.5); null when that is no date. Before, PHP's reading of it (validTo_time_t): a date made of anything (a
+     * month 13, letters) and, on Windows, 1970 for the year 9999, a certificate's way to say that it has no end: one for
+     * signing was refused as expired. The same as certificateEnd() of tools/check.php, which is used without this folder.
+     */
+    public static function end(string $t): ?int
+    {
+        $t = (strlen($t) === 13 ? ($t[0] < '5' ? '20' : '19') : '') . $t;
+        if (!preg_match('/^(\d{4})(\d\d)(\d\d)(\d\d)(\d\d)(\d\d)Z$/D', $t, $m)) {
+            return null;
+        }
+        $end = gmmktime((int)$m[4], (int)$m[5], (int)$m[6], (int)$m[2], (int)$m[3], (int)$m[1]);
+        return gmdate('YmdHis\Z', (int)$end) === $t ? $end : null;
+    }
+}

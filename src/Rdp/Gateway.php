@@ -4,7 +4,7 @@ declare(strict_types=1);
 
 namespace MuDesk\Rdp;
 
-use MuDesk\{Access, Secret, Text};
+use MuDesk\{Access, Certificate, Secret, Text};
 
 /**
  * Remote Desktop Gateway (MS-TSGU, HTTP transport), in plain PHP: TLS to the gateway, the user signed in over HTTP (Kerberos
@@ -278,7 +278,7 @@ final class Gateway
     {
         openssl_x509_export($cert, $pem);
         $der  = (string)base64_decode((string)preg_replace('~-----[^-]+-----|\s+~', '', $pem));
-        $sig  = (string)(openssl_x509_parse($cert)['signatureTypeSN'] ?? '');
+        $sig  = (string)(Certificate::read($cert)['signatureTypeSN'] ?? '');
         $algo = preg_match('~sha-?(224|384|512)(?![\d/-])~i', $sig, $m) ? 'sha' . $m[1] : 'sha256';
         // Certificate ::= SEQUENCE { tbsCertificate, signatureAlgorithm, signature }: the second's content
         $tlv = static function (int $p) use ($der): array {     // [content start, end] of the DER element at $p

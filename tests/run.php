@@ -9930,6 +9930,19 @@ $tpSecSeen = [$tpSec('10.0.0.1', null), $tpSec('10.0.0.1', 'otro'), $tpSec('10.0
               $tpWs(null), $tpWs('otro'), $tpWs('proxy-secret-0123456789')];
 $_SERVER = $tpKeep;
 MuDesk\Config::load("$tmp/config.php");
+// ... X-Forwarded-Proto with one value for each proxy read alike by the page and by the WebSocket service: HTTPS when all say
+// it (before, a list was plain HTTP to the page, and its last value counted for the service)
+file_put_contents("$tmp/tp3.php", '<?php return ["data_dir" => ' . var_export("$tmp/data", true) . ', "trusted_proxies" => ["127.0.0.1"]];');
+MuDesk\Config::load("$tmp/tp3.php");
+$tpProto = [];
+foreach (['https', 'HTTPS , https', 'https, http', 'http, https', 'https,', ''] as $xfp) {
+    $_SERVER = ['REMOTE_ADDR' => '127.0.0.1', 'HTTP_X_FORWARDED_PROTO' => $xfp];
+    $tpProto[$xfp] = [MuDesk\Http::isHttps(), isset(MuDesk\WebSocket::server(['x-forwarded-proto' => $xfp, 'host' => 'rdp.example.com'], '/ws', '127.0.0.1:50000')['HTTPS'])];
+}
+$_SERVER = $tpKeep;
+MuDesk\Config::load("$tmp/config.php");
+check('client address: X-Forwarded-Proto read alike by the page and the WebSocket service, HTTPS when every proxy says it', $tpProto,
+    ['https' => [true, true], 'HTTPS , https' => [true, true], 'https, http' => [false, false], 'http, https' => [false, false], 'https,' => [false, false], '' => [false, false]]);
 check('client address: with proxy_secret, X-Forwarded-For and -Proto believed only from a proxy that says it (the WebSocket service\'s too)', $tpSecSeen,
     [['10.0.0.1', false], ['10.0.0.1', false], ['198.51.100.9', true], ['127.0.0.1', false], ['127.0.0.1', ''], ['127.0.0.1', ''], ['198.51.100.9', 'on']]);
 check('client address behind trusted proxies: the right-most hop that is not one of them; from another address, or nothing usable said, the connection\'s own; the WebSocket service\'s too; as IIS\'s proxy writes them, IPv6 in brackets with its zone and a port after the address',
@@ -10418,6 +10431,19 @@ for ($i = 0; $i < 10 && $gkData === []; $i++) {                               //
     $gkData = array_values(array_filter($gRead($gkC, 1, 5), static fn(array $p): bool => $p[0] === 0x0A));
 }
 $gkSeen[] = $gkData[0][1] ?? null;
+// then its computer sends without end and its client takes nothing: the tunnel, waiting to write, ended by its user at once
+$gkSid = MuDesk\Sessions::active($wu['id'])[0]['sid'] ?? '';
+stream_set_blocking($gkPeer, false);
+$gkBlock = random_bytes(65536);
+for ($gkU = microtime(true) + 40, $gkL = microtime(true); microtime(true) < $gkU && microtime(true) - $gkL < 2;) {
+    @fwrite($gkPeer, $gkBlock) > 0 ? $gkL = microtime(true) : usleep(20000);
+}
+$gkT    = microtime(true);
+$gkHeld = [MuDesk\Sessions::info($gkSid) !== null, MuDesk\Sessions::kill($gkSid)];
+while (MuDesk\Sessions::info($gkSid) !== null && microtime(true) - $gkT < 10) {
+    usleep(50000);
+}
+array_push($gkHeld, microtime(true) - $gkT < 10, MuDesk\Audit::search(['event' => 'rdg_end'], 0, 1)['rows'][0]['reason'] ?? null);
 fclose($gkPeer);
 fclose($gkC->s);
 usleep(300000);
@@ -10426,6 +10452,8 @@ file_put_contents("$app/src/bootstrap.php", $gkBoot);
 MuDesk\Connections::deleteManaged($gkM['id']);
 check('gateway: a quiet tunnel\'s client sent keep-alives once its channel is open, none before; the bytes both ways as before',
     $gkSeen, [['00000000', '00000000'], [], [7, 9, 0x0D, 0x0D], 'hi', pack('v', 2) . 'yo']);
+check('gateway: a tunnel whose client takes nothing of what its computer sends ended at once by its user, audited as that',
+    $gkHeld, [true, true, true, 'killed']);
 // ... a file downloaded before its user's password changed (the account's version kept with its identifier) opens nothing
 // more, whichever way the password changed (before, only the user's own change here revoked them: a Windows password changed
 // in the domain, seen at the next sign-in, left them working for up to a day)
@@ -10621,6 +10649,27 @@ check('.rdp signing: the certificate given checked: PEM and a PKCS#12 file with 
      is_array($sgFromP12) ? $sgFromP12['sha1'] === $sgLoaded['sha1'] : $sgFromP12, MuDesk\RdpSign::load($sgP12, 'otra'), MuDesk\RdpSign::load($sgC . "\n" . $sgK2),
      MuDesk\RdpSign::load($sgEc . "\n" . $sgEcK), MuDesk\RdpSign::load($sgExp . "\n" . $sgExpK), MuDesk\RdpSign::load('nada'), MuDesk\RdpSign::load($sgC)],
     [['Pruebas MuDesk', 'Pruebas MuDesk', true, 40], true, 'sign_cert_unreadable', 'sign_cert_key', 'sign_cert_kind', 'sign_cert_expired', 'sign_cert_unreadable', 'sign_cert_key']);
+// ... one whose end is no date (a real one's changed), without PHP's warning; and one of the year 9999, a certificate's way to
+// say that it has no end, taken (before, on Windows, refused as expired: 1970). Read as tools/check.php reads it
+[$sgFarC, $sgFarK] = $sgCert($sgKeyOpt, 20000);                    // (past 2049: its end with a year of four digits)
+$sgSaid = [];
+set_error_handler(static function (int $no, string $msg) use (&$sgSaid): bool {
+    error_reporting() & $no && $sgSaid[] = $msg;                       // (not one silenced)
+    return true;
+});
+$sgEnds = [];
+foreach (['99991231235959Z', '20651310101010Z', 'XXXXXXXXXXXXXXZ', "2065\x00010101010Z"] as $sgEnd) {
+    $sgD = (string)base64_decode((string)preg_replace('/-----[^-]+-----|\s/', '', $sgFarC));
+    preg_match('/\x18\x0f(\d{14}Z)/', $sgD, $sgM, PREG_OFFSET_CAPTURE);
+    $sgX = "-----BEGIN CERTIFICATE-----\n" . chunk_split(base64_encode(substr_replace($sgD, $sgEnd, $sgM[1][1], 15)), 64, "\n") . "-----END CERTIFICATE-----\n";
+    $sgR = MuDesk\RdpSign::load($sgX . $sgFarK);
+    $sgEnds[] = [is_array($sgR) ? gmdate('Y-m-d', $sgR['until']) : $sgR, strlen(MuDesk\Rdp\Gateway::bindings(openssl_x509_read($sgX)))];
+}
+restore_error_handler();
+$sgFn = static fn(string $f, string $from): string => (string)preg_replace('/\s+/', ' ', preg_match("/function $from\\(string \\\$t\\): \\?int\\s*(\\{.+?\\n *\\})/s", (string)file_get_contents(__DIR__ . $f), $m) ? $m[1] : $f);
+check('certificates: one of the year 9999 taken for signing, one whose end is no date refused, without PHP\'s warning (nor for a gateway\'s binding); the same reading as tools/check.php',
+    [$sgEnds, $sgSaid, $sgFn('/../src/Certificate.php', 'end') === $sgFn('/../tools/check.php', 'certificateEnd')],
+    [[['9999-12-31', 16], ['sign_cert_expired', 16], ['sign_cert_expired', 16], ['sign_cert_expired', 16]], [], true]);
 MuDesk\Settings::signingCertificate($sgLoaded);
 $sgStored = MuDesk\Store::read('settings')['rdg_sign'] ?? [];
 $sgSigned = MuDesk\RdpSign::withSettings($sgLines);
@@ -12561,6 +12610,26 @@ $rdSaid = (string)stream_get_contents($rdPipes[1]);
 proc_close($rdP);
 check('connection broker: a connection whose security is NLA takes RDSTLS at the computer the broker sends it to',
     [$rdR !== 'nla_unavailable', str_contains($rdSaid, 'rdstls requested=5 guid=bad user=ana password=bad')], [true, true]);
+// ... a credential of 64 KB or more, whose length does not fit in its 16 bits: refused, nothing sent (before, the length cut:
+// the rest of it read as the next ones)
+$rlSeen = array_map(static function (int $len): array {
+    [$a, $b] = stream_socket_pair(PHP_OS_FAMILY === 'Windows' ? STREAM_PF_INET : STREAM_PF_UNIX, STREAM_SOCK_STREAM, 0);
+    stream_set_blocking($a, false);
+    stream_set_blocking($b, false);
+    fwrite($b, pack('v4', 1, 1, 1, 1) . pack('vvvV', 1, 4, 1, 0));
+    $t = (new ReflectionClass(Transport::class))->newInstanceWithoutConstructor();
+    $t->sock = $a;
+    $c = new Client(['width' => 800, 'height' => 600, 'user' => 'ana', 'domain' => ''], static fn() => null);
+    $c->t = $t;
+    try {
+        (new ReflectionMethod(Client::class, 'rdstls'))->invoke($c, ['guid' => 'g', 'password' => str_repeat('p', $len)]);
+        $r = 'sent';
+    } catch (MuDesk\Rdp\ProtocolException $e) {
+        $r = $e->key;
+    }
+    return [$r, (string)fread($b, 8192) !== ''];
+}, [30000, 65536]);
+check('RDSTLS: a credential whose length does not fit in its field refused, nothing sent', $rlSeen, [['sent', true], ['protocol', false]]);
 // ... a computer named by its address and its name (TargetFQDN): the name taken for it (Kerberos, TLS, its certificate's
 // pin), the address checked connected to (before, the address: Kerberos had no realm for it, NTLM instead)
 check('connection broker: a computer named by its address and its name: the name taken, the address connected to', [$brokerFqdn[0], $brokerFqdn[2],

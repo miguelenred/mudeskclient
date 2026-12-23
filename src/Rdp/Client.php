@@ -4,7 +4,7 @@ declare(strict_types=1);
 
 namespace MuDesk\Rdp;
 
-use MuDesk\{Secret, Text};
+use MuDesk\{Certificate, Secret, Text};
 
 /**
  * RDP client core (MS-RDPBCGR): connection sequence, capabilities, fast-path I/O and static virtual channels.
@@ -375,9 +375,9 @@ final class Client
             }
             $this->certFingerprint = (string)openssl_x509_fingerprint($cert, 'sha256');
             if ($this->trace) {
-                $x = openssl_x509_parse($cert) ?: [];
+                $x = Certificate::read($cert);
                 $this->trace->log('tls', $this->t->tlsInfo() + ['subject' => $x['subject']['CN'] ?? null, 'issuer' => $x['issuer']['CN'] ?? null,
-                    'validTo' => date('c', $x['validTo_time_t'] ?? 0), 'fingerprint' => $this->certFingerprint]);
+                    'validTo' => isset($x['end']) ? date('c', $x['end']) : null, 'fingerprint' => $this->certFingerprint]);
             }
             $verifyCert($this->certFingerprint, (string)openssl_x509_fingerprint($cert, 'sha1'));
             Transport::tlsWorked($tlsKey, $this->t->tlsInfo()['protocol']);   // (once its certificate is the one pinned)
@@ -477,9 +477,10 @@ final class Client
         if ($version !== 1 || $type !== 1 || $data !== 1 || !($versions & 1)) {
             throw new ProtocolException(sprintf('RDSTLS: capabilities %d/%d/%d/%d', $version, $type, $data, $versions), 'protocol');
         }
-        $str = static fn(string $s): string => pack('v', strlen($w = Text::toUtf16($s) . "\0\0")) . $w;
-        $this->t->send(pack('vvv', 1, 2, 1) . pack('v', strlen($cred['guid'])) . $cred['guid'] . $str($this->o['user']) . $str($this->o['domain'])
-            . pack('v', strlen($cred['password'])) . $cred['password']);
+        // (a longer one, which only a broker can give, had its length cut to 16 bits: the rest read as the next fields)
+        $field = static fn(string $s): string => strlen($s) <= 0xFFFF ? pack('v', strlen($s)) . $s : throw new ProtocolException('RDSTLS: a credential too long', 'protocol');
+        $this->t->send(pack('vvv', 1, 2, 1) . $field($cred['guid']) . $field(Text::toUtf16($this->o['user']) . "\0\0")
+            . $field(Text::toUtf16($this->o['domain']) . "\0\0") . $field($cred['password']));
         ['v' => $version, 't' => $type, 'd' => $data, 'r' => $result] = unpack('vv/vt/vd/Vr', $this->t->recv(10));
         $this->trace?->log('rdstls', ['result' => sprintf('0x%08x', $result)]);
         if ($version !== 1 || $type !== 4 || $data !== 1) {

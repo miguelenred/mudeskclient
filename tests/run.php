@@ -9950,6 +9950,17 @@ $tpSecSeen = [$tpSec('10.0.0.1', null), $tpSec('10.0.0.1', 'otro'), $tpSec('10.0
               $tpWs(null), $tpWs('otro'), $tpWs('proxy-secret-0123456789')];
 $_SERVER = $tpKeep;
 MuDesk\Config::load("$tmp/config.php");
+// ... the secret taken as a header carries it (before, one with its file's line end never matched, and lines inside it were
+// lines of the head gateway_tls passes on; a number was as none); spaces only, or a list: asked for, and none matches
+$tpText = array_map(static function (mixed $secret) use ($tmp): array {
+    file_put_contents("$tmp/tp3.php", '<?php return ["data_dir" => ' . var_export("$tmp/data", true) . ', "proxy_secret" => ' . var_export($secret, true) . '];');
+    MuDesk\Config::load("$tmp/tp3.php");
+    $head = (string)MuDesk\RdGateway::proxyHead("RDG_OUT_DATA /remoteDesktopGateway/ HTTP/1.1\r\nHost: gw.example.com", '192.0.2.7')[0];
+    return [MuDesk\Config::get('proxy_secret'), substr_count($head, "\n"), MuDesk\Http::proxyVouched('')];
+}, ["abc-123\r\n", "abc\r\nX-Real-IP: 1.2.3.4", 12345678, " \n", ['abc'], '', null]);
+MuDesk\Config::load("$tmp/config.php");
+check('client address: proxy_secret as a header carries it: no line ends, a number as its digits; one of spaces only or that is no text, matched by none',
+    $tpText, [['abc-123', 6, false], ['abc  X-Real-IP: 1.2.3.4', 6, false], ['12345678', 6, false], [' ', 6, false], [' ', 6, false], ['', 5, true], ['', 5, true]]);
 // ... X-Forwarded-Proto with one value for each proxy read alike by the page and by the WebSocket service: HTTPS when all say
 // it (before, a list was plain HTTP to the page, and its last value counted for the service)
 file_put_contents("$tmp/tp3.php", '<?php return ["data_dir" => ' . var_export("$tmp/data", true) . ', "trusted_proxies" => ["127.0.0.1"]];');

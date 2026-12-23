@@ -8667,8 +8667,10 @@ $gOpen = static function (int $port, string $token, string $xff = '203.0.113.50'
     $c->status === 101 && $wsSend($c->s, 2, $apart ? $gHello : $gHello . $gTunnel($token));   // ($apart: the tunnel's request later)
     return $c;
 };
-// its next $want packets [type, body] within $wait seconds (a frame not binary: ['ws', opcode, payload]; the end: ['end'])
-$gRead = static function (object $c, int $want = 1, float $wait = 10.0): array {
+// its next $want packets [type, body] within $wait seconds (a frame not binary: ['ws', opcode, payload]; the end: ['end']).
+// (They take a second, a new PHP started; on a computer busy with something else, more than 10 at times: what came later was
+// read as the answer to the next one)
+$gRead = static function (object $c, int $want = 1, float $wait = 30.0): array {
     $out = [];
     for ($end = microtime(true) + $wait; count($out) < $want && microtime(true) < $end;) {
         while (strlen($c->got) >= 8 && strlen($c->got) >= ($l = unpack('V', $c->got, 4)[1]) && count($out) < $want) {
@@ -8761,7 +8763,7 @@ $gRun = static function (array $php = []) use ($wsStart, $wsEnd, $wsSend, $gOpen
         $peer && fclose($peer);
         $res['next'][] = [$gHr($a[0] ?? []), $got, substr($b[0][1] ?? '', 2), $cl[0][0] ?? null];
     }
-    $e = $gRead($c, 1, 5.0)[0] ?? [];
+    $e = $gRead($c)[0] ?? [];
     $res['ended'] = $e === ['end'] || (($e[0] ?? '') === 'ws' && ($e[1] ?? 0) === 8);
     $peer = null;
     fclose($c->s);
@@ -8809,10 +8811,10 @@ $gRun = static function (array $php = []) use ($wsStart, $wsEnd, $wsSend, $gOpen
     // and those clients waited for the handshake's answer: no tunnel); its handshake not answered twice
     $t4 = MuDesk\RdGateway::issue($gUser, $gConn, 'wid-gw', '198.51.100.7');
     $c  = $gOpen($port, $t4['token'], '203.0.113.50', true);
-    $a  = $gRead($c, 1, 5.0);
+    $a  = $gRead($c);
     $res['apart'] = [array_column($a, 0)];
     $wsSend($c->s, 2, $gTunnel($t4['token']));
-    $a  = $gRead($c, 1, 5.0);
+    $a  = $gRead($c);
     $res['apart'][] = array_column($a, 0);
     $res['apart'][] = array_map($gHr, $a);
     fclose($c->s);                                    // (it leaves then: audited as such, client_left)
@@ -10581,21 +10583,25 @@ $certOther = $gwOpen('Clave-Gw-1', 'pc.test', 'legacycert.test');
 $certOther instanceof MuDesk\Rdp\Gateway && $certOther->close();
 $certOtherSeen = $rdgLines();
 // the channel's close answered late, on the WebSocket and on the older transport's two connections (kept open after it: the
-// client ends them once it has its answer, 250 ms after it asked, not at its second's end)
+// client ends them once it has its answer, 250 ms after it asked, not at its second's end). Up to three times each while it
+// is late: on a computer busy with something else, this gateway's answer can take longer than the client's second
 $lateClose = [];
 foreach (['127.0.0.1', 'legacy.test'] as $gwHost) {
-    $g    = $gwOpen('Clave-Gw-1', 'lateclose.test', $gwHost);
-    $took = null;
-    if ($g instanceof MuDesk\Rdp\Gateway) {
-        for ($i = 0; $i < 10; $i++) {                                    // (the keep-alive's answer out)
-            $g->pump();
-            usleep(10000);
+    for ($try = 1, $took = 1.0; $try <= 3 && $took >= 0.75; $try++) {
+        $g    = $gwOpen('Clave-Gw-1', 'lateclose.test', $gwHost);
+        $took = 0.0;
+        if ($g instanceof MuDesk\Rdp\Gateway) {
+            for ($i = 0; $i < 10; $i++) {                                // (the keep-alive's answer out)
+                $g->pump();
+                usleep(10000);
+            }
+            $t = microtime(true);
+            $g->close();
+            $took = microtime(true) - $t;
         }
-        $t = microtime(true);
-        $g->close();
-        $took = microtime(true) - $t;
+        $seen = $rdgLines();
     }
-    $lateClose[] = [$rdgLines(), $took !== null && $took < 0.75];
+    $lateClose[] = [$seen, $took > 0.0 && $took < 0.75];
 }
 proc_terminate($echoP);
 proc_close($echoP);

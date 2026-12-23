@@ -392,7 +392,7 @@ function avcCodec(nal) {                         // codec string from the SPS (a
 }
 /**
  * An access unit as a chunk for the decoder: a key frame when its first slice is an IDR one (every slice of a picture is of
- * one kind), its SPS rewritten (fixColour) only when one comes before that slice, where an SPS must be. The scan stops at
+ * one kind), its SPS rewritten (fixColour) when one comes before that slice, where an SPS must be. The scan stops at
  * that first slice: before, every P frame was gone through whole twice (an IDR NAL looked for, then an SPS), 0.1 ms each
  * for 60 KB.
  */
@@ -405,7 +405,7 @@ function avcChunk(nal, timestamp) {
     else if (t >= 1 && t <= 5) { type = t; break; }
     i += 2;
   }
-  return new EncodedVideoChunk({ type: type === 5 ? 'key' : 'delta', timestamp, data: sps || type === 5 ? fixColour(nal) : nal });
+  return new EncodedVideoChunk({ type: type === 5 ? 'key' : 'delta', timestamp, data: sps ? fixColour(nal) : nal });
 }
 
 // AVC420 in RDP is BT.709 full range, but the SPS usually does not say so and decoders then assume limited range.
@@ -522,21 +522,33 @@ function restrictionFlag(r, p) {
 }
 
 /**
- * Annex B access unit with every SPS rewritten by spsFullRange; one longer than SPS_MAX passed as it is (a real one is tens of
- * bytes: a server's of 16 MB was gone through element by element, half a gigabyte of the page's memory).
+ * Annex B access unit with the SPSs before its first slice rewritten by spsFullRange, SPS_MAX bytes of them at most, those
+ * past it as they are (a real one is tens of bytes: a server's of 16 MB was gone through element by element, half a gigabyte
+ * of the page's memory); all the rest copied as it is, in one piece between them. Before, an object for every NAL unit:
+ * 16 MB of empty ones of 3 bytes made 5 million.
  */
 const SPS_MAX = 4096;
 export function fixColour(au) {
-  const starts = [];
-  for (let i = 0; i + 3 <= au.length; i++) if (au[i] === 0 && au[i + 1] === 0 && au[i + 2] === 1) { starts.push(i + 3); i += 2; }
-  if (!starts.some((p) => (au[p] & 0x1f) === 7)) return au;
-  const parts = [], start = Uint8Array.of(0, 0, 0, 1);   // typed arrays: a key frame NAL is too long to spread into push()
-  starts.forEach((p, k) => {
-    let end = k + 1 < starts.length ? starts[k + 1] - 3 : au.length;
-    if (k + 1 < starts.length && au[end - 1] === 0) end--;         // 4-byte start code
-    const nal = au.subarray(p, end);
-    parts.push(start, (nal[0] & 0x1f) === 7 && nal.length <= SPS_MAX ? Uint8Array.of(nal[0], ...escape(spsFullRange(unescape(nal.subarray(1))))) : nal);
-  });
+  const start = (i) => au[i] === 0 && au[i + 1] === 0 && au[i + 2] === 1;
+  const parts = [];                                      // typed arrays: a key frame NAL is too long to spread into push()
+  let from = 0, room = SPS_MAX;
+  for (let i = 0; i + 3 < au.length; i++) {
+    if (!start(i)) continue;
+    i += 3;
+    const t = au[i] & 0x1f;
+    if (t >= 1 && t <= 5) break;                         // (the first slice)
+    if (t !== 7) continue;
+    let end = i + 1;
+    while (end < au.length && end - i <= room && !start(end)) end++;
+    if ((room -= end - i) < 0) break;
+    const next = end;
+    if (end < au.length && au[end - 1] === 0) end--;     // 4-byte start code
+    parts.push(au.subarray(from, i + 1), Uint8Array.from(escape(spsFullRange(unescape(au.subarray(i + 1, end))))));
+    from = end;
+    i = next - 1;
+  }
+  if (!parts.length) return au;
+  parts.push(au.subarray(from));
   const out = new Uint8Array(parts.reduce((n, x) => n + x.length, 0));
   parts.reduce((o, x) => { out.set(x, o); return o + x.length; }, 0);
   return out;

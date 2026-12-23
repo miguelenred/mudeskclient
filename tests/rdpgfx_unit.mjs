@@ -27,6 +27,23 @@ check('non-SPS access unit untouched', fixColour(hex('0000000165b80004')).length
   check('an SPS larger than any real one passed as it is', out.length === big.length && Buffer.from(out).equals(Buffer.from(big)), `${out.length} bytes`);
 }
 
+// ... only those before the first slice are rewritten, 4 KB of them at most, the rest copied as it is: 5 million empty NAL
+// units (16 MB) made an object each, half a gigabyte; the units around an SPS kept to the byte
+{
+  const sps = '0000000167' + '42c01f8c8d4020030d00f08846a0', done = '0000000167' + '42c01f8c8d4020030d3701010107844235';
+  const to = (s) => Buffer.from(fixColour(hex(s))).toString('hex');
+  const around = to('0000000109f0' + sps + '0000000168ce3c80' + '00000165b8' + sps);
+  const early = Buffer.alloc(16 << 20);                    // (00 00 01 09 without end, one SPS first)
+  early.fill(Buffer.from([0, 0, 1, 9]));
+  early.set(hex('00' + sps), 0);
+  const before = process.memoryUsage().heapUsed, out = fixColour(new Uint8Array(early));
+  const mb = (process.memoryUsage().heapUsed - before) / 1048576;
+  const many = fixColour(hex(sps.repeat(1000))).length;    // (19 bytes each, 23 rewritten: 4,096 bytes of them)
+  check('SPS: those before the first slice rewritten, 4 KB at most, everything else as it was, no object for each NAL unit',
+    around === '0000000109f0' + done + '0000000168ce3c80' + '00000165b8' + sps && out.length === early.length + 3 && mb < 60
+    && many > 19000 && many < 19000 + 3 * 300, JSON.stringify({ around, grown: out.length - early.length, mb: Math.round(mb), many }));
+}
+
 // SolidFill: the colour (B, G, R, XA) follows the surface id (Windows fills white areas with it; they came out red)
 let fill;
 new GfxPipeline((o) => { if (o.op === 'fill') fill = o; }).onData(hex('E004' + '0900 0000 0f000000 0700 2000 2000 20' + '0400 0000 18000000 0700 10203000 0100 0100 0200 0300 0400'));

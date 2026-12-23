@@ -17,6 +17,7 @@ const LIST_BYTES = 3 << 20;                              // a listing sent whole
 const HANDLES_MAX = 1024;
 const HELD_MAX = 1 << 28;                                // bytes of the server's requests waiting their turn, at most (robocopy's most threads, 128, write 1 MB each)
 const MATCH_STEPS = 2e6;                                 // steps of a listing's pattern (or 1,000 a name: a real one takes some 2 a character)
+const SLICE = 8;                                         // ms of the page's thread a listing takes at a time
 const WRITE_ACCESS = 0x40000000 | 0x2 | 0x4 | 0x10000;   // GENERIC_WRITE, FILE_WRITE_DATA, FILE_APPEND_DATA, DELETE
 const SIZE = 2 ** 40;                                    // the drive's size and free space: the browser cannot know them
 // largest file the server may make here (a write's end, a size it sets): one request with a position of a terabyte had the
@@ -139,6 +140,18 @@ class ListFs {
     return [...n.kids.values()].map((k) => (k.dir ? { name: k.name, dir: true, size: 0, time: this.at } : { name: k.name, dir: false, size: k.file.size, time: k.file.lastModified }));
   }
   async read(st, off, len) { return new Uint8Array(await st.node.file.slice(off, off + len).arrayBuffer()); }
+}
+
+/**
+ * For long work: once it took SLICE ms since `at`, the page draws and takes its user's keys before it goes on. The time to
+ * count the next ones from. (By a message: a timer waits up to a second in a page that is not seen.)
+ */
+async function breathe(at) {
+  if (performance.now() - at < SLICE) return at;
+  const { port1, port2 } = new MessageChannel();
+  await new Promise((r) => { port1.onmessage = r; port2.postMessage(0); });
+  port1.close();
+  return performance.now();
 }
 
 /** The start of the answer to the server's request `cid`. */
@@ -490,25 +503,28 @@ export class LocalFolder {
   /**
    * One name of a folder's listing at a time, as the server asks (the first time, its pattern: * and ?). With the first
    * one, the rest of its names already written (`rest`): the gateway answers the next requests itself. A file being written
-   * is listed at its size as written.
+   * is listed at its size as written. The page goes on meanwhile, whatever the folder has (before, a hostile server asking
+   * for one of 20,000 names again and again held it for 1.8 s at each request).
    */
   async #queryDir(c, v, d, file) {
     const h = this.handles.get(file), cls = v.getUint32(20, true), initial = d[24] !== 0, plen = v.getUint32(25, true);
     const none = (status) => c.head(status).u32(0).u8(0).done();
     if (!h) return none(ST.UNSUCCESSFUL);
-    let fresh = false;
+    let fresh = false, at = performance.now();
     if (initial || !h.list) {
       const path = dec(d.subarray(52, 52 + plen)), i = path.lastIndexOf('\\');
       const mask = path.slice(i + 1) || '*';
       if (mask.length > 255 || (mask.match(/[*<]/g) || []).length > 4) { h.list = { names: [], i: 0 }; return none(ST.NO_MORE_FILES); }
       const dir = LocalFolder.parts(path.slice(0, Math.max(0, i)));
       const all = [{ name: '.', dir: true, size: 0, time: c.fs.at }, { name: '..', dir: true, size: 0, time: c.fs.at }, ...await c.fs.list(dir)];
+      const steps = { left: Math.max(MATCH_STEPS, 1000 * all.length) }, names = [];
       for (const x of all) {
         const f = !x.dir && this.files.size ? this.files.get([...dir, x.name].join('\\').toLowerCase()) : null;
         if (f?.writer) x.size = f.size;
+        if (matches(x.name, mask, steps)) names.push(x);
+        at = await breathe(at);
       }
-      const steps = { left: Math.max(MATCH_STEPS, 1000 * all.length) };
-      h.list = { names: all.filter((x) => matches(x.name, mask, steps)), i: 0 };
+      h.list = { names, i: 0 };
       fresh = true;
     }
     const x = h.list.names[h.list.i++];
@@ -517,10 +533,13 @@ export class LocalFolder {
     if (!buf) return none(ST.NOT_SUPPORTED);
     const answer = c.head(ST.OK).u32(buf.length).bytes(buf).done();
     if (!fresh || h.list.names.length < 2) return answer;
-    const rest = h.list.names.slice(1).map((y) => this.#entry(c, y, cls));
-    if (rest.reduce((s, b) => s + b.length + 4, 12) > LIST_BYTES) return answer;   // (a huge folder: one by one, as before)
-    const out = new Out().u32(file).u32(cls).u32(rest.length);
-    for (const b of rest) out.u32(b.length).bytes(b);
+    const out = new Out().u32(file).u32(cls).u32(h.list.names.length - 1);
+    for (const y of h.list.names.slice(1)) {
+      const b = this.#entry(c, y, cls);
+      out.u32(b.length).bytes(b);
+      if (out.n > LIST_BYTES) return answer;             // (a huge folder: one by one, as before)
+      at = await breathe(at);
+    }
     return { answer, rest: out.done() };
   }
 

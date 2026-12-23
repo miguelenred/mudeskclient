@@ -199,6 +199,26 @@ check('a folder listed one name at a time (FileBothDirectoryInformation: ".", ".
   const hostile = await list(long, '*' + 'a'.repeat(200) + 'b'), real = await list(long, '*a*9*9.*'), txt = await list(long.map((n) => n + '.txt'), '*.txt');
   check('a listing\'s pattern: its steps within a limit for all the names, never reached by a real one',
     hostile[0] === '0xc000011f' && real[0] === '0x80000006' && txt[0] === '0x0' && txt[2] === 20000, JSON.stringify([hostile, real, txt]));
+  // the page goes on during it (before, held for all of it, at each request of a hostile server): 6 of them
+  let turns = 0, on = true;
+  const turn = () => { turns++; if (on) setImmediate(turn); };
+  setImmediate(turn);
+  made.splice(0, Infinity, ...long.map((name) => ({ name, dir: false, size: 1, time: 0 })));
+  for (let i = 0; i < 6; i++) f.onRequest(irp(5, ++cid, 0x0C, dir(3, '\\*' + 'a'.repeat(200) + 'b'), 1));
+  await f.queue;
+  const during = turns, answers = new Set(out.splice(0).map(([, r]) => hex(new DataView(r.buffer, r.byteOffset).getUint32(8, true))));
+  // a folder too large for its names to go with the first one: all of them, one by one
+  f.list = () => { throw new Error('too large to go whole'); };
+  made.length = 7000;
+  const names = new Set();
+  for (let first = 1; ; first = 0) {
+    const a = await ask3(5, 0x0C, dir(12, '\\*', first), 1);
+    if (a.status !== 0) break;
+    names.add(new TextDecoder('utf-16le').decode(a.bytes.subarray(16)));
+  }
+  on = false;
+  check('a listing\'s pattern: the page goes on while a hostile server asks for it again and again; a large folder listed whole',
+    during >= 10 && [...answers].join() === '0xc000011f' && names.size === 7002, JSON.stringify({ during, answers: [...answers], names: names.size }));
 }
 // one answer at a time given to the session, the next one made when it takes it; the requests waiting within 256 MB, one
 // past them refused (a hostile server's writes, or its reads of 1 MB, were all held here)

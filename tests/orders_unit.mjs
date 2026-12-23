@@ -415,6 +415,13 @@ const patBlt = [0x01, 0x0f, ...i16(1), ...i16(2), ...i16(3), ...i16(4)];   // no
   globalThis.onmessage({ data: { cmd: 'stop' } });
   await sizes.wait(300);
   eq('stream worker: the decoders started anew, or the desktop\'s size changed, count in what the page has to draw', [resets, cleared], [['waiting', 32], ['waiting', 1]]);
+  // the server's sound counts by what it takes the page to decode and play: of 200 pieces of 64 KB, 2 MB given to a page
+  // that does not get to them (before, all 200: a hostile server's waited in its memory)
+  const noise = await flood('noise', null, Array.from({ length: 200 }, () => frame(7, new Uint8Array(65535).fill(87))));
+  const loud = [await noise.wait(300), noise.posted.filter((m) => m.type === 7).length];
+  globalThis.onmessage({ data: { cmd: 'stop' } });
+  await noise.wait(300);
+  eq('stream worker: the sound counts in what the page has to do', loud, ['waiting', 32]);
   // a page held by a window of the browser's (its print dialog) answers nothing: the stream read on 5 s later, kept as it
   // came, 128 MB at most, and drawn once the page is back, nothing lost. Before, it was not read until then, and the web
   // server ended it, and the session, in about a minute

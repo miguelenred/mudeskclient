@@ -2113,6 +2113,30 @@ const cutWatch = (s) => {
     fills === 150 && warned.filter((m) => /past 150 desktops/.test(m)).length === 1 && before === 0 && after === 1, JSON.stringify({ fills, warned, before, after }));
 }
 {
+  // the server's sound, 8 million bytes a second at most, 2,048 more a piece: 300 pieces of 64 KB, or 65,535 of a sample
+  // (before, all of them decoded and played), the rest left out, said once, with no picture asked for; the next second's,
+  // heard; 30 s of a real session's come at once after a cut in the network, whole; a recording's microphone, the same
+  const clock = testClock({ now: true }), warn0 = console.warn, warned = [];
+  console.warn = (m) => warned.push(String(m));
+  const { s, wk, from } = await session();
+  let got = 0;
+  s.audio = { onMessage: () => got++, micData: () => got++, setMuted() {} };
+  const give = async (type, n, size) => {
+    await clock.advance(1100);
+    got = 0;
+    for (let i = 0; i < n; i++) wk.onmessage({ data: { t: 'frame', type, d: new Uint8Array(size).fill(87) } });
+    return got;
+  };
+  const heard = [await give(7, 300, 65535), await give(7, 65535, 7), await give(32, 300, 65535), await give(7, 1292, 4099)];
+  await clock.advance(1100);
+  const asked = events(from).filter((e) => e === 'msg6').length, said = warned.filter((m) => /sound past 8 million/.test(m)).length;
+  console.warn = warn0;
+  clock.restore();
+  s.stop();
+  check('sound: 8 million bytes a second at most, the rest left out, said once; 30 s of a session\'s at once, whole',
+    heard.join() === '118,3892,118,1292' && said === 1 && asked === 0, JSON.stringify({ heard, said, asked }));
+}
+{
   // ... by the desktop as it is, from the moment its size comes: a RemoteApp's canvas is 300 x 150 until then, and in that
   // same second a whole 4K picture in bitmaps of 64 x 64 was drawn in part (1,647 of 2,040). A server that changes the size
   // again and again gets no new budget: 150 of its largest desktop in all

@@ -2,7 +2,7 @@
 // Web Worker: reads the session stream and decodes bitmaps off the main thread, so input stays responsive.
 'use strict';
 
-import { AREA_MAX, bitmapUpdate, LANE_ROOM, paletteUpdate } from './gfx.js';
+import { AREA_MAX, bitmapUpdate, LANE_ROOM, paletteUpdate, soundCost } from './gfx.js';
 import { OrderParser } from './orders.js';
 import { GfxPipeline, OP_PX } from './rdpgfx.js';
 import { CompressedStream } from './bulk.js';
@@ -168,7 +168,7 @@ function diagTick() {
 }
 
 function frame(type, d) {
-  given(OP_PX + (d.length >> 2));
+  given(type === 7 || type === 32 ? 32 * soundCost(d.length) : OP_PX + (d.length >> 2));   // (sound: some 32 ns a byte)
   if (type === 6 && !play.on && !watch.held) {           // a keep-alive: in time after the one before, the stream is watched
     const now = Date.now();
     if (watch.ping && now - watch.ping <= PING_GAP) watch.armed = true;

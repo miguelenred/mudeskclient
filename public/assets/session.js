@@ -2,7 +2,7 @@
 // RDP session in the browser: receives frames from rdp.php, draws them on a canvas and sends input back.
 'use strict';
 
-import { boundsOf, desktopFits, isTextCursor, LANE_ROOM, newCanvas, pointerDecode } from './gfx.js';
+import { boundsOf, desktopFits, isTextCursor, LANE_ROOM, newCanvas, pointerDecode, soundCost } from './gfx.js';
 import { SCANCODES, ev, typedText } from './keymap.js';
 import { GfxSurfaces } from './gfxsurfaces.js';
 import { drawPattern, drawRop, drawText, glyphPath } from './orders.js';
@@ -98,10 +98,11 @@ const DIAG_MAX = 300;                                    // browser notes per se
 // those of pixel-by-pixel ROPs (a whole getImageData and putImageData each). built: cached bitmaps made into canvases; bits:
 // of the glyphs made into paths (every cell offered, filled whole, is about 2 million); runs: of pixels, of the text's
 // glyphs, and 10 more each (a letter has some 11 in the fonts of consoles and windows: 950,000 letters, or 14 whole 4K
-// screens of a console); work: microseconds, by WORK; logs: lines
-const MOST = { px: 150, rop: 20, built: 4096, bits: 8e6, runs: 2e7, work: 1e6, logs: 50 };
+// screens of a console); work: microseconds, by WORK; sound: bytes, by soundCost (some 30 s of a session's, come at once
+// after a cut in the network); logs: lines
+const MOST = { px: 150, rop: 20, built: 4096, bits: 8e6, runs: 2e7, work: 1e6, sound: 8e6, logs: 50 };
 const LEFT = { px: 'drawing: orders past 150 desktops, 4,096 new bitmaps or their 1 s of work', rop: 'drawing: ROP operations past 20 desktops',
-  bits: 'drawing: glyphs past 8 million bits', runs: 'drawing: text past 20 million runs', logs: 'messages past 50' };
+  bits: 'drawing: glyphs past 8 million bits', runs: 'drawing: text past 20 million runs', sound: 'sound past 8 million bytes', logs: 'messages past 50' };
 // what each order takes whatever its size, in microseconds, measured on a slow computer (2 cores, both busy): orders of one
 // pixel, or of none, went uncounted (65,535 pattern brushes of 1 x 1 in an update of 65 KB: 9 s of the page)
 const WORK = { fill: 4, invert: 4, copy: 12, mem: 10, pattern: 15, text: 5, rect: 5, window: 15, desktop: 15, pointer: 800 };
@@ -578,7 +579,8 @@ export class RdpSession {
       case 3: this.#status(JSON.parse(new TextDecoder().decode(d))); break;
       case 4: this.clipboard?.onMessage(d); break;
       case 5: this.disp = true; this.#checkSize(); break;
-      case 7:
+      case 7:                                            // (before, any amount decoded: 8 s of a hostile server's, 570 MB in the page)
+        if (!this.#may('sound', soundCost(d.length))) break;
         if (d[0] === 70) this.soundFormats = d;          // (its formats: a recording made in this page later needs them)
         this.audio?.onMessage(d, ms);
         this.recorder?.onSound(d);
@@ -589,7 +591,7 @@ export class RdpSession {
         if (this.replay) this.audio?.micFormat?.(d);
         this.recorder?.micFormat(d);
         break;
-      case 32: this.audio?.micData?.(d, ms); break;    // a recording: what the user's microphone sent (Recording::MIC)
+      case 32: if (this.#may('sound', soundCost(d.length))) this.audio?.micData?.(d, ms); break;   // a recording: what the user's microphone sent (Recording::MIC)
       case 16: this.cam?.onMessage(d); break;
       case 17: this.folder?.onRequest(d); break;
       case 14:                                           // connected again for a guest: everything is drawn anew
@@ -1167,7 +1169,7 @@ export class RdpSession {
   #second(ms) {
     const b = this.spent, at = this.replay ? ms : performance.now();
     if (at === undefined || (at >= b.at && at - b.at <= 1000)) return;   // (before: played again from an earlier point)
-    Object.assign(b, { at, over: false, px: 0, rop: 0, built: 0, bits: 0, runs: 0, work: 0, logs: 0, most: { ...MOST, px: 0, rop: 0 } });
+    Object.assign(b, { at, over: false, px: 0, rop: 0, built: 0, bits: 0, runs: 0, work: 0, sound: 0, logs: 0, most: { ...MOST, px: 0, rop: 0 } });
     this.#desk();
   }
 
@@ -1190,7 +1192,7 @@ export class RdpSession {
   #may(kind, n = 1) {
     const b = this.spent;
     if ((b[kind] += n) <= b.most[kind]) return true;
-    if (kind !== 'logs') {
+    if (kind !== 'logs' && kind !== 'sound') {           // (of those, nothing is missing in the picture)
       if (!b.over && !this.replay) b.at = performance.now();
       b.over = true;
       this.late ||= setTimeout(() => { this.late = 0; if (this.sid) this.refresh(); }, 1000);

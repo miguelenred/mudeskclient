@@ -339,7 +339,7 @@ try {
     $ncBad = $e->getMessage();
 }
 try {
-    (new MuDesk\Rdp\Ncrush())->decompress($ncBlock($ncS('LEC', ord('x')) . $ncS('LEC', ord('y'))), 0xA2);   // (no end code)
+    (new MuDesk\Rdp\Ncrush())->decompress($ncBlock(str_repeat($ncS('LEC', ord('x')) . $ncS('LEC', ord('y')), 3)), 0xA2);   // (no end code)
     $ncCut = 'not refused';
 } catch (MuDesk\Rdp\ProtocolException $e) {
     $ncCut = $e->getMessage();

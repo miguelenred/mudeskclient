@@ -69,8 +69,8 @@ final class Config
         }
         foreach (['', '/connections', '/hosts', '/audit', '/run', '/sessions', '/files', '/tmp'] as $sub) {
             if (!is_dir($dir . $sub) && in_array($sub, ['/connections', '/hosts', '/audit', '/files'], true)
-                && time() - (int)@file_get_contents("$dir/run/restoring") < 300) {
-                continue;                     // a restore moving it into place (Backup::restore): made again, it stood in the way
+                && is_file("$dir/run/restoring.json")) {
+                continue;                     // a restore moving it into place (Backup::note): made again, it stood in the way
             }
             if (!is_dir($dir . $sub) && !mkdir($dir . $sub, 0700, true) && !is_dir($dir . $sub)) {
                 error_log("MuDeskClient: the web server cannot create $dir$sub: give the account that runs it permission to modify $dir");

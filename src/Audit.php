@@ -56,8 +56,8 @@ final class Audit
             }
         }
         $dir  = Config::dir('audit');
-        $lock = Store::lockFile($dir . '/.lock');
-        if ($lock === false || !flock($lock, LOCK_EX)) {
+        $lock = Store::hold($dir . '/.lock');
+        if ($lock === false) {
             return;
         }
         // its files this account's only (umask): before, a day's file was made with the server's umask (0644), readable by
@@ -417,9 +417,8 @@ final class Audit
         }
         $dir  = Config::dir('audit');
         $all  = self::holdDays(LOCK_EX | LOCK_NB);   // (somebody reads them now: at the next purge)
-        $lock = $all ? Store::lockFile($dir . '/.lock') : false;
-        if ($lock === false || !flock($lock, LOCK_EX)) {
-            $lock && fclose($lock);
+        $lock = $all ? Store::hold($dir . '/.lock') : false;
+        if ($lock === false) {
             $all && fclose($all);
             return;
         }
@@ -464,12 +463,7 @@ final class Audit
      */
     public static function holdDays(int $mode = LOCK_SH)
     {
-        $h = @Store::lockFile(Config::dir('run/audit-days.lock'));
-        if ($h !== false && !flock($h, $mode)) {
-            fclose($h);
-            return false;
-        }
-        return $h;
+        return @Store::hold(Config::dir('run/audit-days.lock'), $mode);
     }
 
     /** Days with entries, newest first. */

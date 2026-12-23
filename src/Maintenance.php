@@ -28,9 +28,8 @@ final class Maintenance
             return;
         }
         @mkdir(Config::dir('run'), 0700, true);
-        $l = @Store::lockFile(Config::dir('run/maintenance.lock'));
-        if ($l === false || !flock($l, LOCK_EX | LOCK_NB)) {
-            $l && fclose($l);
+        $l = @Store::hold(Config::dir('run/maintenance.lock'), LOCK_EX | LOCK_NB);
+        if ($l === false) {
             return;
         }
         try {
@@ -155,9 +154,8 @@ final class Maintenance
                 @unlink($f);
                 continue;
             }
-            $l = @Store::lockFile(Config::dir("tmp/upload-$uid.lock"));
-            if ($l === false || !flock($l, LOCK_EX | LOCK_NB)) {
-                $l && fclose($l);
+            $l = @Store::hold(Config::dir("tmp/upload-$uid.lock"), LOCK_EX | LOCK_NB);
+            if ($l === false) {
                 continue;
             }
             $keep = [];

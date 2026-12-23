@@ -13681,7 +13681,7 @@ $rS   = MuDesk\Backup::restore("$bk/outS");
 ini_set('error_log', (string)$elog);
 $bkStuck->close();
 MuDesk\Backup::$waitSessions = 70;
-check('backup: not restored while a session does not end (nothing moved)', [$rS, (string)file_get_contents("$bk/data/users.json"), is_file("$bk/data/run/restoring"),
+check('backup: not restored while a session does not end (nothing moved)', [$rS, (string)file_get_contents("$bk/data/users.json"), MuDesk\Backup::restoring(),
     glob("$bk/data/tmp/restore-old-*") ?: [], str_contains((string)@file_get_contents("$bk/errors.log"), 'did not end')], ['backup_restore', '{"u9":{}}', false, [], true]);
 @unlink("$bk/errors.log");
 // a request in progress (here another process holding run/requests.lock as Http::guard does, 0.8 s, which saves users.json
@@ -13746,12 +13746,14 @@ $bkSeen[] = [$r7, (string)@file_get_contents("$bk/data/connections/u1.json"), (s
 MuDesk\Backup::extract("$bk/b4", 'Clave-de-copia-1', "$bk/out8");
 MuDesk\Backup::$move = static function (string $a, string $b): bool {
     $a = str_replace('\\', '/', $a);
-    return !str_ends_with($a, '/out8/users.json') && !str_contains($a, '/restore-old-') && @rename($a, $b);
+    return !str_ends_with($a, '/out8/users.json') && !preg_match('~/restore-old-[^/]*/~', $a) && @rename($a, $b);
 };
+MuDesk\Backup::$undoFor = 0;                              // (not tried again by the next requests: that, further on)
 $elog = ini_set('error_log', "$bk/errors.log");
 $r8   = MuDesk\Backup::restore("$bk/out8");
 ini_set('error_log', (string)$elog);
 MuDesk\Backup::$move = null;
+MuDesk\Backup::$undoFor = 300;
 $kept8 = (glob("$bk/data/restore-kept-*") ?: [''])[0];
 $bkSeen[] = [$r8, $kept8 !== '' && is_file("$kept8/users.json") && is_file("$kept8/connections/u1.json"), is_file("$bk/data/users.json"),
     $kept8 !== '' && str_contains((string)@file_get_contents("$bk/errors.log"), basename($kept8))];
@@ -13760,12 +13762,13 @@ foreach ($kept8 !== '' ? array_diff(scandir($kept8) ?: [], ['.', '..']) : [] as 
     rename("$kept8/$item", "$bk/data/$item");
 }
 $kept8 !== '' && rmdir($kept8);
+MuDesk\Crypto::forgetAppKey();                            // (secret.php among them: the restore's audit line made another)
 // while a restore moves them, the data folder's folders are not made again by a request (they stood in the way)
-file_put_contents("$bk/data/run/restoring", (string)time());
+file_put_contents("$bk/data/run/restoring.json", '{}');
 MuDesk\Files::remove("$bk/data/hosts");
 MuDesk\Config::load("$bk/config.php");
 $hostsMeanwhile = is_dir("$bk/data/hosts");
-unlink("$bk/data/run/restoring");
+unlink("$bk/data/run/restoring.json");
 MuDesk\Config::load("$bk/config.php");
 $bkSeen[] = [$hostsMeanwhile, is_dir("$bk/data/hosts")];
 // another installation's backup (a move to a new server): its key and settings from then on, in the same request too (the
@@ -14013,15 +14016,148 @@ MuDesk\Backup::$waitRequests = 15.0;
 file_put_contents("$wf6/other/users.json", '{"u8":{}}');
 $wf6Got[] = $wf6Back(static fn() => null, static function () use ($wf6, &$wf6R): void { $wf6R = MuDesk\Backup::restore("$wf6/other"); });
 $wf6Got[] = [$wf6R, (string)@file_get_contents("$wf6/data/users.json"), is_string(MuDesk\Backup::mark())];
-file_put_contents("$wf6/data/run/restoring", (string)time());
+file_put_contents("$wf6/data/run/restoring.json", '{}');
 $wf6Got[] = MuDesk\Backup::mark();
-unlink("$wf6/data/run/restoring");
+unlink("$wf6/data/run/restoring.json");
 check('backup: one still being sent, or its files being listed, when a restore changes the data ends there, refused whole', $wf6Got,
     [['a backup was restored meanwhile', 'backup_damaged'], true, '{"u9":{}}', ['a backup was restored meanwhile', 'backup_damaged'], [true, '{"u8":{}}', true], null]);
 MuDesk\Config::load("$tmp/config.php");
 MuDesk\Crypto::forgetAppKey();
 MuDesk\Settings::forget();
 MuDesk\Files::remove($wf6);
+// a restore cut off (its process killed, the computer off) at any of its moves, and what puts it right cut off too: the next
+// request leaves the data whole, as it was or, once all of the backup was in its place, the backup's. Before, every request
+// waited 5 minutes and then went on with the data as it had been left, some of each. (Here an exception at that move, before
+// it or after: it leaves the disk and the locks as the process dying does; one is killed for real below)
+$wf9    = "$tmp/wf9";
+$wf9Day = 'audit/' . date('Y-m-d', strtotime('-1 day')) . '.jsonl';   // (not an old one: the audit removes those by itself)
+$wf9Put = static function (string $dir, string $who, string $own) use ($wf9Day): void {   // $who's data: a store only it has among them
+    foreach (['users.json' => "{\"$who\":{}}", "$own.json" => "{\"$who\":{}}", "files/$who/a.txt" => $who, $wf9Day => "$who\n",
+        'secret.php' => "<?php exit; ?>\n" . base64_encode(str_pad($who, 32)) . "\n"] as $f => $c) {
+        @mkdir(dirname("$dir/$f"), 0700, true);
+        file_put_contents("$dir/$f", $c);
+    }
+};
+$wf9New = static function () use ($wf9, $wf9Put): void {
+    MuDesk\Backup::leave();
+    MuDesk\Files::closeCounters("$wf9/data");
+    MuDesk\Files::remove("$wf9/data");
+    $wf9Put("$wf9/data", 'before', 'groups');
+    $wf9Put("$wf9/data/tmp/restore-new", 'backup', 'certs');
+    file_put_contents("$wf9/config.php", '<?php return ["data_dir" => ' . var_export("$wf9/data", true) . '];');
+    MuDesk\Config::load("$wf9/config.php");
+    MuDesk\Crypto::forgetAppKey();
+    MuDesk\Settings::forget();
+};
+$wf9Is = static function () use ($wf9, $wf9Day): string {      // whose data there is, and what is left by the way
+    $of = [];
+    foreach (['users.json', 'groups.json', 'certs.json', 'files/before/a.txt', 'files/backup/a.txt', $wf9Day, 'secret.php'] as $f) {
+        $c = (string)@file_get_contents("$wf9/data/$f");
+        $c .= $f === 'secret.php' ? base64_decode(explode("\n", $c)[1] ?? '') : '';
+        $c === '' || $of[] = str_contains($c, 'before') ? 'before' : (str_contains($c, 'backup') ? 'backup' : 'other');
+    }
+    $kept = glob("$wf9/data/audit-replaced-*") ?: [];
+    return count($of) . ' ' . implode('+', array_unique($of)) . (glob("$wf9/data/{tmp/restore-old-*,restore-kept-*}", GLOB_BRACE) ? ', left' : '')
+        . (MuDesk\Backup::restoring() ? ', restoring' : '') . ($kept === [] ? '' : ', audit of ' . trim((string)@file_get_contents("$kept[0]/$wf9Day"))
+        . (is_file("$kept[0]/secret.php") ? ' with its key' : ''));
+};
+$wf9Cut = static function (int $at, bool $after): void {
+    $n = 0;
+    MuDesk\Backup::$move = static function (string $a, string $b) use (&$n, $at, $after): bool {
+        if (++$n === $at && !$after) {
+            throw new DomainException('cut');
+        }
+        $ok = @rename($a, $b);
+        return $n !== $at ? $ok : throw new DomainException('cut');
+    };
+};
+$wf9Run = static function (Closure $what): mixed {
+    try {
+        return $what();
+    } catch (DomainException) {
+        return 'cut';
+    } finally {
+        MuDesk\Backup::$move = null;
+    }
+};
+$wf9Restore = static fn(): bool|string => MuDesk\Backup::restore("$wf9/data/tmp/restore-new", ['files'], ['restored_by' => 'ana']);
+$wf9Lines   = static fn(): array => array_map(static fn(array $r): array => [$r['cut'] ?? null, $r['error'] ?? null, $r['restored_by'] ?? null, $r['ok'] ?? null],
+    MuDesk\Audit::search(['event' => 'backup_restore'])['rows']);
+$wf9Elog = [ini_set('error_log', "$wf9.log"), MuDesk\Backup::$waitSessions, MuDesk\Backup::$waitRequests];
+[MuDesk\Backup::$waitSessions, MuDesk\Backup::$waitRequests] = [0, 0.0];
+$wf9Got = [];
+for ($n = 1, $r = 'cut'; $r === 'cut'; $n++) {
+    foreach ([false, true] as $after) {
+        $wf9New();
+        $wf9Cut($n, $after);
+        if (($r = $wf9Run($wf9Restore)) !== 'cut') {           // (no move $n: the whole of it done)
+            $wf9Got["restored: " . json_encode($r) . ', ' . $wf9Is()] = true;
+            break;
+        }
+        $wf9Cut($n % 3 + 1, !$after);                          // (cut again as it is put right, at one of its first moves)
+        $again = $wf9Run(static fn(): bool => MuDesk\Backup::enter());
+        $next  = [$again === 'cut' ? MuDesk\Backup::enter() : $again, MuDesk\Backup::enter()];
+        $wf9Got[json_encode([...$next, ...$wf9Lines()]) . ' ' . $wf9Is()] = true;
+    }
+}
+check('backup: a restore cut off at any of its moves, and its putting right cut off too: put right by the next request, whole as it was, or the backup\'s once it was all in place; said in the audit',
+    array_keys($wf9Got), ['[false,true,["undone","backup_restore","ana",false]] 5 before', '[false,true,["finished",null,"ana",true]] 5 backup, audit of before with its key',
+    'restored: true, 5 backup, audit of before with its key']);
+// one killed for real half way: nobody touches it while it lives, and of several requests at once after that one puts it right
+$wf9New();
+$wf9Php = static fn(string $code): array => [proc_open([PHP_BINARY, '-r', 'require $argv[1]; use MuDesk\Backup; MuDesk\Config::load($argv[2]); ini_set("error_log", $argv[2] . ".log"); '
+    . 'Backup::$waitSessions = 0; Backup::$waitRequests = 0.0; ' . $code, __DIR__ . '/../src/bootstrap.php', "$wf9/config.php", $wf9], [1 => ['pipe', 'w']], $p, null, null,
+    PHP_OS_FAMILY === 'Windows' ? ['bypass_shell' => true] : []), $p[1]];
+[$p, $out] = $wf9Php('$n = 0; Backup::$move = static function ($a, $b) use (&$n) { if (++$n === 5) { echo "here\n"; sleep(120); } return rename($a, $b); };'
+    . ' Backup::restore($argv[3] . "/data/tmp/restore-new", ["files"], ["restored_by" => "ana"]);');
+$wf9Got = [trim((string)fgets($out)), $wf9Is(), MuDesk\Backup::enter(), MuDesk\Backup::begin(), $wf9Restore(), $wf9Is()];
+proc_terminate($p, 9);
+fclose($out);
+proc_close($p);
+$many = [];
+for ($i = 0; $i < 4; $i++) {
+    $many[] = $wf9Php('while (!is_file($argv[3] . "/go")) { usleep(1000); clearstatcache(); } echo json_encode(Backup::enter());');
+}
+touch("$wf9/go");
+$said = [];
+foreach ($many as [$p, $out]) {
+    $said[] = (string)stream_get_contents($out);
+    fclose($out);
+    proc_close($p);
+}
+$wf9Got[] = in_array('false', $said, true) && array_diff($said, ['false', 'true']) === [];
+array_push($wf9Got, MuDesk\Backup::enter(), $wf9Lines(), $wf9Is());
+check('backup: a restore killed half way: its data not touched while it runs, nor another restore begun; then put right by one of the requests that come at once', $wf9Got,
+    ['here', '5 before+backup, left, restoring', false, false, 'restoring', '5 before+backup, left, restoring', true, true, [['undone', 'backup_restore', 'ana', false]], '5 before']);
+// what cannot go back (a file another program has open, on Windows) is tried again by the next requests, for a time; what a
+// request still running wrote meanwhile in the place of one is not lost either. Given up: kept, as before
+$wf9New();
+MuDesk\Backup::$move = static fn(string $a, string $b): bool => !str_ends_with($a, 'users.json') || str_ends_with($b, 'users.json') && str_contains($b, 'restore-old-') ? @rename($a, $b) : false;
+$wf9Got = [$wf9Restore(), $wf9Is(), MuDesk\Backup::enter(), $wf9Is()];
+file_put_contents("$wf9/data/users.json", '{"late":{}}');
+MuDesk\Backup::$move = null;
+array_push($wf9Got, MuDesk\Backup::enter(), MuDesk\Backup::enter(), $wf9Is(), $wf9Lines(), (string)@file_get_contents((glob("$wf9/data/restore-kept-*") ?: [''])[0] . '/users.json.meanwhile'));
+check('backup: what a restore undone could not put back tried again by the next requests, what one wrote meanwhile kept', $wf9Got,
+    ['backup_kept', '4 before, left, restoring', false, '4 before, left, restoring', false, true, '5 before, left', [['undone', 'backup_restore', 'ana', false]], '{"late":{}}']);
+// one cut off while it waited for the sessions, nothing moved yet; and a restore that cannot write what it does moves nothing
+$wf9New();
+MuDesk\Store::update('run/restoring', static fn(array &$a): array => $a = ['old' => 'tmp/restore-old-0', 'new' => 'tmp/restore-new', 'items' => [], 'about' => []]);
+$wf9Got = [MuDesk\Backup::enter(), MuDesk\Backup::enter(), $wf9Is()];
+$wf9New();
+mkdir("$wf9/data/run/restoring.json");
+array_push($wf9Got, $wf9Restore(), $wf9Is());
+check('backup: a restore cut off before it moved anything, and one that cannot write what it does: the data as it was', $wf9Got, [false, true, '5 before', 'backup_restore', '5 before']);
+$wf9New();
+MuDesk\Files::remove("$wf9/data/tmp/restore-new/audit");
+check('backup: one without an audit restored: the line that says so is written', [$wf9Restore(), $wf9Lines()], [true, [[null, null, 'ana', true]]]);
+MuDesk\Backup::leave();
+ini_set('error_log', (string)$wf9Elog[0]);
+[, MuDesk\Backup::$waitSessions, MuDesk\Backup::$waitRequests] = $wf9Elog;
+MuDesk\Config::load("$tmp/config.php");
+MuDesk\Crypto::forgetAppKey();
+MuDesk\Settings::forget();
+MuDesk\Files::remove($wf9);
+@unlink("$wf9.log");
 // a backup made by hand: a key file not behind its exit (any PHP in place of secret.php or audit-key.php) refused whole when
 // restored; a name the web server or PHP reads as configuration (.htaccess, web.config, .user.ini), or a Windows device,
 // never carried, in a user's folder or anywhere else. Before, both were put in place
@@ -14157,17 +14293,20 @@ $baSeen[] = [$chUp(0, 0, 'begins'), $chUp(6, 8, 'x'), $chUp(6, 8, ''), $chUp(0, 
 @unlink("$ba/data/tmp/restore-$chId.mudeskbackup");
 $baSeen[] = $up;
 $wrongPw = $baApi($baA, ['action' => 'admin.backup.restore', 'id' => $upId, 'password' => 'Otra-clave-99']);
-file_put_contents("$ba/data/run/restoring", (string)time());                // a restore under way: the gateway waits
+// (another administrator's restore, still reading its backup: this one refused before it touches anything)
+$baHold = MuDesk\Store::lockFile("$ba/data/run/restore.lock");
+flock($baHold, LOCK_EX);
+$second = [array_slice($baApi($baA, ['action' => 'admin.backup.restore', 'id' => $upId, 'password' => 'Clave-de-copia-1']), 0, 2), is_file("$ba/data/tmp/restore-$upId.mudeskbackup")];
+file_put_contents("$ba/data/run/restoring.json", '{"old":"tmp/restore-old-0","new":"tmp/restore-0","items":[],"about":[]}');   // it puts it in place: the gateway waits
 $busy = array_slice($baApi($baU, ['action' => 'state']), 0, 2);   // (status and answer: not the cookies)
-file_put_contents("$ba/data/run/restoring", (string)(time() - 400));       // (one cut off long ago: no longer)
-$stale = $baApi($baU, ['action' => 'state'])[0];
-@unlink("$ba/data/run/restoring");
+fclose($baHold);                                                   // (it was cut off: put right by the next request)
+$stale = [$baApi($baU, ['action' => 'state'])[0], $baApi($baU, ['action' => 'state'])[0]];
 $okRestore = array_slice($baApi($baA, ['action' => 'admin.backup.restore', 'id' => $upId, 'password' => 'Clave-de-copia-1']), 0, 2);
 $after = $baApi($baA, ['action' => 'state'])[1];
 MuDesk\Config::load("$ba/config.php");
 MuDesk\Crypto::forgetAppKey();
 MuDesk\Settings::forget();
-$baSeen[] = [$wrongPw[1]['error'] ?? null, $busy, $stale, $okRestore, $after['user'] ?? 'signed out', MuDesk\Settings::get('max_sessions_total'), MuDesk\Users::byName('despues'),
+$baSeen[] = [$wrongPw[1]['error'] ?? null, $second, $busy, $stale, $okRestore, $after['user'] ?? 'signed out', MuDesk\Settings::get('max_sessions_total'), MuDesk\Users::byName('despues'),
     glob("$ba/data/tmp/restore-*") ?: [], array_column(MuDesk\Audit::search(['event' => 'backup_'])['rows'], 'event')];
 MuDesk\Config::load("$tmp/config.php");
 MuDesk\Crypto::forgetAppKey();
@@ -14176,10 +14315,10 @@ proc_terminate($baWeb);
 proc_close($baWeb);
 MuDesk\Files::remove($ba);
 MuDesk\Files::remove($bk);
-check('backup over the web: prepared with a password of 10 characters at least (a file the server cannot read said then), downloaded once, by an administrator only; sent in pieces in order, restored with its password (a wrong one keeps it), every session ended; "restoring" meanwhile',
+check('backup over the web: prepared with a password of 10 characters at least (a file the server cannot read said then), downloaded once, by an administrator only; sent in pieces in order, restored with its password (a wrong one keeps it), one at a time, every session ended; "restoring" meanwhile, and until the next request when it is cut off',
     $baSeen, [['backup_weak', 403, 'backup_unreadable'], [200, true, 404, 403, [true, 404]],
     [[200, 6], [413, 6], [200, 6 + (8 << 20)], [413, 0]], [200, 'offset', 200, 403, 'backup_piece'],
-    ['backup_password', [503, ['error' => 'restoring']], 200, [200, ['ok' => true]], 'signed out', 9, null, [], ['backup_restore']]]);
+    ['backup_password', [[503, ['error' => 'restoring']], true], [503, ['error' => 'restoring']], [503, 200], [200, ['ok' => true]], 'signed out', 9, null, [], ['backup_restore']]]);
 
 // users who are not administrators make no connections unless the administrator allows it (off by default): no new one, no
 // .rdp import (the same request), and their own keep their target (options and name may change); administrators always can

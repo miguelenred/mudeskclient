@@ -40,11 +40,20 @@ final class Backup
     /** Seconds a restore waits for the requests in progress (enter()) to end before it goes ahead; the tests make it short */
     public static float $waitRequests = 15.0;
 
+    /** Seconds the next requests try to put back what a restore undone could not (back()); the tests make it short */
+    public static int $undoFor = 300;
+
+    /** What a restore under way does, a store of the data folder (note()); Config::load looks at its file too */
+    private const PLAN = 'run/restoring';
+
     /** @var resource|null this request's shared hold of run/requests.lock (enter()) */
     private static $gate = null;
 
+    /** @var resource|null the hold of run/restore.lock of the request that restores (alone()) */
+    private static $mine = null;
+
     /**
-     * What the last restore did with the audit it replaced, for its audit line (api.php, backup_restore): the hash of that
+     * What the last restore did with the audit it replaced, for its audit line (over(), backup_restore): the hash of that
      * audit's last line and the folder of the data folder it is kept in (see keepAudit()); empty when there was none.
      * @var array{old_audit_last?: string, old_audit_kept?: string}
      */
@@ -56,10 +65,12 @@ final class Backup
      * moves anything. Before, a request that had come in just before kept writing meanwhile: a store saved over the one just
      * put in place (the restore undone for it, silently), an audit line signed with the key the restore had replaced.
      * (The lock is in run/, which a restore does not move: Windows renames no folder with a file open in it.)
+     * One cut off is put right here first (repair()); this request had read its settings as it was left: refused too.
      */
     public static function enter(): bool
     {
         if (self::restoring()) {
+            self::repair();
             return false;
         }
         if (self::$gate === null && ($h = @Store::lockFile(Config::dir('run/requests.lock'))) !== false) {
@@ -82,10 +93,16 @@ final class Backup
      */
     public static function leave(): void
     {
-        if (self::$gate !== null) {
-            flock(self::$gate, LOCK_UN);
-            fclose(self::$gate);
-            self::$gate = null;
+        self::free(self::$gate);
+    }
+
+    /** @param resource|null $lock let go, if held */
+    private static function free(&$lock): void
+    {
+        if ($lock !== null) {
+            flock($lock, LOCK_UN);
+            fclose($lock);
+            $lock = null;
         }
     }
 
@@ -205,9 +222,11 @@ final class Backup
         $total = (int)fwrite($out, self::MAGIC . $salt . pack('N', self::ROUNDS));
         [$buf, $index] = ['', 0];
         $before = $mark ?? self::restored();
-        $emit   = static function (string $plain, bool $last) use ($out, $key, $before, &$index, &$total): void {
+        // (what ends the backup: a restore, when there was one, whatever it did to the file being read)
+        $why    = static fn(string $else): \RuntimeException => new \RuntimeException(self::restored() !== $before ? 'a backup was restored meanwhile' : $else);
+        $emit   = static function (string $plain, bool $last) use ($out, $key, $before, $why, &$index, &$total): void {
             if (self::restored() !== $before) {
-                throw new \RuntimeException('a backup was restored meanwhile');
+                throw $why('');
             }
             $nonce = random_bytes(12);
             $ct    = (string)openssl_encrypt($plain, 'aes-256-gcm', $key, OPENSSL_RAW_DATA, $nonce, $tag, self::MAGIC . pack('NC', $index, $last ? 1 : 0), 16);
@@ -272,7 +291,7 @@ final class Backup
                     if (!file_exists($path)) {
                         continue;
                     }
-                    throw new \RuntimeException("$name cannot be read");
+                    throw $why("$name cannot be read");
                 }
                 $push(pack('n', strlen($name)) . $name . pack('J', strlen($data)) . $data);
                 continue;
@@ -282,7 +301,7 @@ final class Backup
                 if (!file_exists($path)) {
                     continue;
                 }
-                throw new \RuntimeException("$name cannot be read");
+                throw $why("$name cannot be read");
             }
             // its size from what is read: a file of up to a chunk whole first (one being written meanwhile, as it is then)
             if (is_int($cap)) {
@@ -305,7 +324,7 @@ final class Backup
                     $d = str_repeat("\0", min(self::CHUNK, $left));   // (a user's file or a recording: see above)
                 } elseif ($d === '') {
                     fclose($h);
-                    throw new \RuntimeException("$name grew shorter while it was read");
+                    throw $why("$name grew shorter while it was read");
                 }
                 $push($d);
                 $left -= strlen($d);
@@ -448,42 +467,87 @@ final class Backup
     }
 
     /**
+     * This request is the one that restores, until restore() ends or it does itself: no other restores meanwhile, nor takes
+     * this restore for one cut off (repair()). False while another is at it, or one cut off waits to be put right. Called
+     * before the backup sent is read into its folder (api.php): of two requests for the same one, or two administrators, the
+     * second emptied the folder the first was putting in place, and everything there was replaced by nothing.
+     */
+    public static function begin(): bool
+    {
+        if (self::alone() && self::restoring()) {
+            self::free(self::$mine);
+        }
+        return self::$mine !== null;
+    }
+
+    /** run/restore.lock taken, without waiting, by who restores or puts right a restore cut off; the system frees it if it dies. */
+    private static function alone(): bool
+    {
+        self::$mine ??= @Store::hold(Config::dir('run/restore.lock'), LOCK_EX | LOCK_NB) ?: null;
+        return self::$mine !== null;
+    }
+
+    /**
      * Puts what folder $dir holds (an extract()) in place of the data folder's, each item whole (renamed). The data that lasts
      * is the backup's: also a store it did not have then goes (certificates fixed since, say); the users' folders and the
      * recordings only when it carries them ($with: its manifest's), else as they are; the audit it replaces is kept, with the
-     * key of its chain, in audit-replaced-<when> (keepAudit()). On any failure what was moved goes back;
-     * what could not go back is never removed: kept in the data folder (restore-kept-<when>), said in the server's log. Every
-     * session ends first (the remote ones, and the web ones after: their users are the backup's now; a remote one that does
-     * not end in time: nothing moves). True, 'backup_restore' (all as it was), or 'backup_kept' (not all of it could go back).
+     * key of its chain, in audit-replaced-<when> (keepAudit()). On any failure what was moved goes back (back()). Cut off at
+     * any point (the process killed, the computer off), the next request puts it right: as it was, or the backup's whole once
+     * all of it is in place (repair()). Every session ends first (the remote ones, and the web ones after: their users are
+     * the backup's now; a remote one that does not end in time: nothing moves). $about: what its audit line says of this
+     * backup, also when another request puts it right (over()). True, 'restoring' (another is at it), 'backup_restore' (all as it was), or
+     * 'backup_kept' (not all of it could go back: tried again by the next requests while restoring(), else set aside).
      */
-    public static function restore(string $dir, array $with = []): bool|string
+    public static function restore(string $dir, array $with = [], array $about = []): bool|string
     {
-        $live = Config::dir();
-        $old  = Config::dir('tmp/restore-old-' . bin2hex(random_bytes(6)));
-        $flag = Config::dir('run/restoring');
         self::$auditKept = [];
-        @file_put_contents($flag, (string)time());              // (meanwhile Config::load makes no folder of these again)
-        $running = static fn(): array => array_filter(Sessions::active(), static fn(array $s): bool => Sessions::validSid((string)($s['sid'] ?? '')));
-        foreach ($running() as $s) {                            // (their processes stop writing before their files move)
-            Sessions::kill((string)$s['sid'], 'killed');
+        if (!self::begin()) {
+            return 'restoring';
         }
-        // until every session let go of its registration (its end in the audit written before: rdp.php), or one is still
-        // registered after longer than a dead one's registration lasts (then nothing moves). Before, it went ahead after 5 s:
-        // a session still ending wrote its audit and recording into the data that had just been put in place
-        for ($end = microtime(true) + self::$waitSessions; ($left = $running()) !== [] && microtime(true) < $end;) {
-            usleep(100000);
+        $tmp  = Config::dir('tmp/');
+        $plan = ['old' => 'tmp/restore-old-' . bin2hex(random_bytes(6)), 'new' => str_starts_with($dir, $tmp) ? 'tmp/' . substr($dir, strlen($tmp)) : $dir,
+            'items' => [], 'about' => $about];
+        try {
+            if (!self::note($plan)) {                           // (meanwhile Config::load makes no folder of these again)
+                return self::over($plan, 'backup_restore');
+            }
+            $running = static fn(): array => array_filter(Sessions::active(), static fn(array $s): bool => Sessions::validSid((string)($s['sid'] ?? '')));
+            foreach ($running() as $s) {                        // (their processes stop writing before their files move)
+                Sessions::kill((string)$s['sid'], 'killed');
+            }
+            // until every session let go of its registration (its end in the audit written before: rdp.php), or one is still
+            // registered after longer than a dead one's registration lasts (then nothing moves). Before, it went ahead after 5 s:
+            // a session still ending wrote its audit and recording into the data that had just been put in place
+            for ($end = microtime(true) + self::$waitSessions; ($left = $running()) !== [] && microtime(true) < $end;) {
+                usleep(100000);
+            }
+            if ($left !== []) {
+                error_log('MuDeskClient: a restore did not go ahead: ' . count($left) . ' session(s) did not end');
+                return self::over($plan, 'backup_restore');
+            }
+            // the files for native clients downloaded before: none opens anything after it (a backup never carries their
+            // identifiers, so they stayed, and the backup's users, with what they were allowed then, could open tunnels with them)
+            RdGateway::revokeAll();
+            $done = self::quiet(static function () use ($dir, $with, $plan): bool|string {
+                @file_put_contents(Config::dir('run/restored'), bin2hex(random_bytes(8)));   // (a backup being taken ends there: write())
+                return self::put($dir, $with, $plan);
+            });
+            foreach ($done === true ? glob(Config::dir('tmp/restore-done-*')) ?: [] : [] as $f) {
+                Files::remove($f);                              // (what was replaced; the other requests do not wait for it)
+            }
+            return $done;
+        } finally {
+            self::free(self::$mine);
         }
-        if ($left !== []) {
-            @unlink($flag);
-            error_log('MuDeskClient: a restore did not go ahead: ' . count($left) . ' session(s) did not end');
-            return 'backup_restore';
-        }
-        // the files for native clients downloaded before: none opens anything after it (a backup never carries their
-        // identifiers, so they stayed, and the backup's users, with what they were allowed then, could open tunnels with them)
-        RdGateway::revokeAll();
-        // then until the requests that came in before the flag have ended (enter()): held alone while things move. One still
-        // running after $waitRequests (a long download) does not stop it: it goes ahead, as before
-        self::leave();                                           // (this request's own)
+    }
+
+    /**
+     * $fn once the requests that came in before the flag have ended (enter()), theirs held off while things move. One still
+     * running after $waitRequests (a long download) does not stop it: it goes ahead, as before.
+     */
+    private static function quiet(callable $fn): mixed
+    {
+        self::leave();                                          // (this request's own)
         $gate = @Store::lockFile(Config::dir('run/requests.lock'));
         $held = false;
         for ($end = microtime(true) + self::$waitRequests; $gate !== false && !($held = flock($gate, LOCK_EX | LOCK_NB)) && microtime(true) < $end;) {
@@ -492,111 +556,223 @@ final class Backup
         if ($gate !== false && !$held) {
             error_log('MuDeskClient: a restore went ahead with requests still running');
         }
-        @file_put_contents(Config::dir('run/restored'), bin2hex(random_bytes(8)));   // (a backup being taken ends there: write())
         try {
-            return self::put($dir, $with, $live, $old, $flag);
+            return $fn();
         } finally {
             if ($gate !== false) {
-                $held && flock($gate, LOCK_UN);   // (after the flag is gone: the requests waiting go on, with the backup's data)
+                $held && flock($gate, LOCK_UN);   // (after the flag is gone: the requests waiting go on, with the data there is now)
                 fclose($gate);
             }
         }
     }
 
-    /** restore(), once nothing else runs: the items moved (see there). */
-    private static function put(string $dir, array $with, string $live, string $old, string $flag): bool|string
+    /**
+     * The restore's $plan on the disk before it goes on (Store: whole or not at all, also if the power fails): its being there
+     * is the flag that a restore is under way. Where it sets things aside ('old') and has the backup's ('new'); each item it
+     * moves, whether it was there and whether the backup has it ('items'); 'kept', where the audit replaced goes; 'done', all
+     * in place; 'undo', since when it tries to put things back. False when it cannot be written (a full disk).
+     */
+    private static function note(array $plan): bool
     {
-        @mkdir($old, 0700, true);
+        try {
+            Store::update(self::PLAN, static function (array &$a) use ($plan): void {
+                $a = $plan;
+            });
+            return true;
+        } catch (\RuntimeException $e) {
+            error_log('MuDeskClient: a restore cannot write what it does: ' . $e->getMessage());
+            return false;
+        }
+    }
+
+    /** restore(), once nothing else runs: the items moved (see there). */
+    private static function put(string $dir, array $with, array $plan): bool|string
+    {
+        $live = Config::dir();
         // (this request's own quota counter, open since restore() gave back the room of a session that died: before, on
         // Windows, the users' folders could not be moved with it open, and nothing was restored)
         Files::closeCounters(Config::dir('files'));
-        $mv    = self::$move ?? static fn(string $from, string $to): bool => @rename($from, $to);
-        $items = [];
         foreach ([...(scandir($dir) ?: []), ...(scandir($live) ?: [])] as $item) {
             if ((self::allowed($item) || in_array($item, self::DIRS, true)) && (!in_array($item, self::OPTIONAL, true) || in_array($item, $with, true))) {
-                $items[$item] = true;
+                $plan['items'][$item] = [file_exists("$live/$item"), file_exists("$dir/$item")];
             }
         }
-        [$moved, $ok] = [[], true];
-        foreach (array_keys($items) as $item) {
-            $had = file_exists("$live/$item");
-            $has = file_exists("$dir/$item");
-            if ($had && !$mv("$live/$item", "$old/$item")) {
-                $ok = false;
-                break;
-            }
-            if ($has && !$mv("$dir/$item", "$live/$item")) {
-                $moved[] = [$item, $had, false];                 // (its own aside: back below)
-                $ok = false;
-                break;
-            }
-            $moved[] = [$item, $had, $has];
+        $plan['kept'] = $name = 'audit-replaced-' . date('Ymd-His');
+        for ($n = 2; file_exists(Config::dir($plan['kept'])); $n++) {   // (two restores in the same second)
+            $plan['kept'] = "$name-$n";
         }
-        $lost = [];
-        if (!$ok) {                                              // back as it was
-            foreach (array_reverse($moved) as [$item, $had, $has]) {
-                $out = !$has || $mv("$live/$item", "$dir/$item");
-                if ($had && $out && is_dir("$live/$item") && count(scandir("$live/$item") ?: []) === 2) {
-                    @rmdir("$live/$item");                       // (a folder made again meanwhile, empty: out of the way)
-                }
-                if (!$out || ($had && !$mv("$old/$item", "$live/$item"))) {
-                    $lost[] = $item;
-                }
+        @mkdir(Config::dir($plan['old']), 0700, true);
+        if (self::note($plan) && self::place($plan) && self::note(['done' => true] + $plan)) {
+            return self::finish($plan);
+        }
+        return self::back($plan);
+    }
+
+    /** Every item of $plan aside and the backup's in its place; false at the first that cannot be moved. */
+    private static function place(array $plan): bool
+    {
+        [$live, $old, $new] = self::folders($plan);
+        foreach ($plan['items'] as $item => [$had, $has]) {
+            if (($had && !self::moved("$live/$item", "$old/$item")) || ($has && !self::moved("$new/$item", "$live/$item"))) {
+                return false;
             }
         }
-        if ($lost === [] && (!$ok || self::keepAudit($old))) {   // (the audit replaced kept; when it cannot be: $old, said)
-            Files::remove($old);
-            // (what could not be removed now, a file still open: by the housekeeping, which never removes restore-old-*)
-            is_dir($old) && @rename($old, Config::dir('tmp/restore-done-' . bin2hex(random_bytes(6))));
-        } elseif ($lost !== []) {                                // never removed: the data that was there (where the
-            $kept = Config::dir('restore-kept-' . date('Ymd-His'));   // rename fails, as restore-old-*: kept too)
-            $kept = @rename($old, $kept) ? $kept : $old;
-            error_log('MuDeskClient: a restore that failed could not put back ' . implode(', ', $lost) . "; what was there is kept in $kept");
-        }
-        if ($ok) {
-            foreach (glob(Config::dir('sessions/sess_*')) ?: [] as $f) {   // signed out: their users are the backup's
-                @unlink($f);
-            }
-            Crypto::forgetAppKey();                              // (the backup's key from now on: the audit's next line too)
-            Settings::forget();
-        }
-        @unlink($flag);
-        return $ok ?: ($lost === [] ? 'backup_restore' : 'backup_kept');
+        return true;
     }
 
     /**
-     * The audit a restore replaced and the key its chain is signed with (secret.php), set aside in $old: moved to
-     * audit-replaced-<when> in the data folder, never removed and never in a backup (allowed()), the hash of its last line
+     * What place() did undone, however far it got: what to do with each item is read from the disk, so an undoing cut off is
+     * only begun again. What is in the place of one set aside is the backup's when the backup's folder has it no more; else
+     * a request still running made it meanwhile: set aside itself (an empty folder removed). The items that could not go back.
+     */
+    private static function undo(array $plan): array
+    {
+        [$live, $old, $new] = self::folders($plan);
+        clearstatcache();
+        $lost = [];
+        foreach (array_reverse($plan['items'], true) as $item => [$had, $has]) {
+            if ($had && !file_exists("$old/$item")) {
+                continue;                                        // (never moved, or back already)
+            }
+            $ok = true;
+            if (file_exists("$live/$item")) {
+                if ($has && !file_exists("$new/$item")) {
+                    is_dir($new) || @mkdir($new, 0700, true);
+                    $ok = self::moved("$live/$item", "$new/$item");
+                } elseif ($had) {
+                    $ok = @rmdir("$live/$item") || self::moved("$live/$item", "$old/$item.meanwhile");
+                }
+            }
+            if (!$ok || ($had && !self::moved("$old/$item", "$live/$item"))) {
+                $lost[] = $item;
+            }
+        }
+        return $lost;
+    }
+
+    /**
+     * A restore that did not get to its end put back as it was, and the flag down: 'backup_restore'. What cannot go back now
+     * (on Windows, a file an antivirus has open, say) is tried again by the next requests, for $undoFor seconds; what cannot
+     * by then is never removed: kept in the data folder, said in the server's log ('backup_kept').
+     */
+    private static function back(array $plan): string
+    {
+        $lost = self::undo($plan);
+        $plan += ['undo' => time()];
+        if ($lost !== [] && time() - $plan['undo'] < self::$undoFor && self::note($plan)) {
+            return 'backup_kept';
+        }
+        $old = Config::dir($plan['old']);
+        if (!@rmdir($old) && is_dir($old)) {                     // (where the rename fails, as restore-old-*: kept too)
+            $kept = Config::dir('restore-kept-' . date('Ymd-His'));
+            $kept = self::moved($old, $kept) ? $kept : $old;
+            error_log('MuDeskClient: a restore was undone; ' . ($lost === [] ? 'what a request wrote meanwhile is kept in ' : 'what was there is kept in ') . $kept);
+        }
+        $lost === [] || error_log('MuDeskClient: a restore that failed could not put back ' . implode(', ', $lost));
+        return self::over($plan, $lost === [] ? 'backup_restore' : 'backup_kept');
+    }
+
+    /** What is left once every item is in its place, and the flag down; cut off, only begun again. */
+    private static function finish(array $plan): bool
+    {
+        [, $old] = self::folders($plan);
+        if (self::keepAudit($old, $plan['kept'])) {              // (when it cannot be: $old stays, said)
+            // the rest is not needed any more: renamed first, and the housekeeping removes it if nobody does (it never
+            // removes restore-old-*). A file still open in it, on Windows: removed all but that one
+            $done = Config::dir('tmp/restore-done-' . bin2hex(random_bytes(6)));
+            if (!self::moved($old, $done)) {
+                Files::remove($old);
+                is_dir($old) && self::moved($old, $done);
+            }
+        }
+        foreach (glob(Config::dir('sessions/sess_*')) ?: [] as $f) {   // signed out: their users are the backup's
+            @unlink($f);
+        }
+        return self::over($plan, true);
+    }
+
+    /** The end of a restore, $done: said in the audit, and the flag down (last: cut off before, it is only said twice). */
+    private static function over(array $plan, bool|string $done): bool|string
+    {
+        Crypto::forgetAppKey();                                  // (the key there is from now on, the backup's perhaps: the audit's
+        Settings::forget();                                      // next line too; what puts a cut right read them half in place)
+        is_dir(Config::dir('audit')) || @mkdir(Config::dir('audit'), 0700);   // (a backup without one: the line was lost)
+        Audit::log('backup_restore', $plan['about'] + self::$auditKept + (empty($plan['cut']) ? [] : ['cut' => $done === true ? 'finished' : 'undone'])
+            + ($done === true ? [] : ['error' => $done]), null, $done === true);
+        Store::delete(self::PLAN);
+        return $done;
+    }
+
+    /**
+     * A restore cut off (its plan there and its lock free: the system frees it with the process) put right by the first
+     * request that comes, the others refused meanwhile: undone, or finished when all of it was in its place. Before, after 5
+     * minutes every request went on with the data as it had been left: some stores of the backup, some of before, some none.
+     */
+    private static function repair(): void
+    {
+        if (!self::alone()) {
+            return;
+        }
+        try {
+            if (!self::restoring()) {
+                return;                                          // (put right by another request meanwhile)
+            }
+            self::quiet(static function (): void {
+                $plan = ['cut' => true] + Store::read(self::PLAN);
+                self::$auditKept = [];
+                empty($plan['done']) ? self::back($plan) : self::finish($plan);
+            });
+        } finally {
+            self::free(self::$mine);
+        }
+    }
+
+    /** The data folder, the one where $plan sets things aside and the backup's. */
+    private static function folders(array $plan): array
+    {
+        return [Config::dir(), Config::dir($plan['old']), str_starts_with($plan['new'], 'tmp/') ? Config::dir($plan['new']) : $plan['new']];
+    }
+
+    /** $from renamed to $to (by $move in the tests). */
+    private static function moved(string $from, string $to): bool
+    {
+        return self::$move === null ? @rename($from, $to) : (self::$move)($from, $to);
+    }
+
+    /**
+     * The audit a restore replaced and the key its chain is signed with (secret.php), set aside in $old: moved to folder $name
+     * (audit-replaced-<when>) of the data folder, never removed and never in a backup (allowed()), the hash of its last line
      * said in the server's log and kept for the restore's audit line ($auditKept), which so names where the replaced chain
      * ended. Before, they were removed with the rest: a restore erased for good the lines written since the backup was made,
      * and a backup edited and chained again with its own key left no trace of what it had replaced. False when they could
      * not be moved: $old is kept then (tmp/restore-old-*, never removed by the housekeeping), said in the server's log.
      */
-    private static function keepAudit(string $old): bool
+    private static function keepAudit(string $old, string $name): bool
     {
-        $items = array_values(array_filter(['audit', 'secret.php'], static fn(string $i): bool => file_exists("$old/$i")));
-        if ($items === []) {
+        $there = static fn(string $in): array => array_values(array_filter(['audit', 'secret.php'], static fn(string $i): bool => file_exists("$in/$i")));
+        $kept  = Config::dir($name);
+        if ($there($old) === [] && $there($kept) === []) {
             return true;
         }
-        $last = substr((string)@file_get_contents("$old/audit/.last"), 0, 32);
-        $name = 'audit-replaced-' . date('Ymd-His');
-        for ($n = 2; file_exists(Config::dir($name)); $n++) {   // (two restores in the same second)
-            $name = 'audit-replaced-' . date('Ymd-His') . "-$n";
+        $made = is_dir($kept) || @mkdir($kept, 0700);
+        foreach ($made ? $there($old) : [] as $i) {
+            self::moved("$old/$i", "$kept/$i");
         }
-        $kept = Config::dir($name);
-        $made = @mkdir($kept, 0700);
-        $left = array_values(array_filter($items, static fn(string $i): bool => !$made || !@rename("$old/$i", "$kept/$i")));
-        self::$auditKept = ['old_audit_last' => $last, 'old_audit_kept' => $left === $items ? 'tmp/' . basename($old) : $name];
+        $left = $there($old);
+        $none = $there($kept) === [];
+        $last = substr((string)@file_get_contents((is_dir("$kept/audit") ? $kept : $old) . '/audit/.last'), 0, 32);
+        self::$auditKept = ['old_audit_last' => $last, 'old_audit_kept' => $none ? 'tmp/' . basename($old) : $name];
         error_log('MuDeskClient: a backup was restored; the audit it replaced (its last line ' . ($last === '' ? 'none' : $last)
-            . ') and its key are kept in ' . ($left === [] ? $kept : ($left === $items ? $old : "$kept (" . implode(', ', $left) . " in $old)")));
+            . ') and its key are kept in ' . ($left === [] ? $kept : ($none ? $old : "$kept (" . implode(', ', $left) . " in $old)")));
         return $left === [];
     }
 
-    /** Whether a restore is putting the backup in place now (other requests wait: 503). */
+    /** Whether a restore is putting the backup in place now, or was cut off and is not put right yet (other requests wait: 503). */
     public static function restoring(): bool
     {
-        $t = (int)@file_get_contents(Config::dir('run/restoring'));
-        return $t > 0 && time() - $t < 300;
+        $f = Config::dir(self::PLAN . '.json');
+        clearstatcache(true, $f);
+        return is_file($f);
     }
 
     /**

@@ -155,9 +155,8 @@ final class Exposure
      */
     public static function probe(array $srv, ?string $token = null): ?array
     {
-        $lock = @Store::lockFile(Config::dir('run/exposure.lock'));
-        if ($lock === false || !flock($lock, LOCK_EX | LOCK_NB)) {
-            $lock && fclose($lock);
+        $lock = @Store::hold(Config::dir('run/exposure.lock'), LOCK_EX | LOCK_NB);
+        if ($lock === false) {
             return null;
         }
         try {

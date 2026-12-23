@@ -20,11 +20,7 @@ final class Store
     /** @return resource */
     private static function lock(string $file, int $mode)
     {
-        $h = self::lockFile($file . '.lock');
-        if ($h === false || !flock($h, $mode)) {
-            throw new RuntimeException('Cannot lock store');
-        }
-        return $h;
+        return self::hold($file . '.lock', $mode) ?: throw new RuntimeException('Cannot lock store');
     }
 
     /**
@@ -41,6 +37,21 @@ final class Store
         } finally {
             umask($old);
         }
+    }
+
+    /**
+     * Lock file $path (lockFile()) held as $lock says (LOCK_EX, LOCK_SH; with LOCK_NB, not waited for) until the handle given
+     * is closed; false when it cannot be, or another has it.
+     * @return resource|false
+     */
+    public static function hold(string $path, int $lock = LOCK_EX)
+    {
+        $h = self::lockFile($path);
+        if ($h !== false && !flock($h, $lock)) {
+            fclose($h);
+            return false;
+        }
+        return $h;
     }
 
     /**

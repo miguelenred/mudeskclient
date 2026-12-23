@@ -70,10 +70,7 @@ final class Crypto
         if ($valid($c)) {
             return $c;
         }
-        $l = Store::lockFile($file . '.lock');                 // (this account's only, as the stores' locks)
-        if ($l === false || !flock($l, LOCK_EX)) {
-            throw new RuntimeException('Cannot lock ' . basename($file));
-        }
+        $l = Store::hold($file . '.lock') ?: throw new RuntimeException('Cannot lock ' . basename($file));   // (this account's only, as the stores' locks)
         try {
             clearstatcache(true, $file);
             $c = (string)@file_get_contents($file);

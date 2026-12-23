@@ -953,6 +953,7 @@ switch ($action) {
             Http::fail('not_found', 404);
         }
         @set_time_limit(0);
+        MuDesk\Backup::begin() || Http::fail('restoring', 503);
         $dir = MuDesk\Config::dir("tmp/restore-$id");
         MuDesk\Files::remove($dir);
         @mkdir($dir, 0700, true);
@@ -964,11 +965,12 @@ switch ($action) {
             Http::fail($m);
         }
         Auth::release();                                  // (its web session ends too: its file is let go first)
-        $done = MuDesk\Backup::restore($dir, array_filter((array)($m['with'] ?? []), 'is_string'));
-        MuDesk\Files::remove($dir);
-        @unlink($file);
-        Audit::log('backup_restore', ['created' => $m['created'] ?? null, 'by' => $m['by'] ?? null, 'version' => $m['version'] ?? null,
-            'with' => $m['with'] ?? [], 'restored_by' => $a['username']] + MuDesk\Backup::$auditKept + ($done === true ? [] : ['error' => $done]), null, $done === true);
+        $about = ['created' => $m['created'] ?? null, 'by' => $m['by'] ?? null, 'version' => $m['version'] ?? null, 'with' => $m['with'] ?? [], 'restored_by' => $a['username']];
+        $done  = MuDesk\Backup::restore($dir, array_filter((array)($m['with'] ?? []), 'is_string'), $about);
+        if (!MuDesk\Backup::restoring()) {                // (still being put back: the request that does it needs $dir)
+            MuDesk\Files::remove($dir);
+            @unlink($file);
+        }
         $done === true || Http::fail($done);
         Http::json(['ok' => true]);
 

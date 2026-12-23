@@ -41,13 +41,14 @@ final class Store
 
     /**
      * Lock file $path (lockFile()) held as $lock says (LOCK_EX, LOCK_SH; with LOCK_NB, not waited for) until the handle given
-     * is closed; false when it cannot be, or another has it.
+     * is closed; false when it cannot be, or another has it ($busy 1 then).
      * @return resource|false
      */
-    public static function hold(string $path, int $lock = LOCK_EX)
+    public static function hold(string $path, int $lock = LOCK_EX, ?int &$busy = null)
     {
-        $h = self::lockFile($path);
-        if ($h !== false && !flock($h, $lock)) {
+        $busy = 0;
+        $h    = self::lockFile($path);
+        if ($h !== false && !flock($h, $lock, $busy)) {
             fclose($h);
             return false;
         }

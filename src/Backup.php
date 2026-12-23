@@ -40,10 +40,15 @@ final class Backup
     /** Seconds a restore waits for the requests in progress (enter()) to end before it goes ahead; the tests make it short */
     public static float $waitRequests = 15.0;
 
-    /** Seconds the next requests try to put back what a restore undone could not (back()); the tests make it short */
+    /** Seconds back() goes on trying to put back what it cannot: an antivirus lets go of a file sooner (the longest of 545
+     *  folders just written, on a busy Windows 11, 1.5 s); the tests make it short */
+    public static float $tryFor = 3.0;
+
+    /** Seconds the requests are held off, at most, by users that cannot be put back (back()) and by a flag nobody can put
+     *  right (repair(), and 1.5.0's: restoring()); the tests make it short */
     public static int $undoFor = 300;
 
-    /** What a restore under way does, a store of the data folder (note()); Config::load looks at its file too */
+    /** What a restore under way does, a store of the data folder (note()); without .json, 1.5.0's flag */
     private const PLAN = 'run/restoring';
 
     /** @var resource|null this request's shared hold of run/requests.lock (enter()) */
@@ -65,12 +70,11 @@ final class Backup
      * moves anything. Before, a request that had come in just before kept writing meanwhile: a store saved over the one just
      * put in place (the restore undone for it, silently), an audit line signed with the key the restore had replaced.
      * (The lock is in run/, which a restore does not move: Windows renames no folder with a file open in it.)
-     * One cut off is put right here first (repair()); this request had read its settings as it was left: refused too.
+     * One cut off is put right by the web request refused (repair(), Http::guard), never here: who only asks moves nothing.
      */
     public static function enter(): bool
     {
         if (self::restoring()) {
-            self::repair();
             return false;
         }
         if (self::$gate === null && ($h = @Store::lockFile(Config::dir('run/requests.lock'))) !== false) {
@@ -474,17 +478,26 @@ final class Backup
      */
     public static function begin(): bool
     {
-        if (self::alone() && self::restoring()) {
-            self::free(self::$mine);
+        if (self::alone() === false) {
+            return false;
         }
-        return self::$mine !== null;
+        if (self::restoring()) {
+            self::free(self::$mine);
+            return false;
+        }
+        return true;
     }
 
-    /** run/restore.lock taken, without waiting, by who restores or puts right a restore cut off; the system frees it if it dies. */
-    private static function alone(): bool
+    /**
+     * run/restore.lock taken, without waiting, by who restores or puts right a restore cut off; the system frees it if it
+     * dies. False while another has it; null when it cannot be taken here at all (not to be made, a disk without locks): a
+     * restore goes ahead without it then, as before, and nobody takes it for one cut off.
+     */
+    private static function alone(): ?bool
     {
-        self::$mine ??= @Store::hold(Config::dir('run/restore.lock'), LOCK_EX | LOCK_NB) ?: null;
-        return self::$mine !== null;
+        $busy = 0;
+        self::$mine ??= @Store::hold(Config::dir('run/restore.lock'), LOCK_EX | LOCK_NB, $busy) ?: null;
+        return self::$mine !== null ? true : ($busy === 1 ? false : null);
     }
 
     /**
@@ -496,7 +509,7 @@ final class Backup
      * all of it is in place (repair()). Every session ends first (the remote ones, and the web ones after: their users are
      * the backup's now; a remote one that does not end in time: nothing moves). $about: what its audit line says of this
      * backup, also when another request puts it right (over()). True, 'restoring' (another is at it), 'backup_restore' (all as it was), or
-     * 'backup_kept' (not all of it could go back: tried again by the next requests while restoring(), else set aside).
+     * 'backup_kept' (not all of it could go back: set aside; the users, tried again first by the next requests, while restoring()).
      */
     public static function restore(string $dir, array $with = [], array $about = []): bool|string
     {
@@ -528,10 +541,7 @@ final class Backup
             // the files for native clients downloaded before: none opens anything after it (a backup never carries their
             // identifiers, so they stayed, and the backup's users, with what they were allowed then, could open tunnels with them)
             RdGateway::revokeAll();
-            $done = self::quiet(static function () use ($dir, $with, $plan): bool|string {
-                @file_put_contents(Config::dir('run/restored'), bin2hex(random_bytes(8)));   // (a backup being taken ends there: write())
-                return self::put($dir, $with, $plan);
-            });
+            $done = self::quiet(static fn(): bool|string => self::put($dir, $with, $plan));
             foreach ($done === true ? glob(Config::dir('tmp/restore-done-*')) ?: [] : [] as $f) {
                 Files::remove($f);                              // (what was replaced; the other requests do not wait for it)
             }
@@ -557,6 +567,7 @@ final class Backup
             error_log('MuDeskClient: a restore went ahead with requests still running');
         }
         try {
+            @file_put_contents(Config::dir('run/restored'), bin2hex(random_bytes(8)));   // (a backup being taken ends there: write())
             return $fn();
         } finally {
             if ($gate !== false) {
@@ -593,7 +604,7 @@ final class Backup
         // Windows, the users' folders could not be moved with it open, and nothing was restored)
         Files::closeCounters(Config::dir('files'));
         foreach ([...(scandir($dir) ?: []), ...(scandir($live) ?: [])] as $item) {
-            if ((self::allowed($item) || in_array($item, self::DIRS, true)) && (!in_array($item, self::OPTIONAL, true) || in_array($item, $with, true))) {
+            if (self::whole($item) && (!in_array($item, self::OPTIONAL, true) || in_array($item, $with, true))) {
                 $plan['items'][$item] = [file_exists("$live/$item"), file_exists("$dir/$item")];
             }
         }
@@ -606,6 +617,37 @@ final class Backup
             return self::finish($plan);
         }
         return self::back($plan);
+    }
+
+    /** Whether $item of the data folder itself is one a restore moves. */
+    private static function whole(string $item): bool
+    {
+        return self::allowed($item) || in_array($item, self::DIRS, true);
+    }
+
+    /**
+     * The plan of a restore cut off, read back to put it right; null when it is not one note() wrote (damaged, changed by
+     * hand): only names a backup may carry and a restore's own folders, never another path.
+     */
+    private static function plan(): ?array
+    {
+        try {
+            $plan = Store::read(self::PLAN);
+        } catch (\RuntimeException) {
+            return null;
+        }
+        $is = static fn(string $k, string $like): bool => is_string($plan[$k] ?? null) && preg_match("~^$like$~D", $plan[$k]) === 1;
+        if (!$is('old', 'tmp/restore-old-[0-9a-f]{12}') || !$is('new', 'tmp/restore-[0-9a-z]+') || !is_int($plan['undo'] ?? 0)
+            || !is_array($plan['about'] ?? null) || !is_array($plan['items'] ?? null)
+            || (($plan['items'] !== [] || !empty($plan['done'])) && !$is('kept', 'audit-replaced-[0-9-]+'))) {
+            return null;
+        }
+        foreach ($plan['items'] as $item => $was) {
+            if (!self::whole((string)$item) || !is_array($was) || array_map('is_bool', $was) !== [true, true]) {
+                return null;
+            }
+        }
+        return ['cut' => true] + $plan;
     }
 
     /** Every item of $plan aside and the backup's in its place; false at the first that cannot be moved. */
@@ -651,15 +693,18 @@ final class Backup
     }
 
     /**
-     * A restore that did not get to its end put back as it was, and the flag down: 'backup_restore'. What cannot go back now
-     * (on Windows, a file an antivirus has open, say) is tried again by the next requests, for $undoFor seconds; what cannot
-     * by then is never removed: kept in the data folder, said in the server's log ('backup_kept').
+     * A restore that did not get to its end put back as it was, and the flag down: 'backup_restore'. What cannot go back (on
+     * Windows, a file an antivirus has open, say) is tried again for $tryFor; what cannot even so is never removed: kept in
+     * the data folder, said in the server's log ('backup_kept'), and the gateway goes on at once. Except without the users:
+     * nobody could sign in, and the page would offer to begin anew. The next requests then try again, for $undoFor.
      */
     private static function back(array $plan): string
     {
-        $lost = self::undo($plan);
+        for ($end = microtime(true) + self::$tryFor; ($lost = self::undo($plan)) !== [] && microtime(true) < $end;) {
+            usleep(50000);
+        }
         $plan += ['undo' => time()];
-        if ($lost !== [] && time() - $plan['undo'] < self::$undoFor && self::note($plan)) {
+        if (in_array('users.json', $lost, true) && !file_exists(Config::dir('users.json')) && time() - $plan['undo'] < self::$undoFor && self::note($plan)) {
             return 'backup_kept';
         }
         $old = Config::dir($plan['old']);
@@ -707,21 +752,28 @@ final class Backup
      * A restore cut off (its plan there and its lock free: the system frees it with the process) put right by the first
      * request that comes, the others refused meanwhile: undone, or finished when all of it was in its place. Before, after 5
      * minutes every request went on with the data as it had been left: some stores of the backup, some of before, some none.
+     * So it still goes on, after $undoFor, with one nobody can put right: its lock not to be taken here (it may be going on:
+     * alone()), or a plan that is not one (plan()).
      */
-    private static function repair(): void
+    public static function repair(): void
     {
-        if (!self::alone()) {
-            return;
+        $flag = Config::dir(self::PLAN . '.json');
+        if (($alone = self::alone()) === false) {
+            return;                                              // (one going on)
         }
         try {
-            if (!self::restoring()) {
-                return;                                          // (put right by another request meanwhile)
+            clearstatcache(true, $flag);
+            if (($since = @filemtime($flag)) === false) {
+                return;                                          // (put right by another request meanwhile; or 1.5.0's)
             }
-            self::quiet(static function (): void {
-                $plan = ['cut' => true] + Store::read(self::PLAN);
+            if ($alone && ($plan = self::plan()) !== null) {
                 self::$auditKept = [];
-                empty($plan['done']) ? self::back($plan) : self::finish($plan);
-            });
+                self::quiet(static fn(): bool|string => empty($plan['done']) ? self::back($plan) : self::finish($plan));
+            } elseif (time() - $since >= self::$undoFor) {
+                Store::delete(self::PLAN);
+                error_log('MuDeskClient: a restore cut off could not be put right (' . ($alone ? 'run/restoring.json is damaged' : 'run/restore.lock cannot be locked')
+                    . '): the data stays as it was left; what had been set aside is kept in ' . Config::dir('tmp') . '/restore-old-*');
+            }
         } finally {
             self::free(self::$mine);
         }
@@ -767,12 +819,15 @@ final class Backup
         return $left === [];
     }
 
-    /** Whether a restore is putting the backup in place now, or was cut off and is not put right yet (other requests wait: 503). */
-    public static function restoring(): bool
+    /**
+     * Whether a restore is putting the backup in place now in data folder $dir (this one), or was cut off and is not put right
+     * yet (other requests wait: 503). One 1.5.0 began, updated meanwhile, has only its date: for $undoFor, as there.
+     */
+    public static function restoring(?string $dir = null): bool
     {
-        $f = Config::dir(self::PLAN . '.json');
-        clearstatcache(true, $f);
-        return is_file($f);
+        $f = ($dir ?? Config::dir()) . '/' . self::PLAN;
+        clearstatcache(true, "$f.json");
+        return is_file("$f.json") || (is_file($f) && time() - (int)@file_get_contents($f) < self::$undoFor);
     }
 
     /**

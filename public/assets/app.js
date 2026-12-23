@@ -4142,6 +4142,7 @@ function viewWatch(link) {
 // the server cannot answer: what happened, in the browser's language, and a way to try again
 loadState().then(() => { render(); probeWs(); checkDataFolder({ api, pref: tabPref, reload: () => location.reload() }); }, (e) => {
   setLang(browserLang());
+  if (e instanceof ApiError && e.message === 'restoring') setTimeout(() => location.reload(), 3000);   // (as ErrorPage's)
   authScreen(h('div', {}, h('p', { class: 'error' }, e instanceof ApiError ? errText(e.message) : t('r_network')),
     h('div', { class: 'row end' }, btn(t('retry'), () => location.reload(), 'primary'))));
 });

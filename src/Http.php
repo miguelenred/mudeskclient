@@ -156,6 +156,15 @@ final class Http
     /** Common headers, HTTPS enforcement and client allow-list. Call first in every entry point. */
     public static function guard(): void
     {
+        // a backup being put in place (a few seconds): refused; else a restore that starts now waits for this request to end
+        // (Backup::enter: run/requests.lock held shared). Before, a request that came in just before it wrote on into the
+        // data put in place (a store saved over the backup's, an audit line signed with the replaced key). First of all: one
+        // that had read the settings while they were moved (none: every address allowed) went on with those
+        if (!Backup::enter()) {
+            self::$serviceIn === null && Backup::repair();   // (one cut off, and this request goes on; never by the WebSocket service)
+            Backup::enter() || ErrorPage::send(503, 'restoring');
+            Config::folders(Config::dir()) || ErrorPage::send(500, 'data_dir');   // (those Config::load left to the restore)
+        }
         header('X-Content-Type-Options: nosniff');
         header('Referrer-Policy: no-referrer');
         header('X-Frame-Options: DENY');
@@ -180,12 +189,6 @@ final class Http
             ErrorPage::send(403, 'client_ip');
         }
         Exposure::guard();                       // nothing works while the data folder can be read from the web
-        // a backup being put in place (a few seconds): refused; else a restore that starts now waits for this request to end
-        // (Backup::enter: run/requests.lock held shared). Before, a request that came in just before it wrote on into the
-        // data put in place (a store saved over the backup's, an audit line signed with the replaced key)
-        if (!Backup::enter()) {
-            ErrorPage::send(503, 'restoring');
-        }
     }
 
     /**

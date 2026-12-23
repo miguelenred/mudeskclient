@@ -67,22 +67,29 @@ final class Config
         if ($live && (!is_string($dir) || !is_dir($dir))) {
             $bad('data_dir');                     // (a new data folder is made by the page, with its setup: never by a service that runs)
         }
-        foreach (['', '/connections', '/hosts', '/audit', '/run', '/sessions', '/files', '/tmp'] as $sub) {
-            if (!is_dir($dir . $sub) && in_array($sub, ['/connections', '/hosts', '/audit', '/files'], true)
-                && is_file("$dir/run/restoring.json")) {
-                continue;                     // a restore moving it into place (Backup::note): made again, it stood in the way
-            }
-            if (!is_dir($dir . $sub) && !mkdir($dir . $sub, 0700, true) && !is_dir($dir . $sub)) {
-                error_log("MuDeskClient: the web server cannot create $dir$sub: give the account that runs it permission to modify $dir");
-                $bad('data_dir');
-            }
-        }
+        self::folders($dir) || $bad('data_dir');
         // the data folder may sit under the web root: deny it to the web server, whatever folder it is
         foreach (['/.htaccess' => self::DENY, '/web.config' => self::DENY_IIS, '/index.html' => '', '/web-check.txt' => self::WEB_CHECK] as $f => $content) {
             if (!is_file($dir . $f)) {
                 @file_put_contents($dir . $f, $content);
             }
         }
+    }
+
+    /** The folders of data folder $dir made, those that are not there; false when one cannot be. */
+    public static function folders(string $dir): bool
+    {
+        foreach (['', '/connections', '/hosts', '/audit', '/run', '/sessions', '/files', '/tmp'] as $sub) {
+            if (!is_dir($dir . $sub) && in_array($sub, ['/connections', '/hosts', '/audit', '/files'], true)
+                && Backup::restoring($dir)) {
+                continue;                     // a restore moving it into place (Backup::note): made again, it stood in the way
+            }
+            if (!is_dir($dir . $sub) && !mkdir($dir . $sub, 0700, true) && !is_dir($dir . $sub)) {
+                error_log("MuDeskClient: the web server cannot create $dir$sub: give the account that runs it permission to modify $dir");
+                return false;
+            }
+        }
+        return true;
     }
 
     /** Apache 2.2 and 2.4, LiteSpeed; the rewrite rule also covers OpenLiteSpeed: no access, no listing. The same as data/.htaccess. */

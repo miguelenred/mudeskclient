@@ -2749,6 +2749,22 @@ await settle();
   globalThis.fetch = fetch0;
   check('start: a server that cannot start or be reached is explained, with "try again"',
     shown.includes(t('e_data_dir')) && appEl.textContent.includes(t('r_network')) && !!byText(t('retry')) && reloads === 1, `${shown} | ${appEl.textContent}`);
+  // one that is putting a backup in place: said, and the page loads again by itself (only then)
+  const timeout0 = globalThis.setTimeout;
+  const waits = [];
+  globalThis.setTimeout = (f, ms, ...a) => (ms === 3000 ? waits.push(f) : timeout0(f, ms, ...a));
+  answers.state = () => ({ error: 'data_dir' });
+  await import('../public/assets/app.js?start-data-dir-2');
+  await settle();
+  const none = waits.length;
+  answers.state = () => ({ error: 'restoring' });
+  appEl.replaceChildren();
+  await import('../public/assets/app.js?start-restoring');
+  await settle();
+  globalThis.setTimeout = timeout0;
+  waits.forEach((f) => f());
+  check('start: a backup being put in place is said, and the page loads again by itself', none === 0 && waits.length === 1 && reloads === 2
+    && appEl.textContent.includes(t('e_restoring')), JSON.stringify({ none, waits: waits.length, reloads }));
 }
 
 // ------------------------------------------------------------ leaving a session by the address; saving twice

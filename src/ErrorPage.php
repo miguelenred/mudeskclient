@@ -56,8 +56,8 @@ final class ErrorPage
                 'For the administrator: the web server does not apply the protection of the data folder (Nginx does not read .htaccess files; Apache needs AllowOverride, and IIS the web.config). Serve only the public folder, or deny access to data as docs/HOSTING.md explains in “Protecting the private folders”, then reload the page: it is checked again within seconds.'],
         ],
         'restoring' => [
-            'es' => ['Restaurando una copia de seguridad', 'Un administrador está restaurando una copia de seguridad de MuDeskClient.', 'Vuelve a cargar la página dentro de un momento.'],
-            'en' => ['Restoring a backup', 'An administrator is restoring a backup of MuDeskClient.', 'Reload the page in a moment.'],
+            'es' => ['Restaurando una copia de seguridad', 'Un administrador está restaurando una copia de seguridad de MuDeskClient.', 'La página sigue sola en cuanto termine.'],
+            'en' => ['Restoring a backup', 'An administrator is restoring a backup of MuDeskClient.', 'This page goes on by itself as soon as it ends.'],
         ],
         'config_proxies' => [
             'es' => ['Error en la configuración', 'En config.php, trusted_proxies tiene algo que no es una dirección IP: no se puede saber la dirección real de quien entra a través del proxy.',
@@ -116,6 +116,9 @@ final class ErrorPage
             header('Cross-Origin-Resource-Policy: same-origin');
             header('Cross-Origin-Opener-Policy: same-origin');
             header_remove('X-Powered-By');
+            if ($html && $error === 'restoring') {
+                header('Refresh: 3');                  // (the page asks again by itself until the restore ends)
+            }
             header("Content-Security-Policy: default-src 'none'; style-src 'self'; img-src 'self'; frame-ancestors 'none'; base-uri 'none'; form-action 'none'");
         }
         echo $html ? self::html($status, $error, I18n::accept((string)($_SERVER['HTTP_ACCEPT_LANGUAGE'] ?? ''))) : '{"error":"' . $error . '"}';

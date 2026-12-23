@@ -3248,6 +3248,36 @@ await settle();
   status({ recording: false, record_error: 'record_failed' });
   await settle();
   const failedSaid = (document.body.querySelector('.toasts')?.textContent || '').includes(t('e_record_failed'));
+  // stopped with a piece of it still on its way: the button starts another, and the notice stays until it is there (before,
+  // gone at once, while its user was asked to keep the page open)
+  const fetchS = globalThis.fetch, badge = () => !appEl.querySelector('.rec-badge').classList.contains('hidden');
+  let arrive = null;
+  globalThis.fetch = (u, o) => (o?.body?.[4] === 22 ? new Promise((r) => { arrive = () => r({ ok: true }); }) : fetchS(u, o));
+  status({ recording: true, record_by: 'owner', record_video: 1 });   // (this browser makes none: its only piece says so)
+  for (let i = 0; i < 3; i++) await settle();
+  status({ recording: false });
+  await settle();
+  const sending = [badge(), recBtn()?.getAttribute('title') === t('rec_start'), typeof arrive];
+  arrive?.();
+  for (let i = 0; i < 3; i++) await settle();
+  sending.push(badge());
+  // a printed document: the server told not to draw before the browser's dialog, which holds the page, and to go on after it
+  globalThis.fetch = (u, o) => (String(u).includes('a=print') ? Promise.resolve({ ok: true, blob: async () => new Blob(['%PDF']) }) : fetchS(u, o));
+  wk.onmessage({ data: { t: 'frame', type: 8, d: new TextEncoder().encode(JSON.stringify({ job: 1, size: 4, type: 'pdf' })) } });
+  const drawn = () => rdpSent.filter((m) => m[0] === 3).map((m) => m[1]).join(), v0 = drawn().length;
+  document.body.querySelector('.print')?.querySelectorAll('button').find((b) => b.textContent === t('print_btn'))?.click();
+  for (let i = 0; i < 3; i++) await settle();
+  const paper = document.body.querySelector('iframe'), dialog = [];
+  if (paper) {
+    paper.contentWindow = { focus() {}, print() { dialog.push(drawn().slice(v0)); } };
+    paper.dispatchEvent(new Ev('load'));
+    await settle();
+    dialog.push(drawn().slice(v0));
+    paper.remove();
+  }
+  globalThis.fetch = fetchS;
+  check('recording stopped with part of it still to go: said until it is there; printing: the server not drawing while the dialog holds the page',
+    JSON.stringify(sending) === '[true,true,"function",false]' && dialog.map((x) => x.replace(/^,/, '')).join(' ') === '0 0,1', JSON.stringify({ sending, dialog }));
   STATE.user.record_own = false;
   await go('#/conns');
   await go('#/s/c1');

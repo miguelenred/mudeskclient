@@ -6,7 +6,7 @@ import { isTextCursor, pointerDecode } from './gfx.js';
 import { SCANCODES, ev, typedText } from './keymap.js';
 import { GfxSurfaces } from './gfxsurfaces.js';
 import { boundsOf, drawPattern, drawRop, drawText, glyphPath } from './orders.js';
-import { PageRecorder, REC } from './pagerec.js';
+import { PageRecorder, REC, REC_FAILED, REC_LAST } from './pagerec.js';
 
 const FATAL = new Set(['app_not_opened', 'auth_failed', 'password_expired', 'account_locked', 'account_disabled', 'account_restricted',
   'account_expired', 'logon_not_granted', 'target_denied', 'too_many_sessions', 'cert_changed', 'cert_new', 'cert_unexpected', 'nla_required',
@@ -203,6 +203,7 @@ export class RdpSession {
     this.folder = null;                                  // LocalFolder: a folder of this computer shared in the session
     this.lane = newLane();
     this.recorder = null;                                // a recording started in the session, made in this page (pagerec.js)
+    this.recLeft = false;                                // one stopped whose last piece is not in the gateway yet
     this.#bindPointer(this.canvas, this.views[0]);
     this.#bindKeyboard(this.keyboard);
     this.#bindWindow();
@@ -441,8 +442,9 @@ export class RdpSession {
     if (this.recorder) {                                 // the gateway closed its recording with the session (a new one, connected
       this.recorder.dispose();                           // again, is not recorded unless started again): no longer said
       this.recorder = null;
-      this.onRecording?.(false, null, null);
+      this.recLeft = true;
     }
+    this.#recSent();
     this.lane.rec = [];
     this.mic?.stop();                                    // a new connection opens it again if a program there records
     this.cam?.stop();                                    // ... or uses the camera
@@ -454,7 +456,7 @@ export class RdpSession {
    * The hosting ends this connection's PHP process in about ms (the time it let the last ones last: the gateway's renew_in):
    * connected again before then, quietly, at the first moment its user leaves keyboard and mouse alone from RENEW_FROM of
    * that time on, or RENEW_LAST before it whatever the user does (see the constants). Never while a recording is made in
-   * this page, or the rest of one waits to go, or guests watch: a new connection ends them, and the limit seen may be no
+   * this page, or the rest of one waits to go or is on its way, or guests watch: a new connection ends them, and the limit seen may be no
    * limit (the cut, if it comes, as without this). Before, they were ended at three quarters of the time, the owner only
    * away from the keyboard.
    */
@@ -465,7 +467,7 @@ export class RdpSession {
       if (this.stopped || !this.token) return;
       const now = Date.now();
       // (nor while files go through the clipboard or this computer's folder: before, a transfer was cut halfway)
-      if (this.recorder || this.lane.rec.length || this.viewers > 0 || this.clipboard?.busy || this.folder?.busy) {   // (looked at again while the cut has not come)
+      if (this.recorder || this.recLeft || this.viewers > 0 || this.clipboard?.busy || this.folder?.busy) {   // (looked at again while the cut has not come)
         if (now < t0 + ms) this.renewTimer = setTimeout(look, 1000);
         return;
       }
@@ -641,8 +643,9 @@ export class RdpSession {
     // recording started in the session that could not be written
     if ('recording' in s && !this.replay) {
       this.recBy = s.record_by || null;
+      this.recLeft = !s.recording && !this.guest && (this.recorder ? !this.recorder.sentLast || this.#recWaits() : this.recLeft);
       // (the end of one stopped for the upload, sent whole: said then, see #sendRec)
-      this.onRecording?.(!!s.recording, this.recBy, s.record_error === 'record_page' && this.recorder?.full ? null : s.record_error || null);
+      this.onRecording?.(!!s.recording, this.recBy, s.record_error === 'record_page' && this.recorder?.full ? null : s.record_error || null, this.recLeft);
     }
     // one started in the session: made in this page, the gateway's number for it in record_video; stopped, the rest sent
     if ('recording' in s && !this.replay && !this.guest) {
@@ -1534,7 +1537,20 @@ export class RdpSession {
 
   #recGiveUp() {
     this.lane.rec = [];
-    this.recorder?.abandon();                            // (its REC_FAILED, the next piece: the gateway finds the gap and ends it)
+    if (this.recorder) this.recorder.abandon();          // (its REC_FAILED, the next piece: the gateway finds the gap and ends it)
+    else this.#recSent();
+  }
+
+  #recWaits() { return this.lane.recOut || this.lane.rec.length > 0; }
+
+  /**
+   * Nothing is left to send of a recording that was stopped: no longer said. Before, it was as soon as it was stopped, with
+   * up to all of its video still to go, and its user, who is told not to close the session until then, lost it.
+   */
+  #recSent() {
+    if (!this.recLeft) return;
+    this.recLeft = false;
+    this.onRecording?.(false, null, null);
   }
 
   /**
@@ -1661,6 +1677,7 @@ export class RdpSession {
           if (rec) {
             this.lane.recOut = false;
             if (refused) this.#recGiveUp();
+            else if (!again && payload[7] & (REC_LAST | REC_FAILED)) this.#recSent();
             else if (again) {                            // (it waits ahead of the next ones: sent again with the next piece)
               this.lane.rec.unshift(payload);
               this.lane.recWait = true;

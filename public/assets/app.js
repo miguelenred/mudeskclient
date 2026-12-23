@@ -2924,10 +2924,10 @@ async function viewSession(id) {
     recBtn.classList.add('rec');
     recBtn.classList.toggle('on', recOn);
   };
-  s.onRecording = (on, by, error) => {
+  s.onRecording = (on, by, error, sending) => {          // (sending: stopped, and part of it still to go)
     recOn = on;
     recBy = by || null;
-    recBadge.classList.toggle('hidden', !on);
+    recBadge.classList.toggle('hidden', !on && !sending);
     drawRec();
     if (error) toast(errText(error), true);
   };

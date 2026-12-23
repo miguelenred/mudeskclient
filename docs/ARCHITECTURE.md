@@ -180,6 +180,7 @@ Checked against the specifications and against an open-source client that works 
   - Each rectangle within its surface and each ClearCodec subcodec within its rectangle (as FreeRDP does); quantizer indexes checked in RemoteFX and progressive; the end of each NSCodec plane and an SPS in the last bytes of an H.264 unit are handled.
   - Surfaces measured against the output the server declares, but no more than a quarter over what the page asked for its desktop, and 1920 × 1080 at least: each one within that, all of them together within 4 times it, some 40 MB for a 1920 × 1080 desktop (taken from the server alone, an output of 8192 × 8192 let a hostile server make the browser hold about 1 GB); beyond that the browser fails with a logged error.
   - The bitmaps of an update, or the ones it caches, take four desktops at most, or up to 16 with the bytes for them (8 pixels a byte of their own data).
+  - A piece of sound of 256 KB at most (a server's has 65,535 bytes at most, a recording's microphone 225,000).
   - A folder of this computer: an answer made when the one before has gone, 256 MB of the server's requests waiting at most (past it refused, `STATUS_INSUFFICIENT_RESOURCES`), a listing's pattern compared in 2 million steps, or 1,000 for each name, at most.
   - A RemoteApp's windows drawn by their visible parts up to 1,024 of them in all; past it, each window by its whole visible area.
 

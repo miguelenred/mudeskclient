@@ -2355,6 +2355,12 @@ const cutWatch = (s) => {
   q.micData(new Uint8Array(8820));
   check('audio: a recording\'s microphone played on a line of its own, after its format; none of a bad format or muted',
     heard.join() === '0.06,0.06,0.16' && starts.length === 3 && badFmt === null && q.micNext === 0, JSON.stringify({ starts, badFmt, micNext: q.micNext }));
+
+  // a piece of 16 MB from a hostile server: 256 KB of it decoded (before, 128 MB of samples until 35 minutes of sound
+  // ended); the longest of a recording's microphone, whole
+  const huge = decodeAudio({ tag: 6, ch: 1, rate: 8000, bits: 8, align: 1 }, new Uint8Array(16 << 20))[0].length;
+  const mic = decodeAudio({ tag: 1, ch: 2, rate: 48000, bits: 16, align: 4 }, new Uint8Array(225000))[0].length;
+  check('audio: a huge piece of sound cut, a real one never', huge === 262144 && mic === 56250, JSON.stringify({ huge, mic }));
 }
 
 { // microphone: the gateway's word passed to the capture; audio joined to the piece still waiting (at most max bytes, whole

@@ -28,9 +28,15 @@ const law = (alaw) => {
 };
 const ALAW = law(true), ULAW = law(false);
 
+// bytes of a chunk decoded, at most: the server's sound comes in 65,535 at most (its length has 16 bits), a recording's
+// microphone in a second's and a block's (225,000: see Audin::fromBrowser). Before, one of 16 MB was 35 minutes of sound,
+// 128 MB in memory until it ended
+const CHUNK_MAX = 1 << 18;
+
 /** Decodes one audio chunk. fmt: {tag, ch, rate, bits, align}. Returns one Float32Array per channel. */
 export function decodeAudio(fmt, u8) {
   const ch = fmt.ch;
+  if (u8.length > CHUNK_MAX) u8 = u8.subarray(0, CHUNK_MAX);
   if (fmt.tag === 0x0001) {
     const bytes = fmt.bits >> 3, frames = Math.floor(u8.length / (bytes * ch));
     const out = Array.from({ length: ch }, () => new Float32Array(frames));

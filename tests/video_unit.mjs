@@ -206,6 +206,19 @@ const text = (u8, e) => new TextDecoder().decode(u8.subarray(e[1], e[1] + e[2]))
     JSON.stringify({ syncGiven, waiting, syncMs: Math.round(syncMs), most, inOrder, sum, last: slices.at(-1) }));
 }
 
+{
+  // a piece of 2 MB from a hostile server (4 minutes at 8 kHz): 256 KB of it (before, one of 16 MB took 1.6 GB of samples)
+  let given = 0;
+  const line = new SoundLine((planar, n) => { given += n; });
+  line.onMessage(new Uint8Array([70, ...new TextEncoder().encode(JSON.stringify([{ tag: 6, ch: 1, rate: 8000, bits: 8, align: 1 }]))]), 0);
+  const huge = new Uint8Array(2 << 20);
+  huge.set([87, 0, 0]);
+  for (let i = 0; i < 4; i++) line.onMessage(huge, i);
+  const room = line.buf[0].length;
+  line.finish(0);
+  check('sound line: a huge piece cut, its samples within a limit', room <= 48000 * 64 && given >= 48000 * 32 && given <= 48000 * 33, JSON.stringify({ room, given }));
+}
+
 // ------------------------------------------------------------ the user's microphone in it
 
 {

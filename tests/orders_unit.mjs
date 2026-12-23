@@ -290,25 +290,26 @@ const patBlt = [0x01, 0x0f, ...i16(1), ...i16(2), ...i16(3), ...i16(4)];   // no
   const posted = [], fetch0 = globalThis.fetch;
   globalThis.postMessage = (m) => posted.push(m);
   const frame = (type, d) => { const b = Buffer.alloc(5); b[0] = type; b.writeUInt32LE(d.length, 1); return new Uint8Array(Buffer.concat([b, Buffer.from(d)])); };
-  const run = async (reads) => {                         // [ms, chunk]...; then nothing, until ended
+  const run = async (reads, ends = true) => {            // [ms, chunk]...; then nothing, until ended (or 1.6 s, for one not to end)
     posted.length = 0;
+    let came = 0;                                        // when the last one was given
     globalThis.fetch = async (u, o) => ({ ok: true, body: { getReader: () => ({ read: () => new Promise((res, rej) => {
       const next = reads.shift();
-      if (next) setTimeout(() => res({ value: next[1], done: false }), next[0]);
+      if (next) setTimeout(() => { came = Date.now(); res({ value: next[1], done: false }); }, next[0]);
       else o.signal.addEventListener('abort', () => rej(new Error('aborted')), { once: true });
     }) }) } });
     const done = globalThis.onmessage({ data: { url: 'https://gateway.test/rdp.php?a=stream', headers: {}, body: '' } });
     globalThis.onmessage({ data: { cmd: 'watch', ms: 300 } });
-    const last = await Promise.race([done.then(() => 'ended'), new Promise((r) => setTimeout(() => r('waiting'), 1600))]);
+    const last = await Promise.race([done.then(() => 'ended'), new Promise((r) => setTimeout(() => r('waiting'), ends ? 30000 : 1600))]);
     const at = Date.now();
     if (last === 'waiting') { globalThis.onmessage({ data: { cmd: 'stop' } }); await done; }
     const end = posted.find((m) => m.t === 'end');
-    return [last, end?.stalled ? (at - end.stalled > 250 && at - end.stalled < 1600 ? 'stalled since the last' : at - end.stalled) : null];
+    return [last, end?.stalled ? (at - end.stalled > 250 && Math.abs(end.stalled - came) < 90 ? 'stalled since the last' : [at - end.stalled, end.stalled - came]) : null];
   };
-  const got = [await run([[0, frame(6, [])], [100, frame(6, [])]]), await run([[0, frame(1, [2, 0, 0])], [100, frame(1, [2, 0, 0])]])];
+  const got = [await run([[0, frame(6, [])], [100, frame(6, [])]]), await run([[0, frame(1, [2, 0, 0])], [100, frame(1, [2, 0, 0])]], false)];
   // ... not while the connection is made again inside the session (a guest joining: frame 14), silent for seconds, until it
   // draws again (before, taken for a cut: the page connected again, ending the process that was doing it)
-  const again = [await run([[0, frame(6, [])], [100, frame(6, [])], [10, frame(14, [])], [10, frame(6, [])], [100, frame(6, [])]]),
+  const again = [await run([[0, frame(6, [])], [100, frame(6, [])], [10, frame(14, [])], [10, frame(6, [])], [100, frame(6, [])]], false),
     await run([[0, frame(6, [])], [100, frame(6, [])], [10, frame(14, [])], [10, frame(1, [2, 0, 0])], [10, frame(6, [])], [100, frame(6, [])]])];
   globalThis.fetch = fetch0;
   eq('stream worker: not watched while the connection is made again inside the session, until it draws again', again,

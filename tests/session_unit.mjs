@@ -5,6 +5,8 @@
 let failed = 0;
 const check = (name, ok, info = '') => { console.log((ok ? 'OK   ' : 'FAIL ') + name + (info ? ' ' + info : '')); if (!ok) failed++; };
 const tick = () => new Promise((r) => setTimeout(r, 0));
+// what a step waits for, not a time: on a busy computer it comes later (30 s at most, then its check fails)
+const come = async (seen) => { for (const t = Date.now(); !seen() && Date.now() - t < 30000;) await new Promise((r) => setTimeout(r, 5)); };
 // the test's own clock for the session's timers (retries, resize checks): the timers due run in their order, the answers
 // between them, the same on any computer, loaded or not (checks in real time failed now and then on a busy one); a timer
 // of 0 ms stays a real one (tick)
@@ -904,6 +906,7 @@ const leftHeld = (ev) => ev.filter((e) => e === 'mouse:9000').length > ev.filter
   const alone = s.mons.map((m) => [m.i, m.w, m.h]);
   wk.onmessage({ data: { t: 'frame', type: 5, d: new Uint8Array(0) } });   // Display Control is there
   await tick();
+  const own = (from) => sent.slice(from).filter((x) => String(x.url).includes(`sid=${s.sid}`)).map((x) => x.payload);   // (not an earlier test's, late)
   const n0 = sent.length;
   const win = { innerWidth: 1280, innerHeight: 1024, addEventListener() {} };
   const other = new El();
@@ -912,13 +915,13 @@ const leftHeld = (ev) => ev.filter((e) => e === 'mouse:9000').length > ev.filter
   await tick();
   other.fire('pointermove', { pointerId: 1, pointerType: 'mouse', clientX: 10, clientY: 10, button: -1, buttons: 0 });   // not taken yet
   await tick();
-  const asked = sent.slice(n0).map((x) => x.payload);
+  const asked = own(n0);
   wk.onmessage({ data: { t: 'frame', type: 2, d: new Uint8Array([3200 & 255, 3200 >> 8, 1080 & 255, 1080 >> 8, 32]) } });   // taken
   const both = s.mons.map((m) => [m.i, m.x, m.y, m.w, m.h]);
   const n1 = sent.length;
   s.removeView(other);
   await tick();
-  const removed = sent.slice(n1).map((x) => x.payload);
+  const removed = own(n1);
   wk.onmessage({ data: { t: 'frame', type: 2, d: new Uint8Array([1920 & 255, 1920 >> 8, 1080 & 255, 1080 >> 8, 32]) } });
   const after = s.mons.map((m) => [m.i, m.w, m.h]);
   check('several screens: a remote monitor only for the screens whose window is open, added and removed as windows open and close',
@@ -1178,7 +1181,7 @@ const leftHeld = (ev) => ev.filter((e) => e === 'mouse:9000').length > ev.filter
 // while, "taking longer than usual"
 {
   const { s, wk } = await session({ conn: { id: 'c', resize: 'fit', app: '||Notepad' } });
-  Object.assign(s.rail, { goneMs: 20, slowMs: 200 });
+  Object.assign(s.rail, { goneMs: 20, slowMs: 1500 });
   const op = (cmd, w = wk) => w.onmessage({ data: { t: 'op', cmd } });
   const rails = (from) => sent.slice(from).filter((x) => x.payload[0] === 14).map((x) => new TextDecoder().decode(new Uint8Array(x.payload.slice(1))));
   const kept = (w) => {                                 // as in the trace: two of no size (one per screen), one hidden
@@ -1205,9 +1208,9 @@ const leftHeld = (ev) => ev.filter((e) => e === 'mouse:9000').length > ev.filter
   op({ op: 'desktop', began: true }, w2);
   kept(w2);
   op({ op: 'desktop', completed: true }, w2);
-  await new Promise((r) => setTimeout(r, 30));
+  await come(() => rails(from).length);
   const asked = [rails(from), s.railPending()];
-  await new Promise((r) => setTimeout(r, 250));
+  await come(() => s.railPending() === 'slow');
   const later = s.railPending();
   check('RemoteApp: Reconnect asks for the program at once, the windows Windows keeps in every session not taken for it; "Opening", then "taking longer"',
     before === 'opening' && JSON.stringify(asked) === JSON.stringify([['{"a":"ready","open":0}'], 'opening']) && later === 'slow',

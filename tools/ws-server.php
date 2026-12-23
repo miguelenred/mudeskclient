@@ -1050,7 +1050,7 @@ function gatewayDenied(string $ip, string $why, ?array $rec): void
         // as a request does (Http::guard): not written while a restore puts a backup in place, and with the key there is now.
         // Before, those of the second after a restore were signed with the key it had replaced (see freshFiles), and the
         // restored audit never passed its check again: anybody could cause it, sending identifiers while one ran
-        if (\MuDesk\Backup::enter()) {
+        if (\MuDesk\Backup::enter(false)) {
             \MuDesk\Crypto::forgetAppKey();
             \MuDesk\RdGateway::denied($why, $rec !== null ? ['conn' => $rec['name']] : [], $rec['n'] ?? null);
         }
@@ -1788,9 +1788,10 @@ for (;;) {
                     [$server, $answer] = [false, "HTTP/1.1 503 Service Unavailable\r\nConnection: close\r\nContent-Length: 0\r\n\r\n"];
                 } elseif ($wait !== null && count($waiting = array_filter($conns, static fn(array $o): bool => $o['sock'] !== null && !$o['closing']
                     && ($w = waits($o)) !== null && ($w === 'page') === $page)) >= MAX_CONNS * PRE_MAX) {
-                    // full of them: the oldest of the address that has the most let go (a page sends its request at once).
-                    // Before, the new one was refused: two addresses' idle connections kept everybody else out
-                    leave($conns[\MuDesk\RdGateway::crowding(array_map(static fn(array $o): string => (string)($o['server']['REMOTE_ADDR'] ?? ''), $waiting))]);
+                    // full of them: the oldest of the address that has the most let go (a page sends its request at once; a
+                    // native client may have two, its OUT and its IN channels). Before, the new one was refused: two
+                    // addresses' idle connections kept everybody else out
+                    leave($conns[\MuDesk\RdGateway::crowding(array_map(static fn(array $o): string => (string)($o['server']['REMOTE_ADDR'] ?? ''), $waiting), $page ? 1 : 2)]);
                 }
                 unset($waiting, $from);
                 // (the older transport's OUT channel: one per RDG-Connection-Id, here and in the service's other processes;

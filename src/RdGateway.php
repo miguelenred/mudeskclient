@@ -651,19 +651,22 @@ final class RdGateway
 
     /**
      * Of connections not told whose they are yet ($of: each one's client address by its key, the oldest first), the oldest
-     * of the address that has the most of them (an IPv6 one by its /48): the one let go for a new one when they are all that
-     * may wait, so that a few addresses' idle ones never keep everybody else out. null: no address has $least of them.
+     * of the address that has the most clients of them (an IPv6 one by its /48): the one let go for a new one when they are
+     * all that may wait, so that a few addresses' idle ones never keep everybody else out. null: no address has $least.
+     * $each: how many connections one client may have of these, so many counted as one, whatever they say they are (before
+     * 1.6.0 was released, a client of the older transport, with its two, went before any number of addresses with one each).
      */
-    public static function crowding(array $of, int $least = 1): int|string|null
+    public static function crowding(array $of, int $each = 1, int $least = 1): int|string|null
     {
         $by = [];
         foreach ($of as $k => $ip) {
             $a = self::addrKey($ip);
             $by[str_ends_with($a, '::/64') ? substr($a, 0, 12) : $a][] = $k;
         }
-        $most = max([$least, ...array_map('count', array_values($by))]);
+        $clients = static fn(array $keys): int => intdiv(count($keys) + $each - 1, $each);
+        $most    = max([$least, ...array_map($clients, array_values($by))]);
         foreach ($by as $keys) {
-            if (count($keys) === $most) {
+            if ($clients($keys) === $most) {
                 return $keys[0];
             }
         }

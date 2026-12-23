@@ -9,7 +9,7 @@ declare(strict_types=1);
  *  GET ?link=1  a user linking their account, back from it: asked again by the browser, with their session this time
  */
 
-use MuDesk\{Audit, Auth, Http, Oidc, Settings, Users};
+use MuDesk\{Audit, Auth, Http, I18n, Oidc, Settings, Users};
 
 // (no session is opened, and failures are logged only within the anonymous limit, until the provider has vouched for someone;
 // the session only when someone signs in: the provider's redirect back brings no Strict session cookie, so one opened before
@@ -66,8 +66,13 @@ if ($who['link'] !== null) {
     // redirect does not. Before, signed out or not: see Oidc::start
     if (!isset($_GET['link'])) {
         Oidc::hold($who);
-        echo '<!doctype html><meta charset="utf-8"><meta name="color-scheme" content="light dark"><title>MuDeskClient</title>'
-            . '<meta http-equiv="refresh" content="0;url=./oidc.php?link=1">';
+        // (a browser set not to go on by itself: a link to, seen after 3 s; in any other the page is gone by then)
+        $lang = I18n::accept((string)($_SERVER['HTTP_ACCEPT_LANGUAGE'] ?? ''));
+        $css  = 'a{animation:a 1ms 3s both}@keyframes a{from{visibility:hidden}to{visibility:visible}}';
+        header("Content-Security-Policy: default-src 'none'; style-src 'sha256-" . base64_encode(hash('sha256', $css, true)) . "'; frame-ancestors 'none'; base-uri 'none'; form-action 'none'");
+        echo '<!doctype html><html lang="' . $lang . '"><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">'
+            . '<meta name="color-scheme" content="light dark"><title>MuDeskClient</title><meta http-equiv="refresh" content="0;url=./oidc.php?link=1">'
+            . "<style>$css</style>" . '<a href="./oidc.php?link=1">' . ['en' => 'Continue', 'es' => 'Continuar'][$lang] . '</a>';
         exit;
     }
     Auth::hasCookie() && Auth::start();

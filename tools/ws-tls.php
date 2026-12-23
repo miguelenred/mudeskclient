@@ -173,9 +173,10 @@ function closing(array &$c): void
 
 /**
  * The connection whose place a new one takes when full; null: none. The oldest that only waits for its client to close it
- * (what it was sent last went); else, of those that may be no tunnel ('doubt'), the oldest of the address that has the most,
- * three or more. Past their head they are the service's to count, each of its processes on its own: before 1.6.0 was
- * released, one address's, held there without an identifier, could take every place here, and nobody else came in
+ * (what it was sent last went); else, of those that may be no tunnel ('doubt'), the oldest of the address that has the most
+ * clients, two or more (three connections: one client of the older transport has two). Past their head they are the service's
+ * to count, each of its processes on its own: before 1.6.0 was released, one address's, held there without an identifier,
+ * could take every place here, and nobody else came in
  */
 function leaving(array $conns): ?int
 {
@@ -185,7 +186,7 @@ function leaving(array $conns): ?int
         }
     }
     $now = microtime(true);
-    return RdGateway::crowding(array_map(static fn(array $o): string => $o['ip'], array_filter($conns, static fn(array $o): bool => $o['doubt'] > $now)), 3);
+    return RdGateway::crowding(array_map(static fn(array $o): string => $o['ip'], array_filter($conns, static fn(array $o): bool => $o['doubt'] > $now)), 2, 2);
 }
 
 while (!$stop || $conns !== []) {
@@ -245,8 +246,8 @@ while (!$stop || $conns !== []) {
                 continue;
             }
             // (too many of everybody's: not the new one refused. Before 1.6.0 was released, a dozen addresses' silent
-            // connections kept everybody else out)
-            $old = count($pre) >= PRE_MAX ? RdGateway::crowding($pre) : (count($conns) >= MAX_CONNS ? $old : null);
+            // connections kept everybody else out. Two of an address are one client's: see RdGateway::crowding)
+            $old = count($pre) >= PRE_MAX ? RdGateway::crowding($pre, 2) : (count($conns) >= MAX_CONNS ? $old : null);
             if ($old !== null) {
                 drop($conns[$old]);
                 unset($conns[$old], $pre[$old]);

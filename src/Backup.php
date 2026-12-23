@@ -71,15 +71,18 @@ final class Backup
      * put in place (the restore undone for it, silently), an audit line signed with the key the restore had replaced.
      * (The lock is in run/, which a restore does not move: Windows renames no folder with a file open in it.)
      * One cut off is put right by the web request refused (repair(), Http::guard), never here: who only asks moves nothing.
+     * $wait false (the WebSocket service's loop, which every connection through it waits on): with a restore holding the lock,
+     * false at once.
      */
-    public static function enter(): bool
+    public static function enter(bool $wait = true): bool
     {
         if (self::restoring()) {
             return false;
         }
+        $held = 0;
         // (waits while a restore moves things: then the flag says what to do)
-        self::$gate ??= @Store::hold(Config::dir('run/requests.lock'), LOCK_SH) ?: null;
-        if (self::restoring(null, false)) {          // (one started meanwhile; never 1.5.0's: it moves nothing while this is held)
+        self::$gate ??= @Store::hold(Config::dir('run/requests.lock'), $wait ? LOCK_SH : LOCK_SH | LOCK_NB, $held) ?: null;
+        if ($held === 1 || self::restoring(null, false)) {   // (one started meanwhile; never 1.5.0's: it moves nothing while this is held)
             self::leave();
             return false;
         }

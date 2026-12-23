@@ -297,10 +297,11 @@ sudo chmod 755 /etc/letsencrypt/renewal-hooks/deploy/mudesk-gateway.sh
 sudo RENEWED_LINEAGE=/etc/letsencrypt/live/rdp.example.com /etc/letsencrypt/renewal-hooks/deploy/mudesk-gateway.sh
 ```
 
-4. In the service's file ([OpenLiteSpeed's](#openlitespeed), or [section 2.3](#23-create-the-service)'s with LiteSpeed Enterprise), under `[Service]`, this line, which gives that group to the service only:
+4. In the service's file ([OpenLiteSpeed's](#openlitespeed), or [section 2.3](#23-create-the-service)'s with LiteSpeed Enterprise), under `[Service]`, these two lines instead of its `Group=` line, with the group that one had in the second (here OpenLiteSpeed's). That group is then the service's own, which no other program of its user has: so the site's PHP, which runs as that user too, cannot read the key, neither in the file nor in the service's memory (where the system leaves a user's programs read each other's: `kernel.yama.ptrace_scope` 0). On a server where that user can also change the application's files (a cPanel account's), its PHP can change what the service runs: the key is only as safe as that account.
 
 ```ini
-SupplementaryGroups=mudesk-gateway
+Group=mudesk-gateway
+SupplementaryGroups=nogroup
 ```
 
 5. In MuDeskClient's `config.php` (its key is in the same file):

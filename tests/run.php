@@ -5087,18 +5087,20 @@ $chMany[] = $chNames('*é*.T*');
 $chMany[] = $chNames('<.*t');
 check('drive: a listing\'s pattern of several * quick on long names; matched as one regular expression would', $chMany,
     [[], [], [], true, ['file1.doc', 'file12.doc'], ['ÉTÉ.txt'], ['B.TXT', 'a.txt', 'ÉTÉ.txt']]);
-// ... and one of a single * with a long rest, on many long names: refused past the same steps (before, a regular expression
-// without limit: a minute of 20,000 names, each time the server asked); a short rest, or no *, as ever
+// ... and one of a single *: always answered, however many and long the names (before 1.6.0 was released, refused with a rest
+// of any length on 9,000 long ones); but for one of a hostile server, with more DOS wildcards than any program sends, refused
+// past the same steps as one of several (before, a minute of 20,000 names, each time it asked)
 foreach (range(30, 399) as $chI) {
     touch(MuDesk\Files::root('chantest') . '/' . str_repeat('a', 250) . sprintf('%03d', $chI) . 'bc');
 }
 $chOne = [];
-foreach (['*' . str_repeat('>', 210) . 'xc', '*' . str_repeat('a', 200) . 'xc', '*7bc', str_repeat('>', 250) . '377bc', '*>>>.doc'] as $chMask) {
+foreach (['*' . str_repeat('>a', 105) . 'xc', '*' . str_repeat('">', 105) . 'xc', '*' . str_repeat('>', 210) . 'xc', '*' . str_repeat('a', 200) . 'xc', '<' . str_repeat('a', 200) . '377bc',
+    '*' . str_repeat('?', 200) . '377BC', '*a>>>bc', '*7bc', str_repeat('>', 250) . '377bc', '*>>>.doc'] as $chMask) {
     $chFound = $chNames($chMask);
     $chOne[] = [count($chFound), $chEnd ?: 0];
 }
-check('drive: a listing\'s pattern of one * and a long rest refused on many long names past its steps, as one of several', $chOne,
-    [[0, 0xC000011F], [0, 0xC000011F], [20, 0], [1, 0x80000006], [4, 0x80000006]]);
+check('drive: a listing\'s pattern of one * answered whatever its rest and its names, but for one of hundreds of DOS wildcards: refused past its steps, as one of several', $chOne,
+    [[0, 0xC000011F], [0, 0x80000006], [0, 0x80000006], [0, 0x80000006], [1, 0x80000006], [1, 0x80000006], [20, 0], [20, 0], [1, 0x80000006], [4, 0x80000006]]);
 foreach (range(0, 399) as $chI) {
     unlink(MuDesk\Files::root('chantest') . '/' . str_repeat('a', 250) . sprintf('%03d', $chI) . 'bc');
 }
@@ -10335,6 +10337,34 @@ array_map(static fn(array $c) => is_resource($c[0]) && fclose($c[0]), [...array_
 $wsEnd($siP, $siPipes);
 check('WebSocket service: the older transport\'s sign-ins, answered and waiting for their next request: counted for their address and in what may wait of all, the oldest of the address with the most let go; a whole client goes on',
     $siRes, [['in1' => 200, 'in2' => 200, 'in3' => 503, 'out' => 200, 'b' => 200, 'c' => 200], 503, ['in1'], 101, true]);
+// ... and a client's two connections are one client's: with all that may wait taken by addresses of one connection each, the
+// next one lets go the oldest of all, not that client's (before 1.6.0 was released, its OUT channel: it had the most, two).
+// An address with more, whatever they are (sign-ins, or OUT channels of any identifiers), goes before it
+$siAlive = static function (array $c): bool {
+    stream_set_blocking($c[0], false);
+    while (($d = fread($c[0], 512)) !== false && $d !== '') {     // (an OUT channel's answer has a body)
+    }
+    return !feof($c[0]);
+};
+$siRes = [];
+foreach (['ones' => [['a', 'OUT', 31, 1], ['b', 'OUT', 32, 2], ['out', 'OUT', 33, 3], ['in', 'IN', 33, 3], ['c', 'OUT', 34, 4], ['d', 'IN', 35, 5]],
+    'three' => [['out', 'OUT', 33, 6], ['in', 'IN', 33, 6], ['a', 'IN', 31, 7], ['b', 'IN', 31, 7], ['c', 'OUT', 31, 7], ['d', 'OUT', 32, 8]]] as $siCase => $siList) {
+    [$siP, $siPipes, $siPort] = $wsStart([], ['MAX_CONNS' => $siCase === 'ones' ? '8' : '10']);
+    $si = [];
+    foreach ($siList as [$k, $verb, $host, $n]) {
+        $si[$k] = $siGo("RDG_{$verb}_DATA", "203.0.113.$host", $siId($n));
+        usleep(100000);
+    }
+    usleep(200000);
+    $siRes[$siCase] = [array_values(array_unique(array_column($si, 1))), array_keys(array_filter($si, static fn(array $c): bool => !$siAlive($c)))];
+    array_map(static fn(array $c) => fclose($c[0]), $si);
+    $wsEnd($siP, $siPipes);
+}
+$siOf = static fn(string ...$hosts): array => array_map(static fn(string $h): string => "203.0.113.$h", $hosts);
+check('native clients not told whose they are, all that may wait: the two connections of one of the older transport count as one, not let go before addresses with one each; an address with more goes first',
+    [$siRes, MuDesk\RdGateway::crowding($siOf('1', '2', '2', '3'), 2), MuDesk\RdGateway::crowding($siOf('1', '2', '2', '2'), 2), MuDesk\RdGateway::crowding($siOf('1', '2', '2'), 2, 2),
+        MuDesk\RdGateway::crowding($siOf('1', '2', '2', '2'), 2, 2), MuDesk\RdGateway::crowding($siOf('1', '2', '2'))],
+    [['ones' => [[200], ['a', 'b']], 'three' => [[200], ['a']]], 0, 1, null, 1, 1]);
 // ... and an office's behind one address that open at the same moment: twenty of the older transport, their two connections
 // each, all answered. Before, ten of each were
 [$siP, $siPipes, $siPort] = $wsStart();
@@ -10375,6 +10405,23 @@ MuDesk\Crypto::forgetAppKey();
 $rkSeen[] = MuDesk\Auth::cookie('x', false) === $rkName;
 $wsEnd($rkP, $rkPipes);
 check('WebSocket service: a server key replaced while it runs (a backup restored) taken without starting it again', $rkSeen, [1013, true, 1013, true]);
+// (Windows) the port its sessions' processes connect back to, all its places (BACKS_MAX, 64) taken by connections of this
+// computer that say nothing, and more waiting: the oldest let go for each new one, so a session connects back as ever
+if (here(PHP_OS_FAMILY === 'Windows', 'only on Windows')) {
+    [$bkP, $bkPipes, $bkPort] = $wsStart([], ['BACK_SAY' => '60']);
+    preg_match_all('/TCP\s+127\.0\.0\.1:(\d+)\s+0\.0\.0\.0:0\s+\S+\s+' . proc_get_status($bkP)['pid'] . '\s/', (string)shell_exec('netstat -ano -p tcp') . "\n", $bkAt);
+    $bkAt = array_values(array_diff($bkAt[1], [(string)$bkPort]));
+    for ($i = 0, $bkMany = []; $i < 100 && $bkAt !== []; $i++) {
+        $bkMany[] = @stream_socket_client("tcp://127.0.0.1:$bkAt[0]", $en, $es, 5);
+    }
+    [$s] = $wsOpen($bkPort);
+    $wsSend($s, 1, json_encode(['csrf' => 'wrong', 'body' => ['c' => 'x', 'sid' => bin2hex(random_bytes(16))]]));
+    $bkGot = [count($bkAt), count(array_filter($bkMany)), json_decode((string)($wsNext($s)[1] ?? ''), true)['error'] ?? null];
+    fclose($s);
+    $bkMany = [];
+    $wsEnd($bkP, $bkPipes);
+    check('WebSocket service on Windows: the places of its sessions\' connections back all taken by silent ones: a session starts as ever', $bkGot, [1, 100, 'csrf']);
+}
 // ... and while the restore moves things (its flag, the requests' lock held alone) no native client's refusal is audited, nor
 // a tunnel opened; right after, refusals go into the restored audit with its key. Before, those of that second were signed
 // with the key replaced: the restored audit never passed its check again
@@ -10397,6 +10444,12 @@ $rkSeen[] = $rkAsk(MuDesk\RdGateway::issue($gUser, $gConn, 'wid-restore', '198.5
 usleep(1050000 - (int)(fmod(microtime(true), 1) * 1e6));                 // (a second just begun: the service has looked at its key in it,
 $rkSeen[] = $rkAsk(str_repeat('E', 43), '203.0.113.87');                 // and does not again before the last one asked)
 $rkSeen[] = scandir($rkDir);
+// (its flag not seen yet, or gone already, the lock held: the refusal answered at once, and so the service's other
+// connections. Before 1.6.0 was released, its loop waited for the lock, every session with it)
+rename(MuDesk\Config::dir('run/restoring'), "$tmp/restoring.kept");
+$rkT      = microtime(true);
+$rkSeen[] = [$rkAsk(str_repeat('G', 43), '203.0.113.90'), $rkAsk(str_repeat('H', 43), '203.0.113.91'), microtime(true) - $rkT < 5, scandir($rkDir)];
+rename("$tmp/restoring.kept", MuDesk\Config::dir('run/restoring'));
 rename($rkFile, "$rkFile.kept");
 file_put_contents("$rkFile.new", "<?php exit; ?>\n" . base64_encode(random_bytes(32)) . "\n");
 rename("$rkFile.new", $rkFile);
@@ -10413,7 +10466,8 @@ rename("$rkDir.kept", $rkDir);
 MuDesk\Files::remove("$rkDir.restored");
 MuDesk\Crypto::forgetAppKey();
 check('gateway through the WebSocket service: nothing audited nor opened while a backup is put in place, its refusals right after signed with the restored key',
-    $rkSeen, [['00000000', '800759F8'], ['00000000', '800759D8'], ['00000000', '800759F8'], ['.', '..'], ['00000000', '800759F8'], ['ok' => true, 'lines' => 1]]);
+    $rkSeen, [['00000000', '800759F8'], ['00000000', '800759D8'], ['00000000', '800759F8'], ['.', '..'], [['00000000', '800759F8'], ['00000000', '800759F8'], true, ['.', '..']],
+        ['00000000', '800759F8'], ['ok' => true, 'lines' => 1]]);
 
 // (Linux) less memory available than MEM_RESERVE (here more than any computer has): new connections busy (503), their pages
 // over HTTP, as the Windows service does (before, sessions were started until the kernel ended processes to make room)
@@ -11107,6 +11161,24 @@ if (here(!$wsWin, 'not on Windows: the service starts it on Linux and macOS')) {
     }));
     array_map(static fn($s) => $s !== false && fclose($s), $many);
     $tlsWait(static fn(): bool => $tlsUp($tlsPort), 5);
+    // (Linux) 120 of four addresses gone at the same moment: the next one answered at once. Not in WSL 1, whose own close()
+    // takes a tenth of a second for each (the same with no PHP: 15 s for 120)
+    $frGone = match (true) {
+        !$tlsLinux => 'no other loopback addresses here',
+        str_ends_with(php_uname('r'), '-Microsoft') => 'not in WSL 1',
+        default => true,
+    };
+    $fr['gone'] = $frGone;
+    if ($frGone === true) {
+        for ($i = 0, $many = []; $i < 120; $i++) {
+            $many[] = @stream_socket_client("tcp://127.0.0.1:$tlsPort", $en, $es, 5, STREAM_CLIENT_CONNECT, $tlsCtx('127.0.0.' . (2 + $i % 4)));
+        }
+        usleep(500000);
+        $fr['gone'] = !in_array(false, $many, true);
+        $many       = [];
+        $t0         = microtime(true);
+        $fr['gone'] = $fr['gone'] && str_starts_with($tlsAsk($tlsPort, "GET /other HTTP/1.1\r\nHost: gw.test\r\n\r\n"), 'HTTP/1.1 404') && microtime(true) - $t0 < 2;
+    }
     // the older transport's sign-in (RDG_IN_DATA with a byte), answered by the service, which then reads the same
     // connection's next request: its head passed on as the first's, whether it comes after the answer or with the sign-in
     // (before, as it came: its own X-Forwarded-For believed, any path of the service reached); after it, another path
@@ -11221,7 +11293,7 @@ if (here(!$wsWin, 'not on Windows: the service starts it on Linux and macOS')) {
     file_put_contents("$app/config.php", $tlsKeep);
     check('gateway over HTTPS of its own, before a server that plays the service: the head as the service takes it and the bytes of its record past 8 KB at once; 3 MB read late; each side\'s last bytes and close; a closing client\'s bytes dropped up to DRAIN_MAX; after the older transport\'s sign-in, its next request\'s head passed on as the first\'s (another path 404, a second sign-in 400); each tunnel read up to its share; what refused ones sent let go; 503 without the service; it ends with its parent',
         $fr, ['up' => true, 'passed' => true, 'late' => [3 << 20, true], 'last' => 'bye', 'closed' => true, 'client_last' => [true, true], 'drained' => [true, true],
-            'drain_max' => [true, true], 'office' => [40], 'sign_in' => [true, $sOk, true, true, [$fbNo('404 Not Found'), ''], [$fbNo('400 Bad Request'), '']],
+            'drain_max' => [true, true], 'office' => [40], 'gone' => $frGone, 'sign_in' => [true, $sOk, true, true, [$fbNo('404 Not Found'), ''], [$fbNo('400 Bad Request'), '']],
             'shares' => [10, 'ping', 'pong'], 'refused_held' => $tlsLinux ? 'ping' : 'no other loopback addresses here', 'no_service' => 'HTTP/1.1 503',
             'ended' => true], (string)@file_get_contents("$tmp/ws-tls.log"));
     @unlink("$tmp/ws-tls.log");
@@ -15415,13 +15487,14 @@ $linkStart = static function (array $who, string $pw = '') use ($wport, $cookies
 };
 // back from the provider with $start's flow: the page that asks again, which that request ($who: the session its browser has
 // then) links; where it sends, and the last one's headers
-$linkBack = static function (array $start, array $claims, ?array $who) use ($get, $cookiesOf, $b64u, &$linkHead): string {
+$linkBack = static function (array $start, array $claims, ?array $who) use ($get, $cookiesOf, $b64u, &$linkHead, &$linkPage): string {
     parse_str((string)parse_url($start[1]['url'] ?? '', PHP_URL_QUERY), $q);
     $code = $b64u(json_encode(['nonce' => $q['nonce'] ?? '', 'challenge' => $q['code_challenge'] ?? '', 'claims' => $claims]));
     [$st, $h, $page] = $get('oidc.php?code=' . $code . '&state=' . rawurlencode($q['state'] ?? ''), $start[2]);
     if ($st !== 200 || !str_contains($page, 'content="0;url=./oidc.php?link=1"')) {
         return $h['location'][0] ?? "no page: $st";
     }
+    $linkPage = [$h['content-security-policy'] ?? [], $page];
     $linkHead = $get('oidc.php?link=1', $cookiesOf($h) + ($who !== null ? ['MUDESKSID' => $who[0]] : []))[1];
     return $linkHead['location'][0] ?? '';
 };
@@ -15452,7 +15525,19 @@ foreach ([null, $preWho, $preSess($otro, 'otro@empresa.com')] as $tieBy) {
 }
 $tieSeen[] = $get('oidc.php?link=1', ['MUDESKSID' => $tieFrom[0]])[1]['location'][0] ?? '';
 $tieSeen[] = MuDesk\Users::get($otro['id'])['oidc'] ?? null;
-$tieSeen[] = $linkBack($linkStart($tieFrom, $otroPw), ['sub' => 'otro-1'] + $tieMe, $tieFrom);
+// (and within 10 minutes of asking for it: $aged, begun so many seconds before)
+$aged = static function (array $start, int $secs) use ($b64u): array {
+    foreach ($start[2] as $k => $v) {
+        if (str_starts_with($k, MuDesk\Oidc::COOKIE)) {
+            $flow = json_decode((string)MuDesk\Crypto::decrypt(MuDesk\Crypto::appKey(), base64_decode(strtr($v, '-_', '+/')), 'oidc-flow'), true);
+            $start[2][$k] = $b64u(MuDesk\Crypto::encrypt(MuDesk\Crypto::appKey(), json_encode(['exp' => $flow['exp'] - $secs] + $flow), 'oidc-flow'));
+        }
+    }
+    return $start;
+};
+preg_match('/^' . MuDesk\Oidc::COOKIE . '[^;]*;.*Max-Age=(\d+)/i', implode("\n", $get('oidc.php?start=1')[1]['set-cookie'] ?? []), $tieAge);
+$tieLate   = [abs((int)($tieAge[1] ?? 0) - 600) <= 2, $linkBack($aged($linkStart($tieFrom, $otroPw), 610), ['sub' => 'otro-1'] + $tieMe, $tieFrom)];
+$tieSeen[] = $tieLate[] = $linkBack($aged($linkStart($tieFrom, $otroPw), 580), ['sub' => 'otro-1'] + $tieMe, $tieFrom);
 MuDesk\Users::delete($otro['id']);
 MuDesk\Settings::save(['totp_required' => true]);
 check('OpenID Connect: a local account linked by its user from their profile, signed in, then by that link (also under another name); one provider account, one user',
@@ -15460,6 +15545,12 @@ check('OpenID Connect: a local account linked by its user from their profile, si
 check('OpenID Connect: a link ended only by the sign-in that asked for it (signed out, another user or another sign-in: refused, audited)', $tieSeen,
     ['./?oidc_link=failed#/profile', 'other_session', './?oidc_link=failed#/profile', './?oidc_link=failed#/profile', './?oidc_link=failed#/profile',
      './?oidc_link=failed#/profile', null, './?oidc_link=ok#/profile']);
+check('OpenID Connect: 10 minutes to come back from the provider: past them, refused', $tieLate, [true, './?oidc_error=oidc_state', './?oidc_link=ok#/profile']);
+// the page that asks again goes on by itself; in a browser set not to, it has a link to, not seen at first (its style allowed
+// by that page's own policy). Before 1.6.0 was released, a blank page
+preg_match('~<style>([^<]*)</style><a href="\./oidc\.php\?link=1">[^<]+</a>~', $linkPage[1] ?? '', $tieLink);
+check('OpenID Connect: the page that asks for the link again never blank: a link to go on, after a moment', [str_contains($tieLink[1] ?? '', 'visibility:hidden'), count($linkPage[0] ?? []),
+    str_contains($linkPage[0][0] ?? '', "default-src 'none'; style-src 'sha256-" . base64_encode(hash('sha256', $tieLink[1] ?? '', true)) . "'")], [true, 1, true]);
 check('OpenID Connect: an account linked only with its password given again', $preNoPw, ['invalid_password', 'invalid_password']);
 // ... undone by an administrator (a wrong account linked): the link gone, the user's sessions ended (also one opened through
 // that account), audited; the provider's account then no longer signs in as that user, who links one again from the profile.

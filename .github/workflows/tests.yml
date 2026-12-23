@@ -203,7 +203,7 @@ jobs:
           curl -sk https://localhost/ | grep -c '<title>MuDeskClient</title>' > /dev/null
           for i in $(seq 1 20); do test "$(ws https://localhost)" = 101 && break; sleep 1; done
           test "$(ws https://localhost)" = 101
-      - name: The gateway over HTTPS of its own (gateway_tls) as docs/WEBSOCKET.md sets it up for OpenLiteSpeed and LiteSpeed, under systemd (its certbot script, its group); the key read by the service only, a renewed certificate used at once
+      - name: The gateway over HTTPS of its own (gateway_tls) as docs/WEBSOCKET.md sets it up for OpenLiteSpeed and LiteSpeed, under systemd (its certbot script, its group); the key read by the service only, not in its memory either by another program of its user, a renewed certificate used at once
         run: |
           L=/etc/letsencrypt/live/rdp.example.com
           H=/etc/letsencrypt/renewal-hooks/deploy/mudesk-gateway.sh
@@ -219,7 +219,7 @@ jobs:
           sudo RENEWED_LINEAGE=$L $H
           test "$(sudo stat -c '%U:%G %a' /etc/mudesk-gateway /etc/mudesk-gateway/gateway.pem | tr '\n' ' ')" = 'root:mudesk-gateway 750 root:mudesk-gateway 640 '
           test "$(sudo -u www-data sh -c 'test -r /etc/mudesk-gateway/gateway.pem && echo read || echo not')" = not
-          # the guide's config.php line; without its SupplementaryGroups line the service says it cannot read the file, with it HTTPS on 8443
+          # the guide's config.php line; without its group lines the service says it cannot read the file, with them HTTPS on 8443
           grep "^'gateway_tls'" docs/WEBSOCKET.md | sed 's/^/<?php return [/; s/$/];/' | sudo tee /var/www/mudesk/config.php
           sudo chown root:www-data /var/www/mudesk/config.php
           sudo chmod 640 /var/www/mudesk/config.php
@@ -227,7 +227,8 @@ jobs:
           t=$(date '+%F %T'); sudo systemctl restart mudesk-ws
           said "$t" 'MuDeskClient gateway: cannot read /etc/mudesk-gateway/gateway.pem'
           sudo mkdir -p /etc/systemd/system/mudesk-ws.service.d
-          { echo '[Service]'; grep -x 'SupplementaryGroups=mudesk-gateway' docs/WEBSOCKET.md; } | sudo tee /etc/systemd/system/mudesk-ws.service.d/gateway.conf
+          { echo '[Service]'; grep -x -A 1 'Group=mudesk-gateway' docs/WEBSOCKET.md | sed 's/=nogroup$/=www-data/'; } | sudo tee /etc/systemd/system/mudesk-ws.service.d/gateway.conf
+          test "$(wc -l < /etc/systemd/system/mudesk-ws.service.d/gateway.conf)" = 3
           t=$(date '+%F %T'); sudo systemctl daemon-reload && sudo systemctl restart mudesk-ws
           said "$t" 'MuDeskClient gateway: HTTPS on 0.0.0.0:8443, to the WebSocket service at 127.0.0.1:8091'
           # the site's certificate served; another path refused by it, the gateway's reaching the service (the page's probe: 101)
@@ -236,8 +237,16 @@ jobs:
           test "$(curl -sk -o /dev/null -w '%{http_code}' https://localhost:8443/)" = 404
           test "$(curl -sk --http1.1 -o /dev/null -w '%{http_code}' --max-time 3 -H 'Connection: Upgrade' -H 'Upgrade: websocket' -H 'Sec-WebSocket-Version: 13' \
             -H 'Sec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==' -H 'Origin: https://localhost' https://localhost:8443/remoteDesktopGateway/ || true)" = 101
-          # renewed: the script run as certbot runs it; the next connection gets the new certificate, nothing restarted
+          # where the system leaves a user's programs read each other's memory: a program of the service's user reads one of its
+          # that has the group as one more (as the guide had it before 1.6.0 was released), but none of the service's
           front=$(pgrep -f tools/ws-tls.php)
+          sudo sysctl -q kernel.yama.ptrace_scope=0
+          peek() { sudo -u www-data python3 -c "open('/proc/$1/mem', 'rb')" 2> /dev/null && echo read || echo not; }
+          sudo setpriv --reuid www-data --regid www-data --groups www-data,mudesk-gateway sleep 60 &
+          sleep 1
+          test "$(peek "$(pgrep -x sleep -u www-data | tail -1)")" = read
+          for p in $front $(pgrep -f tools/ws-server.php); do test "$(peek "$p")" = not; done
+          # renewed: the script run as certbot runs it; the next connection gets the new certificate, nothing restarted
           cert
           sudo RENEWED_LINEAGE=$L $H
           test "$(fp)" = "$(sudo openssl x509 -in $L/fullchain.pem -noout -fingerprint -sha256)"

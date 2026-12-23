@@ -73,6 +73,7 @@ final class Rdpdr implements Channel
     private int $listed = 0;                 // names of the folder listings kept (all handles)
     private const LIST_MAX = 200000;
     private const MATCH_STEPS = 2000000;     // steps of one listing's pattern of several * (or 100 a name): about 1 s
+    private const WILD_MAX = 32;             // its groups of > and its ", past which one of a single * takes those steps too
     private const JOBS_MAX = 500;            // print jobs of a session (each one a file)
     private int $printed = 0;            // bytes of all the print jobs of the session
     /** @var array{name:string, readonly:bool}|null this computer's folder, shared from the browser */
@@ -1157,9 +1158,10 @@ final class Rdpdr implements Channel
             $stars  = substr_count($mask, '*') + substr_count($mask, '<');
             if ($mask === '*' || $mask === '*.*') {
                 $list = $names;
-            } elseif ($stars === 0 || ($stars === 1 && strlen(implode('', $names)) * strlen(strpbrk($mask, '*<')) <= 10 * $steps)) {
-                // (one *: what follows it tried at each character of the name, about a tenth of a step's time each. Before,
-                // without limit: a hostile server's "*" and 250 ">" took a minute of 20,000 long names, each time it asked)
+            } elseif ($stars === 0 || ($stars === 1 && preg_match_all('/>+|"/', $mask) <= self::WILD_MAX)) {
+                // (one *: what follows it tried at each character of the name, quick but for a hostile server's hundreds of
+                // DOS wildcards, a minute of 20,000 long names each time it asked. Told by the pattern alone: before 1.6.0
+                // was released, by the names' length too, and "*report-2024.pdf" was refused in a folder of 9,000 long ones)
                 $regex = self::maskRegex($mask);
                 // (a name that is not UTF-8: compared byte by byte, ASCII letters in any case)
                 $list  = array_values(array_filter($names, static fn($n) => (bool)(@preg_match($regex . 'u', $n) ?: preg_match($regex, $n))));
@@ -1209,12 +1211,14 @@ final class Rdpdr implements Channel
      * and the DOS wildcards that Windows' own programs send (MS-FSCC 2.1.4.4: "*.txt" from cmd comes as "<.txt", "file?.doc"
      * as "file>.doc", "*." as '<"'): < any characters, > one that is not a dot (or none before a dot or the end), " a dot
      * (or none at the end). Before, those three were taken as themselves: "dir *.txt" or "del *.tmp" in the shared folder
-     * found nothing. Several * (or one and a long rest, on many long names: see queryDir) go to matches() instead: a regular
-     * expression of four took 150 ms for each long name.
+     * found nothing. Several * (or one and more than WILD_MAX of > and ") go to matches() instead: a regular expression of four
+     * took 150 ms for each long name.
      */
     private static function maskRegex(string $mask): string
     {
-        return '/^' . strtr(preg_quote($mask, '/'), ['\*' => '.*', '\?' => '.', '\<' => '.*', '\>' => '[^.]?+', '"' => '(?:\.|$)']) . '$/iD';
+        $re = strtr(preg_quote($mask, '/'), ['\*' => '.*', '\?' => '.', '\<' => '.*', '"' => '(?:\.|$)']);
+        // (several > one after another at once: 250 of them each tried apart took ten times as long)
+        return '/^' . preg_replace_callback('/(?:\\\\>)+/', static fn(array $r): string => '[^.]{0,' . intdiv(strlen($r[0]), 2) . '}+', $re) . '$/iD';
     }
 
     /**

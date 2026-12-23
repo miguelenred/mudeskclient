@@ -242,13 +242,16 @@ export class ClearCodec {
     this.slen = null;
     this.vCursor = 0;
     this.sCursor = 0;
+    this.work = 0;                                       // the last decode's pixels besides the rectangle's (see #bands)
   }
 
   /**
    * Decodes width x height RGBA words (top-down). Pixels the stream does not set keep alpha 0: they must leave the
    * surface untouched. Returns {px, glyph} or, for a glyph cache hit, {hit} (the glyph cache lives with the surfaces).
+   * most: the pixels its bands may take, past which it throws.
    */
-  decode(src, width, height) {
+  decode(src, width, height, most = Infinity) {
+    this.work = 0;
     const dv = new DataView(src.buffer, src.byteOffset, src.byteLength);
     const flags = src[0];
     let p = 2, glyph = -1;
@@ -260,7 +263,7 @@ export class ClearCodec {
     p += 12;
     if (residual) this.#residual(src.subarray(p, p + residual), out, width * height);
     p += residual;
-    if (bands) this.#bands(src.subarray(p, p + bands), out, width, height);
+    if (bands) this.#bands(src.subarray(p, p + bands), out, width, height, most);
     p += bands;
     if (sub) this.#subcodecs(src.subarray(p, p + sub), out, width, height);
     return { px: out, glyph };
@@ -289,7 +292,7 @@ export class ClearCodec {
     }
   }
 
-  #bands(s, out, width, height) {
+  #bands(s, out, width, height, most) {
     if (!this.vbars) {
       this.vbars = new Uint32Array(32768 * 52); this.vlen = new Uint8Array(32768);
       this.short = new Uint32Array(16384 * 52); this.slen = new Uint8Array(16384);
@@ -304,6 +307,9 @@ export class ClearCodec {
       p += 11;
       const h = yEnd - yStart + 1;
       if (h < 1 || h > 52) throw new Error('ClearCodec: bad band height');   // a vBar has 52 pixels at most
+      // counted before its columns are gone through, those past the rectangle too (before, uncounted: two bytes a column of
+      // 52 pixels, the same bands over and over, 64 MB of them)
+      if ((this.work += Math.max(0, xEnd - xStart + 1) * h) > most) throw new Error('ClearCodec: bands past the budget');
       const rows = Math.min(h, height - yStart);           // (the band's rows inside the rectangle)
       for (let x = xStart; x <= xEnd; x++) {
         const hdr = dv.getUint16(p, true);
@@ -940,12 +946,8 @@ export class GfxPipeline {
       case 0x0002: {                                   // wire to surface 2: progressive, the whole surface
         const id = dv.getUint16(0, true), [w, h] = this.sizes.get(id) || [0, 0];
         if (dv.getUint16(2, true) !== 0x0009 || !w) break;
-        let boxes;
-        try {
-          boxes = this.prog.decode(id, s.subarray(13, 13 + dv.getUint32(9, true)), w, h, this.budget - this.spent);
-        } finally {
-          this.#spend(this.prog.work);                 // (its tiles, their pixels and its boxes: see ProgressiveDecoder.decode)
-        }
+        // (its work: its tiles, their pixels and its boxes, see ProgressiveDecoder.decode)
+        const boxes = this.#within(this.prog, (most) => this.prog.decode(id, s.subarray(13, 13 + dv.getUint32(9, true)), w, h, most));
         for (const b of boxes) {
           this.#out({ op: 'px', id, x: b.x, y: b.y, w: b.w, h: b.h, px: b.px, blend: true, parts: b.parts }, [b.px.buffer]);
         }
@@ -978,18 +980,14 @@ export class GfxPipeline {
         px = planarDecode(data, w, h, !argb);
         break;
       case 0x0008: {
-        const c = this.clear.decode(data, w, h);
+        const c = this.#within(this.clear, (most) => this.clear.decode(data, w, h, most));
         if (c.hit !== undefined) { this.#out({ op: 'glyph', id, x: r.l, y: r.t, w, h, idx: c.hit }); return; }
         // glyphs as ClearCodec allows them (index below 4000, at most 1024 pixels): more would only grow the cache
         this.#out({ op: 'px', id, x: r.l, y: r.t, w, h, px: c.px, blend: true, glyph: c.glyph < 4000 && w * h <= 1024 ? c.glyph : -1 }, [c.px.buffer]);
         return;
       }
       case 0x0003:
-        try {
-          px = this.rfx.decode(data, w, h, this.budget - this.spent);
-        } finally {
-          this.#spend(this.rfx.work);                  // (its tiles and their pixels: see RfxDecoder.decode)
-        }
+        px = this.#within(this.rfx, (most) => this.rfx.decode(data, w, h, most));   // (its work: its tiles and their pixels)
         this.#out({ op: 'px', id, x: r.l, y: r.t, w, h, px, blend: true }, [px.buffer]);
         return;
       case 0x000c: { const a = this.#alpha(data, w * h); this.#out({ op: 'alpha', id, x: r.l, y: r.t, w, h, a }, [a.buffer]); return; }

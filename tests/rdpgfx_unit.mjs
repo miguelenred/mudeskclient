@@ -413,6 +413,18 @@ ts.writeUInt16LE(0xcac3, 27); ts.writeUInt32LE(19, 29); ts.writeUInt16LE(2, 36);
 check('RemoteFX: tile beyond the right edge', attempt(() => new RfxDecoder().decode(new Uint8Array(ts), 64, 64)) === '');
 const sub = Buffer.alloc(30);
 sub.writeUInt32LE(16, 10); sub.writeUInt16LE(10, 14); sub.writeUInt16LE(7, 16); sub.writeUInt16LE(1, 18); sub.writeUInt16LE(1, 20); sub.writeUInt32LE(3, 22);
+// its bands within the pixels given (most): each column counted before it is gone through, those past the rectangle too, 52
+// pixels for two bytes (before, uncounted: 64 MB of them, minutes of the worker); the work told to the pipeline
+{
+  const one = Buffer.alloc(11 + 2 * 600, 0xff), all = Buffer.concat(Array.from({ length: 50 }, () => one));
+  for (let i = 0; i < 50; i++) { const o = i * one.length; all.writeUInt16LE(0, o); all.writeUInt16LE(599, o + 2); all.writeUInt16LE(0, o + 4); all.writeUInt16LE(51, o + 6); }
+  const src = Buffer.concat([Buffer.alloc(14), all]);
+  src.writeUInt32LE(all.length, 6);
+  const c = new ClearCodec();
+  c.decode(new Uint8Array(src), 8, 52);
+  const work = c.work, past = attempt(() => c.decode(new Uint8Array(src), 8, 52, 10 * 600 * 52));
+  check('ClearCodec: its bands\' work counted, columns past the rectangle too, and limited', work === 50 * 600 * 52 && past === 'ClearCodec: bands past the budget' && c.work === 11 * 600 * 52, `${work} ${past} ${c.work}`);
+}
 check('ClearCodec: subcodec beyond the right edge', attempt(() => new ClearCodec().decode(new Uint8Array(sub), 8, 8)) === '');
 // ... and one that does not fit in it, as FreeRDP (its size, from the data, asked for gigabytes): it was drawn cut
 const sub9 = Buffer.alloc(54, 0xff);

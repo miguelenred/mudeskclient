@@ -5,7 +5,7 @@
 import { isTextCursor, pointerDecode } from './gfx.js';
 import { SCANCODES, ev, typedText } from './keymap.js';
 import { GfxSurfaces } from './gfxsurfaces.js';
-import { drawPattern, drawRop, drawText, glyphPath } from './orders.js';
+import { boundsOf, drawPattern, drawRop, drawText, glyphPath } from './orders.js';
 import { PageRecorder, REC } from './pagerec.js';
 
 const FATAL = new Set(['app_not_opened', 'auth_failed', 'password_expired', 'account_locked', 'account_disabled', 'account_restricted',
@@ -154,7 +154,7 @@ export class RdpSession {
     // open the next a moment later: its sign-in, then its main window)
     // slowMs: asked for, how long before the page says it is taking longer than usual; giveUpMs: how long before it says the
     // program did not open (meanwhile, a session the server ends for having no program is connected again, quietly)
-    this.rail = this.conn.app ? { wins: new Map(), active: 0, rects: [], soon: 0, seen: false, closing: 0, goneMs: 3000, slowMs: 15000,
+    this.rail = this.conn.app ? { wins: new Map(), active: 0, soon: 0, seen: false, closing: 0, goneMs: 3000, slowMs: 15000,
       giveUpMs: 90000 } : null;
     if (this.rail) {
       this.surface = document.createElement('canvas');
@@ -851,15 +851,32 @@ export class RdpSession {
     return [v.x + l, v.y + t, rt - l, b - t];
   }
 
+  /**
+   * An area of the remote desktop [x, y, w, h] drawn on a canvas (out, its context; to: where) as its user sees it: for the
+   * page, a capture (before, a RemoteApp's had this window's screen alone, of several) and a recording made in it. RemoteApp's,
+   * only its windows, where they are now: not what the desktop behind them kept (windows closed, or moved from there).
+   */
+  drawSeen(out, [x, y, w, h], to) {
+    if (this.rail) {
+      const kx = to[2] / w, ky = to[3] / h;
+      out.save();
+      out.beginPath();
+      for (const [l, t, rw, rh] of this.#railRects()) {
+        if (l < x + w && t < y + h && l + rw > x && t + rh > y) out.rect(to[0] + (l - x) * kx, to[1] + (t - y) * ky, rw * kx, rh * ky);
+      }
+      out.clip();                                        // (one drawing however many they are: each on its own, a hostile server's 32,768 whole desktops)
+    }
+    out.drawImage(this.surface, x, y, w, h, ...to);
+    if (this.rail) out.restore();
+  }
+
   /** A PNG of the remote desktop (with several monitors, all of them) or of its area [x, y, w, h]: its pixels only, no page around. */
   capture(area = null) {
-    const src = this.rail ? this.canvas : this.surface;   // RemoteApp: its windows, not what the desktop behind them kept
-    let [x, y, w, h] = area || [0, 0, src.width, src.height];
-    if (area && this.rail) [x, y] = [x - (this.views[0].x || 0), y - (this.views[0].y || 0)];   // (areaOf: desktop pixels)
+    const [x, y, w, h] = area || [0, 0, this.surface.width, this.surface.height];
     const c = document.createElement('canvas');
     c.width = w;
     c.height = h;
-    c.getContext('2d').drawImage(src, x, y, w, h, 0, 0, w, h);
+    this.drawSeen(c.getContext('2d'), [x, y, w, h], [0, 0, w, h]);
     return new Promise((ok, ko) => c.toBlob((b) => (b ? ok(b) : ko(new Error('png'))), 'image/png'));
   }
 
@@ -1361,12 +1378,18 @@ export class RdpSession {
     return m ? [m.x - m.vx, m.y - m.vy] : [0, 0];
   }
 
-  /** The parts of the remote desktop that are windows shown now: [x, y, w, h] each (their visible region, else their frame). */
+  /**
+   * The parts of the remote desktop that are windows shown now: [x, y, w, h] each (their visible region, else their frame).
+   * Past RAIL_RECTS of them, a window's visible region is the rectangle around it.
+   */
   #railRects() {
     const out = [], [ox, oy] = this.#railOffset();
     for (const w of this.rail.wins.values()) {
       if (w.show === 0 || w.show === 2 || w.cloaked) continue;   // hidden, minimized or cloaked
-      if (w.vis && w.visX !== undefined) for (const [l, t, rt, b] of w.vis) out.push([ox + w.visX + l, oy + w.visY + t, rt - l, b - t]);
+      if (w.vis && w.visX !== undefined) {
+        const vis = w.vis.length > 1 && out.length + w.vis.length > RAIL_RECTS ? [boundsOf(w.vis)] : w.vis;
+        for (const [l, t, rt, b] of vis) out.push([ox + w.visX + l, oy + w.visY + t, rt - l, b - t]);
+      }
       else if (w.x !== undefined && w.w > 0 && w.h > 0) out.push([ox + w.x, oy + w.y, w.w, w.h]);
     }
     return out;
@@ -1380,21 +1403,16 @@ export class RdpSession {
   /** The page (every screen's window) again: clear, then every window's visible part from the remote desktop. */
   #railPaint() {
     if (!this.rail) return;
-    this.rail.rects = this.#railRects();
     for (const v of this.#railViews()) v.ctx.clearRect(0, 0, v.canvas.width, v.canvas.height);
     this.#railCopy({ x: 0, y: 0, w: this.surface.width, h: this.surface.height });
   }
 
   /** The changed area d of the remote desktop, copied where it is a window, on the screen that shows that part. */
   #railCopy(d) {
-    const sw = this.surface.width, sh = this.surface.height;
     for (const v of this.#railViews()) {
-      const vr = v.x + v.canvas.width, vb = v.y + v.canvas.height;
-      for (const [x, y, w, h] of this.rail.rects) {
-        const ix = Math.max(x, d.x, v.x, 0), iy = Math.max(y, d.y, v.y, 0);
-        const iw = Math.min(x + w, d.x + d.w, vr, sw) - ix, ih = Math.min(y + h, d.y + d.h, vb, sh) - iy;
-        if (iw > 0 && ih > 0) v.ctx.drawImage(this.surface, ix, iy, iw, ih, ix - v.x, iy - v.y, iw, ih);
-      }
+      const x = Math.max(d.x, v.x, 0), y = Math.max(d.y, v.y, 0);
+      const w = Math.min(d.x + d.w, v.x + v.canvas.width, this.surface.width) - x, h = Math.min(d.y + d.h, v.y + v.canvas.height, this.surface.height) - y;
+      if (w > 0 && h > 0) this.drawSeen(v.ctx, [x, y, w, h], [x - v.x, y - v.y, w, h]);
     }
   }
 

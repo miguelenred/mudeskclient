@@ -61,6 +61,25 @@ class El {
   setPointerCapture() {}
   setAttribute(k, v) { (this.attrs ||= {})[k] = v; }
 }
+/** What a context's drawImage calls (1:1) leave seen, one for each rectangle of the clip there was: [source, sx, sy, w, h, x, y, w, h]. */
+const painted = (ctx) => {
+  const out = [];
+  let path = [], clip = null;
+  for (const [k, ...a] of ctx.calls) {
+    if (k === 'beginPath') path = [];
+    else if (k === 'rect') path.push(a);
+    else if (k === 'clip') clip = path;
+    else if (k === 'restore') clip = null;
+    else if (k === 'drawImage') {
+      const [src, sx, sy, , , x, y, w, h] = a;
+      for (const [cx, cy, cw, ch] of clip ?? [[x, y, w, h]]) {
+        const l = Math.max(x, cx), t = Math.max(y, cy), r = Math.min(x + w, cx + cw), b = Math.min(y + h, cy + ch);
+        if (r > l && b > t) out.push([src, sx + l - x, sy + t - y, r - l, b - t, l, t, r - l, b - t]);
+      }
+    }
+  }
+  return out;
+};
 /** A 2D canvas (and its context) keeping its pixels, 0xAABBGGRR words: image data in and out, drawImage copies 1:1. */
 class Pixels {
   constructor(w, h, v) { Object.assign(this, { width: w, height: h, px: new Uint32Array(w * h).fill(v), calls: [], canvas: this }); }
@@ -1008,11 +1027,12 @@ const leftHeld = (ev) => ev.filter((e) => e === 'mouse:9000').length > ev.filter
   op({ op: 'window', id: 3, new: true, owner: 1, show: 5, title: 'menú', x: 120, y: 80, w: 50, h: 40 });
   op({ op: 'desktop', active: 2 });
   await new Promise((r) => setTimeout(r, 5));
-  const first = canvas.ctx.calls.filter((c) => c[0] === 'clearRect' || c[0] === 'drawImage').map((c) => c.slice(0, c[0] === 'drawImage' ? 5 : 5).map((v) => (typeof v === 'object' ? 'surface' : v)).join(' '));
+  const text = (c) => c.map((v) => (typeof v === 'object' ? 'surface' : v)).join(' ');
+  const first = [...canvas.ctx.calls.filter((c) => c[0] === 'clearRect').map(text), ...painted(canvas.ctx).map((c) => 'drawImage ' + text(c.slice(0, 4)))];
   canvas.ctx.calls.length = 0;
   wk.onmessage({ data: { t: 'rects', rects: [{ x: 0, y: 0, w: 450, h: 120, cw: 450, ch: 120, px: new Uint8Array(450 * 120 * 4) }] } });   // a bitmap over window 1 and outside
   await new Promise((r) => setTimeout(r, 5));
-  const copied = canvas.ctx.calls.filter((c) => c[0] === 'drawImage').map((c) => c.slice(1, 9).map((v) => (typeof v === 'object' ? 'surface' : v)).join(' '));
+  const copied = painted(canvas.ctx).map((c) => text(c.slice(0, 8)));
   op({ op: 'window', id: 1, show: 2 });                // minimized
   op({ op: 'window', id: 3, deleted: true });
   await new Promise((r) => setTimeout(r, 5));
@@ -1259,7 +1279,7 @@ const leftHeld = (ev) => ev.filter((e) => e === 'mouse:9000').length > ev.filter
   op({ op: 'window', id: 2, new: true, owner: 0, show: 5, title: 'Buscar', x: -900, y: 20, w: 200, h: 100 });         // on the left one
   op({ op: 'window', id: 3, new: true, owner: 0, show: 5, title: 'Ancha', x: -100, y: 400, w: 300, h: 50 });          // across both
   await new Promise((r) => setTimeout(r, 5));
-  const draws = (c) => c.ctx.calls.filter((x) => x[0] === 'drawImage').map((x) => x.slice(2).join(' '));
+  const draws = (c) => painted(c.ctx).map((x) => x.slice(1).join(' '));
   const [here, there] = [draws(canvas), draws(other)];
   check('RemoteApp on several screens: this window\'s screen the primary monitor; each window of the program on the window of its screen, the other transparent',
     JSON.stringify(layout) === '[[-1000,0,1000,700,0],[0,0,1024,768,1]]' && alpha === true
@@ -1757,17 +1777,17 @@ const cutWatch = (s) => {
   check('reconnection: a key released kept even with the keys kept at their limit (not its press)', n === 401, String(n));
 }
 {
-  // a screenshot of an area of RemoteApp on another screen than the first: its area in this window's own pixels (before, in the
-  // whole desktop's: another part of the picture, or none)
+  // a screenshot of an area of RemoteApp on another screen than the first: that area of the desktop, where a window is
   const { s } = await session({ conn: { id: 'c', resize: 'fit', app: '||Notepad' } });
   s.views[0].x = 1920;
+  s.rail.wins.set(1, { id: 1, show: 5, x: 1900, y: 90, w: 120, h: 500 });
   const made = [], ce = document.createElement;
   document.createElement = () => { const e = new El(); made.push(e); e.toBlob = (f) => f(new Blob(['png'])); return e; };
   await s.capture([2000, 100, 50, 40]);
   document.createElement = ce;
-  const draw = made[0]?.ctx?.calls.find(([k]) => k === 'drawImage');
+  const seen = made[0]?.ctx ? painted(made[0].ctx) : [];
   s.stop();
-  check('RemoteApp: a screenshot of an area in this window\'s own pixels', JSON.stringify(draw?.slice(2, 6)) === '[80,100,50,40]', JSON.stringify(draw?.slice(2, 6)));
+  check('RemoteApp: a screenshot of an area, its windows alone', JSON.stringify(seen.map((x) => x.slice(1))) === '[[2000,100,20,40,0,0,20,40]]' && seen[0][0] === s.surface, JSON.stringify(seen.map((x) => x.slice(1))));
 }
 {
   // the sharpest picture kept for the whole session: connected again, it asks for what the first connection was given (the

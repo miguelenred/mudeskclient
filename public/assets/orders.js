@@ -176,7 +176,7 @@ function windowOrder(dv, draw) {
       if (p + n * 8 > dv.byteLength) throw new RangeError('window rectangles');
       const all = Array.from({ length: n }, () => [u16(), u16(), u16(), u16()]);
       // more than 64: their bounding box (each was walked at every update of the screen: thousands a window froze the page)
-      return n <= 64 ? all : [all.reduce((b, r) => [Math.min(b[0], r[0]), Math.min(b[1], r[1]), Math.max(b[2], r[2]), Math.max(b[3], r[3])])];
+      return n <= 64 ? all : [boundsOf(all)];
     };
     if (f & 0x00000002) w.owner = u32();
     if (f & 0x00000008) { w.style = u32(); w.exStyle = u32(); }
@@ -208,6 +208,9 @@ function windowOrder(dv, draw) {
     draw(d);
   }                                                      // notification area icons: not shown
 }
+
+/** The rectangle around some others, [left, top, right, bottom] each. */
+export const boundsOf = (rects) => rects.reduce((b, r) => [Math.min(b[0], r[0]), Math.min(b[1], r[1]), Math.max(b[2], r[2]), Math.max(b[3], r[3])]);
 
 export class OrderParser {
   constructor() {

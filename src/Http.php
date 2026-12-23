@@ -153,7 +153,7 @@ final class Http
     public static function csp(): string
     {
         try {
-            $rdg = Settings::get('rdg_enabled') && Config::get('websocket') !== false ? RdGateway::address()[0] : null;
+            $rdg = Settings::get('rdg_enabled') && Config::get('websocket') !== false ? RdGateway::address(false)[0] : null;
         } catch (\Throwable) {
             $rdg = null;                         // (the settings could not be read: this page's own requests only, as before)
         }

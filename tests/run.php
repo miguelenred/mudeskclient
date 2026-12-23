@@ -8934,11 +8934,9 @@ check('WebSocket service: turned off in config.php while it runs, it ends once i
 // name on its port; HTTPS only), its opening request (the page's check from any Origin; the older transport told 501), the
 // client's first packets read strictly, and its identifiers (one use, one tunnel at a time, back within REJOIN of a close,
 // gone with a sign-out, a password change or an administrator's end)
-$gAddr = static function (?string $pub, string $host, bool $https, mixed $own = null, mixed $tls = null) use ($tmp): array {
+$gAddr = static function (?string $pub, string $host, bool $https, mixed $own = null, mixed $tls = null, array $more = []) use ($tmp): array {
     $s0 = $_SERVER;
-    $_SERVER['HTTP_HOST']   = $host;
-    $_SERVER['HTTPS']       = $https ? 'on' : '';
-    $_SERVER['REMOTE_ADDR'] = '203.0.113.5';
+    $_SERVER = $more + ['HTTP_HOST' => $host, 'HTTPS' => $https ? 'on' : '', 'REMOTE_ADDR' => '203.0.113.5'] + $_SERVER;
     file_put_contents("$tmp/pub.php", '<?php return ["data_dir" => ' . var_export("$tmp/data", true) . ($pub !== null ? ', "public_url" => ' . var_export($pub, true) : '')
         . ($own !== null ? ', "gateway_url" => ' . var_export($own, true) : '') . ($tls !== null ? ', "gateway_tls" => ' . var_export($tls, true) : '') . '];');
     MuDesk\Config::load("$tmp/pub.php");
@@ -8948,7 +8946,7 @@ $gAddr = static function (?string $pub, string $host, bool $https, mixed $own = 
     return $a;
 };
 check('gateway address for the .rdp file: public_url\'s, fixed by the administrator (its port when not 443; a local network\'s name or address, IPv6 too, or a domain), whatever Host the page was asked with; HTTPS only',
-    [$gAddr('https://MuDesk.Example.com', 'otro', false), $gAddr('https://mudesk.example.com:8443/app', 'otro', false), $gAddr('http://mudesk.example.com', 'otro', true),
+    [$gAddr('https://MuDesk.Example.com', 'otro', true), $gAddr('https://mudesk.example.com:8443/app', 'otro', true), $gAddr('http://mudesk.example.com', 'otro', true),
      $gAddr('https://192.168.1.10', 'otro', true), $gAddr('https://mudesk.empresa.local:443', 'otro', true), $gAddr('https://[fd00::10]:8443', 'otro', true)],
     [['mudesk.example.com', '', true], ['mudesk.example.com:8443', '', true], [null, 'https', false], ['192.168.1.10', '', true], ['mudesk.empresa.local', '', true],
      ['[fd00::10]:8443', '', true]]);
@@ -8975,18 +8973,39 @@ check('gateway address: gateway_url instead of public_url when it is set (with i
     [['mudesk.example.com:8443', '', true], ['gw.example.com', '', true], [null, 'https', false], [null, 'host', false], [null, 'host', false], [null, 'host', false],
      [null, 'host', false], [null, 'host', false], [null, 'host', false]]);
 // gateway_tls (OpenLiteSpeed, LiteSpeed): the page's name, or public_url's, on the port where the WebSocket service takes TLS
-// itself; the page's own only when the page came over HTTPS too (before 1.6.0 was released, a page over http:// gave its
-// file, its identifier in the clear); public_url's whatever it is, as without gateway_tls; gateway_url still before it
+// itself, public_url's whatever its scheme; gateway_url still before it
 $gTls = ['cert' => '/etc/ssl/site.pem'];
 check('gateway address with gateway_tls: the page\'s name (or public_url\'s, then fixed) on its port, 8443 when not given (443: none written); the page\'s over HTTPS only, and a Host that is none refused before its port is changed; gateway_url before it',
     [$gAddr(null, 'www.example.com', true, null, $gTls), $gAddr(null, 'Example.com:9443', false, null, $gTls), $gAddr('https://mudesk.example.com', 'otro', true, null, $gTls),
      $gAddr('https://mudesk.example.com', 'otro', true, 'https://gw.example.com:9443', $gTls), $gAddr(null, 'example.com', true, null, $gTls + ['listen' => '0.0.0.0:443']),
      $gAddr(null, 'example.com', true, null, $gTls + ['listen' => '[::]:8444']), $gAddr(null, '[fd00::10]:443', true, null, $gTls),
-     $gAddr(null, 'example.com', true, null, ['cert' => '']), $gAddr('http://mudesk.example.com', 'otro', false, null, $gTls),
+     $gAddr(null, 'example.com', true, null, ['cert' => '']), $gAddr('http://mudesk.example.com', 'otro', true, null, $gTls),
      $gAddr(null, 'example.com:99999', true, null, $gTls), $gAddr(null, 'example.com:443:443', true, null, $gTls)],
     [['www.example.com:8443', '', false], [null, 'https', false], ['mudesk.example.com:8443', '', true], ['gw.example.com:9443', '', true],
      ['example.com', '', false], ['example.com:8444', '', false], ['[fd00::10]:8443', '', false], ['example.com', '', false], ['mudesk.example.com:8443', '', true],
      [null, 'host', false], [null, 'host', false]]);
+// a page opened over http:// gets no file, whoever said the address: its answer carries the identifier in the clear (before,
+// it had it with public_url or gateway_url). Behind a proxy not in trusted_proxies it does with an address the administrator
+// fixed, unless the proxy or the browser says http: one of this machine, or any other when the browser's Origin says https
+$gLocal = ['REMOTE_ADDR' => '127.0.0.1', 'HTTP_X_FORWARDED_FOR' => '203.0.113.5'];
+$gPage  = static fn(array $more, ?string $pub = 'https://gw.example.com', mixed $own = null, mixed $tls = null): mixed => $gAddr($pub, 'otro', false, $own, $tls, $more)[0];
+check('gateway address: none for a page opened over http://, also with one fixed by the administrator; behind this machine\'s own proxy not declared, given unless it or the browser says http',
+    [$gPage([]), $gPage([], 'https://gw.example.com', null, $gTls), $gPage([], null, 'https://gw.example.com'), $gPage(['REMOTE_ADDR' => '127.0.0.1']), $gPage(['HTTP_X_FORWARDED_PROTO' => 'https']),
+     $gPage(['HTTP_X_FORWARDED_FOR' => '127.0.0.1']),
+     $gPage($gLocal), $gPage($gLocal + ['HTTP_ORIGIN' => 'https://gw.example.com']), $gPage($gLocal + ['HTTP_X_FORWARDED_PROTO' => 'https']), $gPage($gLocal, null, 'https://gw.example.com'),
+     $gPage($gLocal + ['HTTP_ORIGIN' => 'http://gw.example.com']), $gPage($gLocal + ['HTTP_ORIGIN' => 'HTTP://gw.example.com']), $gPage($gLocal + ['HTTP_X_FORWARDED_PROTO' => 'http']),
+     $gPage($gLocal + ['HTTP_X_FORWARDED_PROTO' => 'http, https']), $gPage($gLocal, null), $gPage($gLocal, null, null, $gTls)],
+    [null, null, null, null, null, null, 'gw.example.com', 'gw.example.com', 'gw.example.com', 'gw.example.com', null, null, null, null, null, null]);
+$gFrom = static fn(string $origin, array $more = [], ?string $pub = 'https://gw.example.com', mixed $own = null): mixed
+    => $gPage($more + ['HTTP_ORIGIN' => $origin, 'HTTP_X_FORWARDED_FOR' => '198.51.100.9'], $pub, $own);
+check('gateway address: behind another machine\'s proxy not declared, given when the browser\'s Origin says https, of the page\'s Host or an address fixed; of another site or port, null, twice, malformed, or with http said by either: none; the page\'s HTTPS nowhere else taken from it',
+    [$gFrom('https://gw.example.com'), $gFrom('https://GW.example.com:443'), $gFrom('https://otro'), $gFrom('https://rdp.example.com', ['HTTP_HOST' => 'rdp.example.com:443']),
+     $gFrom('https://rdp.example.com', [], 'https://rdp.example.com', 'https://gw.example.com:8443'),
+     $gFrom('https://evil.test'), $gFrom('https://gw.example.com:8443'), $gFrom('https://gw.example.com.evil.test'), $gFrom('https://otro@evil.test'), $gFrom('null'), $gFrom(''),
+     $gFrom('https://gw.example.com, https://gw.example.com'), $gFrom('https://gw.example.com/'), $gFrom('https://'), $gFrom('https://', ['HTTP_HOST' => '']),
+     $gFrom('http://gw.example.com'), $gFrom('http://otro', ['HTTP_X_FORWARDED_PROTO' => 'https']), $gFrom('https://gw.example.com', ['HTTP_X_FORWARDED_PROTO' => 'http']),
+     $gFrom('https://otro', [], null), $gFrom('https://otro', [], 'http://gw.example.com')],
+    ['gw.example.com', 'gw.example.com', 'gw.example.com', 'gw.example.com', 'gw.example.com:8443', ...array_fill(0, 15, null)]);
 $gTlsOf = static function (mixed $t) use ($tmp): ?array {
     file_put_contents("$tmp/pub.php", '<?php return ["data_dir" => ' . var_export("$tmp/data", true) . ', "gateway_tls" => ' . var_export($t, true) . '];');
     MuDesk\Config::load("$tmp/pub.php");

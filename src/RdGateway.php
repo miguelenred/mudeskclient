@@ -441,15 +441,15 @@ final class RdGateway
      *    The user's own browser says it, so a file with it is never signed (one asked for with another Host, signed, would
      *    send whoever opened it to that one's gateway). Before 1.6.0 there was none without public_url.
      *  - with gateway_tls (see tls(): OpenLiteSpeed and LiteSpeed, which refuse these clients' requests), that name on
-     *    gateway_tls's port, where the WebSocket service itself takes them over HTTPS (gateway_url still before it); the
-     *    page's own name only when the page came over HTTPS too, as without it (its file carries an identifier).
+     *    gateway_tls's port, where the WebSocket service itself takes them over HTTPS (gateway_url still before it).
      * [that address, '', fixed by the administrator], or [null, why, false]: 'https' when it is not HTTPS (a Remote Desktop
-     * client reaches a gateway over TLS only), 'host' when there is none or it is not one. A wrong gateway_url is no
-     * address, never public_url's or the page's in its place.
+     * client reaches a gateway over TLS only) or the page was not opened over it (see pageHttps), 'host' when there is none
+     * or it is not one. A wrong gateway_url is no address, never public_url's or the page's in its place. $file false: the
+     * address alone, for the page's policy (Http::csp), which gives no identifier and whose request says no Origin.
      *
      * @return array{0: ?string, 1: string, 2: bool}
      */
-    public static function address(): array
+    public static function address(bool $file = true): array
     {
         $tls  = self::tls();
         $conf = Config::get('gateway_url') !== null ? 'gateway_url' : (Config::get('public_url') !== null ? 'public_url' : null);
@@ -468,11 +468,38 @@ final class RdGateway
         }
         [$name, $port] = $hp;
         if ($tls !== null && $conf !== 'gateway_url') {
-            // (that name, on the port where TLS is the service's. Before 1.6.0 was released, a page opened over http://
-            // gave its file too, its identifier in the clear)
-            [$https, $port] = [$https || $conf !== null, $tls['port']];
+            [$https, $port] = [$https || $conf !== null, $tls['port']];   // (that name, on the port where TLS is the service's)
         }
-        return $https ? [$name . ($port !== null && $port !== 443 ? ":$port" : ''), '', $conf !== null] : [null, 'https', false];
+        return $https && (!$file || self::pageHttps($conf !== null)) ? [$name . ($port !== null && $port !== 443 ? ":$port" : ''), '', $conf !== null] : [null, 'https', false];
+    }
+
+    /**
+     * Whether the page was opened over HTTPS: the file's identifier goes in its answer, for anyone on the way to read. With
+     * an address the administrator fixed ($fixed), also behind a proxy not in trusted_proxies, when neither it nor the browser
+     * says http: one of this machine (it alone knows), or any other whose browser says https in its Origin, of this page (the
+     * name and port of its Host, or of an address fixed). It decides this file only. Before, with such an address any page
+     * had its file.
+     */
+    private static function pageHttps(bool $fixed): bool
+    {
+        if (Http::isHttps()) {
+            return true;
+        }
+        $xfp    = (string)($_SERVER['HTTP_X_FORWARDED_PROTO'] ?? '');
+        $origin = strtolower((string)($_SERVER['HTTP_ORIGIN'] ?? ''));
+        if (!$fixed || str_starts_with($origin, 'http://') || ($xfp !== '' && !Http::protoHttps($xfp))) {
+            return false;
+        }
+        if (Http::undeclaredProxy()) {
+            return true;
+        }
+        $at = static function (string $url): ?array {
+            $hp = str_starts_with($url, 'https://') ? self::hostPort(substr($url, 8)) : null;
+            return $hp === null ? null : [$hp[0], $hp[1] ?? 443];
+        };
+        $of = $at($origin);
+        return $of !== null && in_array($of, [$at('https://' . strtolower((string)($_SERVER['HTTP_HOST'] ?? ''))),
+            ...array_map(static fn(string $k): ?array => $at(Config::publicUrl($k)['origin'] ?? ''), ['gateway_url', 'public_url'])], true);
     }
 
     /**

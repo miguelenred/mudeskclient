@@ -320,13 +320,29 @@ function wsReader(s) {
   return r;
 }
 
+// what the page sends through the service. A message of its out-of-order lane is out until it leaves the socket, but for the
+// last LANE_ROOM bytes: then the page is told (`laneOut`), and gives the next one (two out at most, see #lanePump)
+const LANE_ROOM = 1 << 16, LANE_LOOK = 5;                // (a small one, or a fast network: at once; else looked at every 5 ms)
+const lane = { sent: 0, ends: [], timer: 0 };
+function send({ body, lane: own }) {
+  const open = ws?.readyState === 1;
+  if (open) { ws.send(body); lane.sent += body.length; }
+  if (own) { lane.ends.push(lane.sent); laneLook(); }
+}
+function laneLook() {
+  const open = ws?.readyState === 1, gone = open ? lane.sent - ws.bufferedAmount + LANE_ROOM : Infinity;
+  while (lane.ends.length && lane.ends[0] <= gone) { lane.ends.shift(); postMessage({ t: 'laneOut', ok: open }); }
+  clearTimeout(lane.timer);
+  if (lane.ends.length) lane.timer = setTimeout(laneLook, LANE_LOOK);
+}
+
 let ws = null;                                           // the session's WebSocket, when it came through the service
 
 onmessage = async ({ data }) => {
   if (data.cmd === 'mark') { drawn(); return; }
   if (data.cmd === 'stop') { ctrl?.abort(); ws?.close(); play.ack?.(); flow.wake?.(); for (const r of gfx.idlers.splice(0)) r(); clearInterval(diag); clearInterval(rate); clearInterval(watch.timer); return; }
   if (data.cmd === 'watch') { watch.ms = data.ms; watch.look = Date.now(); watch.timer ||= setInterval(look, 500); return; }
-  if (data.cmd === 'send') { if (ws?.readyState === 1) ws.send(data.body); return; }   // (input, through the service)
+  if (data.cmd === 'send') { send(data); return; }       // (input, through the service)
   if (data.cmd === 'token') { if (ws?.readyState === 1) ws.send(JSON.stringify({ token: data.token })); return; }
   if (data.cmd === 'diag') { gfx.stats = {}; diag ||= setInterval(diagTick, 10000); return; }
   if (data.cmd === 'size') { gfx.asked = Math.max(gfx.asked, +data.area || 0); return; }   // (the desktop the page asks for: see GfxPipeline#room)

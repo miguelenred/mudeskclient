@@ -753,6 +753,57 @@ const leftHeld = (ev) => ev.filter((e) => e === 'mouse:9000').length > ev.filter
   await tick(); await tick();
   const over = await Promise.race([w4.then(() => true), new Promise((r) => setTimeout(() => r(false), 300))]);   // (it went on, waiting)
   const wsStopped = [over, fetched, sockets.at(-1).readyState, posted.some((m) => m.t === 'transport'), posted.at(-1)?.t];
+  // what the page sends on its lane is out until it leaves the socket, but for the last 64 KB, in order; the keys never
+  // counted; a socket closed, not sent. (Before, the worker did not look: 146 MB waited in a browser's socket)
+  posted.length = 0;
+  const w5 = wsStart();
+  await tick(); await tick();
+  const s5 = sockets.at(-1), told = () => posted.filter((m) => m.t === 'laneOut').map((m) => m.ok).join(), own = [];
+  s5.bufferedAmount = 0;
+  s5.send = (d) => { s5.bufferedAmount += d.length; };
+  const lane5 = (n, lane = true) => globalThis.onmessage({ data: { cmd: 'send', body: new Uint8Array(n), lane } });
+  const looked = async () => { await new Promise((r) => setTimeout(r, 30)); own.push(told()); posted.length = 0; };
+  lane5(50000);                                          // small: at once
+  own.push(told()); posted.length = 0;
+  lane5(1000000);
+  lane5(20, false);
+  lane5(1000000);
+  await looked();
+  s5.bufferedAmount = 1000000 + 65536;                   // (the first one left)
+  await looked();
+  s5.bufferedAmount = 65536;
+  await looked();
+  lane5(1000000);
+  s5.close();
+  await w5;
+  await looked();
+  lane5(10);
+  await looked();
+  check('worker: a message of the lane through the service is out until it leaves the socket', JSON.stringify(own) === '["true","","true","true","false","false"]', JSON.stringify(own));
+
+  // the page far behind (it answers no mark), a WebSocket goes on giving: past 128 MB not read yet, closed, as a network cut
+  posted.length = 0;
+  const w6 = wsStart();
+  await tick(); await tick();
+  const s6 = sockets.at(-1), tile = (() => {             // (an update of a 64 x 64 bitmap of one colour, 200 times)
+    const one = Uint8Array.from([0, 0, 0, 0, 63, 0, 63, 0, 64, 0, 64, 0, 16, 0, 1, 4, 5, 0, 0xf3, 0, 16, 1, 0]), u = new Uint8Array(5 + 5 + 200 * one.length);
+    u[0] = 1; new DataView(u.buffer).setUint32(1, u.length - 5, true); u[5] = 1; new DataView(u.buffer).setUint16(8, 200, true);
+    for (let i = 0; i < 200; i++) u.set(one, 10 + i * one.length);
+    return u;
+  })();
+  const size6 = new Uint8Array(10); size6.set([2, 5, 0, 0, 0, 128, 7, 56, 4, 16]);
+  s6.onmessage({ data: size6.buffer });
+  for (let i = 0; i < 200; i++) s6.onmessage({ data: tile.slice().buffer });
+  await tick();
+  const drawnThen = posted.filter((m) => m.t === 'rects').length, chunk = new ArrayBuffer(16 << 20);
+  let took = 0;
+  while (s6.readyState !== 3 && took < 40) { s6.onmessage({ data: chunk }); took++; }
+  const held6 = [took, posted.filter((m) => m.t === 'log').map((m) => m.msg).join()];
+  globalThis.onmessage({ data: { cmd: 'mark' } });
+  for (let i = 0; i < 40; i++) globalThis.onmessage({ data: { cmd: 'mark' } });
+  await Promise.race([w6, new Promise((r) => setTimeout(r, 1000))]);
+  held6.push(posted.at(-1).t, posted.at(-1).err, posted.at(-1).end);
+  check('worker: what a WebSocket gives while the page is behind kept to 128 MB, then closed as a network cut', drawnThen > 0 && JSON.stringify(held6) === '[8,"stream: 128 MB waiting to be drawn","end",null,null]', JSON.stringify({ drawnThen, held6 }));
   delete globalThis.WebSocket;
   check('worker: through the WebSocket service the request first, the frames as over HTTP (also cut across messages), the token and the input on it, the end as over HTTP; refused before the frames: said; a service that does not open: HTTP at once; one closed before its first frame: HTTP that time; stopped while it opens: nothing goes on',
     JSON.stringify(viaWs) === JSON.stringify(['wss://gateway.test/ws', '{"csrf":"k","body":{"c":"c1","sid":"s1"}}', '{"token":"tk"}', '0,0,0,0,1,0', 'transport,frame,end', 3, null, undefined])
@@ -2667,6 +2718,85 @@ const cutWatch = (s) => {
     check('camera in H.264: its pictures in order, none replaced; more than 30 waiting dropped, a key picture asked for, the delta ones until it left out',
       JSON.stringify(out1) === JSON.stringify(['18:7:1:10', '18:7:0:11']) && JSON.stringify(out2) === JSON.stringify(['18:7:0:12', '18:7:0:13'])
       && JSON.stringify(behind) === '[1,0]' && JSON.stringify(after) === '[1,63]', JSON.stringify({ out1, out2, behind, after }));
+    h.s.stop();
+  }
+
+  // through the WebSocket service the same as over HTTP: two out at most, the next one when one is over; a recording's pieces
+  // one at a time; a folder's next answer when the one before goes; one that did not get there again. Before, all of them
+  // went to the worker's socket at once (146 MB of the camera and a recording in it, the keys behind)
+  const lanes = [];
+  for (const service of [false, true]) {
+    const h = await session();
+    const lf0 = globalThis.fetch, out = [], order = [];
+    const wk = h.s.worker, answers = [];
+    const kind = (b) => (b[4] === 18 ? (b.length < 100 ? 'h' : 'j') : b[4] === 22 ? 'r' : 'f') + b.length;
+    if (service) {
+      wk.onmessage({ data: { t: 'transport', ws: true } });
+      wk.postMessage = (m) => { if (m.lane) { out.push(kind(m.body)); order.push(out.at(-1)); answers.push((ok) => wk.onmessage({ data: { t: 'laneOut', ok } })); } };
+    } else globalThis.fetch = (url, o) => { out.push(kind(o.body)); order.push(out.at(-1)); return new Promise((r) => answers.push((ok) => r({ ok, status: ok ? 200 : 503 }))); };
+    let asked = 0, most = 0, folder = 0;
+    h.s.cam = { keyFrame: () => asked++, stop() {}, onMessage() {} };
+    h.s.recorder = { gen: 9, stop() {}, dispose() {}, abandon() {} };
+    const { REC } = await import('../public/assets/pagerec.js');
+    const piece = (n) => { const m = new Uint8Array(n); m[0] = REC; return m; };
+    h.s.lane.rec.push(piece(1000), piece(1001));
+    for (let i = 0; i < 40; i++) h.s.sendCam(new Uint8Array(20 + i), 7, i === 0);
+    (async () => { for (let i = 0; i < 5; i++) { folder++; await h.s.sendFolderReply(i, new Uint8Array(70000 + i)); } })();
+    await tick();
+    const begun = [out.length, folder];
+    let fails = 0;
+    for (let i = 0; i < 60 && answers.length; i++) {
+      most = Math.max(most, answers.length);
+      answers.shift()(order.length !== 3 || fails++ > 0);   // (the third one out did not get there)
+      await tick(); await tick();
+    }
+    lanes.push({ begun, most, asked, order: order.join(' '), folder, camQ: h.s.lane.camQ.length });
+    globalThis.fetch = lf0;
+    h.s.stop();
+  }
+  check('the lane through the WebSocket service: as over HTTP, two out at most, in the same order',
+    JSON.stringify(lanes[0]) === JSON.stringify(lanes[1]) && lanes[0].most === 2 && lanes[0].begun[0] === 2 && lanes[0].begun[1] <= 2 && lanes[0].folder === 5 && lanes[0].asked > 0, JSON.stringify(lanes));
+  {
+    // the folder's small answers through the service: 64 KB of them out together, not two by two (2,000: 1.2 s so, 3.1 s two by two)
+    const h = await session(), wk = h.s.worker, out = [];
+    wk.onmessage({ data: { t: 'transport', ws: true } });
+    wk.postMessage = (m) => { if (m.lane) out.push(m.body.length); };
+    let made = 0;
+    (async () => { for (let i = 0; i < 1000; i++) { await h.s.sendFolderReply(i, new Uint8Array(1019)); made++; } })();
+    for (let i = 0; i < 300; i++) await tick();
+    const first = [out.length, made];
+    for (let i = 0; i < 3; i++) wk.onmessage({ data: { t: 'laneOut', ok: true } });
+    for (let i = 0; i < 10; i++) await tick();
+    check('the lane through the WebSocket service: 64 KB of the folder\'s small answers out together', first.join() === '64,64' && out.length === 67, JSON.stringify([first, out.length]));
+    h.s.stop();
+  }
+  {
+    // the worker's mark (see its flow): answered once the page gets to it, all before it drawn; not one of a graphics
+    // pipeline let go (the connection made again: the worker began its count anew)
+    const h = await session(), wk = h.s.worker, told = [], gone = h.s.gfx;
+    wk.postMessage = (m) => told.push(m.cmd);
+    wk.onmessage({ data: { t: 'gfx', ops: [{ op: 'mark' }, { op: 'mark' }] } });
+    const seen = told.join();
+    wk.onmessage({ data: { t: 'frame', type: 14, d: new Uint8Array(0) } });
+    gone.applyAll([{ op: 'mark' }]);
+    check('stream: the worker\'s marks answered as the page gets to them, none of a pipeline let go', seen === 'mark,mark' && gone !== h.s.gfx && told.filter((c) => c === 'mark').length === 2,
+      JSON.stringify({ told, same: gone === h.s.gfx }));
+    h.s.stop();
+  }
+  {
+    // an H.264 picture of the connection before that fails late (its request cut): the new connection's pictures stay
+    const h = await session(), lf0 = globalThis.fetch;
+    let asked = 0, cut;
+    h.s.cam = { keyFrame: () => asked++, stop() {}, onMessage() {} };
+    globalThis.fetch = () => new Promise((r, no) => { cut = no; });
+    h.s.sendCam(new Uint8Array(10), 7, true);
+    const late = cut;
+    h.s.gen++;                                           // (connected again)
+    h.s.lane.camQ = [new Uint8Array(3), new Uint8Array(4)];
+    late(new Error('network'));
+    await tick(); await tick();
+    check('camera in H.264: one of the connection before that fails late leaves the new one\'s pictures alone', h.s.lane.camQ.length === 2 && !h.s.lane.camKey && asked === 0, JSON.stringify([h.s.lane.camQ.length, h.s.lane.camKey, asked]));
+    globalThis.fetch = lf0;
     h.s.stop();
   }
 

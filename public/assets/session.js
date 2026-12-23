@@ -108,6 +108,9 @@ const WORK = { fill: 4, invert: 4, copy: 12, mem: 10, pattern: 15, text: 5, rect
 const RAIL_RECTS = 1024;                                 // visible parts of a RemoteApp's windows, one by one, at most (then each window's whole)
 const REC_BACKLOG = 32 << 20;                            // bytes of a recording made in the page waiting to go, at most
 const CAM_QUEUE = 30;                                    // the camera's H.264 pictures waiting to go at most (about a second)
+const LANE_SMALL = 1 << 16;                              // bytes of the folder's answers out together through the service (see #lanePump)
+/** The out-of-order lane: what waits to go, how many are out and their bytes (out: told by the worker, through the WebSocket service). */
+const newLane = () => ({ busy: 0, bytes: 0, out: [], cam: null, camQ: [], camKey: false, folder: [], rec: [], recOut: false, recWait: false });
 const REC_TRIES = 10;                                    // times a piece of it is sent (again with each next piece, about a second apart)
 const INPUT_RETRY = [50, 100, 200, 400, 800];            // ms before each new try of an input request that did not get there (1.55 s in all)
 const REFUSED = new Set([429, 503, 508]);                // answered without being run (a hosting's limit of processes at once, its own rate limit)
@@ -198,7 +201,7 @@ export class RdpSession {
     this.mic = null;                                     // MicCapture when the microphone is offered
     this.cam = null;                                     // CamCapture when the camera is offered (with the microphone)
     this.folder = null;                                  // LocalFolder: a folder of this computer shared in the session
-    this.lane = { busy: 0, cam: null, camQ: [], camKey: false, folder: [], rec: [], recOut: false, recWait: false };   // the out-of-order lane: what waits to go, how many requests are out
+    this.lane = newLane();
     this.recorder = null;                                // a recording started in the session, made in this page (pagerec.js)
     this.#bindPointer(this.canvas, this.views[0]);
     this.#bindKeyboard(this.keyboard);
@@ -291,7 +294,7 @@ export class RdpSession {
     // key's own state, see #syncShift: kept, Shift+Arrow went as Arrow)
     Object.assign(this, { sid: null, token: null, viaWs: false, seq: 0, inflight: 0, gen: (this.gen || 0) + 1, outbox: [], events: [], move: null, ack: null, ackOwed: false,
       locks: -1, inView: true, disp: false, ended: null, again: 0, down: new Set(), autoShift: false, cmd: null, bcache: new Map(), braw: new Map(), gcache: new Map(),
-      lane: { busy: 0, cam: null, camQ: [], camKey: false, folder: [], rec: [], recOut: false, recWait: false } });
+      lane: newLane() });
     if (this.rail) {                                     // the server sends its windows again
       clearTimeout(this.rail.closing);
       Object.assign(this.rail, { active: 0, ready: false, seen: false, closing: 0, asked: 0 });
@@ -337,6 +340,7 @@ export class RdpSession {
         this.viaWs = !!m.ws;                             // way, with no answer to time, so its latency is not known (null: not 0 ms)
         if (this.viaWs) this.counts.rtt = null;
       }
+      else if (m.t === 'laneOut') this.lane.out.shift()?.({ ok: m.ok, status: m.ok ? 200 : 503 });   // (as a request's answer)
       else if (m.t === 'end') {
         wk.terminate();
         this.worker = null;
@@ -425,6 +429,12 @@ export class RdpSession {
     });
   }
 
+  /** What the camera and the folder had to send: to a connection that is no more (or its server's, made again). */
+  #laneDrop() {
+    Object.assign(this.lane, { cam: null, camQ: [], camKey: false });
+    for (const m of this.lane.folder.splice(0)) m.gone();
+  }
+
   /** What went with the connection that ended: let go of here (its recording, microphone, camera, open files). */
   #dropConnection() {
     clearTimeout(this.renewTimer);
@@ -437,10 +447,7 @@ export class RdpSession {
     this.mic?.stop();                                    // a new connection opens it again if a program there records
     this.cam?.stop();                                    // ... or uses the camera
     this.folder?.reset();                                // its open files went with the connection (the folder stays chosen)
-    this.lane.cam = null;
-    this.lane.camQ = [];
-    this.lane.camKey = false;
-    this.lane.folder = [];
+    this.#laneDrop();
   }
 
   /**
@@ -587,7 +594,7 @@ export class RdpSession {
         Object.assign(this, { bcache: new Map(), braw: new Map(), gcache: new Map(), ack: null });
         this.cam?.stop();                                // (the camera and its pictures of before: asked for again if still used)
         this.folder?.reset();                            // (the folder announced again by the gateway: its files opened anew)
-        Object.assign(this.lane, { cam: null, camQ: [], camKey: false, folder: [] });   // (answers to the connection before: no longer waited for)
+        this.#laneDrop();                                // (answers to the connection before: no longer waited for)
         break;
       case 15: this.#ownerPointer(d[0] | (d[1] << 8), d[2] | (d[3] << 8)); break;
       case 8: this.onPrint?.(JSON.parse(new TextDecoder().decode(d))); break;
@@ -1535,28 +1542,37 @@ export class RdpSession {
 
   unshareFolder() { this.#post([MSG.FOLDER, 0]); }
 
-  /** The folder's answer to the request numbered `no` (F_DRIVE), from its DeviceId on. */
+  /** The folder's answer to the request numbered `no` (F_DRIVE), from its DeviceId on. See #laneFolder. */
   sendFolderReply(no, bytes) {
-    if (!this.token || this.guest) return;
+    if (!this.token || this.guest) return undefined;
     const m = new Uint8Array(bytes.length + 5), v = new DataView(m.buffer);
     m[0] = MSG.FOLDER_IO;
     v.setUint32(1, no, true);
     m.set(bytes, 5);
-    this.lane.folder.push(m);
-    this.#lanePump();
+    return this.#laneFolder(m);
   }
 
   /** The first answer of a folder's listing with its other names, which the gateway then answers itself (Rdpdr::localList). */
   sendFolderList(no, answer, rest) {
-    if (!this.token || this.guest) return;
+    if (!this.token || this.guest) return undefined;
     const m = new Uint8Array(1 + 8 + answer.length + rest.length), v = new DataView(m.buffer);
     m[0] = MSG.FOLDER_LIST;
     v.setUint32(1, no, true);
     v.setUint32(5, answer.length, true);
     m.set(answer, 9);
     m.set(rest, 9 + answer.length);
+    return this.#laneFolder(m);
+  }
+
+  /**
+   * An answer of the folder on the lane: done once it goes out (or no longer does), and the folder makes the next one then.
+   * Before, all of them waited here: a hostile server's reads of 1 MB (50 bytes each), more than the upload takes, filled the memory.
+   */
+  #laneFolder(m) {
+    const gone = new Promise((r) => { m.gone = r; });
     this.lane.folder.push(m);
     this.#lanePump();
+    return gone;
   }
 
   /**
@@ -1567,34 +1583,39 @@ export class RdpSession {
    * it for ever (the gateway takes only the first of two). A piece of the recording that did not get there (the network,
    * the gateway busy: not refused) waits ahead of the next ones and goes again with the next piece the recorder makes,
    * about a second later, REC_TRIES times at most (a network gone for a few seconds loses nothing); then, or refused, the
-   * recording is given up: one missing would make the rest unreadable.
+   * recording is given up: one missing would make the rest unreadable. Through the WebSocket service the same: one is out
+   * until the worker's socket has room again (its `laneOut`, see stream-worker.js). Before, each one went to the socket at
+   * once: with a slow upload, or a server that does not read, all of it waited there, and every key and click behind it.
+   * Its small answers of the folder (a file's date, a name) are not made to wait for the worker's word two by two: up to
+   * LANE_SMALL bytes out, what the worker lets go at once anyway.
    */
   #lanePump() {
     const gen = this.gen;
     const recNext = () => !this.lane.recOut && !this.lane.recWait && this.lane.rec.length;
-    while (this.token && this.lane.busy < 2 && (this.lane.folder.length || recNext() || this.lane.camQ.length || this.lane.cam)) {
+    const small = () => this.viaWs && this.worker && this.lane.folder.length && this.lane.bytes + this.lane.folder[0].length <= LANE_SMALL;
+    while (this.token && (this.lane.busy < 2 || small()) && (this.lane.folder.length || recNext() || this.lane.camQ.length || this.lane.cam)) {
       const payload = this.lane.folder.length ? this.lane.folder.shift() : recNext() ? this.lane.rec.shift() : this.lane.camQ.length ? this.lane.camQ.shift() : this.lane.cam;
       if (payload === this.lane.cam) this.lane.cam = null;
+      payload.gone?.();
       const rec = payload[0] === MSG.REC;
       if (rec) this.lane.recOut = true;
       const body = new Uint8Array(payload.length + 4);
       new DataView(body.buffer).setUint32(0, LANE, true);
       body.set(payload, 4);
-      if (this.viaWs && this.worker) {                   // (the WebSocket service: no request to wait for)
-        this.worker.postMessage({ cmd: 'send', body }, [body.buffer]);
-        if (rec) this.lane.recOut = false;
-        continue;
-      }
       this.lane.busy++;
+      this.lane.bytes += payload.length;
       let again = 0;
       let refused = false;
-      fetch(`rdp.php?a=send&sid=${this.sid}`, { method: 'POST', body, cache: 'no-store', headers: { 'X-MuDesk-Token': this.token } })
+      (this.viaWs && this.worker
+        ? new Promise((r) => { this.lane.out.push(r); this.worker.postMessage({ cmd: 'send', body, lane: true }, [body.buffer]); })
+        : fetch(`rdp.php?a=send&sid=${this.sid}`, { method: 'POST', body, cache: 'no-store', headers: { 'X-MuDesk-Token': this.token } }))
         .then((r) => {
           // (refused by the hosting without being run, 429 too: sent again, a folder's answer as a piece of a recording)
           if (r?.status >= 500 || r?.status === 429 || (rec && r?.status === 410)) throw new Error('busy');
           refused = rec && !r?.ok;                        // (404: not a piece the gateway takes)
         })
         .catch(() => {
+          if (gen !== this.gen) return;                  // (of a connection before this one: the new one's pictures stay)
           if (payload.h264) {                            // (an H.264 picture lost: the next ones cannot be decoded without it)
             this.lane.camQ = [];
             this.lane.camKey = true;
@@ -1606,6 +1627,7 @@ export class RdpSession {
         }).finally(() => {
           if (gen !== this.gen) return;
           this.lane.busy--;
+          this.lane.bytes -= payload.length;
           if (rec) {
             this.lane.recOut = false;
             if (refused) this.#recGiveUp();

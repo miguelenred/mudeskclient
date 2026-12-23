@@ -9,12 +9,14 @@ const ST = {
   OK: 0, NO_MORE_FILES: 0x80000006, UNSUCCESSFUL: 0xC0000001, INVALID_PARAMETER: 0xC000000D, NO_SUCH_FILE: 0xC000000F,
   ACCESS_DENIED: 0xC0000022, NAME_INVALID: 0xC0000033, COLLISION: 0xC0000035, PATH_NOT_FOUND: 0xC000003A, DISK_FULL: 0xC000007F,
   WRITE_PROTECTED: 0xC00000A2, IS_DIRECTORY: 0xC00000BA, NOT_SUPPORTED: 0xC00000BB, NOT_EMPTY: 0xC0000101, NOT_DIRECTORY: 0xC0000103,
-  TOO_MANY_FILES: 0xC000011F,
+  TOO_MANY_FILES: 0xC000011F, NO_RESOURCES: 0xC000009A,
 };
 const DEVICE = 3;                                        // the gateway's DeviceId for this folder (Rdpdr::LOCAL)
 const READ_MAX = 1 << 20;
 const LIST_BYTES = 3 << 20;                              // a listing sent whole with its first name up to this size (a message: 4 MB)
 const HANDLES_MAX = 1024;
+const HELD_MAX = 1 << 27;                                // bytes of the server's requests waiting their turn (its writes'), at most
+const MATCH_STEPS = 2e6;                                 // steps of a listing's pattern (or 1,000 a name: a real one takes some 2 a character)
 const WRITE_ACCESS = 0x40000000 | 0x2 | 0x4 | 0x10000;   // GENERIC_WRITE, FILE_WRITE_DATA, FILE_APPEND_DATA, DELETE
 const SIZE = 2 ** 40;                                    // the drive's size and free space: the browser cannot know them
 // largest file the server may make here (a write's end, a size it sets): one request with a position of a terabyte had the
@@ -139,6 +141,9 @@ class ListFs {
   async read(st, off, len) { return new Uint8Array(await st.node.file.slice(off, off + len).arrayBuffer()); }
 }
 
+/** The start of the answer to the server's request `cid`. */
+const answerTo = (cid, status) => new Out().u32(DEVICE).u32(cid).u32(status);
+
 /**
  * Whether a name matches a pattern (as the server asks: case aside), going back only to the last * (a regular expression of
  * four .* took half a second for each long name: a hostile server's listing froze the page for minutes). * and ?, and the
@@ -164,7 +169,8 @@ export function matches(name, mask) {
 
 export class LocalFolder {
   /**
-   * o: {send(number, Uint8Array answer), list(number, answer, rest) (a listing's first answer with its other names),
+   * o: {send(number, Uint8Array answer), list(number, answer, rest) (a listing's first answer with its other names), each
+   * a promise of when the next answer can be made (or nothing: at once),
    * onChange() (shared or not), onRefused() (the session has no shared folder)}
    */
   constructor(o) {
@@ -173,6 +179,7 @@ export class LocalFolder {
     this.handles = new Map();
     this.files = new Map();                              // the files open, by path in lower case (see #open)
     this.next = 1;
+    this.held = 0;
     this.queue = Promise.resolve();
     this.gen = 0;                                        // each folder shared and each connection: requests of one before left out
   }
@@ -240,11 +247,20 @@ export class LocalFolder {
   /** Whether the server read or wrote a file of it in the last 3 s. */
   get busy() { return Date.now() - (this.usedAt || 0) < 3000; }
 
-  /** A request of the server (F_DRIVE: u32 its number, then the request from its DeviceId on): answered in turn, one at a time. */
+  /**
+   * A request of the server (F_DRIVE: u32 its number, then the request from its DeviceId on): answered in turn, one at a
+   * time; past HELD_MAX of them waiting (writes faster than this computer's disk, a hostile server's), refused.
+   */
   onRequest(d) {
     const req = new Uint8Array(d), gen = this.gen;       // (its own copy: the frame's buffer is used again)
     if (req[16] === 3 || req[16] === 4) this.usedAt = Date.now();   // (a read or a write: see busy)
-    this.queue = this.queue.then(() => gen === this.gen && this.#answer(req, gen)).catch(() => {});
+    if (this.held + req.length > HELD_MAX) {
+      const v = new DataView(req.buffer);
+      this.send(v.getUint32(0, true), answerTo(v.getUint32(12, true), ST.NO_RESOURCES).u32(0).u8(0).done());
+      return;
+    }
+    this.held += req.length;
+    this.queue = this.queue.then(() => gen === this.gen && this.#answer(req, gen)).catch(() => {}).then(() => { this.held -= req.length; });
   }
 
   async #answer(m, gen) {
@@ -252,7 +268,7 @@ export class LocalFolder {
     const no = new DataView(m.buffer, m.byteOffset, 4).getUint32(0, true), d = m.subarray(4);
     const v = new DataView(d.buffer, d.byteOffset, d.byteLength);
     const file = v.getUint32(4, true), cid = v.getUint32(8, true), major = v.getUint32(12, true), minor = v.getUint32(16, true);
-    const head = (status) => new Out().u32(DEVICE).u32(cid).u32(status);
+    const head = (status) => answerTo(cid, status);
     const pad5 = (status) => head(status).u32(0).u8(0).done();
     const c = { fs: this.fs, gen, head };                // (the folder of when it came, all through)
     if (!c.fs) { this.send(no, pad5(0xC000000E)); return; }   // NO_SUCH_DEVICE: no longer shared
@@ -275,8 +291,8 @@ export class LocalFolder {
       reply = major === 0x03 || major === 0x05 || major === 0x06 || major === 0x0A ? head(status).u32(0).done() : pad5(status);
     }
     if (gen !== this.gen) return;                        // (another folder, or another connection, meanwhile: not waited for)
-    if (reply?.rest && this.list) this.list(no, reply.answer, reply.rest);   // (the listing's other names with its first one)
-    else if (reply) this.send(no, reply.answer ?? reply);
+    if (reply?.rest && this.list) await this.list(no, reply.answer, reply.rest);   // (the listing's other names with its first one)
+    else if (reply) await this.send(no, reply.answer ?? reply);
   }
 
   /** The server's path ("\dir\file") as its names; none may be "." or ".." or hold what Windows refuses in a name. */

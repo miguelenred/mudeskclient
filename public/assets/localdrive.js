@@ -252,7 +252,9 @@ export class LocalFolder {
 
   /**
    * A request of the server (F_DRIVE: u32 its number, then the request from its DeviceId on): answered in turn, one at a
-   * time; past HELD_MAX of them waiting (writes faster than this computer's disk, a hostile server's), refused.
+   * time; past HELD_MAX of them waiting (writes faster than this computer's disk, a hostile server's), refused. Not reading
+   * the stream until they are done is no way out: the session's process, stopped writing to a page that does not read, takes
+   * neither its keys nor the answer that would let the queue go on, and a WebSocket cannot be told to wait.
    */
   onRequest(d) {
     const req = new Uint8Array(d), gen = this.gen;       // (its own copy: the frame's buffer is used again)

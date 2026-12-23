@@ -2,9 +2,9 @@
 // Web Worker: reads the session stream and decodes bitmaps off the main thread, so input stays responsive.
 'use strict';
 
-import { bitmapUpdate, paletteUpdate } from './gfx.js';
+import { AREA_MAX, bitmapUpdate, LANE_ROOM, paletteUpdate } from './gfx.js';
 import { OrderParser } from './orders.js';
-import { GfxPipeline } from './rdpgfx.js';
+import { GfxPipeline, OP_PX } from './rdpgfx.js';
 import { CompressedStream } from './bulk.js';
 
 const MAX_FRAME = 1 << 27;                               // 128 MB: twice the largest channel message
@@ -30,25 +30,35 @@ function look() {
   ctrl?.abort();
   ws?.close();
 }
+/**
+ * What is to be drawn goes to the page several at a time, in their order: in a message {t, [key]: them} when `most` of them
+ * wait, or `room` bytes of theirs, or at send(). add(x, transfer) gives how many wait.
+ */
+function batch(t, key, most, room) {
+  let list = [], move = [], bytes = 0;
+  const send = () => {
+    if (list.length) postMessage(timed({ t, [key]: list }), move);
+    list = [];
+    move = [];
+    bytes = 0;
+  };
+  return {
+    send,
+    add(x, transfer = []) {
+      for (const b of transfer) { move.push(b); bytes += b.byteLength || 0; }   // (a video frame: none of its own here)
+      if (list.push(x) >= most || bytes >= room) send();
+      return list.length;
+    },
+  };
+}
 // the graphics pipeline's operations of one channel message go to the page in one message (a message each: 450 small ones
 // took 7.6 ms of the two threads, one 0.8 ms); those made later (a video picture decoded, the watchdog) in one of their own,
 // at the end of the task that made them. The page draws a message's operations together (GfxSurfaces.applyAll)
 // A message's operations held past 64 MB of pixels go then, in their order, and the rest after them: before, all of one
 // message went together (68 bytes from the server made 3 GiB of pixels, held here at once)
-let gfxOps = [], gfxMove = [], gfxHeld = false, gfxBytes = 0;
-const GFX_HELD_MAX = 64 << 20;
-function gfxSend() {
-  if (gfxOps.length) postMessage({ t: 'gfx', ops: gfxOps }, gfxMove);
-  gfxOps = [];
-  gfxMove = [];
-  gfxBytes = 0;
-}
-const gfxOut = (op, transfer = []) => {                  // (a note, a log, a refresh: nothing to move)
-  gfxOps.push(op);
-  for (const x of transfer) { gfxMove.push(x); gfxBytes += x.byteLength || 0; }   // (a video frame: none of its own here)
-  if (gfxBytes > GFX_HELD_MAX) gfxSend();
-  else if (!gfxHeld && gfxOps.length === 1) queueMicrotask(gfxSend);
-};
+const gfxOps = batch('gfx', 'ops', Infinity, 64 << 20);
+let gfxHeld = false;
+const gfxOut = (op, transfer) => { if (gfxOps.add(op, transfer) === 1 && !gfxHeld) queueMicrotask(gfxOps.send); };
 let gfx = new GfxPipeline(gfxOut);
 // what went to the page and it has not drawn yet, in pixels, or in what takes it as long (some 1 ns each): a mark goes every
 // FLOW_MARK, answered once the page gets to it, and past FLOW_MAX in all nothing more is read until it does (the server waits,
@@ -56,8 +66,13 @@ let gfx = new GfxPipeline(gfxOut);
 // minutes, and a page slower than its server fell further and further behind. Counted from the start, and a mark says up to
 // where: a reset of the decoders loses the marks they held, never what the page has yet to draw (each one let 64 million more)
 const FLOW_MAX = 1 << 26, FLOW_MARK = 1 << 22;
-const ORDER_PX = 4096, GLYPH_PX = 2048;                  // an order (or a piece of a graphics message), and each glyph of a text
+const GLYPH_PX = 2048;                                   // each glyph of a text (an order, or a piece of a graphics message: OP_PX)
 const flow = { given: 0, marked: 0, drawn: 0, wake: null };
+// the bitmaps of an update go to the page together, up to 64 in a message: a message for each one was half of the page's
+// time on them (a console listing in 16 bits: 24,388 messages took the page's thread 371 ms; 385, 210 ms); and about a mark
+// of pixels at most (64 bitmaps of a whole 1080p desktop, from a few hundred bytes, held 506 MB here). An update's orders
+// too, up to 256 (a console's screenful of text, 335 orders: 57 ms a message each, 45 ms together)
+const rects = batch('rects', 'rects', 64, 4 * FLOW_MARK), cmds = batch('ops', 'cmds', 256, 4 * FLOW_MARK);
 function given(px) {
   flow.given += px;
   if (flow.given - flow.marked >= FLOW_MARK) mark();
@@ -153,7 +168,7 @@ function diagTick() {
 }
 
 function frame(type, d) {
-  given(ORDER_PX + (d.length >> 2));
+  given(OP_PX + (d.length >> 2));
   if (type === 6 && !play.on && !watch.held) {           // a keep-alive: in time after the one before, the stream is watched
     const now = Date.now();
     if (watch.ping && now - watch.ping <= PING_GAP) watch.armed = true;
@@ -176,55 +191,43 @@ function frame(type, d) {
   }
   if (type === 11) { const u = bulk.slow(d); if (u) frame(1, u); return; }
   if (type === 1 && d[0] === 1) {
-    // the bitmaps of an update go to the page together, up to 64 in a message: a message for each one was half of the
-    // page's time on them (a console listing in 16 bits: 24,388 messages took the page's thread 371 ms; 385, 210 ms); and
-    // about 4 million pixels at most (64 bitmaps of a whole 1080p desktop, from a few hundred bytes, held 506 MB here)
-    let rects = [], move = [], pixels = 0;
-    const post = () => { if (rects.length) postMessage(timed({ t: 'rects', rects }), move); rects = []; move = []; pixels = 0; };
     try {
       bitmapUpdate(d.subarray(1), palette, (x, y, w, h, px, cw, ch) => {
-        rects.push({ x, y, w, h, cw, ch, px });
-        move.push(px.buffer);
-        given(px.length + ORDER_PX);
-        if (rects.length === 64 || (pixels += px.length) >= 1 << 22) post();
+        given(px.length + OP_PX);
+        rects.add({ x, y, w, h, cw, ch, px }, [px.buffer]);
       }, maxBitmap);
     } catch (e) {
-      post();
+      rects.send();
       postMessage({ t: 'log', msg: 'bitmap: ' + e.message });
     }
-    post();
+    rects.send();
   } else if (type === 1 && d[0] === 0) {
-    // the orders of an update to the page together too, as the bitmaps above (a console's screenful of text, 335 orders:
-    // 57 ms a message each, 45 ms together); up to 256 in a message, and 4 million pixels of cached bitmaps
-    let cmds = [], move = [], pixels = 0;
-    const post = () => { if (cmds.length) postMessage(timed({ t: 'ops', cmds }), move); cmds = []; move = []; pixels = 0; };
     const ok = orders.parse(d.subarray(1), bpp, (cmd) => {
-      cmds.push(cmd);
-      given(ORDER_PX + (cmd.px?.length ?? 0) + (cmd.glyphs?.length ?? 0) / 3 * GLYPH_PX);
-      if (cmd.px) { move.push(cmd.px.buffer); pixels += cmd.px.length; }
-      if (cmds.length === 256 || pixels >= 1 << 22) post();
+      given(OP_PX + (cmd.px?.length ?? 0) + (cmd.glyphs?.length ?? 0) / 3 * GLYPH_PX);
+      cmds.add(cmd, cmd.px ? [cmd.px.buffer] : undefined);
     }, palette, maxBitmap);
-    post();
+    cmds.send();
     if (!ok) postMessage({ t: 'log', msg: 'unsupported drawing order' });
   } else if (type === 9) {
     gfxHeld = true;
     try {
       gfx.onData(d);
     } catch (e) {
-      gfxSend();
+      gfxOps.send();
       postMessage({ t: 'log', msg: 'gfx: ' + e.message });
     } finally {
-      given(gfx.spent + gfx.pieces * ORDER_PX);
+      given(gfx.spent + gfx.pieces * OP_PX);
       gfxHeld = false;
-      gfxSend();
+      gfxOps.send();
     }
   } else if (type === 1 && d[0] === 2) {
     paletteUpdate(d.subarray(1), palette);
   } else if (type !== 0 && type !== 6) {
     if (type === 2) {                                    // a Demand Active (also a reactivation): the orders' history starts anew
+      const w = d[0] | (d[1] << 8), h = d[2] | (d[3] << 8);
       bpp = d[4];
-      given((d[0] | (d[1] << 8)) * (d[2] | (d[3] << 8)));   // (the page clears a desktop of that size)
-      maxBitmap = Math.min(1 << 26, (((d[0] | (d[1] << 8)) + 63) & ~63) * (((d[2] | (d[3] << 8)) + 63) & ~63));   // (desktops past that are refused)
+      given(w * h);                                      // (the page clears a desktop of that size)
+      maxBitmap = Math.min(AREA_MAX, ((w + 63) & ~63) * ((h + 63) & ~63));   // (desktops past that are refused)
       orders.resetState();
     }
     // a recording: its sound left out while what comes before `from` is decoded at once (its formats kept); with its time
@@ -359,7 +362,7 @@ function wsReader(s) {
 
 // what the page sends through the service. A message of its out-of-order lane is out until it leaves the socket, but for the
 // last LANE_ROOM bytes: then the page is told (`laneOut`), and gives the next one (two out at most, see #lanePump)
-const LANE_ROOM = 1 << 16, LANE_LOOK = 5;                // (a small one, or a fast network: at once; else looked at every 5 ms)
+const LANE_LOOK = 5;                                     // (a small one, or a fast network: at once; else looked at every 5 ms)
 const lane = { sent: 0, ends: [], timer: 0 };
 function send({ body, lane: own }) {
   const open = ws?.readyState === 1;

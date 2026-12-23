@@ -2,6 +2,7 @@
 // Clipboard bridge between the local browser and the remote session (text, formatted text, images and files).
 'use strict';
 
+import { newCanvas } from './gfx.js';
 import { crc32, zipBlob, ZIP_MAX_ENTRIES } from './zip.js';
 
 const enc = new TextEncoder();
@@ -18,7 +19,6 @@ export const PASTE_WAIT = 10000;
 const SETTLE = 3000;                                       // ms from a connection's start: the remote lists that come are not copies made now
 const READY = 60000;                                       // ms, at most, that what goes with a connection being made again waits for it
 const fits = (text) => text.length <= HISTORY_TEXT / 3 || enc.encode(text).length <= HISTORY_TEXT;
-const canvas = (w, h) => Object.assign(document.createElement('canvas'), { width: w, height: h });
 
 /** A size as people read it: bytes, KB, MB, GB. */
 const size = (n) => (n < 1024 ? n + ' B' : n < 1048576 ? (n / 1024).toFixed(1) + ' KB' : n < 1073741824 ? (n / 1048576).toFixed(1) + ' MB' : (n / 1073741824).toFixed(1) + ' GB');
@@ -64,7 +64,7 @@ async function dibToPng(u8) {
       img.data[o] = r; img.data[o + 1] = g; img.data[o + 2] = b; img.data[o + 3] = 255;
     }
   }
-  const c = canvas(w, h);
+  const c = newCanvas(w, h);
   c.getContext('2d').putImageData(img, 0, 0);
   return new Promise((resolve, reject) => c.toBlob((b) => (b ? resolve(b) : reject(new Error('png'))), 'image/png'));
 }
@@ -73,7 +73,7 @@ async function dibToPng(u8) {
 async function imageToDib(blob) {
   const bmp = await createImageBitmap(blob);
   const { width: w, height: h } = bmp;
-  const c = canvas(w, h);
+  const c = newCanvas(w, h);
   const ctx = c.getContext('2d');
   ctx.drawImage(bmp, 0, 0);
   bmp.close();                                           // (its pixels are in the canvas now: its memory freed at once, not left to the collector)

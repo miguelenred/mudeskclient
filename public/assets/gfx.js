@@ -1,10 +1,50 @@
 // MuDeskClient - https://miguelenred.es/mudeskclient - Apache License 2.0
-// Bitmap and pointer decoders for RDP updates (interleaved RLE, planar, raw).
+// Bitmap and pointer decoders for RDP updates (interleaved RLE, planar, raw), and what the other modules share: limits,
+// rectangles, canvases, bytes.
 'use strict';
 
 const WHITE = { 1: 0xff, 2: 0xffff, 3: 0xffffff };
 const DEPTHS = new Set([8, 15, 16, 24, 32]);             // colour depths of RDP bitmaps
 const POINTER_CACHE = 25;                                // pointer cache entries the gateway offers (pointer capability set)
+
+// ------------------------------------------------ shared by the other modules
+
+// the gateway's too (Client::SIDE_MAX and AREA_MAX: it refuses the others), compared by tests/run.php
+export const SIDE_MAX = 32766;                           // largest side of a desktop, the graphics output or a surface in RDP (MS-RDPEGFX, MS-RDPBCGR)
+export const AREA_MAX = 1 << 26;                         // largest desktop accepted, in pixels (8192 x 8192; 4 monitors of 4K are half of it)
+/** Whether a desktop or a graphics output may be of w x h. */
+export const desktopFits = (w, h) => w <= SIDE_MAX && h <= SIDE_MAX && w * h <= AREA_MAX;
+/** Bytes of the page's out-of-order lane that wait in the WebSocket's socket without being waited for: the worker lets them go at once. */
+export const LANE_ROOM = 1 << 16;
+
+/** A rectangle [left, top, right, bottom] around nothing yet, for grow. */
+export const noBox = () => [Infinity, Infinity, -Infinity, -Infinity];
+/** b made to take in another one (in place, with no object made: it runs for each rectangle that is drawn). */
+export function grow(b, left, top, right, bottom) {
+  if (left < b[0]) b[0] = left;
+  if (top < b[1]) b[1] = top;
+  if (right > b[2]) b[2] = right;
+  if (bottom > b[3]) b[3] = bottom;
+}
+/** The rectangle around some others, [left, top, right, bottom] each. */
+export function boundsOf(rects) {
+  const b = noBox();
+  for (const r of rects) grow(b, r[0], r[1], r[2], r[3]);
+  return b;
+}
+
+/** A canvas of w x h (in the page: not for its worker). */
+export const newCanvas = (w, h) => Object.assign(document.createElement('canvas'), { width: w, height: h });
+
+/** Some pieces of bytes, one after another in one. */
+export function join(parts) {
+  const out = new Uint8Array(parts.reduce((n, p) => n + p.length, 0));
+  let o = 0;
+  for (const p of parts) { out.set(p, o); o += p.length; }
+  return out;
+}
+
+// ------------------------------------------------ bitmaps
 
 /** A pixel value of bpp bytes at src[s] (bytes past the end read as 0). */
 function pixel(src, s, bpp) {

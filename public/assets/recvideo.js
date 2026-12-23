@@ -5,6 +5,7 @@
 import { RdpSession } from './session.js';
 import { WebmWriter } from './webm.js';
 import { decodeAudio, micFormat, turn } from './audio.js';
+import { newCanvas } from './gfx.js';
 import { drawPicture } from './pagerec.js';
 
 const RATE = 48000;                                      // Opus's own rate: the sound is taken to it
@@ -336,11 +337,11 @@ export async function recordingVideo({ sid, info, csrf, onProgress = () => {}, s
   // the recording played off the page, as fast as it goes, with the session's own decoders
   const holder = Object.assign(document.createElement('div'), { className: 'rec-video-work' });
   holder.style.cssText = 'position:fixed;left:-20000px;top:0;width:10px;height:10px;overflow:hidden;visibility:hidden';
-  const canvas = Object.assign(document.createElement('canvas'), { width: dw, height: dh });
+  const canvas = newCanvas(dw, dh);
   const keyboard = document.createElement('textarea');
   holder.append(canvas, keyboard);
   document.body.append(holder);
-  const out = Object.assign(document.createElement('canvas'), { width: config.width, height: config.height });
+  const out = newCanvas(config.width, config.height);
   const octx = out.getContext('2d', { alpha: false });
   let lastKey = -Infinity, end = 0;
   const waitQueue = async () => {

@@ -3,6 +3,8 @@
 // RLGR entropy, dequantization, inverse DWT (plain and reduce-extrapolate), upgrade passes and YCbCr -> RGB.
 'use strict';
 
+import { grow, noBox } from './gfx.js';
+
 const KPMAX = 80, LSGR = 3, UP_GR = 4, DN_GR = 6, UQ_GR = 3, DQ_GR = 3;
 
 /** n bits (0..32) at bit of src, most significant first; zeros past the end. */
@@ -188,12 +190,13 @@ const quantsOf = (s, p, n) => {
  * converted 64 times (2,000 tiles of 19 bytes took 14 s).
  */
 function bounded(rects, w, h) {
-  let area = 0, x0 = Infinity, y0 = Infinity, x1 = 0, y1 = 0;
+  const all = noBox();
+  let area = 0;
   for (const r of rects) {
     area += r.w * r.h;
-    if (!r.w || !r.h) continue;
-    x0 = Math.min(x0, r.x); y0 = Math.min(y0, r.y); x1 = Math.max(x1, r.x + r.w); y1 = Math.max(y1, r.y + r.h);
+    if (r.w && r.h) grow(all, r.x, r.y, r.x + r.w, r.y + r.h);
   }
+  const [x0, y0, x1, y1] = all;
   if (rects.length <= 64 && area <= w * h && (!area || area <= (x1 - x0) * (y1 - y0))) return rects;
   return x1 > x0 && y1 > y0 ? [{ x: x0, y: y0, w: x1 - x0, h: y1 - y0 }] : [];
 }
@@ -517,7 +520,8 @@ export class ProgressiveDecoder {
     if (!this.surfaces.has(id)) this.surfaces.set(id, new Map());
     const tiles = this.surfaces.get(id);
     const regions = [];                                  // each region: where its block starts, its rectangles (bounded)
-    let x0 = w, y0 = h, x1 = 0, y1 = 0, area = 0;
+    const all = noBox();
+    let area = 0;
     this.work = 0;
     for (let p = 0; p + 6 <= s.length;) {
       const type = dv.getUint16(p, true), len = dv.getUint32(p + 2, true);
@@ -537,14 +541,14 @@ export class ProgressiveDecoder {
         for (const q of kept) {
           const rx1 = Math.min(w, q.x + q.w), ry1 = Math.min(h, q.y + q.h);
           if (rx1 <= q.x || ry1 <= q.y) continue;
-          x0 = Math.min(x0, q.x); y0 = Math.min(y0, q.y);
-          x1 = Math.max(x1, rx1); y1 = Math.max(y1, ry1);
+          grow(all, q.x, q.y, rx1, ry1);
           area += (rx1 - q.x) * (ry1 - q.y);
         }
       }
       p += len;
     }
-    if (x1 <= x0 || y1 <= y0) return [];
+    if (!area) return [];
+    const [x0, y0, x1, y1] = all;
     let box = { x: x0, y: y0, w: x1 - x0, h: y1 - y0 };
     if (box.w * box.h > 2 * area) box = null;            // sparse: each region makes a box per rectangle
     else {

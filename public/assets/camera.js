@@ -6,6 +6,8 @@
 // page's timers run once a second at most.
 'use strict';
 
+import { newCanvas } from './gfx.js';
+
 const QUALITY = 0.75;                                    // JPEG quality: 640 x 480 in about 30-50 KB
 const H264 = 1;
 const KEY_EVERY_S = 2;                                   // H.264: a key picture at least this often (a program that starts reading later)
@@ -79,8 +81,7 @@ export class CamCapture {
       Object.assign(video, { muted: true, playsInline: true, srcObject: stream });
       await video.play();
       if (run !== this.run) throw new Error('stopped');
-      const canvas = document.createElement('canvas');
-      Object.assign(canvas, { width: w, height: h });
+      const canvas = newCanvas(w, h);
       const ctx = canvas.getContext('2d');
       // H.264: one encoder for the stream, its pictures sent as they come out (in order), a key picture every KEY_EVERY_S
       // and when the gateway asks; an encoder that fails ends the camera as one that could not open

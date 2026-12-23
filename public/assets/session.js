@@ -2,10 +2,10 @@
 // RDP session in the browser: receives frames from rdp.php, draws them on a canvas and sends input back.
 'use strict';
 
-import { isTextCursor, pointerDecode } from './gfx.js';
+import { boundsOf, desktopFits, isTextCursor, LANE_ROOM, newCanvas, pointerDecode } from './gfx.js';
 import { SCANCODES, ev, typedText } from './keymap.js';
 import { GfxSurfaces } from './gfxsurfaces.js';
-import { boundsOf, drawPattern, drawRop, drawText, glyphPath } from './orders.js';
+import { drawPattern, drawRop, drawText, glyphPath } from './orders.js';
 import { PageRecorder, REC, REC_FAILED, REC_LAST } from './pagerec.js';
 
 const FATAL = new Set(['app_not_opened', 'auth_failed', 'password_expired', 'account_locked', 'account_disabled', 'account_restricted',
@@ -108,7 +108,8 @@ const WORK = { fill: 4, invert: 4, copy: 12, mem: 10, pattern: 15, text: 5, rect
 const RAIL_RECTS = 1024;                                 // visible parts of a RemoteApp's windows, one by one, at most (then each window's whole)
 const REC_BACKLOG = 256 << 20;                           // bytes of a recording made in the page waiting to go, at most (27 minutes at 1080p)
 const CAM_QUEUE = 30;                                    // the camera's H.264 pictures waiting to go at most (about a second)
-const LANE_SMALL = 1 << 16;                              // bytes of the folder's answers out together through the service (see #lanePump)
+/** The desktop some monitors make: [left, top, right, bottom], where the server has them. */
+const layoutBox = (mons) => boundsOf(mons.map(({ vx = 0, vy = 0, w, h }) => [vx, vy, vx + w, vy + h]));
 /** The out-of-order lane: what waits to go, how many are out and their bytes (out: told by the worker, through the WebSocket service). */
 const newLane = () => ({ busy: 0, bytes: 0, out: [], cam: null, camQ: [], camKey: false, folder: [], rec: [], recOut: false, recWait: false });
 const REC_TRIES = 10;                                    // times a piece of it is sent (again with each next piece, about a second apart)
@@ -395,8 +396,7 @@ export class RdpSession {
    * server declares (see GfxPipeline#room).
    */
   #askedSize(mons) {
-    const xs = mons.map((m) => m.vx || 0), ys = mons.map((m) => m.vy || 0);
-    const w = Math.max(...mons.map((m) => (m.vx || 0) + m.w)) - Math.min(...xs), h = Math.max(...mons.map((m) => (m.vy || 0) + m.h)) - Math.min(...ys);
+    const [l, t, r, b] = layoutBox(mons), w = r - l, h = b - t;
     const k = this.scaleNow > 100 ? this.scaleNow / 100 : 1;
     this.worker?.postMessage({ cmd: 'size', area: Math.ceil(w * h * k * k) });
   }
@@ -687,36 +687,19 @@ export class RdpSession {
   // ------------------------------------------------------------ graphics
 
   #resize(w, h) {
-    if (!w || !h || w > 32766 || h > 32766 || w * h > 1 << 26) return;   // the gateway refuses them too (Client::demandActive)
+    if (!w || !h || !desktopFits(w, h)) return;
     // the desktop's size, said by the server: the window's own size compared with it from now on (see #checkSize)
     if (!this.sized) {
       this.sized = true;
       if (this.pendingLayout && this.sid) { this.pendingLayout = false; this.#sizeSoon(); }
     }
-    const n = this.nextMons;                             // several monitors resized: the new layout, as the server took it
-    if (this.multi && n && Math.max(...n.map((m) => m.vx + m.w)) - Math.min(...n.map((m) => m.vx)) === w
-      && Math.max(...n.map((m) => m.vy + m.h)) - Math.min(...n.map((m) => m.vy)) === h) {
+    const n = this.nextMons, box = this.multi && n && layoutBox(n);   // several monitors resized: the new layout, as the server took it
+    if (box && box[2] - box[0] === w && box[3] - box[1] === h) {
       this.nextMons = null;
       this.#setLayout(n);
       return;
     }
-    if (this.surface.width !== w || this.surface.height !== h) {
-      // RemoteApp: what the desktop had is kept (a new size empties a canvas). The server does not repaint its windows after
-      // a resize: it moves them copying from there (with it gone, the window came back in mixed pieces).
-      let keep = null;
-      if (this.rail && this.surface.width && this.surface.height) {
-        keep = document.createElement('canvas');
-        keep.width = this.surface.width;
-        keep.height = this.surface.height;
-        keep.getContext('2d').drawImage(this.surface, 0, 0);
-      }
-      this.surface.width = w;
-      this.surface.height = h;
-      this.sctx.fillStyle = '#000';
-      this.sctx.fillRect(0, 0, w, h);
-      if (keep) this.sctx.drawImage(keep, 0, 0);
-      this.#desk();
-    }
+    if (this.surface.width !== w || this.surface.height !== h) this.#newSurface(w, h);
     if (this.rail) {
       if (!this.multi) {                                 // (several screens: each window's canvas is its monitor, see #setLayout)
         this.canvas.width = w;
@@ -898,9 +881,7 @@ export class RdpSession {
   /** A PNG of the remote desktop (with several monitors, all of them) or of its area [x, y, w, h]: its pixels only, no page around. */
   capture(area = null) {
     const [x, y, w, h] = area || [0, 0, this.surface.width, this.surface.height];
-    const c = document.createElement('canvas');
-    c.width = w;
-    c.height = h;
+    const c = newCanvas(w, h);
     this.drawSeen(c.getContext('2d'), [x, y, w, h], [0, 0, w, h]);
     return new Promise((ok, ko) => c.toBlob((b) => (b ? ok(b) : ko(new Error('png'))), 'image/png'));
   }
@@ -925,10 +906,7 @@ export class RdpSession {
     if (!(w > 0 && h > 0)) return;
     let t = this.copyTmp;
     if (!t || t.width < w || t.height < h) {
-      const c = document.createElement('canvas');
-      c.width = Math.max(w, t?.width || 0);
-      c.height = Math.max(h, t?.height || 0);
-      t = this.copyTmp = c;
+      t = this.copyTmp = newCanvas(Math.max(w, t?.width || 0), Math.max(h, t?.height || 0));
     }
     const tc = t.getContext('2d');
     tc.clearRect(0, 0, w, h);
@@ -980,9 +958,7 @@ export class RdpSession {
       case 9: case 11: case 12: {
         if (!this.#may('work', WORK.pointer)) break;
         const p = pointerDecode(d, code, pal);           // (of 256 or 16 colours: with the palette of then)
-        const c = document.createElement('canvas');
-        c.width = p.w;
-        c.height = p.h;
+        const c = newCanvas(p.w, p.h);
         if (p.w && p.h) c.getContext('2d').putImageData(new ImageData(new Uint8ClampedArray(p.rgba.buffer), p.w, p.h), 0, 0);
         const url = p.w && p.h ? c.toDataURL() : null;
         const css = url ? `url(${url}) ${Math.min(p.x, p.w - 1)} ${Math.min(p.y, p.h - 1)}, default` : 'none';
@@ -1243,9 +1219,7 @@ export class RdpSession {
     const raw = this.braw.get(key);
     if (!raw) return undefined;
     if (!this.#may('built')) return undefined;
-    const c = document.createElement('canvas');
-    c.width = raw.w;
-    c.height = raw.h;
+    const c = newCanvas(raw.w, raw.h);
     c.getContext('2d').putImageData(new ImageData(new Uint8ClampedArray(raw.px.buffer, raw.px.byteOffset, raw.px.byteLength), raw.w, raw.h), 0, 0);
     this.bcache.set(key, c);
     this.braw.delete(key);
@@ -1633,12 +1607,12 @@ export class RdpSession {
    * until the worker's socket has room again (its `laneOut`, see stream-worker.js). Before, each one went to the socket at
    * once: with a slow upload, or a server that does not read, all of it waited there, and every key and click behind it.
    * Its small answers of the folder (a file's date, a name) are not made to wait for the worker's word two by two: up to
-   * LANE_SMALL bytes out, what the worker lets go at once anyway.
+   * LANE_ROOM bytes out, what the worker lets go at once anyway.
    */
   #lanePump() {
     const gen = this.gen;
     const recNext = () => !this.lane.recOut && !this.lane.recWait && this.lane.rec.length;
-    const small = () => this.viaWs && this.worker && this.lane.folder.length && this.lane.bytes + this.lane.folder[0].length <= LANE_SMALL;
+    const small = () => this.viaWs && this.worker && this.lane.folder.length && this.lane.bytes + this.lane.folder[0].length <= LANE_ROOM;
     while (this.token && (this.lane.busy < 2 || small()) && (this.lane.folder.length || recNext() || this.lane.camQ.length || this.lane.cam)) {
       const payload = this.lane.folder.length ? this.lane.folder.shift() : recNext() ? this.lane.rec.shift() : this.lane.camQ.length ? this.lane.camQ.shift() : this.lane.cam;
       if (payload === this.lane.cam) this.lane.cam = null;
@@ -2376,24 +2350,30 @@ export class RdpSession {
       && next.every((m, k) => ['i', 'vx', 'vy', 'w', 'h', 'primary'].every((p) => m[p] === this.mons[k][p]));
   }
 
-  #setLayout(next) {
-    const minX = Math.min(...next.map((m) => m.vx)), minY = Math.min(...next.map((m) => m.vy));
-    // RemoteApp: what the remote desktop had is kept, moved where it now is (the server moves its windows copying from there)
+  /**
+   * The remote desktop's canvas, black, of a new size. RemoteApp: what it had is kept (a new size empties a canvas), moved by
+   * dx, dy, where it now is. The server does not repaint its windows after a resize: it moves them copying from there (with it
+   * gone, the window came back in mixed pieces).
+   */
+  #newSurface(w, h, dx = 0, dy = 0) {
     let keep = null;
-    const [ox, oy] = this.#railOffset();
     if (this.rail && this.surface.width && this.surface.height) {
-      keep = document.createElement('canvas');
-      keep.width = this.surface.width;
-      keep.height = this.surface.height;
+      keep = newCanvas(this.surface.width, this.surface.height);
       keep.getContext('2d').drawImage(this.surface, 0, 0);
     }
-    this.mons = next.map((m) => ({ ...m, x: m.vx - minX, y: m.vy - minY }));
-    this.surface.width = Math.max(...this.mons.map((m) => m.x + m.w));
-    this.surface.height = Math.max(...this.mons.map((m) => m.y + m.h));
+    this.surface.width = w;
+    this.surface.height = h;
     this.sctx.fillStyle = '#000';
-    this.sctx.fillRect(0, 0, this.surface.width, this.surface.height);
-    if (keep) { const [nx, ny] = this.#railOffset(); this.sctx.drawImage(keep, nx - ox, ny - oy); }
+    this.sctx.fillRect(0, 0, w, h);
+    if (keep) this.sctx.drawImage(keep, dx, dy);
     this.#desk();
+  }
+
+  #setLayout(next) {
+    const [l, t, r, b] = layoutBox(next), [ox, oy] = this.#railOffset();
+    this.mons = next.map((m) => ({ ...m, x: m.vx - l, y: m.vy - t }));
+    const [nx, ny] = this.#railOffset();
+    this.#newSurface(r - l, b - t, nx - ox, ny - oy);
     for (const v of this.views) {
       const m = this.mons.find((x) => x.i === v.mon);
       if (!m) { Object.assign(v, { x: null, y: null }); continue; }   // its monitor not there (yet)

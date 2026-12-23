@@ -9,7 +9,7 @@
 const CACHE_CELLS = [600, 600, 1024], CACHE_PIXELS = [256, 1024, 4096];
 const CACHE_ALL = CACHE_CELLS.reduce((n, c, i) => n + c * CACHE_PIXELS[i], 0);   // (every cell full: 5 million)
 
-import { decodeBitmap, pixelRoom } from './gfx.js';
+import { boundsOf, decodeBitmap, newCanvas, pixelRoom } from './gfx.js';
 
 const FIELD_BYTES = { 0x00: 1, 0x01: 2, 0x02: 1, 0x0a: 1, 0x0d: 2, 0x0e: 3, 0x13: 2, 0x18: 2, 0x1b: 3 };
 const HATCHES = [[0xff, 0xff, 0xff, 0x00, 0xff, 0xff, 0xff, 0xff], [0xf7, 0xf7, 0xf7, 0xf7, 0xf7, 0xf7, 0xf7, 0xf7],
@@ -122,7 +122,7 @@ let tile = null;                                         // the brush being draw
 
 /** Main thread: a 'pattern' operation (8x8 brush rows, set/clear colours, brush origin) filling a rectangle (PATCOPY). */
 export function drawPattern(ctx, o) {
-  tile ??= typeof OffscreenCanvas === 'function' ? new OffscreenCanvas(8, 8) : Object.assign(document.createElement('canvas'), { width: 8, height: 8 });
+  tile ??= typeof OffscreenCanvas === 'function' ? new OffscreenCanvas(8, 8) : newCanvas(8, 8);
   tile.getContext('2d').putImageData(new ImageData(new Uint8ClampedArray(brushTile(o).buffer), 8, 8), 0, 0);
   const pat = ctx.createPattern(tile, 'repeat');
   pat.setTransform(new DOMMatrix([1, 0, 0, 1, o.ox, o.oy]));
@@ -208,9 +208,6 @@ function windowOrder(dv, draw) {
     draw(d);
   }                                                      // notification area icons: not shown
 }
-
-/** The rectangle around some others, [left, top, right, bottom] each. */
-export const boundsOf = (rects) => rects.reduce((b, r) => [Math.min(b[0], r[0]), Math.min(b[1], r[1]), Math.max(b[2], r[2]), Math.max(b[3], r[3])]);
 
 export class OrderParser {
   constructor() {

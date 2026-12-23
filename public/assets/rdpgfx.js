@@ -2,7 +2,7 @@
 // Graphics pipeline (MS-RDPEGFX): ZGFX decompression, PDU parsing and codecs (AVC420 via WebCodecs, RemoteFX, RemoteFX progressive, ClearCodec, planar, uncompressed, alpha).
 'use strict';
 
-import { planarDecode } from './gfx.js';
+import { desktopFits, grow, join, noBox, planarDecode, SIDE_MAX } from './gfx.js';
 import { ProgressiveDecoder, RfxDecoder } from './rfx.js';
 
 // ------------------------------------------------------------------ ZGFX (RDP 8.0 bulk compression)
@@ -388,9 +388,12 @@ export class ClearCodec {
 
 // ------------------------------------------------------------------ H.264 (AVC420)
 
+/** Whether a NAL unit begins at i (its start code, 00 00 01; its header is at i + 3). */
+const startCode = (u8, i) => u8[i] === 0 && u8[i + 1] === 0 && u8[i + 2] === 1;
+
 function avcCodec(nal) {                         // codec string from the SPS (avc1.PPCCLL)
   for (let i = 0; i + 6 < nal.length; i++) {                // start code, NAL header and the 3 bytes of the string
-    if (nal[i] === 0 && nal[i + 1] === 0 && nal[i + 2] === 1 && (nal[i + 3] & 0x1f) === 7) {
+    if (startCode(nal, i) && (nal[i + 3] & 0x1f) === 7) {
       return 'avc1.' + [nal[i + 4], nal[i + 5], nal[i + 6]].map((b) => b.toString(16).padStart(2, '0')).join('');
     }
   }
@@ -405,7 +408,7 @@ function avcCodec(nal) {                         // codec string from the SPS (a
 function avcChunk(nal, timestamp, own) {
   let type = 0, sps = false;
   for (let i = 0; i + 3 < nal.length; i++) {
-    if (nal[i] !== 0 || nal[i + 1] !== 0 || nal[i + 2] !== 1) continue;
+    if (!startCode(nal, i)) continue;
     const t = nal[i + 3] & 0x1f;
     if (t === 7) sps = true;
     else if (t >= 1 && t <= 5) { type = t; break; }
@@ -537,17 +540,16 @@ function restrictionFlag(r, p) {
  */
 const SPS_MAX = 4096;
 export function fixColour(au, own) {
-  const start = (i) => au[i] === 0 && au[i + 1] === 0 && au[i + 2] === 1;
   const parts = [];                                      // typed arrays: a key frame NAL is too long to spread into push()
   let from = 0, room = SPS_MAX;
   for (let i = 0; i + 3 < au.length; i++) {
-    if (!start(i)) continue;
+    if (!startCode(au, i)) continue;
     i += 3;
     const t = au[i] & 0x1f;
     if (t >= 1 && t <= 5) break;                         // (the first slice)
     if (t !== 7) continue;
     let end = i + 1;
-    while (end < au.length && end - i <= room && !start(end)) end++;
+    while (end < au.length && end - i <= room && !startCode(au, end)) end++;
     if ((room -= end - i) < 0) break;
     const next = end;
     if (end < au.length && au[end - 1] === 0) end--;     // 4-byte start code
@@ -557,9 +559,7 @@ export function fixColour(au, own) {
   }
   if (!parts.length) return au;
   parts.push(au.subarray(from));
-  const out = new Uint8Array(parts.reduce((n, x) => n + x.length, 0));
-  parts.reduce((o, x) => { out.set(x, o); return o + x.length; }, 0);
-  return out;
+  return join(parts);
 }
 
 // ------------------------------------------------------------------ AVC444
@@ -673,8 +673,6 @@ async function framePlanes(frame, spare) {
 const GFX_CMDS = { 1: 'wireToSurface1', 2: 'wireToSurface2', 3: 'deleteEncodingContext', 4: 'solidFill', 5: 'surfaceToSurface', 6: 'surfaceToCache',
   7: 'cacheToSurface', 8: 'evictCache', 9: 'createSurface', 10: 'deleteSurface', 11: 'startFrame', 12: 'endFrame', 14: 'resetGraphics',
   15: 'mapSurfaceToOutput', 17: 'cacheImportReply', 19: 'capsConfirm', 21: 'mapSurfaceToWindow', 22: 'qoeFrameAckn', 23: 'mapSurfaceToScaledOutput', 24: 'mapSurfaceToScaledWindow' };
-const OUTPUT_MAX = 32766;                          // largest side of the graphics output and of a desktop in RDP (MS-RDPEGFX, MS-RDPBCGR)
-const DESKTOP_MAX = 1 << 26;                       // largest desktop accepted, in pixels (8192 x 8192; 4 monitors of 4K are half of it)
 const GFX_CODECS = { 0: 'uncompressed', 3: 'remoteFX', 8: 'clearCodec', 10: 'planar', 11: 'avc420', 12: 'alpha', 14: 'avc444', 15: 'avc444v2' };
 const STALL = 1000;                                // ms an H.264 decoder may owe pictures without giving any (see #unstall)
 const REFRESH_GAP = 2000;                          // ms between two full pictures asked for (see #refresh)
@@ -684,8 +682,9 @@ const REFRESH_GAP = 2000;                          // ms between two full pictur
 // of the whole surface (minutes of the page's thread)
 const MSG_SCREENS = 16;
 // what a new surface, a mapping or a change of output counts in that at least (some 8,000 of them in a message for a
-// 1920 x 1080 page). Before, nothing: 45 bytes from a server made 4,000 desktops of another size, one after another
-const OP_PX = 4096;
+// 1920 x 1080 page), and any order or piece of a message in what the page has yet to draw (stream-worker.js). Before,
+// nothing: 45 bytes from a server made 4,000 desktops of another size, one after another
+export const OP_PX = 4096;
 // ... and an H.264 picture: its decoder's start, some milliseconds and hundreds of kilobytes (one for each new surface)
 const AVC_PX = 1 << 18;
 // ... and the most its own size, the one its SPS says, may be: this many times its surface's, or a Full HD one for a small
@@ -842,7 +841,7 @@ export class GfxPipeline {
         const id = dv.getUint16(0, true), w = dv.getUint16(2, true), h = dv.getUint16(4, true);
         // (none of no size: the page cannot copy a canvas of 0 pixels, and its throwing lost the rest of the message, the
         // end of frame too)
-        if (!w || !h || w > OUTPUT_MAX || h > OUTPUT_MAX) throw new Error(`GFX: surface of ${w} x ${h}`);
+        if (!w || !h || w > SIDE_MAX || h > SIDE_MAX) throw new Error(`GFX: surface of ${w} x ${h}`);
         // all the surfaces together within 4 times the output (each monitor has one; Windows adds a few more): a hostile
         // server could otherwise ask for any number of them, each up to 32766 x 32766
         // each no larger than the output (a monitor's: before, one of 16384 x 16384, a gigabyte, passed within the 4 times)
@@ -883,7 +882,7 @@ export class GfxPipeline {
       }
       case 0x000e: {
         const w = dv.getUint32(0, true), h = dv.getUint32(4, true);
-        if (w > OUTPUT_MAX || h > OUTPUT_MAX || w * h > DESKTOP_MAX) throw new Error(`GFX: output of ${w} x ${h}`);
+        if (!desktopFits(w, h)) throw new Error(`GFX: output of ${w} x ${h}`);
         if (this.resets++) this.#spend(Math.max(w * h, OP_PX));
         this.outArea = w * h;
         this.budget = Math.max(this.budget, MSG_SCREENS * this.#room());   // (the output it said, from now on)
@@ -1168,7 +1167,7 @@ export class GfxPipeline {
     if (this.stats) {                                // (diagnostic mode: which streams come, and the first ones' NAL unit types)
       this.stats['avc444:LC' + lc] = (this.stats['avc444:LC' + lc] || 0) + 1;
       if ((this.avcNotes = (this.avcNotes || 0) + 1) <= 6) {
-        const types = (s) => { const t = []; for (let i = 0; i + 3 < s.length && t.length < 8; i++) if (s[i] === 0 && s[i + 1] === 0 && s[i + 2] === 1) t.push(s[i + 3] & 0x1f); return t.join(' '); };
+        const types = (s) => { const t = []; for (let i = 0; i + 3 < s.length && t.length < 8; i++) if (startCode(s, i)) t.push(s[i + 3] & 0x1f); return t.join(' '); };
         this.emit({ op: 'note', msg: `avc444 v${v2 ? 2 : 1} LC ${lc}: ` + streams.map(([k, s]) => `${k} ${s.length} B, NAL ${types(s)}`).join('; ') });
       }
     }
@@ -1285,16 +1284,16 @@ export class GfxPipeline {
     const W = Math.min(sw, m?.w ?? 0), H = Math.min(sh, m?.h ?? 0);
     let i = 0;
     for (const [, rects] of job.parts) {
-      const areas = [];
-      let sum = 0, x0 = W, y0 = H, x1 = 0, y1 = 0;
+      const areas = [], all = noBox();
+      let sum = 0;
       for (const r of rects) {
         const w = Math.min(r.r, W) - r.l, h = Math.min(r.b, H) - r.t;
         if (w <= 0 || h <= 0) { areas.push(null); continue; }
         areas.push([r.l, r.t, w, h]);
         sum += w * h;
-        x0 = Math.min(x0, r.l); y0 = Math.min(y0, r.t); x1 = Math.max(x1, r.l + w); y1 = Math.max(y1, r.t + h);
+        grow(all, r.l, r.t, r.l + w, r.t + h);
       }
-      if (sum > W * H) areas.splice(0, areas.length, [x0, y0, x1 - x0, y1 - y0]);
+      if (sum > W * H) areas.splice(0, areas.length, [all[0], all[1], all[2] - all[0], all[3] - all[1]]);
       for (let k = 0; k < areas.length; k++) {
         if (!areas[k]) continue;
         const [x, y, w, h] = areas[k], px = yuv444Rect(m, a, job.v2, x, y, w, h, sw, sh);

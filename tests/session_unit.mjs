@@ -1357,6 +1357,16 @@ const leftHeld = (ev) => ev.filter((e) => e === 'mouse:9000').length > ev.filter
   drawPicture(pic, s, null);
   const many = [pic.calls.filter((c) => c[0] === 'rect').length, pic.calls.filter((c) => c[0] === 'drawImage').length];
   check('RemoteApp: its windows\' visible parts limited, drawn at once', many.join() === '1520,1', many.join());
+  // the left screen's window made narrower: the desktop's left edge moves, and what the desktop had goes with it (the
+  // server moves its windows copying from where they now are)
+  other.ownerDocument.defaultView.innerWidth = 600;
+  wk.onmessage({ data: { t: 'frame', type: 5, d: new Uint8Array(0) } });
+  await tick();
+  s.surface.ctx.calls.length = 0;
+  wk.onmessage({ data: { t: 'frame', type: 2, d: new Uint8Array([1624 & 255, 1624 >> 8, 768 & 255, 768 >> 8, 32]) } });
+  const moved = s.surface.ctx.calls.filter((c) => c[0] === 'fillRect' || c[0] === 'drawImage').map((c) => (c[0] === 'fillRect' ? c.slice(1) : [c[1].width, c[1].height, ...c.slice(2)]).join(' '));
+  check('RemoteApp on several screens: a screen resized, what the desktop had kept and moved with it', s.surface.width === 1624
+    && moved.join() === '0 0 1624 768,2024 768 -400 0', JSON.stringify([s.surface.width, moved]));
   s.stop();
 }
 

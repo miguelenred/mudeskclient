@@ -156,6 +156,8 @@ async function breathe(at) {
 
 /** The start of the answer to the server's request `cid`. */
 const answerTo = (cid, status) => new Out().u32(DEVICE).u32(cid).u32(status);
+/** ... and a whole one with nothing to give. */
+const emptyAnswer = (cid, status) => answerTo(cid, status).u32(0).u8(0).done();
 
 /**
  * Whether a name matches a pattern (as the server asks: case aside), going back only to the last * (a regular expression of
@@ -274,7 +276,7 @@ export class LocalFolder {
     if (req[16] === 3 || req[16] === 4) this.usedAt = Date.now();   // (a read or a write: see busy)
     if (this.held + req.length > HELD_MAX) {
       const v = new DataView(req.buffer);
-      this.send(v.getUint32(0, true), answerTo(v.getUint32(12, true), ST.NO_RESOURCES).u32(0).u8(0).done());
+      this.send(v.getUint32(0, true), emptyAnswer(v.getUint32(12, true), ST.NO_RESOURCES));
       return;
     }
     this.held += req.length;
@@ -287,7 +289,7 @@ export class LocalFolder {
     const v = new DataView(d.buffer, d.byteOffset, d.byteLength);
     const file = v.getUint32(4, true), cid = v.getUint32(8, true), major = v.getUint32(12, true), minor = v.getUint32(16, true);
     const head = (status) => answerTo(cid, status);
-    const pad5 = (status) => head(status).u32(0).u8(0).done();
+    const pad5 = (status) => emptyAnswer(cid, status);
     const c = { fs: this.fs, gen, head };                // (the folder of when it came, all through)
     if (!c.fs) { this.send(no, pad5(0xC000000E)); return; }   // NO_SUCH_DEVICE: no longer shared
     let reply;

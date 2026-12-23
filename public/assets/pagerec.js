@@ -4,6 +4,7 @@
 'use strict';
 
 import { AudioPlayer } from './audio.js';
+import { newCanvas } from './gfx.js';
 import { WebmRemux } from './webm.js';
 
 const FPS = 15;                                          // pictures a second at most
@@ -124,7 +125,7 @@ export class PageRecorder {
   /** The recorder, on the picture and, if its context runs, the sound. */
   #record() {
     const [w, h] = videoSize(this.s.surface.width, this.s.surface.height);
-    this.canvas = Object.assign(document.createElement('canvas'), { width: w, height: h });
+    this.canvas = newCanvas(w, h);
     this.ctx2d = this.canvas.getContext('2d', { alpha: false });
     drawPicture(this.ctx2d, this.s, this.s.mouseAt);
     const stream = this.stream = this.canvas.captureStream(0);   // a picture each time one is asked for (requestFrame)
@@ -246,25 +247,28 @@ export class PageRecorder {
     this.player = null;
   }
 
+  /** Ended here and now: nothing more of its video. */
+  #end() {
+    this.done = this.gone = true;
+    if (this.mr) { this.mr.ondataavailable = this.mr.onstop = this.mr.onerror = null; try { if (this.mr.state !== 'inactive') this.mr.stop(); } catch { /* already stopped */ } }
+    this.#release();
+  }
+
   /**
    * Given up (its pieces could not reach the gateway): it stops at once and says so with REC_FAILED as the next piece
    * (the gateway, finding one missing, ends the recording whole up to it), also when its last one was made already.
    */
   abandon() {
     if (this.gone) return;
-    this.gone = true;
     this.full = this.sentLast = false;
-    if (this.mr) { this.mr.ondataavailable = this.mr.onstop = this.mr.onerror = null; try { if (this.mr.state !== 'inactive') this.mr.stop(); } catch { /* already stopped */ } }
-    this.#release();
-    this.done = true;
+    this.#end();
     this.#queue(new Uint8Array(0), REC_FAILED);
   }
 
   /** The session ended (the gateway closed the recording): nothing more is sent. */
   dispose() {
-    this.done = this.sentLast = this.gone = true;
-    if (this.mr) { this.mr.ondataavailable = this.mr.onstop = this.mr.onerror = null; try { if (this.mr.state !== 'inactive') this.mr.stop(); } catch { /* already stopped */ } }
-    this.#release();
+    this.sentLast = true;
+    this.#end();
   }
 }
 

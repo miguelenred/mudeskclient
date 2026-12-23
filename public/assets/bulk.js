@@ -3,6 +3,8 @@
 // NCRUSH (RDP 6.0, MS-RDPEGDI 3.1.8.1) and XCRUSH (RDP 6.1, MS-RDPEGDI 3.1.8.2).
 'use strict';
 
+import { join } from './gfx.js';
+
 const COMPRESSED = 0x20, AT_FRONT = 0x40, FLUSHED = 0x80;
 const MAX_UPDATE = 1 << 24;                         // the MaxRequestSize the gateway announces (multifragment capability)
 
@@ -291,11 +293,7 @@ export class CompressedStream {
     }
     const parts = d[1] === 1 ? [...this.frag, data] : [data];       // last fragment, or a single one
     this.frag = [];
-    const u = new Uint8Array(1 + parts.reduce((n, x) => n + x.length, 0));
-    u[0] = d[0];
-    let o = 1;
-    for (const x of parts) { u.set(x, o); o += x.length; }
-    return u;
+    return join([d.subarray(0, 1), ...parts]);
   }
 
   /**

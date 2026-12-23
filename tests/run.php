@@ -5017,13 +5017,15 @@ check('audio: each block confirmed as it has played, its timestamp the server\'s
     [[[], 0.1], 1, 7, true, 2, 8, true]);
 
 // a desktop's limits, the same in the gateway and the page (one refusing what the other takes: a session that never
-// shows, or one the page gives up): the graphics pipeline's (rdpgfx.js), the window's (session.js), the bitmaps' (stream-worker.js)
+// shows, or one the page gives up): once in the page (gfx.js), used by the graphics pipeline (rdpgfx.js), the window
+// (session.js) and the bitmaps (stream-worker.js)
 $limJs = static fn(string $f): string => (string)file_get_contents(__DIR__ . "/../public/assets/$f");
-$limGot = [preg_match('/const OUTPUT_MAX = (\d+);/', $limJs('rdpgfx.js'), $lm1) ? (int)$lm1[1] : null,
-    preg_match('/const DESKTOP_MAX = 1 << (\d+);/', $limJs('rdpgfx.js'), $lm2) ? 1 << (int)$lm2[1] : null,
-    preg_match('/w > (\d+) \|\| h > (\d+) \|\| w \* h > 1 << (\d+)\) return;/', $limJs('session.js'), $lm3) ? [(int)$lm3[1], (int)$lm3[2], 1 << (int)$lm3[3]] : null,
-    preg_match('/maxBitmap = Math\.min\(1 << (\d+),/', $limJs('stream-worker.js'), $lm4) ? 1 << (int)$lm4[1] : null];
-check('a desktop\'s limits the same in the gateway and the page', $limGot, [Client::SIDE_MAX, Client::AREA_MAX, [Client::SIDE_MAX, Client::SIDE_MAX, Client::AREA_MAX], Client::AREA_MAX]);
+$limGot = [preg_match('/const SIDE_MAX = (\d+);/', $limJs('gfx.js'), $lm1) ? (int)$lm1[1] : null,
+    preg_match('/const AREA_MAX = 1 << (\d+);/', $limJs('gfx.js'), $lm2) ? 1 << (int)$lm2[1] : null,
+    str_contains($limJs('gfx.js'), 'desktopFits = (w, h) => w <= SIDE_MAX && h <= SIDE_MAX && w * h <= AREA_MAX;'),
+    str_contains($limJs('rdpgfx.js'), 'if (!desktopFits(w, h)) throw'), str_contains($limJs('session.js'), '!desktopFits(w, h)) return;'),
+    str_contains($limJs('stream-worker.js'), 'maxBitmap = Math.min(AREA_MAX,')];
+check('a desktop\'s limits the same in the gateway and the page', $limGot, [Client::SIDE_MAX, Client::AREA_MAX, true, true, true, true]);
 
 // client core data: connection type LAN with its "valid" early capability flag (Windows sent about 20 % fewer frames without it)
 $cl = new Client(['width' => 800, 'height' => 600, 'bpp' => 16, 'kbd' => 0x40A, 'clientName' => 'test', 'channels' => [], 'monitors' => []], static fn() => null);

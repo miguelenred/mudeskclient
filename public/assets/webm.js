@@ -2,6 +2,8 @@
 // A WebM file (Matroska's subset for the web) of encoded video and audio: a video of a session's recording, made in the browser.
 'use strict';
 
+import { join } from './gfx.js';
+
 const enc = new TextEncoder();
 
 /** An EBML variable-size integer of n bytes (1-8): the length of an element's data. */
@@ -22,12 +24,6 @@ function uint(v, n = 0) {
 }
 
 const idBytes = (id) => uint(id);
-const join = (parts) => {
-  const out = new Uint8Array(parts.reduce((n, p) => n + p.length, 0));
-  let o = 0;
-  for (const p of parts) { out.set(p, o); o += p.length; }
-  return out;
-};
 
 /** An element: its id, the length of its data, its data (bytes, or elements joined). */
 export function el(id, data) {

@@ -85,6 +85,8 @@ async function room() {
 const STEP = 1000 / 15;                                  // the video's pictures: 15 a second at most
 const play = { on: false, from: 0, speed: 1, paused: false, at: 0, ms: 0, told: 0, whole: false, exp: false, cur: 0,
   dirty: false, drawn: 0, cap: -1, ack: null };
+/** A message for the page, with its time in the recording played: what it draws is measured by it (RdpSession#second). */
+const timed = (m) => (play.on ? { ...m, ms: play.cur } : m);
 const clock = () => (play.paused || !play.at ? play.ms : play.ms + (performance.now() - play.at) * play.speed);
 /** A picture taken by the page: at the time of the last thing drawn, STEP after the one before at least (the first at 0). */
 async function capture(ms) {
@@ -169,7 +171,7 @@ function frame(type, d) {
     // page's time on them (a console listing in 16 bits: 24,388 messages took the page's thread 371 ms; 385, 210 ms); and
     // about 4 million pixels at most (64 bitmaps of a whole 1080p desktop, from a few hundred bytes, held 506 MB here)
     let rects = [], move = [], pixels = 0;
-    const post = () => { if (rects.length) postMessage({ t: 'rects', rects }, move); rects = []; move = []; pixels = 0; };
+    const post = () => { if (rects.length) postMessage(timed({ t: 'rects', rects }), move); rects = []; move = []; pixels = 0; };
     try {
       bitmapUpdate(d.subarray(1), palette, (x, y, w, h, px, cw, ch) => {
         rects.push({ x, y, w, h, cw, ch, px });
@@ -186,7 +188,7 @@ function frame(type, d) {
     // the orders of an update to the page together too, as the bitmaps above (a console's screenful of text, 335 orders:
     // 57 ms a message each, 45 ms together); up to 256 in a message, and 4 million pixels of cached bitmaps
     let cmds = [], move = [], pixels = 0;
-    const post = () => { if (cmds.length) postMessage({ t: 'ops', cmds }, move); cmds = []; move = []; pixels = 0; };
+    const post = () => { if (cmds.length) postMessage(timed({ t: 'ops', cmds }), move); cmds = []; move = []; pixels = 0; };
     const ok = orders.parse(d.subarray(1), bpp, (cmd) => {
       cmds.push(cmd);
       given(ORDER_PX + (cmd.px?.length ?? 0) + (cmd.glyphs?.length ?? 0) / 3 * GLYPH_PX);
@@ -217,7 +219,8 @@ function frame(type, d) {
     }
     // a recording: its sound left out while what comes before `from` is decoded at once (its formats kept); with its time
     if (play.on && !play.exp && play.cur < play.from && ((type === 7 && d[0] !== 70) || type === 32)) return;
-    postMessage(play.on ? { t: 'frame', type, d, ms: play.cur } : { t: 'frame', type, d }, [d.buffer]);
+    const pal = type === 1 && (d[0] === 11 || d[0] === 12) && (d[1] === 4 || d[1] === 8) ? palette.slice() : undefined;   // (a pointer in it)
+    postMessage(timed({ t: 'frame', type, d, pal }), [d.buffer]);
   }
 }
 

@@ -25,7 +25,7 @@ const PING_GAP = 3500;                                   // ms between two keep-
 function look() {
   const now = Date.now(), late = now - watch.look > 1500;
   watch.look = now;
-  if (late || !watch.armed || now - watch.data < watch.ms || watch.stalled) return;
+  if (flow.wake || late || !watch.armed || now - watch.data < watch.ms || watch.stalled) return;
   watch.stalled = watch.data;
   ctrl?.abort();
   ws?.close();
@@ -50,6 +50,29 @@ const gfxOut = (op, transfer = []) => {                  // (a note, a log, a re
   else if (!gfxHeld && gfxOps.length === 1) queueMicrotask(gfxSend);
 };
 let gfx = new GfxPipeline(gfxOut);
+// what went to the page and it has not drawn yet, in pixels, or in what takes it as long (some 1 ns each): a mark goes every
+// FLOW_MARK, answered once the page gets to it, and past FLOW_MAX in all nothing more is read until it does (the server waits,
+// as for any reader). Before, all of it waited in the page's memory: 2.7 MB of a hostile server's fills held the page for
+// minutes, and a page slower than its server fell further and further behind
+const FLOW_MAX = 1 << 26, FLOW_MARK = 1 << 22;
+const ORDER_PX = 4096, GLYPH_PX = 2048;                  // an order (or a piece of a graphics message), and each glyph of a text
+const flow = { load: 0, fresh: 0, marks: [], wake: null };
+function given(px) {
+  flow.load += px;
+  if ((flow.fresh += px) < FLOW_MARK) return;
+  flow.marks.push(flow.fresh);
+  flow.fresh = 0;
+  gfx.mark();
+}
+function drawn() {                                       // (the page got to the oldest mark; or everything ends: read on)
+  flow.load -= flow.marks.shift() ?? 0;
+  flow.wake?.();
+}
+async function room() {
+  while (flow.load > FLOW_MAX && !ctrl.signal.aborted) await new Promise((r) => { flow.wake = r; });
+  flow.wake = null;
+  watch.data = Date.now();                               // (what came meanwhile was not looked at: no cut)
+}
 
 /**
  * A recording played back (rdp.php?a=replay): frames with their time, [u32 ms][u8 type][u32 length][payload], given at the
@@ -101,6 +124,7 @@ function playCmd({ cmd, v }) {
 /** The gateway connected again (a guest joined a shared session): every decoder starts anew, as on a new connection. */
 function reset() {
   gfx.dispose();                                         // (AVC444's decoders too: their late pictures went to the new one)
+  Object.assign(flow, { load: 0, fresh: 0, marks: [] });   // (its marks went with it)
   // (the desktop the page asked for, too: before, lost here, the surfaces were measured against the output the server
   // declares alone once the connection was made again, a late redirection's or a guest's: four of 8192 x 8192 passed)
   const { stats, software, asked } = gfx;
@@ -118,6 +142,7 @@ function diagTick() {
 }
 
 function frame(type, d) {
+  given(ORDER_PX + (d.length >> 2));
   if (type === 6 && !play.on && !watch.held) {           // a keep-alive: in time after the one before, the stream is watched
     const now = Date.now();
     if (watch.ping && now - watch.ping <= PING_GAP) watch.armed = true;
@@ -149,6 +174,7 @@ function frame(type, d) {
       bitmapUpdate(d.subarray(1), palette, (x, y, w, h, px, cw, ch) => {
         rects.push({ x, y, w, h, cw, ch, px });
         move.push(px.buffer);
+        given(px.length + ORDER_PX);
         if (rects.length === 64 || (pixels += px.length) >= 1 << 22) post();
       }, maxBitmap);
     } catch (e) {
@@ -163,6 +189,7 @@ function frame(type, d) {
     const post = () => { if (cmds.length) postMessage({ t: 'ops', cmds }, move); cmds = []; move = []; pixels = 0; };
     const ok = orders.parse(d.subarray(1), bpp, (cmd) => {
       cmds.push(cmd);
+      given(ORDER_PX + (cmd.px?.length ?? 0) + (cmd.glyphs?.length ?? 0) / 3 * GLYPH_PX);
       if (cmd.px) { move.push(cmd.px.buffer); pixels += cmd.px.length; }
       if (cmds.length === 256 || pixels >= 1 << 22) post();
     }, palette, maxBitmap);
@@ -176,6 +203,7 @@ function frame(type, d) {
       gfxSend();
       postMessage({ t: 'log', msg: 'gfx: ' + e.message });
     } finally {
+      given(gfx.spent + gfx.pieces * ORDER_PX);
       gfxHeld = false;
       gfxSend();
     }
@@ -228,6 +256,7 @@ async function read(reader) {
         if (![3, 6, 7, 13, 32].includes(buf[q])) Object.assign(play, { dirty: true, drawn: last });   // (not the state, a ping or sound)
       }
       if (play.on && buf[q] === 0 && n === 3 && buf[q + 5] === 101) play.whole = true;   // "end": all of it was read
+      if (flow.load > FLOW_MAX) await room();
       frame(buf[q], buf.slice(q + 5, q + 5 + n));
       p += hs + n;
     }
@@ -261,22 +290,38 @@ function openWs(url, csrf, body) {
  */
 function wsReader(s) {
   const chunks = [], waiting = [];
+  let held = 0;
   const r = { refusal: null, got: false };
-  const give = (x) => (waiting.length ? waiting.shift()(x) : chunks.push(x));
+  const give = (x) => (waiting.length ? waiting.shift()(x) : (held += x.value?.length ?? 0, chunks.push(x)));
   s.onmessage = (e) => {
     if (typeof e.data === 'string') { try { r.refusal = JSON.parse(e.data); } catch { r.refusal = {}; } give({ done: true }); return; }
+    if (held > MAX_FRAME) return;                        // (closing)
     r.got = true;
     give({ value: new Uint8Array(e.data), done: false });
+    // a WebSocket cannot be told to wait: more than MAX_FRAME not read yet (the page far behind, see FLOW_MAX), and it is
+    // closed, as a network cut (connected again, the screen as it is now). Before, it all stayed here, without end
+    if (held > MAX_FRAME) {
+      postMessage({ t: 'log', msg: 'stream: 128 MB waiting to be drawn' });
+      chunks.length = 0;
+      s.close();
+      give({ done: true });
+    }
   };
   s.onclose = s.onerror = () => give({ done: true });
-  r.read = () => (chunks.length ? Promise.resolve(chunks.shift()) : new Promise((res) => waiting.push(res)));
+  r.read = () => {
+    if (!chunks.length) return new Promise((res) => waiting.push(res));
+    const x = chunks.shift();
+    held -= x.value?.length ?? 0;
+    return Promise.resolve(x);
+  };
   return r;
 }
 
 let ws = null;                                           // the session's WebSocket, when it came through the service
 
 onmessage = async ({ data }) => {
-  if (data.cmd === 'stop') { ctrl?.abort(); ws?.close(); play.ack?.(); for (const r of gfx.idlers.splice(0)) r(); clearInterval(diag); clearInterval(rate); clearInterval(watch.timer); return; }
+  if (data.cmd === 'mark') { drawn(); return; }
+  if (data.cmd === 'stop') { ctrl?.abort(); ws?.close(); play.ack?.(); flow.wake?.(); for (const r of gfx.idlers.splice(0)) r(); clearInterval(diag); clearInterval(rate); clearInterval(watch.timer); return; }
   if (data.cmd === 'watch') { watch.ms = data.ms; watch.look = Date.now(); watch.timer ||= setInterval(look, 500); return; }
   if (data.cmd === 'send') { if (ws?.readyState === 1) ws.send(data.body); return; }   // (input, through the service)
   if (data.cmd === 'token') { if (ws?.readyState === 1) ws.send(JSON.stringify({ token: data.token })); return; }

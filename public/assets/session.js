@@ -421,6 +421,7 @@ export class RdpSession {
       log: (msg) => this.#log(msg),
       note: (msg) => this.diag({ note: msg }),
       refresh: () => { if (g === this.gfx) this.refresh(); },   // (a video decoder lost or behind: a whole picture asked for)
+      mark: () => { if (g === this.gfx) this.worker?.postMessage({ cmd: 'mark' }); },   // (all before it drawn: the worker reads on)
     });
   }
 

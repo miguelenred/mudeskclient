@@ -370,8 +370,38 @@ const patBlt = [0x01, 0x0f, ...i16(1), ...i16(2), ...i16(3), ...i16(4)];   // no
   // 68 bytes from a server made 3 GiB of pixels held here at once); 16 times the whole 1920 x 1080 output at most: the new surface, and 15 pictures
   const planar = pdu(1, [1, 0, 0x0a, 0, 0x20, 0, 0, 0, 0, ...le(1920, 2), ...le(1080, 2), ...le(1, 4), 0x20]);
   const held = (await worker('held', [], [frame(9, gfxMsg(reset(1920, 1080), surface(1920, 1080), ...Array(40).fill(planar), pdu(12, le(3, 4))))]))
-    .filter(([m]) => m.t === 'gfx');
+    .filter(([m]) => m.t === 'gfx').map(([m, bytes]) => [{ ...m, ops: m.ops.filter((o) => o.op !== 'mark') }, bytes]);   // (the marks: see below)
   eq('stream worker: a message\'s pictures past 64 MB sent then, in their order', held.map(([m, bytes]) => [m.ops.filter((o) => o.op === 'px').length, bytes > 64 << 20, m.ops.at(-1).op]),
     [[9, true, 'px'], [6, false, 'end']]);
+
+  // the worker waits for a page that falls behind: a mark every 4 million pixels, answered once the page gets to it, and no
+  // more is read past 64 million not drawn yet (before, all of it went to the page: 2.7 MB of fills from a hostile server
+  // held it for minutes, its memory growing); answered, it reads on, to the end, all drawn; stopped while it waits, it ends;
+  // the wait is no cut of the network
+  const fill = pdu(4, [1, 0, 1, 2, 3, 255, ...le(1, 2), 0, 0, 0, 0, ...le(1920, 2), ...le(1080, 2)]);
+  const flood = async (tag, page) => {
+    const posted = [], start = [frame(9, gfxMsg(reset(1920, 1080), surface(1920, 1080)))], fills = Array.from({ length: 60 }, () => frame(9, gfxMsg(...Array(8).fill(fill))));
+    globalThis.postMessage = (m) => { posted.push(m); page?.(m); };
+    await import(`../public/assets/stream-worker.js?${tag}`);
+    const parts = [...start, ...fills];
+    globalThis.fetch = async (u, o) => ({ ok: true, body: { getReader: () => ({ read: () => new Promise((res, rej) => {
+      if (o.signal.aborted) return rej(new Error('aborted'));
+      return res(parts.length ? { value: parts.shift(), done: false } : { done: true });
+    }) }) } });
+    const done = globalThis.onmessage({ data: { url: 'https://gateway.test/rdp.php?a=stream', headers: {}, body: '' } });
+    const wait = (ms) => Promise.race([done.then(() => 'ended'), new Promise((r) => setTimeout(() => r('waiting'), ms))]);
+    const count = () => posted.filter((m) => m.t === 'gfx').flatMap((m) => m.ops).filter((o) => o.op === 'fill').length;
+    return { posted, wait, count };
+  };
+  const deaf = await flood('deaf');
+  const stuck = [await deaf.wait(300), deaf.count()];
+  globalThis.onmessage({ data: { cmd: 'stop' } });
+  stuck.push(await deaf.wait(300));
+  const answer = globalThis.queueMicrotask;
+  const near = await flood('near', (m) => { for (const o of m.ops || []) if (o.op === 'mark') { const f = globalThis.onmessage; answer(() => f({ data: { cmd: 'mark' } })); } });
+  const read = [await near.wait(3000), near.count()];
+  eq('stream worker: a page that does not draw what it was given holds the reading, stopped or not; one that does, nothing lost', [stuck, read],
+    [['waiting', 32, 'ended'], ['ended', 480]]);
+  globalThis.fetch = fetch0;
 }
 process.exit(fail ? 1 : 0);

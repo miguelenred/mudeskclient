@@ -57,7 +57,7 @@ class El extends Node0 {
   remove() { this.parentNode?.removeChild(this); }
   replaceWith(n) { const p = this.parentNode; if (!p) return; const i = p.childNodes.indexOf(this); n.parentNode?.removeChild(n); n.parentNode = p; p.childNodes[i] = n; this.parentNode = null; }
   contains(n) { for (; n; n = n.parentNode) if (n === this) return true; return false; }
-  addEventListener(t, f) { (this.l[t] ||= []).push(f); }
+  addEventListener(t, f, o) { (this.l[t] ||= []).push(f); o?.signal?.addEventListener('abort', () => this.removeEventListener(t, f)); }
   removeEventListener(t, f) { this.l[t] = (this.l[t] || []).filter((x) => x !== f); }
   dispatchEvent(e) {
     e.target ??= this;
@@ -515,6 +515,73 @@ await settle();
     newSaid.startsWith(t('r_cert_new') + t('cert_new_text')) && JSON.stringify(shown) === JSON.stringify(['ABAB '.repeat(16).trim(), 'CDCD '.repeat(10).trim()])
     && JSON.stringify([adminBox, adminSent, adminRenew, lateNew, userBox, userSent, unexpected]) === JSON.stringify([[false, false], [sha256, false, true], [true, true, true], true, true, [sha256, false], [true, true, true, true]]),
     JSON.stringify({ newSaid, shown, adminBox, adminSent, adminRenew, lateNew, userBox, userSent, unexpected }));
+}
+
+{
+  // a computer that sends its data unsigned (Standard RDP Security's level "Low"): what of the connection it gets ticked one
+  // by one, nothing ticked at first, in the certificate's dialog when that is asked about too; the answer kept for that
+  // computer (its fingerprint) when the page connects again by itself, another computer asked about apart, and asked again
+  // when the user connects again; the page offers what the gateway says the computer gets, its listeners put once; a guest
+  // is not asked. Before, it all went to it
+  const status = (wk, j) => wk.onmessage({ data: { t: 'frame', type: 3, d: new TextEncoder().encode(JSON.stringify(j)) } });
+  const list0 = answers['conns.list'];
+  answers['conns.list'] = () => ({ conns: [{ ...CONN, has_pass: true, ask: false, clipboard: true, drive: true, printer: true, mic: true }], keyboards: [0x040A] });
+  await go('#/profile');
+  await go('#/s/c1');
+  const over = () => appEl.querySelector('.overlay'), sent = () => JSON.parse(workers.at(-1).sent.find((m) => m.body)?.body || '{}');
+  const ended = async (...js) => { const wk = workers.at(-1); for (const j of js) status(wk, j); wk.onmessage({ data: { t: 'end' } }); await settle(); };
+  const press = async (label) => { byText(label, over())?.click(); await settle(); };
+  const boxes = () => over().querySelector('.unsigned-list')?.querySelectorAll('input').map((i) => [i.getAttribute('name'), i.checked]);
+  const offered = () => ['clip', 'files'].map((p) => !!appEl.querySelector(`[data-p=${p}]`));
+  const drops = () => appEl.querySelector('.session').l.drop?.length ?? 0;
+  const [f1, f2] = ['ab'.repeat(32), 'cd'.repeat(32)], all = ['clipboard', 'server_folder', 'local_folder', 'printer', 'mic', 'camera'];
+  const seen = { first: [sent().unsigned === undefined, offered(), drops()] };
+  await ended({ token: 'a' }, { end: 'cert_new', detail: f1, ask: all });
+  seen.both = [over().textContent.startsWith(t('r_cert_new') + t('cert_new_text')), over().textContent.includes(t('unsigned_text')), boxes(),
+    all.every((k) => over().textContent.includes(t('unsigned_' + k)) && t('unsigned_' + k) !== 'unsigned_' + k), !!byText(t('cancel'), over())];
+  for (const i of over().querySelectorAll('[name=clipboard]')) i.checked = true;
+  await press(t('accept_cert'));
+  seen.trusted = [sent().trust === f1, sent().unsigned];
+  // connected: what the gateway says it gets, said again and changed to nothing; a panel left open closed with it
+  let wk = workers.at(-1);
+  status(wk, { token: 'b', sharing: ['clipboard'] });
+  status(wk, { connected: true });
+  await settle();
+  seen.some = [offered(), drops()];
+  appEl.querySelector('[data-p=files]').click();
+  status(wk, { sharing: [] });
+  await settle();
+  seen.none = [offered(), drops(), appEl.querySelector('.panel').classList.contains('hidden')];
+  // cut off: connected again by itself with the same answer, met by another computer: asked about that one only
+  wk.onmessage({ data: { t: 'end' } });
+  await settle();
+  runTimers(2000);
+  await settle();
+  seen.again = [workers.at(-1) !== wk, sent().unsigned];
+  await ended({ token: 'c' }, { end: 'rdp_unsigned', detail: f2, host: 'otro.test', ask: ['clipboard', 'printer'] });
+  seen.other = [over().textContent.startsWith(t('r_rdp_unsigned_host', 'otro.test') + t('unsigned_text')), boxes()];
+  await press(t('connect'));
+  seen.otherSent = [Object.keys(sent().unsigned), sent().unsigned];
+  // ended, and connected again by the user: asked again, and meanwhile the page offers all the connection has
+  await ended({ token: 'd', sharing: [] }, { end: 'idle' });
+  await press(t('reconnect'));
+  seen.reopened = [sent().unsigned === undefined, sent().trust === f1];
+  status(workers.at(-1), { token: 'e' });
+  await settle();
+  seen.back = [offered(), drops()];
+  await ended({ end: 'rdp_unsigned', detail: f1, ask: ['mic'] });
+  seen.alone = [over().textContent.startsWith(t('r_rdp_unsigned') + t('unsigned_text')), boxes(), !!byText(t('cancel'), over())];
+  await go('#/watch/abc.SECRET');
+  await ended({ watch: 'view', owner: 'ana', conn: 'PC', sid: 'abc' }, { sharing: ['clipboard'] }, { end: 'rdp_unsigned', detail: f1, ask: all });
+  seen.guest = [over().textContent.includes(t('share_over')), over().textContent.includes(t('unsigned_text')), over().querySelectorAll('input').length];
+  await go('#/conns');
+  answers['conns.list'] = list0;
+  const want = { first: [true, [true, true], 1], both: [true, true, all.map((k) => [k, false]), true, true], trusted: [true, { [f1]: ['clipboard'] }],
+    some: [[true, true], 1], none: [[false, false], 0, true], again: [true, { [f1]: ['clipboard'] }],
+    other: [true, [['clipboard', false], ['printer', false]]], otherSent: [[f1, f2], { [f1]: ['clipboard'], [f2]: [] }],
+    reopened: [true, true], back: [[true, true], 1], alone: [true, [['mic', false]], true], guest: [true, false, 0] };
+  check('session: a computer that sends its data unsigned gets only what the user ticks for it, nothing at first, asked with its certificate; kept when connected again by itself, not for another computer nor when the user connects again; a guest is not asked',
+    JSON.stringify(seen) === JSON.stringify(want), JSON.stringify(seen));
 }
 
 // ------------------------------------------------------------ the data folder readable from the browser

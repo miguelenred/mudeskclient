@@ -226,6 +226,7 @@ main.page { max-width: 1150px; margin: 0 auto; padding: 1.4rem 1.2rem 3rem; }
 .conn .row .btn.small:not(.primary) { padding: .3rem .42rem; flex: none; }
 .conn .mono { word-break: normal; overflow-wrap: anywhere; }   /* "user @ host" breaks at its spaces first */
 .cert-prints .mono { word-break: normal; overflow-wrap: anywhere; }   /* a fingerprint breaks between its groups of four */
+.unsigned-list { text-align: left; margin: 0 0 1rem; }   /* what an unsigned computer gets, ticked one by one */
 .conn .app-line { display: flex; align-items: center; gap: .3rem; min-width: 0; }
 .conn .app-line .mono { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 

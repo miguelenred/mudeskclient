@@ -9,7 +9,7 @@ import { drawPattern, drawRop, drawText, glyphPath } from './orders.js';
 import { PageRecorder, REC, REC_FAILED, REC_LAST } from './pagerec.js';
 
 const FATAL = new Set(['app_not_opened', 'auth_failed', 'password_expired', 'account_locked', 'account_disabled', 'account_restricted',
-  'account_expired', 'logon_not_granted', 'target_denied', 'too_many_sessions', 'cert_changed', 'cert_new', 'cert_unexpected', 'nla_required',
+  'account_expired', 'logon_not_granted', 'target_denied', 'too_many_sessions', 'cert_changed', 'cert_new', 'cert_unexpected', 'rdp_unsigned', 'nla_required',
   'nla_unavailable', 'rdp_security', 'rdp_unencrypted', 'tls_required', 'license', 'license_rds', 'user', 'killed', 'idle', 'invalid_request',
   'redirect', 'routing_token', 'gateway_auth', 'gateway_denied', 'gateway_not_allowed', 'gateway_unsupported', 'gateway_consent', 'gateway_unreachable', 'mitm', 'unreachable', 'auth', 'csrf', 'pending', 'signed_out', 'app_not_allowed', 'app_not_found', 'app_failed', 'app_locked',
   'app_unsupported', 'record_failed', 'outside_hours', 'conn_in_use']);
@@ -623,6 +623,10 @@ export class RdpSession {
       this.sid = this.pendingSid;
       if (this.viaWs) this.worker?.postMessage({ cmd: 'token', token: s.token });   // (the service takes the input with it)
       this.lost = null;                                  // (its place was given back: not asked for again)
+    }
+    // what the computer connected to gets of the connection: all (none said), or what the user ticked for it (rdp_unsigned)
+    if (s.token || s.sharing) this.onSharing?.(s.sharing ?? null);
+    if (s.token) {
       this.clipboard?.connected();                       // (before the keys kept: a Ctrl+V among them sends its text again)
       for (const k of this.hushKeys || []) k.text !== undefined ? this.typeText(k.text) : this.#input(k);   // typed while cut off: first, in order
       if (this.hushKeys) this.hushKeys = [];

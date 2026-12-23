@@ -388,13 +388,14 @@ if (is_string($sess)) {
 $started = time();
 $reason  = 'closed';
 $detail  = $certHost = $certSha1 = null;
+$ask     = [];                              // what its user has to choose first, for a computer that sends its data unsigned (see $verify)
 $audit   = ['sid' => $sid, 'conn' => $conn['name']] + $occasional;   // context of every event of this RDP session
 $drive   = null;
 $localDir = null;   // [name, read only]: a folder of this computer shared from the browser (see Rdpdr::addLocal)
 $cleaned = false;
 $bytesIn = $bytesOut = 0;                  // of the connections before this one (made again for guests)
 $recEnd  = null;                            // a recording made in the browser being stopped: how it ends, once its page sent the rest
-$cleanup = static function () use (&$cleaned, &$drive, &$clip, &$rec, &$recEnd, $sess, $sid, $user, $clipBytes): void {
+$cleanup = static function () use (&$cleaned, &$drive, &$clip, &$counted, &$rec, &$recEnd, $sess, $sid, $user, $clipBytes): void {
     if (!$cleaned) {
         $cleaned = true;
         $rec?->close($recEnd ?? []);                           // what waits is written, its details completed
@@ -402,7 +403,7 @@ $cleanup = static function () use (&$cleaned, &$drive, &$clip, &$rec, &$recEnd, 
         $drive?->removeLocal(false);                           // this computer's folder: its files still open audited
         $drive?->release();                                    // drive quota taken in advance and not used
         Files::charge($user['id'], -$clipBytes($sid));         // the clipboard files and print jobs go with the session
-        $sess->close(($drive?->counts() ?? []) + ($clip?->counts() ?? []));   // (what they counted: for the page's next session)
+        $sess->close(($drive?->counts() ?? []) + ($clip?->counts() ?? []) + ($counted ?? []));   // (what they counted: for the page's next session)
         Files::remove(Cliprdr::tmpDir($sid));
     }
 };
@@ -512,24 +513,20 @@ if (($conn['gw_user'] ?? '') !== '') {
 $p        = $conn['perf'];
 $perf     = ($p['wallpaper'] ? 0 : 0x1) | ($p['drag'] ? 0 : 0x2) | ($p['animations'] ? 0 : 0x4) | ($p['themes'] ? 0 : 0x8)
           | 0x20 | ($p['smoothing'] ? 0x80 : 0) | ($p['themes'] ? 0x100 : 0);
-$channels = [];   // channel data is never compressed (no CHANNEL_OPTION_COMPRESS_RDP): only the gateway would need it
-if ($conn['clipboard']) {
-    $channels[] = ['cliprdr', 0xC0200000];
-}
-if ($conn['drive'] || $conn['printer']) {
-    $channels[] = ['rdpdr', 0x80000000];
-}
-if ($conn['drive'] || $conn['printer'] || $conn['audio'] || $conn['mic']) { // the server only enables device redirection when rdpsnd exists
-    $channels[] = ['rdpsnd', 0xC0000000];
-}
-$channels[] = ['drdynvc', 0xC0000000];
+// what the connection gives the remote computer, and what of it goes to the computer connected to ($sharing): all, or, to
+// one that sends its data unsigned (see $verify), only what its user ticked for that computer (`unsigned`: {its
+// fingerprint: [names]}; the last one answered, until the computer says which it is)
+$shared  = array_keys(array_filter(['clipboard' => $conn['clipboard'], 'server_folder' => $conn['drive'], 'local_folder' => $conn['drive'],
+    'printer' => $conn['printer'], 'mic' => $conn['mic'], 'camera' => $conn['mic'] && !empty($in['cam'])]));
+$chosen  = array_map(static fn(array $on): array => array_values(array_intersect($shared, array_filter($on, 'is_string'))),
+    array_slice(array_filter((array)($in['unsigned'] ?? []), 'is_array'), -16, null, true));
+$sharing = $chosen !== [] ? $chosen[array_key_last($chosen)] : $shared;
 // RemoteApp: the program's windows (rail channel); on several screens too (the page's one is the primary monitor). With the
 // graphics pipeline as for a desktop (HiDef RemoteApp: each window on a surface of its own, which the page puts where the
 // window is: H.264 and the other codecs), its choice 'auto' (Windows 8.1 / 2012 R2 or later); config.php's
 // 'remoteapp_graphics' => false keeps the bitmaps and drawing orders of before
 $app = (string)($conn['app'] ?? '');
 if ($app !== '') {
-    $channels[] = ['rail', 0xC0200000];
     $conn['gfx'] = Config::get('remoteapp_graphics') === false ? 'off' : 'auto';
 }
 
@@ -657,10 +654,27 @@ $gwOpen = $gw === null ? null : static function (string $target, int $port) use 
         static fn(string $fp, string $sha1 = '') => $pinFor($gw[0], $fp, null, true, $sha1), $consent);
 };
 $redirect = null;                             // a connection broker's redirection being followed: [info, host, ip, the others, TLS scope]
-// (what the shared folder and the clipboard of the session this one replaces counted: see Rdp\Counted::carry)
+// (what the shared folder and the clipboard of the session this one replaces counted, then those of its connections before:
+// see Rdp\Counted::carry)
 $counted = $sess->counted;
-$build = static function () use (&$client, &$dvc, &$rail, &$clip, &$snd, &$drive, &$size, &$redirect, &$localDir, &$watched, $counted, $tr, $conn, $ip, $gw, $gwOpen, $login, $domain, $password, $perf, $channels, $app, $in, $emit, $sid, $user, $scale): void {
+$build = static function () use (&$client, &$dvc, &$rail, &$clip, &$snd, &$drive, &$size, &$redirect, &$localDir, &$watched, &$counted, &$sharing, $tr, $conn, $ip, $gw, $gwOpen, $login, $domain, $password, $perf, $app, $in, $emit, $sid, $user, $scale): void {
     [$w, $h, $mons] = $size;
+    $has      = static fn(string $k): bool => in_array($k, $sharing, true);
+    $devices  = $has('server_folder') || $has('local_folder') || $has('printer');
+    $channels = [];   // channel data is never compressed (no CHANNEL_OPTION_COMPRESS_RDP): only the gateway would need it
+    if ($has('clipboard')) {
+        $channels[] = ['cliprdr', 0xC0200000];
+    }
+    if ($devices) {
+        $channels[] = ['rdpdr', 0x80000000];
+    }
+    if ($devices || $conn['audio'] || $has('mic') || $has('camera')) {   // the server only enables device redirection when rdpsnd exists
+        $channels[] = ['rdpsnd', 0xC0000000];
+    }
+    $channels[] = ['drdynvc', 0xC0000000];
+    if ($app !== '') {
+        $channels[] = ['rail', 0xC0200000];
+    }
     // no bulk compression while guests watch (the connection is made again when one joins) or the connection is recorded:
     // a compressed PDU goes to the page whole, read there, and so to them, the server's Save Session Info too (the Windows
     // account's domain and name, and its automatic reconnection cookie); uncompressed, that one is read here and never sent
@@ -669,7 +683,7 @@ $build = static function () use (&$client, &$dvc, &$rail, &$clip, &$snd, &$drive
         'host' => $conn['host'], 'ip' => $gw === null ? $ip : '', 'port' => $conn['port'], 'lb' => $conn['lb'], 'gateway' => $gwOpen, 'user' => $login, 'domain' => $domain, 'password' => $password,
         'width' => max(200, min($mons ? 32766 : 8192, $w & ~1)), 'height' => max(200, min($mons ? 32766 : 8192, $h)),
         'monitors' => $mons, 'scale' => $mons ? 100 : $scale,
-        'bpp' => $conn['bpp'], 'kbd' => $conn['kbd'], 'audio' => $conn['audio'], 'mic' => $conn['mic'], 'orders' => (bool)Config::get('drawing_orders'), 'gfx' => $conn['gfx'], 'compression' => $zip, 'perf' => $perf, 'security' => $conn['security'],
+        'bpp' => $conn['bpp'], 'kbd' => $conn['kbd'], 'audio' => $conn['audio'], 'mic' => $has('mic'), 'orders' => (bool)Config::get('drawing_orders'), 'gfx' => $conn['gfx'], 'compression' => $zip, 'perf' => $perf, 'security' => $conn['security'],
         'tzBias' => max(-840, min(840, Http::int($in['tz'] ?? 0))), 'clientName' => Rdpdr::CLIENT_NAME, 'channels' => $channels, 'app' => $app,
         'vm' => $conn['vm'] !== '' ? $conn['vm'] . ($conn['vm_enhanced'] ? ';EnhancedMode=1' : '') : '', 'console' => !empty($conn['console']),
         // how TLS went with a computer behind a gateway: remembered for that gateway only (see Client::connect)
@@ -684,8 +698,8 @@ $build = static function () use (&$client, &$dvc, &$rail, &$clip, &$snd, &$drive
     $client->holdInput = isset($in['replaces']) && !empty($in['logon']) && !$password->isEmpty() ? 8.0 : 0.0;
     // the camera with the microphone (one option), if the browser has one; its name in Windows in the language of the page;
     // H.264 when the browser encodes it (about a tenth of the bytes of JPEG)
-    $dvc = new Drdynvc($client, !empty($in['avc']), $conn['mic'], $conn['touch'],
-        $conn['mic'] && !empty($in['cam']) ? (($in['lang'] ?? '') === 'en' ? 'MuDesk camera' : 'Cámara de MuDesk') : null, !empty($in['cam_h264']));
+    $dvc = new Drdynvc($client, !empty($in['avc']), $has('mic'), $conn['touch'],
+        $has('camera') ? (($in['lang'] ?? '') === 'en' ? 'MuDesk camera' : 'Cámara de MuDesk') : null, !empty($in['cam_h264']));
     $client->addChannel($dvc);
     $rail = $app !== '' ? new Rail($client, $app, (string)($conn['app_args'] ?? ''), !empty($in['again']), !empty($in['resume'])) : null;   // it may be running there
     if ($rail) {
@@ -695,21 +709,21 @@ $build = static function () use (&$client, &$dvc, &$rail, &$clip, &$snd, &$drive
         }
     }
     // (which way the clipboard and the files may go: the administrator's, for each connection)
-    $clipBefore = $clip;
-    $clip = $conn['clipboard'] ? new Cliprdr($client, $sid, $conn['name'], $conn['clip_dir'], $conn['files_dir']) : null;
+    $counted = ($clip?->counts() ?? []) + ($drive?->counts() ?? []) + ($counted ?? []) ?: null;   // (the session's limits: see Rdp\Counted::carry)
+    $clip = $has('clipboard') ? new Cliprdr($client, $sid, $conn['name'], $conn['clip_dir'], $conn['files_dir']) : null;
     if ($clip) {
-        $clip->carry($clipBefore ?? $counted);       // (the session's limit: see Rdp\Counted::carry)
+        $clip->carry($counted);
         $client->addChannel($clip);
         // pastes text through the remote clipboard (see Client::pasteText), where this computer's may go there; else typed
         // character by character (before, through the clipboard all the same: the phone keyboard's text, a guest's)
         $client->paster = $clip->takesIn() ? $clip->typeText(...) : null;
     }
-    if ($conn['drive'] || $conn['printer']) {
-        $before = $drive;
-        $client->addChannel($drive = new Rdpdr($client, $user['id'], $conn['drive'], $conn['printer'], Cliprdr::tmpDir($sid), $sid, $conn['name'],
-            ($in['lang'] ?? '') === 'en' ? 'Shared folder' : 'Carpeta compartida',   // in the language of the page
-            $conn['files_dir']));                       // (read only, or write only, for the remote computer)
-        $drive->carry($before ?? $counted);          // (the session's limits: see Rdp\Counted::carry)
+    $drive = !$devices ? null : new Rdpdr($client, $user['id'], $has('server_folder'), $has('printer'), Cliprdr::tmpDir($sid), $sid, $conn['name'],
+        ($in['lang'] ?? '') === 'en' ? 'Shared folder' : 'Carpeta compartida',   // in the language of the page
+        $conn['files_dir'], $has('local_folder'));   // (read only, or write only, for the remote computer)
+    if ($drive) {
+        $drive->carry($counted);
+        $client->addChannel($drive);
         $localDir !== null && $drive->addLocal(...$localDir);   // (this computer's folder, shared before a connection made again)
     }
     $snd = $conn['audio'] ? new Rdpsnd($client) : null;   // (its confirms sent as each block is played: see Rdpsnd::tick)
@@ -724,7 +738,7 @@ $build();
     exit;
 }
 
-$status(['token' => $token, 'trace' => $trace]);
+$status(['token' => $token, 'trace' => $trace] + ($sharing !== $shared ? ['sharing' => $sharing] : []));
 // recorded connection: the page is told (and says so) before anything is shown; no recording, no session
 if (!empty($conn['record'])) {
     Recording::cleanup();
@@ -858,7 +872,8 @@ try {
             $client->t->bytesIn = $client->t->bytesOut = 0;
         }
     };
-    // connected, following a broker's redirections (at most 3 in a row); the bytes of each connection counted
+    // connected, following a broker's redirections (at most 3 in a row), and once more with a computer that gets less, or
+    // more, than what was offered to it (see $verify); the bytes of each connection counted
     $connectTo = static function (callable $verify) use (&$client, &$redirect, &$drive, $build, $follow, $audit, $tally): void {
         // what a computer opened of the shared folder before it sent the client on: closed and audited, as once connected
         $left = static function () use (&$drive): void {
@@ -866,7 +881,7 @@ try {
             $drive?->removeLocal(false);
             $drive?->release();
         };
-        for ($hop = 0; ; ) {
+        for ($hop = $again = 0; ; ) {
             // between a computer that does not answer and the next one it named (up to 32, 8 s each): the session kept alive,
             // its page closed or its end seen. Before, after a minute it no longer counted for its user's limit, and nothing
             // ended it before the last one
@@ -885,24 +900,27 @@ try {
                 $build();
             } catch (ProtocolException $e) {
                 // a broker's computer that cannot be reached (or that the gateway does not reach): the next one it named
-                if (($redirect[3] ?? []) === [] || !in_array($e->key, ['unreachable', 'gateway_denied'], true)) {
-                    throw $e;
+                $next = $e->key !== 'sharing';
+                if ($next ? ($redirect[3] ?? []) === [] || !in_array($e->key, ['unreachable', 'gateway_denied'], true) : $again++ > 3) {
+                    throw $next ? $e : new ProtocolException('Another computer answers each time', 'protocol');   // (one each hop)
                 }
                 if (isset($client->t)) {
                     $tally();
                     $client->disconnect();
                 }
                 $left();
-                [$to, $toIp, $toScope] = array_shift($redirect[3]);
-                Audit::log('rdp_redirect', $audit + ['to' => $to, 'target_ip' => $toIp !== '' ? $toIp : null, 'instead_of' => $redirect[1], 'reason' => $e->key], null, true);
-                $redirect = [$redirect[0], $to, $toIp, $redirect[3], $toScope];
+                if ($next) {
+                    [$to, $toIp, $toScope] = array_shift($redirect[3]);
+                    Audit::log('rdp_redirect', $audit + ['to' => $to, 'target_ip' => $toIp !== '' ? $toIp : null, 'instead_of' => $redirect[1], 'reason' => $e->key], null, true);
+                    $redirect = [$redirect[0], $to, $toIp, $redirect[3], $toScope];
+                }
                 $build();
             }
         }
     };
     // each computer's certificate checked against the one pinned for it, read again each time (a guest's join, a broker's
     // redirection back to a computer already seen)
-    $verify = static function (string $fp, string $sha1 = '') use ($conn, $user, $in, $audit, $sess, &$redirect, $pinFor, $certEnd, $ip, $gw, $poolMain): void {
+    $certify = static function (string $fp, string $sha1 = '') use ($conn, $user, $in, $audit, $sess, &$redirect, $pinFor, $certEnd, $ip, $gw, $poolMain): void {
         $sess->heartbeat();                   // mid-connection: the loop's first one comes 15 s after it
         if ($poolMain !== null && ($redirect === null || strcasecmp($redirect[1], $conn['host']) === 0)) {   // (not one it sent the client to: below)
             // another computer of its balancing group: the certificate an administrator fixed for it only, else its own,
@@ -962,6 +980,33 @@ try {
         } else {
             Audit::log('cert_mismatch', $audit + ['expected' => $vouched ?? $pinned, 'received' => $fp], null, false);
             $certEnd('cert_changed', $fp, $sha1);
+        }
+    };
+    // ... and what goes to it. A computer that sends its data unsigned (Standard RDP Security's level "Low": someone in the
+    // network can pass for it once connected) gets what the connection gives only as its user chose for that computer: not
+    // asked yet, the connection stops before anything of the user is sent and the page asks (in the certificate's dialog
+    // when there is one). What was offered to it not being that, connected again with that only. Before, it had it all: who
+    // was in between used the clipboard, the shared folders, the printer, the microphone and the camera
+    $told   = null;                           // (the computer whose choice was audited last: once, not at each guest's join)
+    $verify = static function (string $fp, string $sha1 = '', bool $unsigned = false) use (&$client, &$redirect, &$sharing, &$ask, &$told, $certify, $certEnd, $shared, $chosen, $conn, $poolMain, $audit, $status): void {
+        // (what the gateway's policy forbids is not asked about)
+        $of   = ['clipboard' => 'clipboard', 'server_folder' => 'drive', 'local_folder' => 'drive', 'printer' => 'printer', 'mic' => '', 'camera' => 'pnp'];
+        $risk = $unsigned ? array_values(array_filter($shared, static fn(string $k): bool => !in_array($of[$k], $client->denied, true))) : [];
+        $ask  = isset($chosen[$fp]) ? [] : $risk;
+        $certify($fp, $sha1);
+        $at = $redirect !== null && strcasecmp($redirect[1], $conn['host']) !== 0 ? $redirect[1] : ($poolMain !== null ? (string)$conn['host'] : null);
+        if ($ask !== []) {
+            $certEnd('rdp_unsigned', $fp, $sha1, $at);
+        }
+        $gets = $risk !== [] ? $chosen[$fp] : $shared;
+        if ($risk !== [] && $told !== $fp) {
+            $told = $fp;
+            Audit::log('unsigned_consent', $audit + ['host' => $at ?? $conn['host'], 'fingerprint' => $fp, 'shared' => array_values(array_intersect($risk, $gets)), 'refused' => array_values(array_diff($risk, $gets))], null, true);
+        }
+        if ($gets !== $sharing) {
+            $sharing = $gets;
+            $status(['sharing' => $sharing]);
+            throw new ProtocolException('Connected again with what this computer gets', 'sharing');
         }
     };
     $connectTo($verify);
@@ -1352,7 +1397,7 @@ try {
 } catch (ProtocolException $e) {
     $reason = $e->key;
     $client->trace?->log('error', ['key' => $e->key, 'message' => $e->getMessage()]);
-    if (in_array($e->key, ['cert_changed', 'cert_new', 'cert_unexpected'], true)) {   // its fingerprints, and which computer when
+    if (in_array($e->key, ['cert_changed', 'cert_new', 'cert_unexpected', 'rdp_unsigned'], true)) {   // its fingerprints, and which computer when
         [$detail, $certSha1, $certHost] = explode(' ', $e->getMessage(), 3) + [1 => '-', 2 => null];   // it is not the connection's own
     }
 } catch (Throwable $e) {
@@ -1379,6 +1424,6 @@ try {
 }
 if ($reason !== 'browser_closed') {
     $emit(Client::F_STATUS, json_encode(['end' => $reason, 'detail' => $detail, 'errorInfo' => $client->errorInfo] + ($certHost !== null ? ['host' => $certHost] : [])
-        + ($certSha1 !== null && $certSha1 !== '-' ? ['sha1' => $certSha1] : [])));
+        + ($certSha1 !== null && $certSha1 !== '-' ? ['sha1' => $certSha1] : []) + ($ask !== [] ? ['ask' => $ask] : [])));
     $flush();
 }

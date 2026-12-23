@@ -5129,7 +5129,7 @@ $st($c1, $dirp($fid(), 79, 0x02, ''));
 $c5Seen[] = [$countOf($c1, 'drive_made'), is_file(MuDesk\Files::root('chantest') . '/tmp1.txt')];
 $countSet($c1, 'drive_lines', 123);
 $c6 = new Rdpdr($client, 'chantest', true, true, $dir);
-$c6->carry($c1);
+$c6->carry($c1->counts());
 MuDesk\Files::remove($dir);
 @mkdir($dir, 0700, true);
 file_put_contents("$dir/print-1", str_repeat('p', 100));
@@ -6654,7 +6654,7 @@ check('clipboard: a list of files audited with every name, each cut to 260 chara
 // that replaces it while it still runs goes on from no fewer than it wrote. Before (1.5.0), from 0 at each connection
 $countSet($k, 'clip_lines', 1999);
 $clSeen = [];
-foreach ([$k, ['clip_lines' => 1999]] as $before) {
+foreach ([$k->counts(), ['clip_lines' => 1999]] as $before) {
     [$kc, $k2, $kf] = $mkClip();
     $k2->carry($before);
     $n = MuDesk\Audit::search(['event' => 'clip_'], 0, 1)['total'];
@@ -7550,8 +7550,9 @@ check('Standard RDP Security: a server in the clear pinned apart (a lowered leve
 // the run, and a computer seen with TLS is refused when it offers Standard RDP Security, rdp_downgrade; a recording's test
 // failed so once on Linux, the server's connection closed after its X.224 answer)
 $legacyPort = static function (int $port): int {
-    Transport::tlsForget("127.0.0.1:$port");
-    Transport::tlsForget("xp.test:$port");
+    foreach (['127.0.0.1', '127.0.0.2', 'xp.test'] as $host) {
+        Transport::tlsForget("$host:$port");
+    }
     return $port;
 };
 $legacy = static function (string $mode, int $method, int $level, string $cert, string $security = 'auto', ?string $tlsBefore = null) use ($cnf, $legacyPort): array {
@@ -16820,6 +16821,130 @@ check('recording in a session, made in the page: started at once (no new connect
      [true, true, null, null, $rsRec2, 'record_page'], [true, true, 'webadmin', true, true, ['P0'], true, true], false], $rsWhy($rsSecond, $rsBody));
 MuDesk\Connections::delete($wu['id'], $rsConn['id']);
 
+// a computer that sends its data unsigned (Standard RDP Security's level "Low": whoever is in the network between can pass
+// for it once connected) gets what the connection gives, the clipboard, the shared folder, a folder of this computer, the
+// printer, the microphone and the camera, only as its user ticked for it (tests/fixtures/legacy_server.php, lure: it goes
+// for all of them): nothing said yet, or for another computer, or something else than a list of names, the session ends
+// before anything of the user is sent and the page asks, with the certificate when it is new; what was not ticked is neither
+// announced nor taken, on its static channels or the dynamic one. One that signs what it sends: all, not asked, whatever is
+// sent with the request. Before, it had all of it at once
+$unStart = static function (int $level, string $mode = 'lure', string ...$at) use ($cnf, $nul, $tmp, $legacyPort): array {   // [process, its lines, port]
+    static $n = 0;                                                             // (a file: PHP waits at an empty pipe on Windows)
+    $f = "$tmp/lure" . ++$n . '.txt';
+    $p = proc_open([PHP_BINARY, __DIR__ . '/fixtures/legacy_server.php', $mode, '2', (string)$level, 'proprietary', $cnf, ...$at], [1 => ['file', $f, 'w'], 2 => ['file', $nul, 'w']], $pipes);
+    for ($i = 0, $h = fopen($f, 'r'); $i < 200 && ($l = fgets($h)) === false; $i++) {
+        usleep(50000);
+        fseek($h, 0, SEEK_CUR);
+    }
+    return [$p, $h, $legacyPort((int)$l)];
+};
+$unConn = static fn(int $port): string => MuDesk\Connections::save($wu['id'], ['host' => '127.0.0.1', 'port' => $port, 'security' => 'auto', 'user' => 'ana',
+    'clipboard' => true, 'drive' => true, 'printer' => true, 'audio' => false, 'mic' => true], null)['id'];
+// a session: [its statuses that matter, the channels announced at each connection, what the computer got]; once connected,
+// $wait's lines of the computer waited for, then a folder of this computer shared, as the page does, then $then
+$unGo = static function (array $srv, string $c, array $more, array $wait = ['dvc mic refused', 'dvc camera refused'], ?callable $then = null) use ($wreq): array {
+    [$sid, $lines, $buf, $said] = [bin2hex(random_bytes(16)), [], '', []];
+    $s    = $wreq('rdp.php?a=stream', json_encode(['c' => $c, 'sid' => $sid, 'w' => 800, 'h' => 600, 'password' => 'Clave-XP-1', 'cam' => true] + $more));
+    stream_set_blocking($s, false);
+    $read = static function (callable $until) use ($s, $srv, &$buf, &$lines): void {
+        for ($end = microtime(true) + 30; microtime(true) < $end && !$until(); usleep(10000)) {
+            $buf .= (string)fread($s, 65536);
+            fseek($srv[1], 0, SEEK_CUR);
+            while (($l = fgets($srv[1])) !== false) {
+                $lines[] = trim($l);
+            }
+        }
+    };
+    $over = static fn(): bool => feof($s);
+    $read(static function () use ($over, &$buf): bool { return $over() || str_contains($buf, '"connected":true'); });
+    if (str_contains($buf, '"connected":true')) {
+        $read(static function () use ($over, &$lines, $wait): bool { return $over() || array_diff($wait, $lines) === []; });
+        MuDesk\Sessions::send($sid, pack('V', 0) . "\x13\x01\x00Fotos");
+        $read(static function () use ($over, &$lines, &$buf): bool { return $over() || in_array('devices LOCAL', $lines, true) || str_contains($buf, '"local_folder":'); });
+        $then !== null && $then($sid, $read, $lines);
+        MuDesk\Sessions::kill($sid);
+    }
+    $read(static function () use ($over, &$lines): bool { return $over() && preg_match('/^(gone|error )/', (string)end($lines)) === 1; });
+    fclose($s);
+    $body = substr($buf, (int)strpos($buf, "\r\n\r\n") + 4);
+    for ($o = 0; $o + 5 <= strlen($body); $o += 5 + $len) {
+        ['t' => $type, 'n' => $len] = unpack('Ct/Vn', $body, $o);
+        $j    = $type === MuDesk\Rdp\Client::F_STATUS ? (array)json_decode(substr($body, $o + 5, $len), true) : [];
+        $said = array_merge($said, isset($j['end']) ? [array_filter(array_intersect_key($j, ['end' => 0, 'detail' => 0, 'ask' => 0, 'host' => 0]))]
+            : array_filter([$j['sharing'] ?? null, isset($j['connected']) ? 'connected' : null, isset($j['local_folder']) ? 'no folder' : null], static fn($x): bool => $x !== null));
+    }
+    $got = array_values(array_unique(preg_grep('/^(info|dvc|clipboard|devices)/', $lines)));
+    sort($got);
+    return [$said, array_map(static fn(string $l): string => substr($l, 9), array_values(preg_grep('/^channels/', $lines))), $got];
+};
+$unAll  = ['clipboard', 'server_folder', 'local_folder', 'printer', 'mic', 'camera'];
+$unCh   = 'cliprdr rdpdr rdpsnd drdynvc';                                    // (every channel there is)
+$unIt   = ['clipboard', 'devices LOCAL', 'devices MUDESK PRN2', 'dvc camera opened', 'dvc mic opened', 'info ana Clave-XP-1'];   // (all it goes for)
+$unKept = str_repeat('ab', 32);                                               // (another computer's fingerprint)
+$unSrv  = $unStart(1);
+$unC    = $unConn($unSrv[2]);
+$askCerts(true);
+$unNew  = $unGo($unSrv, $unC, []);                                            // never seen: its certificate too, in one question
+$unFp   = $unNew[0][0]['detail'] ?? '';
+$unGot  = [$unGo($unSrv, $unC, ['trust' => $unFp]), $unGo($unSrv, $unC, ['unsigned' => [$unKept => $unAll]]),
+    $unGo($unSrv, $unC, ['unsigned' => [$unFp => 'clipboard']]), $unGo($unSrv, $unC, ['unsigned' => 'clipboard'])];
+$askCerts(false);
+$unEnd  = [['end' => 'rdp_unsigned', 'detail' => $unFp, 'ask' => $unAll]];
+check('a computer that sends its data unsigned: asked what it gets before anything of the user is sent, with its new certificate in one question; not answered by an answer for another computer or one that is no list',
+    [$unNew, $unGot], [[[['end' => 'cert_new'] + $unEnd[0]], [$unCh], []],
+        [[$unEnd, [$unCh], []], [$unEnd, [$unCh], []], [$unEnd, [$unCh], []], [$unEnd, [$unCh], []]]]);
+$unNone = $unGo($unSrv, $unC, ['unsigned' => [$unFp => []]]);
+$unTwo  = $unGo($unSrv, $unC, ['unsigned' => [$unKept => [], $unFp => ['local_folder', 'clipboard', 'root', ['mic'], 7]]], ['dvc mic refused', 'dvc camera refused', 'clipboard']);
+$unRest = $unGo($unSrv, $unC, ['unsigned' => [$unFp => ['server_folder', 'printer', 'mic', 'camera'], $unKept => []]], ['dvc mic opened', 'dvc camera opened', 'devices MUDESK PRN2']);
+$unSaid = static fn(int $n): array => array_map(static fn(array $r): array => [$r['host'] ?? null, $r['fingerprint'] ?? null, $r['shared'] ?? null, $r['refused'] ?? null],
+    array_reverse(array_slice(MuDesk\Audit::search(['event' => 'unsigned_consent', 'user' => 'webuser'])['rows'], 0, $n)));
+check('a computer that sends its data unsigned: gets what was ticked for it and nothing else, though it goes for it (its channels neither announced nor taken); connected again when another answer was offered first; the page told what it gets; audited',
+    [$unNone, $unTwo, $unRest, $unSaid(4)],
+    [[[[], 'connected', 'no folder', ['end' => 'killed']], ['drdynvc'], ['dvc camera refused', 'dvc mic refused', 'info ana Clave-XP-1']],
+     [[['clipboard', 'local_folder'], 'connected', ['end' => 'killed']], [$unCh], ['clipboard', 'devices LOCAL', 'dvc camera refused', 'dvc mic refused', 'info ana Clave-XP-1']],
+     [[[], ['server_folder', 'printer', 'mic', 'camera'], 'connected', 'no folder', ['end' => 'killed']], ['drdynvc', 'rdpdr rdpsnd drdynvc'],
+      ['devices MUDESK PRN2', 'dvc camera opened', 'dvc mic opened', 'info ana Clave-XP-1']],
+     [['127.0.0.1', $unFp, [], $unAll], ['127.0.0.1', $unFp, ['clipboard', 'local_folder'], ['server_folder', 'printer', 'mic', 'camera']],
+      ['127.0.0.1', $unFp, ['server_folder', 'printer', 'mic', 'camera'], ['clipboard', 'local_folder']]]]);
+$unHigh = $unStart(2);
+$unHC   = $unConn($unHigh[2]);
+$unWait = ['dvc mic opened', 'dvc camera opened', 'clipboard', 'devices MUDESK PRN2'];
+check('a computer that signs what it sends gets all the connection gives, not asked, also when an answer for another computer was offered first',
+    [$unGo($unHigh, $unHC, [], $unWait), $unGo($unHigh, $unHC, ['unsigned' => [$unFp => ['clipboard']]], $unWait), count($unSaid(9))],
+    [[['connected', ['end' => 'killed']], [$unCh], $unIt], [[['clipboard'], $unAll, 'connected', ['end' => 'killed']], ['cliprdr drdynvc', $unCh], $unIt], 3]);
+// ... sent on by the computer of the connection, which signs, to one that does not: asked about that one, by its name
+$unSends = $unStart(2, 'redirect', '127.0.0.1:0', '127.0.0.2');
+$unTo    = $unStart(1, 'lure', "127.0.0.2:$unSends[2]");
+$unRC    = $unConn($unSends[2]);
+MuDesk\Settings::save(['targets' => ['mode' => 'list', 'list' => ['127.0.0.1', '127.0.0.2']]]);
+$unSent  = [$unGo($unTo, $unRC, [])];
+$unToFp  = $unSent[0][0][0]['detail'] ?? '';
+$unSent[] = $unGo($unTo, $unRC, ['unsigned' => [$unToFp => ['printer']]], ['dvc mic refused', 'dvc camera refused', 'devices PRN2']);
+MuDesk\Settings::save(['targets' => ['mode' => 'list', 'list' => ['127.0.0.1']]]);
+check('a computer that sends its data unsigned, reached by a redirection of one that signs: asked about by its name; gets what was ticked for it, the first one all',
+    [$unSent, $unSaid(1)], [[[[['end' => 'rdp_unsigned', 'detail' => $unToFp, 'host' => '127.0.0.2', 'ask' => $unAll]], [$unCh], []],
+        [[['printer'], $unAll, ['printer'], 'connected', 'no folder', ['end' => 'killed']], [$unCh, 'rdpdr rdpsnd drdynvc'],
+         ['devices PRN2', 'dvc camera refused', 'dvc mic refused', 'info ana Clave-XP-1']]], [['127.0.0.2', $unToFp, ['printer'], array_values(array_diff($unAll, ['printer']))]]]);
+if (here($sockIn, $noSock)) {
+    // ... and connected again when a guest comes: the same as before, not asked nor audited again
+    $unJoin = $unGo($unSrv, $unC, ['unsigned' => [$unFp => ['mic']]], ['dvc mic opened', 'dvc camera refused'], static function (string $sid, callable $read, array &$lines): void {
+        $share = MuDesk\Sessions::share($sid, 'view');
+        $guest = $share !== null ? MuDesk\Sessions::watch($sid, $share['id']) : null;
+        $lines[] = 'guest';
+        $read(static function () use (&$lines): bool { return array_diff(['dvc mic opened', 'dvc camera refused'], array_slice($lines, (int)array_search('guest', $lines, true))) === []; });
+        is_resource($guest) && fclose($guest);
+    });
+    check('a computer that sends its data unsigned: connected again for a guest with what was ticked for it, audited once',
+        [$unJoin[1], $unJoin[2], count($unSaid(9))], [['rdpsnd drdynvc', 'rdpsnd drdynvc'], ['dvc camera refused', 'dvc mic opened', 'info ana Clave-XP-1'], 5]);
+}
+foreach ([$unSrv, $unHigh, $unSends, $unTo] as [$p, $h]) {
+    proc_terminate($p);
+    proc_close($p);
+    fclose($h);
+}
+foreach ([$unC, $unHC, $unRC] as $c) {
+    MuDesk\Connections::delete($wu['id'], $c);
+}
 // isolation between users: a signed-in user (B) never reads, changes, uses nor even learns of another user's (A) data by
 // passing A's identifiers to the gateway (api.php, files.php, rdp.php). B may well know them: a session's id is in every link
 // its owner shares, and ids travel in addresses, logs and screenshots. Each refusal to B is the very answer an identifier

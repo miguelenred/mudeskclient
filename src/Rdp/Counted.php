@@ -17,20 +17,20 @@ trait Counted
     private array $kept = [];
 
     /**
-     * What this session's connection before counted (a guest joining, a broker's late redirection make it again), or the
-     * session this one replaces (Sessions::$counted: the page connected again by itself, after a cut or after its server
+     * What this session's connections before counted (counts(): a guest joining, a broker's late redirection make it again), or
+     * the session this one replaces (Sessions::$counted: the page connected again by itself, after a cut or after its server
      * ended it): it goes on being counted against the limits. Before, counted again from 0 at each, and only within one
      * process: a server that cut the connection again and again had entries and lines without end; in 1.5.0 still so when
      * the server ended the session (its registration went with it), and the clipboard's lines at each connection. Null:
      * neither, nothing to carry.
      */
-    public function carry(self|array|null $before): void
+    public function carry(?array $before): void
     {
         if ($before === null) {
             return;
         }
         foreach ($this->count as $k => $_) {
-            $this->count[$k] = $before instanceof self ? $before->count[$k] : max(0, (int)($before[$k] ?? 0));
+            $this->count[$k] = max(0, (int)($before[$k] ?? 0));
         }
         $this->keep(true);
     }

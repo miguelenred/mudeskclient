@@ -2960,7 +2960,10 @@ async function viewSession(id) {
   endRdp();                                              // a session left by a previous view of this page
   currentRdp = s;
   s.leave = new AbortController();                       // the window's listeners of this view go with it
-  s.leave.signal.addEventListener('abort', () => mainFull.stop());
+  let kit = null, chosen = {}, sharing = null;           // setup's listeners, its options, and what the computer gets of them (null: all)
+  s.leave.signal.addEventListener('abort', () => { mainFull.stop(); kit?.abort(); });
+  // a computer that sends its data unsigned gets only what the user ticked for it (see onState): the page offers that only
+  s.onSharing = (only) => { if (String(only) !== String(sharing)) setup(chosen, only); };
   forgetRdp = () => { extra = {}; s.extra = {}; savePw = null; };
   // the password typed for the session, sealed with the web session's key (see sealPassword): {password_sealed}, or as it
   // was where the page has no WebCrypto (not on HTTPS); whichever it is replaces the other in extra
@@ -3475,19 +3478,29 @@ async function viewSession(id) {
     if (panelOpen === 'wins') showWins();
   };
 
-  /** Enables the features chosen for this session and builds the toolbar. */
-  function setup(opts) {
-    clip = opts.clipboard ? new ClipboardBridge(s, { toast, t, onChange: () => panelOpen === 'clip' && showClip() }, clipHistory,
+  /**
+   * Enables the features chosen for this session and builds the toolbar; again (its listeners put anew) when the computer
+   * connected to gets only some of them: $only, as the gateway names them.
+   */
+  function setup(opts, only = null) {
+    kit?.abort();
+    kit = new AbortController();
+    const { signal } = kit, has = (k) => !only || only.includes(k);
+    [chosen, sharing] = [opts, only];
+    if (panelOpen) toggle(panelOpen, null);
+    s.mic?.stop();
+    s.cam?.stop();
+    clip = opts.clipboard && has('clipboard') ? new ClipboardBridge(s, { toast, t, onChange: () => panelOpen === 'clip' && showClip() }, clipHistory,
       { clip: conn.clip_dir, files: conn.files_dir }) : null;   // (which way they may go: the administrator's)
     s.clipboard = clip;
-    s.audio = opts.audio ? new AudioPlayer(s.maySound) : null;
-    s.mic = opts.mic ? new MicCapture({ send: (data, max, frame, pcm) => s.sendMic(data, max, frame, pcm), onError: (k) => toast(t(k), true, 10000),
+    s.audio = opts.audio ? s.audio || new AudioPlayer(s.maySound) : null;
+    s.mic = opts.mic && has('mic') ? new MicCapture({ send: (data, max, frame, pcm) => s.sendMic(data, max, frame, pcm), onError: (k) => toast(t(k), true, 10000),
       onLive: (on) => { capturing.mic = on; drawCapture(); } }) : null;
     // the camera with the microphone (one option): a program there that uses it turns it on (an empty picture: it could not)
-    s.cam = opts.mic ? new CamCapture({ send: (pic, no, key) => s.sendCam(pic, no, key), fail: (no) => s.sendCam(new Uint8Array(0), no), onError: (k) => toast(t(k), true, 10000),
+    s.cam = opts.mic && has('camera') ? new CamCapture({ send: (pic, no, key) => s.sendCam(pic, no, key), fail: (no) => s.sendCam(new Uint8Array(0), no), onError: (k) => toast(t(k), true, 10000),
       onLive: (on) => { capturing.cam = on; drawCapture(); } }) : null;
     // a folder of this computer, with the shared folder's option (chosen in the Files panel)
-    s.folder = opts.drive ? new LocalFolder({
+    s.folder = opts.drive && has('local_folder') ? new LocalFolder({
       readOnly: conn.files_dir === 'to_remote',          // (files only to the remote computer: nothing written here)
       send: (no, b) => s.sendFolderReply(no, b),
       list: (no, answer, rest) => s.sendFolderList(no, answer, rest),
@@ -3496,9 +3509,9 @@ async function viewSession(id) {
     }) : null;
     if (s.audio || s.mic) {
       const unlock = () => { s.audio?.unlock(); s.mic?.unlock(); s.recorder?.unlock(); };   // touch screens allow sound from pointerup / touchend, not pointerdown
-      for (const type of ['pointerdown', 'pointerup', 'touchend', 'keydown']) root.addEventListener(type, unlock, true);
+      for (const type of ['pointerdown', 'pointerup', 'touchend', 'keydown']) root.addEventListener(type, unlock, { capture: true, signal });
     }
-    const muteBtn = s.audio && barBtn('sound', t('mute'), (e) => {
+    const muteBtn = s.audio && barBtn(s.audio.muted ? 'mute' : 'sound', t(s.audio.muted ? 'unmute' : 'mute'), (e) => {
       s.audio.setMuted(!s.audio.muted);
       const b = e.currentTarget;
       b.replaceChildren(icon(s.audio.muted ? 'mute' : 'sound'));
@@ -3537,7 +3550,7 @@ async function viewSession(id) {
       toast(t(s.touchpad ? 'touchpad_on' : 'touchpad_off'), false, 8000);
     });
     if (padBtn) {
-      let on = false;
+      let on = !!s.touchpad;
       try { on = localStorage.getItem(padKey) === '1'; } catch { /* (as it comes) */ }
       if (on) s.setTouchpad(true);
       padBtn.classList.toggle('on', on);
@@ -3583,12 +3596,12 @@ async function viewSession(id) {
         const p = onPanel(e);
         root.classList.toggle('drop', !p);
         panel.classList.toggle('drop-over', p);
-      });
+      }, { signal });
       root.addEventListener('dragleave', (e) => {
         if (e.relatedTarget && root.contains(e.relatedTarget)) return;
         root.classList.remove('drop');
         panel.classList.remove('drop-over');
-      });
+      }, { signal });
       // files dropped on the remote screen are pasted there (a click on that point and Ctrl+V); elsewhere, only put on the clipboard
       root.addEventListener('drop', (e) => {
         e.preventDefault();
@@ -3599,9 +3612,8 @@ async function viewSession(id) {
         if (!files.length) return;
         if (p && panelOpen !== 'files') toggle('files', showFiles);
         clip.sendFiles(files, p ? null : s.pointOf(e));
-      });
+      }, { signal });
       if (clip.in) {
-        const { signal } = s.leave;
         window.addEventListener('focus', () => clip.syncFromLocal(), { signal });
         // where the user may copy something on this computer (see ClipboardBridge.away): another window, this page outside
         // the remote screen, the clipboard history that the Windows key opens
@@ -3890,6 +3902,23 @@ async function viewSession(id) {
     if (state === 'connecting' || state === 'reconnecting') return box(h('div', { class: 'spinner' }), state === 'connecting' ? t('connecting') : t('reconnecting', info.attempt, S.user.reconnect));
     if (state === 'waking') return box(h('div', { class: 'spinner' }), t('waking'));
     // ended
+    // a computer that sends its data unsigned (Standard RDP Security's level "Low"): what of the connection it gets, ticked by
+    // the user one by one (nothing to begin with), kept for it (its fingerprint) until they open the connection again; with
+    // its certificate, when that is asked about too
+    const list = info.ask?.length && h('div', { class: 'unsigned-list' }, info.ask.map((k) => check(t('unsigned_' + k), { name: k })));
+    const risk = list && [h('p', {}, t('unsigned_text')), list];
+    const go = (more = {}) => {
+      if (list) {
+        const { [info.detail]: _, ...others } = extra.unsigned || {};
+        extra.unsigned = { ...others, [info.detail]: info.ask.filter((k) => list.querySelector(`[name=${k}]`).checked) };   // (the last answered, last)
+      }
+      Object.assign(extra, more);
+      s.start(extra);
+    };
+    if (info.end === 'rdp_unsigned') {
+      return box(h('h2', {}, info.host ? t('r_rdp_unsigned_host', info.host) : t('r_rdp_unsigned')), risk,
+        h('div', { class: 'row end' }, btn(t('cancel'), closeTab), btn(t('connect'), () => go(), 'primary')));
+    }
     // a certificate: never seen (the user compares its fingerprints and trusts it), changed, or not the one set in the connection
     // (no way on but its maker's); its SHA-1 as Windows shows it
     if (['cert_new', 'cert_changed', 'cert_unexpected'].includes(info.end)) {
@@ -3898,17 +3927,18 @@ async function viewSession(id) {
       // an administrator trusts it for every user of this computer when he ticks it (a renewed one in place of the one fixed:
       // only so). Before, ticked already: one accepted without a thought (a computer an imported file named) was fixed for all
       const all = S.user.role === 'admin' && !info.host && h('input', { type: 'checkbox', checked: info.end === 'cert_unexpected', disabled: info.end === 'cert_unexpected' });
+      const none = info.end === 'cert_unexpected' && !all;
       return box(h('h2', {}, info.host ? t(`r_cert_${k}_host`, info.host) : t(`r_cert_${k}`)), h('p', {}, t(`cert_${k}_text`)), prints,
-        all && h('label', { class: 'check' }, all, t('cert_all')),
-        h('div', { class: 'row end' }, info.end === 'cert_unexpected' && !all ? btn(t('close'), closeTab, 'primary')
-          : [btn(t('cancel'), closeTab), btn(t('accept_cert'), () => { extra.trust = info.detail; extra.trust_all = !!all?.checked; s.start(extra); }, 'primary')]));
+        all && h('label', { class: 'check' }, all, t('cert_all')), !none && risk,
+        h('div', { class: 'row end' }, none ? btn(t('close'), closeTab, 'primary')
+          : [btn(t('cancel'), closeTab), btn(t('accept_cert'), () => go({ trust: info.detail, trust_all: !!all?.checked }), 'primary')]));
     }
     if (info.end === 'gateway_auth' && conn.gw_user && !conn.has_gw_pass) return askGwCredentials();   // (the gateway's own account's)
     if (['auth_failed', 'gateway_auth'].includes(info.end) && !conn.has_pass && !(info.end === 'gateway_auth' && conn.gw_user)) return askCredentials();   // (the gateway's: the same password)
     const ei = info.errorInfo && t('ei_' + info.errorInfo) !== 'ei_' + info.errorInfo ? t('ei_' + info.errorInfo) : null;
     const msg = ei || (info.end === 'conn_in_use' && info.by ? t('r_conn_in_use_by', info.by, new Date(info.since).toLocaleTimeString(getLang(), { hour: '2-digit', minute: '2-digit' }))
       : t('r_' + info.end) !== 'r_' + info.end ? t('r_' + info.end) : t('disconnected'));
-    const again = btn(t('reconnect'), () => s.start(extra), 'primary');
+    const again = btn(t('reconnect'), () => { delete extra.unsigned; s.start(extra); }, 'primary');   // (opened again: asked again)
     box(h('h2', {}, t('disconnected')), h('p', {}, msg), h('div', { class: 'row end' }, btn(t('close'), closeTab), again));
     again.focus();                                       // (the keyboard was left on the remote screen, with nothing behind it)
   }

@@ -238,8 +238,9 @@ final class Client
     // ------------------------------------------------------------------ connection sequence
 
     /**
-     * @param callable(string, string):void $verifyCert receives the SHA-256 certificate fingerprint and its SHA-1 (as Windows shows
-     *                                          a certificate; '' for Standard RDP Security's key); throw to abort
+     * @param callable(string, string, bool):void $verifyCert receives the SHA-256 certificate fingerprint and its SHA-1 (as Windows
+     *                                          shows a certificate; '' for Standard RDP Security's key), and whether the server sends
+     *                                          its data unsigned (that security's level below 2); throw to abort
      */
     /**
      * RDP_PRECONNECTION_PDU_V2 (MS-RDPEPS 2.2.1.2): cbSize, Flags 0, Version 2, Id, cchPCB and the UTF-16 text with its
@@ -416,12 +417,13 @@ final class Client
         if ($val === 0) {
             // Standard RDP Security: the server's key pinned as a certificate is (the SHA-256 of its modulus and exponent, each
             // with its length: before, "n \0 e" let another modulus and exponent give the same string, and so the same pin)
-            $key = RdpSecurity::publicKey($this->serverSec[2]);
-            $this->certFingerprint = RdpSecurity::pin($key[0], $key[1], $this->serverSec[3] < 2);   // (see RdpSecurity::pin)
+            $key      = RdpSecurity::publicKey($this->serverSec[2]);
+            $unsigned = $this->serverSec[3] < 2;
+            $this->certFingerprint = RdpSecurity::pin($key[0], $key[1], $unsigned);   // (see RdpSecurity::pin)
             $this->rdpSecurity     = [1 => '40-bit', 2 => '128-bit', 8 => '56-bit', 0x10 => 'FIPS'][$this->serverSec[0]] ?? 'unknown';
             $this->trace?->log('rdp security', ['method' => $this->rdpSecurity,
                 'level' => $this->serverSec[3], 'key_bits' => strlen($key[0]) * 8, 'fingerprint' => $this->certFingerprint]);
-            $verifyCert($this->certFingerprint, '');
+            $verifyCert($this->certFingerprint, '', $unsigned);
             // (no TLS shared, and this instead: next time TLS 1.0 at once, then this, not TLS 1.2 first each time. Before,
             // said before this was tried: one handshake cut kept everybody a day out of a computer with TLS 1.2 only)
             $this->tlsLegacy && Transport::tlsWorked($tlsKey, 'none');

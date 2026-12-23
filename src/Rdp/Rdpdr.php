@@ -116,11 +116,13 @@ final class Rdpdr implements Channel
      * $driveName: the shared folder's name in the session, in the user's language (8-bit text: accents are left out).
      * $filesDir: which way the connection's files may go (Connections::DIRECTIONS): only to the remote computer, its folders
      * (this server's and the browser's) are read only for it; only from it, write only (no file read). See way().
+     * $folder: whether a folder of this computer may be shared from the browser (null: as the shared folder, $drive).
      */
     public function __construct(private Client $c, private string $uid, private bool $drive, private bool $printer, private string $printDir,
                                 private string $sid = '', private string $conn = '', private string $driveName = 'Carpeta compartida',
-                                private string $filesDir = 'both')
+                                private string $filesDir = 'both', private ?bool $folder = null)
     {
+        $this->folder  ??= $drive;
         $this->driveName = trim((string)preg_replace('/[^\x20-\x7E]+/', '', $driveName)) ?: 'MuDesk';
         $this->root  = Files::root($uid);
         $this->quota = Files::quotaLeft($uid) === PHP_INT_MAX ? PHP_INT_MAX : 0;
@@ -161,7 +163,8 @@ final class Rdpdr implements Channel
             case 0x496E: // server announce
                 $this->restart();
                 $this->drive   = $this->drive && !in_array('drive', $this->c->denied, true);       // (forbidden by the
-                $this->printer = $this->printer && !in_array('printer', $this->c->denied, true);   // gateway's policy)
+                $this->folder  = $this->folder && !in_array('drive', $this->c->denied, true);      // gateway's policy)
+                $this->printer = $this->printer && !in_array('printer', $this->c->denied, true);
                 // answered in the server's version when it is older than ours (1.10: Windows XP, Server 2003), with an id
                 // the client makes up there: such a server gives none of its own (0xFFFFFFFF) and confirms only one the
                 // client made. Before, 1.12 and their 0xFFFFFFFF: never confirmed, no device announced, no shared drive
@@ -218,13 +221,13 @@ final class Rdpdr implements Channel
             $data   = pack('VVVVVV', 0, 0, 0, strlen($driver), strlen($name), 0) . $driver . $name;
             $list[] = pack('VV', 0x04, self::PRINTER) . str_pad('PRN2', 8, "\0") . pack('V', strlen($data)) . $data;
         }
-        if ($this->drive && $this->local !== null && !isset($this->accepted[self::LOCAL])) {
+        if ($this->folder && $this->local !== null && !isset($this->accepted[self::LOCAL])) {
             $list[] = $this->localEntry();
         }
         if ($list) {
             $this->send(0x4441, pack('V', count($list)) . implode('', $list));
-            $this->listSent = true;
         }
+        $this->listSent = true;                    // (nothing to announce yet too: a folder of this computer shared later goes on its own)
     }
 
     /**
@@ -271,13 +274,12 @@ final class Rdpdr implements Channel
 
     /**
      * A folder of this computer chosen in the browser (its name; read only where the browser cannot write it): announced
-     * now, or with the devices when the server asks for them. Only with the shared folder's option (and the gateway's
+     * now, or with the devices when the server asks for them. Only where one may be shared ($folder, and the gateway's
      * policy that allows drives); one at a time, a new one in place of the one before. Returns whether it was taken.
      */
     public function addLocal(string $name, bool $readonly): bool
     {
-        $allowed = $this->drive && !in_array('drive', $this->c->denied, true);
-        if (!$allowed) {
+        if (!$this->folder || in_array('drive', $this->c->denied, true)) {
             return false;
         }
         $this->removeLocal();

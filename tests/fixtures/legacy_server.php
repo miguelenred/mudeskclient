@@ -23,9 +23,13 @@ if (PHP_SAPI !== 'cli' && PHP_SAPI !== 'phpdbg') {
 // twicemic: as twice, the client's static channels given their ids and, on its dynamic channel, the microphone opened as
 // Windows does when a program records (MS-RDPEAI: 44.1 kHz mono, 441 frames a packet); then what the client sends is read
 // until it closes, and the microphone's audio counted.
-//   php legacy_server.php <mode> <method 1|2|8|16> <level 1|2|3> <cert proprietary|x509> <openssl.cnf>
+// lure: as twicemic, any number of connections; it goes for everything a session may give it: the clipboard, the shared
+// folders and the printer on their static channels (on ids never given, those the client did not announce), and the
+// microphone and the camera on the dynamic one. [redirect to]: redirect's address, sent at up to three connections.
+//   php legacy_server.php <mode> <method 1|2|8|16> <level 1|2|3> <cert proprietary|x509> <openssl.cnf> [listen on] [redirect to]
 // Prints its port, then: "x224 <requested protocols|none>", "methods 0x..", "info <user> <password>", "license reply
-// <encrypted|plain>", "confirm ok", "input <hex>", "mic <bytes of a packet of audio>" or "error <what>".
+// <encrypted|plain>", "confirm ok", "input <hex>", "mic <bytes of a packet of audio>" or "error <what>"; lure: "channels
+// <static ones announced>", "dvc <mic|camera> <opened|refused>", "clipboard" (it answered), "devices <names announced>", "gone".
 use MuDesk\Rdp\{Der, RdpSecurity, Reader};
 use MuDesk\Text;
 
@@ -33,7 +37,10 @@ require __DIR__ . '/../../src/bootstrap.php';
 
 [, $mode, $method, $level, $certType, $cnf] = $argv;
 [$method, $level] = [(int)$method, (int)$level];
-$twice = $mode === 'twice' || $mode === 'twicemic';
+$lure  = $mode === 'lure';
+$opens = $mode === 'twicemic' || $lure;
+$twice = $mode === 'twice' || $opens || isset($argv[7]);
+$most  = $lure ? 100 : 3;
 ini_set('display_errors', 'stderr');
 $o   = ['config' => $cnf, 'private_key_bits' => 1024, 'digest_alg' => 'sha256'];
 $key = openssl_pkey_new($o);
@@ -48,7 +55,7 @@ if ($certType === 'x509') {                                  // version 2: a cha
     $blob = 'RSA1' . pack('VVV', strlen($mod), strlen($n) * 8, strlen($n) - 1) . strrev(str_pad($e, 4, "\0", STR_PAD_LEFT)) . $mod;
     $cert = pack('VVVvv', 1, 1, 1, 6, strlen($blob)) . $blob . pack('vv', 8, 72) . str_repeat("\0", 72);
 }
-$srv = stream_socket_server('tcp://127.0.0.1:0');
+$srv = stream_socket_server('tcp://' . ($argv[6] ?? '127.0.0.1:0'));
 echo substr((string)strrchr((string)stream_socket_get_name($srv, false), ':'), 1), "\n";
 
 $read = static function ($c, int $n): string {
@@ -91,7 +98,7 @@ $sdrq = static function (string $p): array {
 };
 $sdin = static fn(int $ch, string $d): string => $tpkt("\x02\xf0\x80\x68\x00\x01" . pack('n', $ch) . "\x70" . $perLen(strlen($d)) . $d);
 
-for ($conn = 0; $conn < 3 && ($c = @stream_socket_accept($srv, 30)); $conn++) {   // (tlsfail: TLS 1.2, TLS 1.0, then without TLS)
+for ($conn = 0; $conn < $most && ($c = @stream_socket_accept($srv, 30)); $conn++) {   // (tlsfail: TLS 1.2, TLS 1.0, then without TLS)
     stream_set_timeout($c, $twice ? 60 : 10);              // (twice: the test acts in the session meanwhile, on a busy computer too)
     try {
         // X.224 Connection Request: its RDP_NEG_REQ, if any
@@ -123,10 +130,10 @@ for ($conn = 0; $conn < 3 && ($c = @stream_socket_accept($srv, 30)); $conn++) { 
         $serverRandom = random_bytes(32);
         $secData = ['none' => pack('vvVV', 0x0C02, 12, 0, 0), 'noblock' => ''][$mode]
             ?? pack('vvVVVV', 0x0C02, 20 + 32 + strlen($cert), $method, $level, 32, strlen($cert)) . $serverRandom . $cert;
-        // twicemic: the client's static channels (its Client Network Data: u32 count, then 8-byte names and u32 options) given
+        // twicemic, lure: the client's static channels (its Client Network Data: u32 count, then 8-byte names and u32 options) given
         // ids from 1004 on, in its order; otherwise none
         $names = [];
-        for ($q = 0; $mode === 'twicemic' && ($q = strpos($ci, "\x03\xc0", $q)) !== false; $q++) {
+        for ($q = 0; $opens && ($q = strpos($ci, "\x03\xc0", $q)) !== false; $q++) {
             $nc = strlen($ci) >= $q + 8 ? unpack('V', $ci, $q + 4)[1] : -1;
             if ($nc >= 0 && $nc <= 31 && unpack('v', $ci, $q + 2)[1] === 8 + 12 * $nc && strlen($ci) >= $q + 8 + 12 * $nc) {
                 for ($i = 0; $i < $nc; $i++) {
@@ -135,6 +142,7 @@ for ($conn = 0; $conn < 3 && ($c = @stream_socket_accept($srv, 30)); $conn++) { 
                 break;
             }
         }
+        $lure && print('channels ' . implode(' ', $names) . "\n");
         $ids     = array_map(static fn(int $i): int => 1004 + $i, array_keys($names));
         $netIds  = pack('v*', ...$ids) . (count($ids) % 2 ? "\0\0" : '');
         $blocks  = pack('vvV', 0x0C01, 8, 0x00080004) . pack('vvvv', 0x0C03, 8 + strlen($netIds), 1003, count($ids)) . $netIds . $secData;
@@ -171,7 +179,7 @@ for ($conn = 0; $conn < 3 && ($c = @stream_socket_accept($srv, 30)); $conn++) { 
         $u16 = static fn(int $at, int $len): string => Text::fromUtf16(substr($info, $at, $len));
         echo 'info ', $u16(18 + $cbD + 2, $cbU), ' ', $u16(18 + $cbD + 2 + $cbU + 2, $cbP), "\n";
         if ($mode === 'redirect' || $mode === 'redir0c00') {   // Standard Security Server Redirection: to another address
-            $addr = Text::toUtf16('10.9.8.7') . "\0\0";
+            $addr = Text::toUtf16($argv[7] ?? '10.9.8.7') . "\0\0";
             $red  = pack('vvVV', 0x0400, 12 + 4 + strlen($addr), 77, 0x1) . pack('V', strlen($addr)) . $addr;
             if ($mode === 'redir0c00') {
                 [$sig, $enc] = $sec->encrypt($red, true);
@@ -222,10 +230,23 @@ for ($conn = 0; $conn < 3 && ($c = @stream_socket_accept($srv, 30)); $conn++) { 
             // the formats (16-bit PCM, 44.1 kHz mono) and the open (441 frames a packet: 882 bytes)
             $dvcId = $ids[$dvcId];
             $wave  = pack('vvVVvvv', 1, 1, 44100, 88200, 2, 16, 0);
+            $say = static function (int $ch, string $d) use ($c, $sdin, $level, $sec): void {
+                $d = pack('VV', strlen($d), 3) . $d;             // (CHANNEL_FLAG_FIRST | CHANNEL_FLAG_LAST)
+                fwrite($c, $sdin($ch, $level === 1 ? pack('vv', 0, 0) . $d : $sec->seal(0, $d)));
+            };
             foreach (["\x10\x07AUDIO_INPUT\0", "\x30\x07" . pack('CV', 1, 1), "\x30\x07" . pack('CVV', 2, 1, 0) . $wave,
                 "\x30\x07" . pack('CVV', 3, 441, 0) . $wave] as $dvc) {
-                $chData = pack('VV', strlen($dvc), 3) . $dvc;    // (CHANNEL_FLAG_FIRST | CHANNEL_FLAG_LAST)
-                fwrite($c, $sdin($dvcId, $level === 1 ? pack('vv', 0, 0) . $chData : $sec->seal(0, $chData)));
+                $say($dvcId, $dvc);
+            }
+            $at = array_combine($names, $ids);
+            if ($lure) {
+                $say($dvcId, "\x10\x08RDCamera_Device_Enumerator\0");
+                $say($at['cliprdr'] ?? 1104, pack('vvV', 1, 0, 0));   // CLIPRDR: Monitor Ready, then its text asked for
+                $say($at['cliprdr'] ?? 1104, pack('vvVV', 4, 0, 4, 13));
+                $dr = $at['rdpdr'] ?? 1105;                      // RDPDR: Server Announce, its capabilities, Client ID Confirm
+                $say($dr, pack('vvvvV', 0x4472, 0x496E, 1, 12, 1));
+                $say($dr, pack('vvvv', 0x4472, 0x5350, 0, 0));
+                $say($dr, pack('vvvvV', 0x4472, 0x4343, 1, 12, 1));
             }
             // what the client sends, decrypted in order until it closes: each packet of the microphone's audio (an Audin
             // Data PDU, 0x06, in a dynamic channel Data PDU) counted
@@ -233,6 +254,7 @@ for ($conn = 0; $conn < 3 && ($c = @stream_socket_accept($srv, 30)); $conn++) { 
                 try {
                     $in = $pdu($c);
                 } catch (RuntimeException) {
+                    $lure && print("gone\n");
                     break;
                 }
                 if ($in[0] === "\x03") {
@@ -240,15 +262,21 @@ for ($conn = 0; $conn < 3 && ($c = @stream_socket_accept($srv, 30)); $conn++) { 
                     [, $d]    = $sec->open($d);
                     if ($ch === $dvcId && strlen($d) > 11 && substr($d, 8, 3) === "\x30\x07\x06") {
                         echo 'mic ', strlen($d) - 11, "\n";
+                    } elseif ($lure && $ch === $dvcId && strlen($d) >= 14 && $d[8] === "\x10") {   // a Create Response's status
+                        echo 'dvc ', $d[9] === "\x07" ? 'mic' : 'camera', unpack('V', $d, 10)[1] === 0 ? " opened\n" : " refused\n";
+                    } elseif ($lure && $ch === ($at['cliprdr'] ?? 0)) {
+                        echo "clipboard\n";
+                    } elseif ($lure && $ch === ($at['rdpdr'] ?? 0) && substr($d, 8, 4) === pack('vv', 0x4472, 0x4441)) {   // Device List Announce
+                        for ($i = unpack('V', $d, 12)[1], $o = 16, $dev = []; $i > 0; $i--, $o += 20 + unpack('V', $d, $o + 16)[1]) {
+                            $dev[] = rtrim(substr($d, $o + 8, 8), "\0");
+                        }
+                        echo 'devices ', implode(' ', $dev), "\n";
                     }
                 } elseif (ord($in[0]) & 0x80) {
                     $sec->fastOpen(substr($in, ord($in[1]) & 0x80 ? 3 : 2), false);
                 }
             }
             @fclose($c);
-            if ($conn > 1) {
-                break;
-            }
             continue;
         }
         // the client's fast-path input, decrypted
@@ -260,7 +288,7 @@ for ($conn = 0; $conn < 3 && ($c = @stream_socket_accept($srv, 30)); $conn++) { 
         echo 'error ', $t->getMessage(), "\n";
     }
     @fclose($c);
-    if (!$twice || $conn > 1) {
+    if (!$twice) {
         break;                                          // (a connection refused or failed TLS above went on to the next one)
     }
 }

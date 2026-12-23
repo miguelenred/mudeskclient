@@ -99,9 +99,10 @@ export class AudioPlayer {
   constructor() {
     this.ctx = null;
     this.formats = [];
-    this.next = 0;
-    this.micFmt = null;                                  // a recording played: the user's microphone, heard with the session
+    this.next = 0;                                       // each line: when its next piece starts,
+    this.micFmt = null;                                  // (a recording played: the user's microphone, heard with the session)
     this.micNext = 0;
+    this.playing = { next: new Map(), micNext: new Map() };   // and its pieces not ended yet: source => when it starts
     this.out = null;                                     // where it plays (a recording made in the page: its own line), else the speakers
     this.muted = false;
   }
@@ -131,7 +132,12 @@ export class AudioPlayer {
     if (this.micFmt && !this.muted && this.ctx?.state === 'running') this.#play(this.micFmt, d, 'micNext');
   }
 
-  /** Decoded and played right after the piece before on its own line (`cursor`), or soon after a lag. */
+  /**
+   * Decoded and played right after the piece before on its own line (`cursor`), or soon after a lag; when half a second
+   * waits already (or two pieces as long as this one: some servers send them of seconds), in place of it. Before, over it:
+   * a burst of sound was heard several times at once, and all of it stayed in memory until it ended (128 MB from a hostile
+   * server, 512 MB).
+   */
   #play(fmt, bytes, cursor) {
     let buf;
     try {
@@ -143,17 +149,35 @@ export class AudioPlayer {
       return;
     }
     const now = this.ctx.currentTime;
-    if (this[cursor] < now + 0.02 || this[cursor] > now + 0.5) this[cursor] = now + 0.06;   // start or resync after lag
-    const src = this.ctx.createBufferSource();
+    if (this[cursor] < now + 0.02) this[cursor] = now + 0.06;   // start or resync after lag
+    else if (this[cursor] > now + Math.max(0.5, 2 * buf.duration)) this.#cut(cursor, this[cursor] = now + 0.06);
+    const src = this.ctx.createBufferSource(), line = this.playing[cursor];
     src.buffer = buf;
     src.connect(this.out ?? this.ctx.destination);
+    src.onended = () => line.delete(src);
     src.start(this[cursor]);
+    line.set(src, this[cursor]);
     this[cursor] += buf.duration;
+  }
+
+  /** What a line has left to play, left out from `at` on (its context's time). */
+  #cut(cursor, at) {
+    const line = this.playing[cursor];
+    for (const [src, start] of line) {
+      src.stop(at);
+      if (start < at) continue;                          // (it plays: until then)
+      src.disconnect();
+      line.delete(src);
+    }
   }
 
   setMuted(m) {
     this.muted = m;
-    if (m) this.next = this.micNext = 0;
+    if (!m) return;
+    for (const cursor of ['next', 'micNext']) {
+      this.#cut(cursor, 0);
+      this[cursor] = 0;
+    }
   }
 
   /** The page is done with it: its audio context closed (browsers keep only so many). */

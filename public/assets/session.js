@@ -106,7 +106,7 @@ const LEFT = { px: 'drawing: orders past 150 desktops, 4,096 new bitmaps or thei
 // pixel, or of none, went uncounted (65,535 pattern brushes of 1 x 1 in an update of 65 KB: 9 s of the page)
 const WORK = { fill: 4, invert: 4, copy: 12, mem: 10, pattern: 15, text: 5, rect: 5, window: 15, desktop: 15, pointer: 800 };
 const RAIL_RECTS = 1024;                                 // visible parts of a RemoteApp's windows, one by one, at most (then each window's whole)
-const REC_BACKLOG = 32 << 20;                            // bytes of a recording made in the page waiting to go, at most
+const REC_BACKLOG = 256 << 20;                           // bytes of a recording made in the page waiting to go, at most (27 minutes at 1080p)
 const CAM_QUEUE = 30;                                    // the camera's H.264 pictures waiting to go at most (about a second)
 const LANE_SMALL = 1 << 16;                              // bytes of the folder's answers out together through the service (see #lanePump)
 /** The out-of-order lane: what waits to go, how many are out and their bytes (out: told by the worker, through the WebSocket service). */
@@ -639,7 +639,11 @@ export class RdpSession {
     if (s.local_folder === 'refused') this.folder?.refused();   // no shared folder in this session (or the gateway's policy)
     // recorded (by the connection, an administrator, or its user): said; who started it ('policy', 'admin', 'owner'); a
     // recording started in the session that could not be written
-    if ('recording' in s && !this.replay) this.onRecording?.(!!s.recording, s.record_by || null, s.record_error || null);
+    if ('recording' in s && !this.replay) {
+      this.recBy = s.record_by || null;
+      // (the end of one stopped for the upload, sent whole: said then, see #sendRec)
+      this.onRecording?.(!!s.recording, this.recBy, s.record_error === 'record_page' && this.recorder?.full ? null : s.record_error || null);
+    }
     // one started in the session: made in this page, the gateway's number for it in record_video; stopped, the rest sent
     if ('recording' in s && !this.replay && !this.guest) {
       if (s.recording && s.record_video && this.recorder?.gen !== s.record_video) {
@@ -1493,13 +1497,18 @@ export class RdpSession {
    */
   /**
    * A piece of the recording made in this page, on the out-of-order lane: one at a time, in order. More than REC_BACKLOG
-   * bytes waiting (an upload slower than the video, the network gone): given up, the recording ends whole up to there.
+   * bytes waiting (an upload slower than the video): no more is recorded, its user told, and what waits still goes (before,
+   * it was left out). The page says it records until all of it is there, as the gateway does.
    */
   #sendRec(m) {
     if (!this.token || this.guest) return;
     this.lane.rec.push(m);
     this.lane.recWait = false;                           // (one that did not get there goes again now, ahead of this one)
-    if (this.lane.rec.reduce((n, x) => n + x.length, 0) > REC_BACKLOG) this.#recGiveUp();
+    if (this.recorder && !this.recorder.done && this.lane.rec.reduce((n, x) => n + x.length, 0) > REC_BACKLOG) {
+      this.recorder.full = true;
+      this.recorder.stop();
+      this.onRecording?.(true, this.recBy, 'record_slow');
+    }
     this.#lanePump();
   }
 

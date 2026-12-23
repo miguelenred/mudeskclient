@@ -90,6 +90,7 @@ export class PageRecorder {
   constructor({ session, gen, send, sound = false }) {
     Object.assign(this, { s: session, gen, send, sound });
     this.n = 0;                                          // pieces made
+    this.full = false;                                   // stopped by the page: too much of it waiting to go (see RdpSession#sendRec)
     this.chain = Promise.resolve();                      // pieces sent in order (each Blob read in turn)
     this.done = false;
     this.mr = null;
@@ -247,10 +248,12 @@ export class PageRecorder {
 
   /**
    * Given up (its pieces could not reach the gateway): it stops at once and says so with REC_FAILED as the next piece
-   * (the gateway, finding one missing, ends the recording whole up to it).
+   * (the gateway, finding one missing, ends the recording whole up to it), also when its last one was made already.
    */
   abandon() {
-    if (this.sentLast) return;
+    if (this.gone) return;
+    this.gone = true;
+    this.full = this.sentLast = false;
     if (this.mr) { this.mr.ondataavailable = this.mr.onstop = this.mr.onerror = null; try { if (this.mr.state !== 'inactive') this.mr.stop(); } catch { /* already stopped */ } }
     this.#release();
     this.done = true;
@@ -259,8 +262,7 @@ export class PageRecorder {
 
   /** The session ended (the gateway closed the recording): nothing more is sent. */
   dispose() {
-    this.done = true;
-    this.sentLast = true;
+    this.done = this.sentLast = this.gone = true;
     if (this.mr) { this.mr.ondataavailable = this.mr.onstop = this.mr.onerror = null; try { if (this.mr.state !== 'inactive') this.mr.stop(); } catch { /* already stopped */ } }
     this.#release();
   }

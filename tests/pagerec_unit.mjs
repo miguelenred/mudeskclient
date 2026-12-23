@@ -230,10 +230,22 @@ const read = (m) => {
   r4.abandon();
   await settle();
   const abandoned = sent4.map((s) => [s.n, s.flags, s.bytes].join(':'));
+  // ... also once stopped, its last piece made (what waited after a stop did not get there): the gateway knows, once
+  const sent5 = [];
+  const r5 = new PageRecorder({ session, gen: 7, send: (m) => sent5.push(read(m)) });
+  r5.start();
+  recorders.at(-1).give('E');
+  r5.stop();
+  await settle();
+  r5.abandon();
+  r5.abandon();
+  await settle();
+  const late = sent5.map((s) => s.flags).join();
   check('page recording: a browser that cannot record says so at once; one that fails while recording sends REC_FAILED; the session over: nothing more; given up by the page: REC_FAILED next, nothing after',
     JSON.stringify(cannot) === JSON.stringify([false, true, 1, REC_FIRST | REC_FAILED, 0, JSON.stringify({ mime: '', w: 0, h: 0, sound: false })])
-      && failed.join() === `0:${REC_FIRST}:A,1:${REC_FAILED}:` && sent3.length === 0 && abandoned.join() === `0:${REC_FIRST}:C,1:${REC_FAILED}:`,
-    JSON.stringify({ cannot, failed, sent3: sent3.length, abandoned }));
+      && failed.join() === `0:${REC_FIRST}:A,1:${REC_FAILED}:` && sent3.length === 0 && abandoned.join() === `0:${REC_FIRST}:C,1:${REC_FAILED}:`
+      && late.endsWith(`,${REC_LAST},${REC_FAILED}`),
+    JSON.stringify({ cannot, failed, sent3: sent3.length, abandoned, late }));
 }
 
 {

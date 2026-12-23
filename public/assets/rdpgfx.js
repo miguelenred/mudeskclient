@@ -666,6 +666,12 @@ const MSG_SCREENS = 16;
 // what a new surface, a mapping or a change of output counts in that at least (some 8,000 of them in a message for a
 // 1920 x 1080 page). Before, nothing: 45 bytes from a server made 4,000 desktops of another size, one after another
 const OP_PX = 4096;
+// ... and an H.264 picture: its decoder's start, some milliseconds and hundreds of kilobytes (one for each new surface)
+const AVC_PX = 1 << 18;
+// the pieces of a message, at most: its PDUs, valid or not, known or not, and each rectangle or place of a fill or a copy
+// (some 5 microseconds of the page each; a bitmap cached, 4: a canvas of its own). Before, those of a pixel, of none or
+// refused counted as nothing: millions in a message
+const PIECES_MAX = 1 << 15;
 // surfaces with an H.264 decoder of their own, at most (a monitor's, a RemoteApp window's): past it, the one used least
 // lately is closed (its next picture asked for whole). Before, any number: 2,000 surfaces of 1 x 1 had 2,000 decoders
 const AVC_MAX = 8;
@@ -695,6 +701,8 @@ export class GfxPipeline {
     this.stats = null;                              // diagnostic mode: message and codec counts
     this.spent = 0;                                 // pixels the message being read drew so far, and its most (see MSG_SCREENS)
     this.budget = 0;
+    this.pieces = 0;                                // ... and its pieces (see PIECES_MAX)
+    this.over = null;                               // past either: the error that said it
     this.resets = 0;                                // the message's changes of output (the first one is free)
     this.videos = new Map();                        // surfaces with an H.264 decoder, the one used least lately first (AVC_MAX)
   }
@@ -712,6 +720,9 @@ export class GfxPipeline {
     if (!this.queue.length) for (const r of this.idlers.splice(0)) r();
   }
 
+  /** A mark after every operation given so far: the page says when it gets to it (stream-worker.js's flow). */
+  mark() { this.#out({ op: 'mark' }); }
+
   /** Once every operation given so far went out (the video frames being decoded among them). */
   idle() {
     return this.queue.length ? new Promise((r) => this.idlers.push(r)) : Promise.resolve();
@@ -719,17 +730,25 @@ export class GfxPipeline {
 
   /** One message of the graphics channel (RDP_SEGMENTED_DATA). */
   onData(u8) {
+    this.spent = this.pieces = this.resets = 0;
+    this.over = null;
     const data = this.zgfx.decompress(u8);
     const dv = new DataView(data.buffer, data.byteOffset, data.byteLength);
     let p = 0;
-    this.spent = this.resets = 0;
     this.budget = MSG_SCREENS * this.#room();
+    let ends = 0, last = 0;                          // the ends of frame past the budget, and the last one's number
     while (p + 8 <= data.length) {
       const cmd = dv.getUint16(p, true), len = dv.getUint32(p + 4, true);
       if (len < 8 || p + len > data.length) break;
-      // past its budget, the message's drawing (wire to surface, fills, copies, cache, new surfaces, mappings, outputs) is
-      // left out; the rest still counts
-      if (this.spent > this.budget && (cmd <= 7 && cmd !== 3 || cmd === 9 || cmd >= 14 && cmd !== 0x13)) { p += len; continue; }
+      // past its budget, only what the message lets go (a surface, a cache slot) and its ends of frame, all in one: the page
+      // acknowledges the last. Before, everything that draws nothing went on: 64 MB of ends of frame (240 KB from a server)
+      // made 5 million operations, and gigabytes
+      if (++this.pieces > PIECES_MAX && !this.over) this.emit({ op: 'log', msg: 'gfx: ' + this.#past().message });
+      if (this.over && cmd !== 0x0a && cmd !== 0x08) {
+        if (cmd === 0x0c && len >= 12) { ends++; last = dv.getUint32(p + 8, true); }
+        p += len;
+        continue;
+      }
       if (this.stats) {                              // (the codec of a PDU long enough to have one: outside the try below, it threw)
         const k = cmd === 0x0001 && len >= 12 ? 'wireToSurface1:' + (GFX_CODECS[dv.getUint16(p + 10, true)] ?? dv.getUint16(p + 10, true)) : GFX_CMDS[cmd] ?? 'cmd' + cmd;
         this.stats[k] = (this.stats[k] || 0) + 1;
@@ -737,21 +756,35 @@ export class GfxPipeline {
       try {
         this.#pdu(cmd, data.subarray(p + 8, p + len), new DataView(data.buffer, data.byteOffset + p + 8, len - 8));
       } catch (e) {                                  // the PDUs after it (the end of frame, above all) still count
-        this.emit({ op: 'log', msg: 'gfx: ' + e.message });
+        if (!this.over || e === this.over) this.emit({ op: 'log', msg: 'gfx: ' + e.message });
       }
       p += len;
     }
+    if (ends) this.#out({ op: 'end', frame: last, n: ends });
   }
 
   #rect(dv, o) {
     return { l: dv.getUint16(o, true), t: dv.getUint16(o + 2, true), r: dv.getUint16(o + 4, true), b: dv.getUint16(o + 6, true) };
   }
 
-  /** px more pixels drawn by the message (see MSG_SCREENS): past its budget, it throws (said once: the rest is left out). */
-  #spend(px) {
-    if ((this.spent += px) <= this.budget) return;
+  /** px more pixels drawn by the message (see MSG_SCREENS), in n more pieces: past its budget, it throws (said once: the rest is left out). */
+  #spend(px, n = 0) {
+    this.pieces += n;
+    if ((this.spent += px) > this.budget || this.pieces > PIECES_MAX) throw this.#past();
+  }
+
+  #past() {
     this.#refresh();
-    throw new Error(`GFX: a message drawing over ${MSG_SCREENS} times the output (the rest of its drawing left out)`);
+    return this.over = new Error(`GFX: a message drawing over ${MSG_SCREENS} times the output or in over ${PIECES_MAX} pieces (the rest left out)`);
+  }
+
+  /** What a decoder does (run: given the most it may) with its work counted, whether it ends or throws. */
+  #within(decoder, run) {
+    try {
+      return run(this.budget - this.spent);
+    } finally {
+      this.#spend(decoder.work);
+    }
   }
 
   /** $n rectangles from $o on: as they are up to RECTS_MAX, else their bounding box (see RECTS_MAX). */
@@ -802,10 +835,10 @@ export class GfxPipeline {
       }
       case 0x000a: {
         const id = dv.getUint16(0, true);
+        if (!this.sizes.delete(id)) break;             // (none: nothing to tell the page)
         this.#closeVideo(id);
         this.videos.delete(id);
         this.prog.deleteSurface(id);
-        this.sizes.delete(id);
         this.#out({ op: 'delete', id });
         break;
       }
@@ -844,7 +877,7 @@ export class GfxPipeline {
           const a = dv.getUint16(o, true), b = dv.getUint16(o + 2, true), c = dv.getUint16(o + 4, true), d = dv.getUint16(o + 6, true);
           const l = Math.min(a, c, sw), t = Math.min(b, d, sh), r = Math.min(Math.max(a, c), sw), bt = Math.min(Math.max(b, d), sh);
           if (r <= l || bt <= t) continue;
-          this.#spend((r - l) * (bt - t));
+          this.#spend((r - l) * (bt - t), 1);
           rects.push({ l, t, r, b: bt });
         }
         if (rects.length) this.#out({ op: 'fill', id, color, rects });
@@ -855,7 +888,7 @@ export class GfxPipeline {
         const [sw, sh] = this.sizes.get(src) || [0, 0], [dw, dh] = this.sizes.get(dst) || [0, 0];
         // (as FreeRDP checks: one of 65535 x 65535 grew the page's scratch canvas to that size, kept for good)
         if (r.r < r.l || r.b < r.t || r.r > sw || r.b > sh) throw new Error('GFX: copy rectangle outside its surface');
-        this.#spend(n * (r.r - r.l) * (r.b - r.t));
+        this.#spend(n * (r.r - r.l) * (r.b - r.t), n);
         for (let i = 0; i < n; i++) {
           const x = dv.getUint16(14 + i * 4, true), y = dv.getUint16(16 + i * 4, true);
           if (x + r.r - r.l > dw || y + r.b - r.t > dh) throw new Error('GFX: copy outside its surface');
@@ -870,7 +903,7 @@ export class GfxPipeline {
         if (slot < 1 || slot > SLOTS_MAX) throw new Error('GFX: cache slot out of range');   // (65,536 tiny canvases were possible)
         const bytes = (r.r - r.l) * (r.b - r.t) * 4;
         if (this.cached - (this.slots.get(slot) || 0) + bytes > CACHE_MAX) throw new Error('GFX: bitmap cache over 100 MB');
-        this.#spend(bytes >> 2);
+        this.#spend(bytes >> 2, 3);
         this.cached += bytes - (this.slots.get(slot) || 0);
         this.slots.set(slot, bytes);
         this.#out({ op: 's2c', id, slot, rect: r });
@@ -878,14 +911,15 @@ export class GfxPipeline {
       }
       case 0x0007: {
         const slot = dv.getUint16(0, true), n = dv.getUint16(4, true), pts = [];
-        this.#spend(n * ((this.slots.get(slot) || 0) >> 2));   // (each copy the slot's pixels)
+        this.#spend(n * ((this.slots.get(slot) || 0) >> 2), n);   // (each copy the slot's pixels)
         for (let i = 0; i < n; i++) pts.push([dv.getUint16(6 + i * 4, true), dv.getUint16(8 + i * 4, true)]);
         this.#out({ op: 'c2s', slot, id: dv.getUint16(2, true), pts });
         break;
       }
       case 0x0008: {
         const slot = dv.getUint16(0, true);
-        this.cached -= this.slots.get(slot) || 0;
+        if (!this.slots.has(slot)) break;              // (an empty one: nothing to tell the page)
+        this.cached -= this.slots.get(slot);
         this.slots.delete(slot);
         this.#out({ op: 'evict', slot });
         break;
@@ -950,6 +984,10 @@ export class GfxPipeline {
       case 0x000b: case 0x000e: case 0x000f:
         // (not offered without WebCodecs: Drdynvc; one sent anyway queued its places and then stopped every later picture)
         if (typeof VideoDecoder !== 'function') throw new Error('GFX: H.264 not offered');
+        if (!sw) throw new Error('GFX: H.264 for a surface that is not there');
+        // (the whole picture is decoded whatever its rectangle, AVC444's in two streams. Before, only the rectangle counted: with
+        // one of 0 x 0, any number of pictures of the whole screen in a message)
+        this.#spend(Math.max(sw * sh, AVC_PX) * (codec === 0x000b ? 1 : 2) - w * h);
         if (codec === 0x000b) this.#avc(id, data);
         else this.#avc444(id, codec === 0x000f, data);
         return;

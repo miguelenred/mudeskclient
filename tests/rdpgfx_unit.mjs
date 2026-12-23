@@ -752,7 +752,7 @@ check('H.264: SPS in the last bytes', avcLogs.length === 0, avcLogs.join());
   g.onData(msg(pdu(10, [5, 0]), pdu(14, [...le32(3840), ...le32(2160), ...le32(0)]), surface(7, 3840, 2160)));
   check('GFX: surfaces measured against the desktop the page asked for, not only the output a server declares', JSON.stringify([hostile, ops.join(), logs.join()])
     === JSON.stringify([['reset,create,create,create,create,log,log', 'gfx: GFX: surfaces of 12960000 pixels | gfx: GFX: surface of 4096 x 4096 larger than the output'],
-      'delete,reset,create', '']), JSON.stringify([hostile, ops, logs]));
+      'reset,create', '']), JSON.stringify([hostile, ops, logs]));
 }
 
 // ZGFX: a match reaches 2.5 MB back at most, the history (its tokens reach 33 MB: it read before the ring, giving zeros)
@@ -1063,6 +1063,60 @@ check('ZGFX: match beyond the history refused', attempt(() => new Zgfx().decompr
     JSON.stringify(small) === '[{"l":10,"t":20,"r":30,"b":40},{"l":1900,"t":1070,"r":1920,"b":1080}]' && first === 'refresh,log,end'
     && pics === 16 && logs.length === 1 && /over 16 times the output/.test(logs[0]) && second.at(-1) === 'end' && ms < 15000,
     JSON.stringify({ small, first, pics, logs, ms: Math.round(ms) }));
+}
+
+// ... and 32,768 pieces: its PDUs, valid or not, and each rectangle or place of one, whatever it draws. 300,000 ends of frame,
+// unknown or refused PDUs, fills of a pixel, copies of a pixel to as many places, H.264 pictures shown nowhere: past the
+// limit, said once, the ends of frame in one (their number kept), and nothing told of a surface or a slot that is not there.
+// Before, all of them: 64 MB of ends of frame, some 240 KB from a server, 5 million operations and gigabytes of memory
+{
+  const N = 60000, ops = [], g = new GfxPipeline((o) => ops.push(o));
+  const u16 = (...v) => { const b = Buffer.alloc(v.length * 2); v.forEach((x, i) => b.writeUInt16LE(x, i * 2)); return b; };
+  const u32 = (v) => { const b = Buffer.alloc(4); b.writeUInt32LE(v); return b; };
+  const run = (list) => {
+    ops.length = 0;
+    const all = Buffer.concat(list), segs = [];            // (a message of several segments: 65,535 bytes each at most)
+    for (let i = 0; i < all.length; i += 65000) segs.push(Buffer.concat([u32(Math.min(65000, all.length - i) + 1), Buffer.from([4]), all.subarray(i, i + 65000)]));
+    g.onData(new Uint8Array(Buffer.concat([Buffer.from([0xe1]), u16(segs.length), u32(all.length), ...segs])));
+    const n = {};
+    for (const o of ops) n[o.op] = (n[o.op] || 0) + 1;
+    return { n, last: ops.at(-1), said: ops.filter((o) => o.op === 'log' && /32768 pieces/.test(o.msg)).length };
+  };
+  const times = (f) => Array.from({ length: N }, (_, i) => f(i));
+  g.onData(msg(surface(1, 64, 64), surface(2, 64, 64)));
+  const made = { ends: run(times((i) => pdu(12, u32(i)))), unknown: run([...times(() => pdu(99, [])), end(5)]), refused: run([...times(() => pdu(8, [])), end(5)]),
+    fills: run([...Array.from({ length: 60 }, () => pdu(4, Buffer.concat([u16(1, 0, 0, 1000), ...Array.from({ length: 1000 }, () => u16(1, 1, 2, 2))]))), end(5)]),
+    copies: run([...Array.from({ length: 60 }, () => pdu(5, Buffer.concat([u16(1, 1, 0, 0, 1, 1, 1000), Buffer.alloc(4000)]))), end(5)]),
+    gone: run([...times(() => pdu(10, u16(77))), ...times(() => pdu(8, u16(77))), pdu(10, u16(2)), end(5)]) };
+  const { ends, unknown, refused, fills, copies, gone } = made;
+  check('GFX: 32,768 pieces a message at most, said once; the ends of frame past it in one, a surface let go still let go',
+    ends.n.end === 32769 && ends.last.frame === N - 1 && ends.last.n === N - 32768 && ends.said === 1
+    && unknown.n.log === 1 && unknown.n.end === 1 && unknown.last.frame === 5 && refused.n.log === 32769 && refused.said === 1 && refused.n.end === 1
+    && fills.n.fill === 32 && fills.said === 1 && fills.n.end === 1 && copies.n.s2s === 32 && copies.n.end === 1 && gone.n.delete === 1 && !gone.n.evict && gone.n.end === 1,
+    JSON.stringify(made));
+  const { GfxSurfaces } = await import('../public/assets/gfxsurfaces.js');
+  const acks = [];
+  let marks = 0;
+  const page = new GfxSurfaces({ out() {}, dirty() {}, reset() {}, ack: (f, n) => acks.push([f, n]), log() {}, note() {}, mark: () => marks++ });
+  page.applyAll([{ op: 'end', frame: 1 }, { op: 'end', frame: 9, n: 8 }, { op: 'mark' }]);
+  check('... acknowledged as so many; the worker\'s mark answered', JSON.stringify(acks) === '[[1,1],[9,9]]' && marks === 1, JSON.stringify({ acks, marks }));
+
+  // an H.264 picture counts the whole surface it is decoded for, whatever its rectangle (none: 0 x 0, any number of them in a
+  // message, each decoded whole), AVC444's twice; for a surface that is not there, refused (each new id made a decoder)
+  const Dec0 = globalThis.VideoDecoder;
+  let decodes = 0, decoders = 0;
+  globalThis.VideoDecoder = class { constructor() { decoders++; } configure() {} decode() { decodes++; } close() {} };
+  const nowhere = (id, codec = 11) => { const h = Buffer.alloc(17); h.writeUInt16LE(id, 0); h.writeUInt16LE(codec, 2); const d = Buffer.concat([u32(0), key(10)]); const a = codec === 11 ? d : Buffer.concat([u32((1 << 30) >>> 0), d]); h.writeUInt32LE(a.length, 13); return pdu(1, Buffer.concat([h, a])); };
+  const v = new GfxPipeline(() => {}), count = (...list) => { decodes = 0; v.onData(msg(...list)); return decodes; };
+  v.onData(msg(surface(1, 1920, 1080), surface(2, 8, 8)));
+  const whole = count(...Array.from({ length: 40 }, () => nowhere(1))), full = count(...Array.from({ length: 40 }, () => nowhere(1, 14)));
+  const small = count(...Array.from({ length: 400 }, () => nowhere(2)));
+  decoders = 0;
+  const none = [count(...Array.from({ length: 40 }, (_, i) => nowhere(100 + i))), decoders];
+  v.dispose();
+  globalThis.VideoDecoder = Dec0;
+  check('H.264: a picture counts its whole surface in the message\'s budget, shown or not; none for a surface that is not there',
+    whole === 16 && full === 8 && small === 126 && none.join() === '0,0', JSON.stringify({ whole, full, small, none }));
 }
 
 // changes of output, mappings and new surfaces counted too: thousands in a message (a few dozen bytes after ZGFX) stop at 16

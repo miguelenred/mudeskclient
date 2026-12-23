@@ -8,12 +8,12 @@ const opaque = (px) => { for (let i = 0; i < px.length; i++) if (px[i] < 0xff000
 export class GfxSurfaces {
   /**
    * out(): {ctx, canvas} of the desktop; dirty(x, y, w, h) after each change; reset(w, h); ack(frameId, decoded); log(error);
-   * note(info); refresh(): a full picture asked of the server (an H.264 decoder failed), optional. RemoteApp (its windows on
-   * surfaces of their own): place(window) its desktop point [x, y] (null: not known, or not shown), zorder() its windows,
-   * the topmost first.
+   * note(info); refresh(): a full picture asked of the server (an H.264 decoder failed), optional; mark(): everything the
+   * worker sent before is drawn, optional. RemoteApp (its windows on surfaces of their own): place(window) its desktop point
+   * [x, y] (null: not known, or not shown), zorder() its windows, the topmost first.
    */
-  constructor({ out, dirty, reset, ack, log, note, refresh, place, zorder }) {
-    Object.assign(this, { out, dirty, reset, ack, log, note, refresh, place, zorder });
+  constructor({ out, dirty, reset, ack, log, note, refresh, mark, place, zorder }) {
+    Object.assign(this, { out, dirty, reset, ack, log, note, refresh, mark, place, zorder });
     this.surfaces = new Map();
     this.cache = new Map();
     this.glyphs = new Map();                            // ClearCodec glyph cache: index -> canvas
@@ -271,8 +271,9 @@ export class GfxSurfaces {
         break;
       case 'end':
         if (this.batch) this.ended = true; else if (this.winsDirty) this.windows();
-        this.ack(o.frame, ++this.decoded);
+        this.ack(o.frame, this.decoded += o.n ?? 1);      // (n: that many in one, see GfxPipeline.onData)
         break;
+      case 'mark': this.mark?.(); break;
       case 'log': this.log(o.msg); break;
       case 'note': this.note(o.msg); break;
       case 'refresh': this.refresh?.(); break;

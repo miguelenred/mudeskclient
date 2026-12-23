@@ -70,6 +70,8 @@ const tick = () => timers.forEach((x) => x.f?.());
 const { PageRecorder, REC, REC_FIRST, REC_LAST, REC_FAILED, pickType, pageBitrate, videoSize, drawPicture, loadPageVideo, canRecordPage } = await import('../public/assets/pagerec.js');
 const { el, WebmRemux } = await import('../public/assets/webm.js');
 
+/** A session whose user sees all of its surface (see RdpSession#drawSeen), and what else it has. */
+const shows = (surface, o = {}) => ({ surface, drawSeen: (out, area, to) => out.drawImage(surface, ...area, ...to), ptr: null, mouseAt: null, counts: { frames: 0 }, ...o });
 /** A message the page sends: [22][u16 gen][u32 n][u8 flags](first: u16 + JSON) + bytes. */
 const read = (m) => {
   const dv = new DataView(m.buffer, m.byteOffset);
@@ -84,9 +86,9 @@ const read = (m) => {
   // the page muted: the recording's own player); each second's piece sent in order, the first saying what it records;
   // stopped, the rest with REC_LAST and everything let go
   const surface = { name: 'desktop', width: 1280, height: 800 };
-  const session = { surface, ptr: { css: 'default', img: { name: 'ptr', width: 32, height: 32 }, hx: 1, hy: 2 }, mouseAt: [100, 50], counts: { frames: 5 },
+  const session = shows(surface, { ptr: { css: 'default', img: { name: 'ptr', width: 32, height: 32 }, hx: 1, hy: 2 }, mouseAt: [100, 50], counts: { frames: 5 },
     soundFormats: new Uint8Array([70, ...new TextEncoder().encode(JSON.stringify([{ tag: 1, ch: 2, rate: 44100, bits: 16, align: 4 }]))]),
-    micFormatMsg: Uint8Array.of(1, 0x44, 0xac, 0, 0, 1) };
+    micFormatMsg: Uint8Array.of(1, 0x44, 0xac, 0, 0, 1) });
   const sent = [];
   const r = new PageRecorder({ session, gen: 7, send: (m) => sent.push(read(m)), sound: true });
   const started = r.start();
@@ -125,11 +127,12 @@ const read = (m) => {
 }
 
 {
-  // the sound mixed in the session's own AudioContext when it runs (kept running once the recording ends); with none
-  // running (the page not used yet), the picture alone: an audio track that gives no data held Chrome's whole recording back
+  // the sound mixed in the session's own AudioContext when it runs (kept running once the recording ends), else in one of
+  // its own, given a moment to start; with none running (the page not used yet), the picture alone: an audio track that
+  // gives no data held Chrome's whole recording back
   const surface = { name: 'desktop', width: 640, height: 480 };
   const own = new AudioContext();
-  const shared = { surface, ptr: null, mouseAt: null, counts: { frames: 0 }, audio: { ctx: own } };
+  const shared = shows(surface, { audio: { ctx: own } });
   const n0 = contexts.length;
   const r1 = new PageRecorder({ session: shared, gen: 1, send() {}, sound: true });
   r1.start();
@@ -138,25 +141,52 @@ const read = (m) => {
   usedShared.push(own.closed, own.silent.join());
   ctxState = 'suspended';
   const sent = [];
-  const r2 = new PageRecorder({ session: { surface, ptr: null, mouseAt: null, counts: { frames: 0 }, audio: { ctx: { state: 'suspended' } } }, gen: 2, send: (m) => sent.push(read(m)), sound: true });
+  const r2 = new PageRecorder({ session: shows(surface, { audio: { ctx: { state: 'suspended' } } }), gen: 2, send: (m) => sent.push(read(m)), sound: true });
+  const n2 = recorders.length;
   r2.start();
+  const waited = recorders.length === n2;
+  await new Promise((r) => setTimeout(r, 350));
   const mr2 = recorders.at(-1);
-  const alone = [mr2.stream.getTracks().map((t) => t.kind).join(), mr2.mimeType, contexts.at(-1).closed, mr2.o.audioBitsPerSecond];
+  const alone = [waited, mr2.stream.getTracks().map((t) => t.kind).join(), mr2.mimeType, contexts.at(-1).closed, mr2.o.audioBitsPerSecond];
   mr2.give('V');
   await settle();
   alone.push(sent[0]?.head?.sound);
   r2.dispose();
   ctxState = 'running';
-  // the microphone's own context, while it records (a session with the microphone and no sound)
+  // never in the microphone's: closed when the program there stopped recording, MediaRecorder gave nothing more until the
+  // recording's end. In one of its own, once it runs (Firefox: a moment after it is made); stopped before, what there is
   const micCtx = new AudioContext();
-  const n1 = contexts.length;
-  const r3 = new PageRecorder({ session: { surface, ptr: null, mouseAt: null, counts: { frames: 0 }, audio: null, mic: { live: { ctx: micCtx } } }, gen: 3, send() {}, sound: true });
+  const mic = () => new PageRecorder({ session: shows(surface, { audio: null, mic: { live: { ctx: micCtx } } }), gen: 3, send: (m) => sent.push(read(m)), sound: true });
+  const r3 = mic();
   r3.start();
-  usedShared.push(contexts.length === n1, micCtx.silent.join());
+  const ownOne = [contexts.at(-1) !== micCtx && recorders.at(-1).stream.getTracks().length === 2, contexts.at(-1).silent.join(), micCtx.silent.length];
   r3.dispose();
+  ownOne.push(contexts.at(-1).closed, micCtx.closed);
+  ctxState = 'suspended';
+  const r4 = mic(), n4 = recorders.length;
+  r4.start();
+  const late = [recorders.length - n4];
+  contexts.at(-1).state = 'running';
+  contexts.at(-1).onstatechange?.();
+  late.push(recorders.length - n4, recorders.at(-1).stream.getTracks().length);
+  r4.dispose();
+  const r5 = mic(), n5 = recorders.length;
+  sent.length = 0;
+  r5.start();
+  r5.stop();
+  await settle();
+  late.push(recorders.length - n5, sent.map((m) => m.flags).join(), sent[0]?.head?.sound);
+  const r6 = mic(), n6 = recorders.length;
+  r6.start();
+  r6.dispose();                                          // (the session over meanwhile: nothing starts later)
+  await new Promise((r) => setTimeout(r, 350));
+  late.push(recorders.length - n6);
+  ctxState = 'running';
+  check('page recording: never in the microphone\'s AudioContext; in its own as soon as it runs',
+    JSON.stringify([ownOne, late]) === JSON.stringify([[true, '0,dest', 0, true, false], [0, 1, 2, 1, `${REC_FIRST},${REC_LAST}`, false, 0]]), JSON.stringify([ownOne, late]));
   check('page recording: the sound mixed in the session\'s own AudioContext when it runs (a silent source keeping it going; left running after); none running: the picture alone, said',
-    JSON.stringify(usedShared) === JSON.stringify([true, 'video,audio', '0,dest', false, '0,dest,stopped', true, '0,dest'])
-      && JSON.stringify(alone) === JSON.stringify(['video', 'video/webm;codecs=vp8', true, undefined, false]),
+    JSON.stringify(usedShared) === JSON.stringify([true, 'video,audio', '0,dest', false, '0,dest,stopped'])
+      && JSON.stringify(alone) === JSON.stringify([true, 'video', 'video/webm;codecs=vp8', true, undefined, false]),
     JSON.stringify({ usedShared, alone }));
 }
 
@@ -164,7 +194,7 @@ const read = (m) => {
   // a browser that cannot record (no MediaRecorder): said at once, as the first piece; one that fails while recording:
   // REC_FAILED; the session over: nothing more sent
   const surface = { name: 'desktop', width: 800, height: 600 };
-  const session = { surface, ptr: null, mouseAt: null, counts: { frames: 0 } };
+  const session = shows(surface);
   const MR = globalThis.MediaRecorder;
   globalThis.MediaRecorder = undefined;
   const sent = [];
@@ -215,13 +245,13 @@ const read = (m) => {
   const out = new HTMLCanvasElement();
   Object.assign(out, { width: 1920, height: 1080 });
   const c = out.getContext('2d');
-  drawPicture(c, { name: 'two', width: 3840, height: 1080 }, { css: 'default' }, [3840, 0]);
+  drawPicture(c, shows({ name: 'two', width: 3840, height: 1080 }, { ptr: { css: 'default' } }), [3840, 0]);
   const grew = c.ops.splice(0).map((x) => x.join(':'));
-  drawPicture(c, { name: 'one', width: 1280, height: 720 }, null, [5, 5]);
+  drawPicture(c, shows({ name: 'one', width: 1280, height: 720 }), [5, 5]);
   const shrank = c.ops.splice(0).map((x) => x.join(':'));
   // Firefox asks for a picture on the stream, not the track: asked there (without it, no picture until the browser took one)
   firefoxLike = true;
-  const rf = new PageRecorder({ session: { surface: { name: 'desktop', width: 800, height: 600 }, ptr: null, mouseAt: null, counts: { frames: 0 } }, gen: 9, send() {} });
+  const rf = new PageRecorder({ session: shows({ name: 'desktop', width: 800, height: 600 }), gen: 9, send() {} });
   rf.start();
   rf.s.counts.frames++;
   tick();

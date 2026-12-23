@@ -348,7 +348,7 @@ export async function recordingVideo({ sid, info, csrf, onProgress = () => {}, s
       sound.upTo(ms);
       await sound.drain();                               // (the sound as far as the picture, taken by its encoder: see SoundLine)
     }
-    drawPicture(octx, s.surface, s.ptr, s.pointerAt);
+    drawPicture(octx, s, s.pointerAt);
     const frame = new VideoFrame(out, { timestamp: Math.round(ms * 1000) });
     const key = ms - lastKey >= KEY_EVERY;
     if (key) lastKey = ms;

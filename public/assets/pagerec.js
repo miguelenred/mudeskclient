@@ -8,6 +8,7 @@ import { WebmRemux } from './webm.js';
 
 const FPS = 15;                                          // pictures a second at most
 const SLICE = 1000;                                      // ms of video in each piece sent
+const CTX_WAIT = 300;                                    // ms an audio context of its own is given to start (never, on a page not used yet)
 const MAX_W = 3840, MAX_H = 2160;                        // a larger desktop is scaled into it
 export const REC = 22;                                   // the page's message with a piece of its recording (rdp.php)
 export const REC_FIRST = 1, REC_LAST = 2, REC_FAILED = 4;
@@ -50,16 +51,17 @@ export function arrow(c, x, y, k) {
 }
 
 /**
- * The desktop in the middle of a picture of the video (out: its 2D context), made smaller if it does not fit (never
- * larger), and the pointer over it where the user has it (at: on the desktop; its picture, else the system's arrow).
+ * The session's desktop as its user sees it (s: surface, drawSeen and ptr of an RdpSession) in the middle of a picture of
+ * the video (out: its 2D context), made smaller if it does not fit (never larger), and the pointer over it where the user
+ * has it (at: on the desktop; its picture, else the system's arrow).
  */
-export function drawPicture(out, src, ptr, at) {
-  const W = out.canvas.width, H = out.canvas.height;
+export function drawPicture(out, s, at) {
+  const W = out.canvas.width, H = out.canvas.height, src = s.surface, ptr = s.ptr;
   const k = Math.min(1, W / Math.max(1, src.width), H / Math.max(1, src.height));
   const w = Math.round(src.width * k), h = Math.round(src.height * k), x0 = (W - w) >> 1, y0 = (H - h) >> 1;
   out.fillStyle = '#000';
   out.fillRect(0, 0, W, H);
-  if (src.width && src.height) out.drawImage(src, 0, 0, src.width, src.height, x0, y0, w, h);
+  if (src.width && src.height) s.drawSeen(out, [0, 0, src.width, src.height], [x0, y0, w, h]);
   if (at && ptr && ptr.css !== 'none') {
     const px = x0 + at[0] * k, py = y0 + at[1] * k;
     if (ptr?.img) out.drawImage(ptr.img, px - ptr.hx * k, py - ptr.hy * k, ptr.img.width * k, ptr.img.height * k);
@@ -75,12 +77,14 @@ export function drawPicture(out, src, ptr, at) {
  * (the first: + u16 length + JSON {mime, w, h, sound}), then its bytes. Stopped, the rest goes with REC_LAST; a browser
  * that cannot record says so with REC_FAILED.
  *
- * session: {surface, ptr, mouseAt, counts: {frames}, soundFormats, micFormatMsg (the last frames 7 'F' and 13), audio (its
- * player: its AudioContext, running once the page was clicked or a key pressed)}; sound: whether the session has sound or
- * the microphone (an audio track). The sound is mixed in the session's own AudioContext when it is running, else in one of
- * its own; a silent source keeps it going (Chrome writes nothing while an audio track gives no data). With no context
- * running (the browser lets audio start only after the page was used: a page reloaded and not touched since), it records
- * the picture alone: in Chrome an audio track of a context that does not run held the whole recording back.
+ * session: {surface, drawSeen, ptr, mouseAt, counts: {frames}, soundFormats, micFormatMsg (the last frames 7 'F' and 13),
+ * audio (its player: its AudioContext, running once the page was clicked or a key pressed)}; sound: whether the session has
+ * sound or the microphone (an audio track). The sound is mixed in the session's own AudioContext when it is running, else in
+ * one of its own, never in the microphone's: it closes when the program there stops recording, and MediaRecorder then gave
+ * nothing more until the end (a user's program left an administrator's recording without its rest). A silent source keeps it
+ * going (Chrome writes nothing while an audio track gives no data). With no context running (the browser lets audio start
+ * only after the page was used: a page reloaded and not touched since), it records the picture alone: in Chrome an audio
+ * track of a context that does not run held the whole recording back.
  */
 export class PageRecorder {
   constructor({ session, gen, send, sound = false }) {
@@ -91,55 +95,79 @@ export class PageRecorder {
     this.mr = null;
   }
 
-  /** Starts recording; false (REC_FAILED sent) when this browser cannot. */
+  /**
+   * Starts recording (with an audio context of its own, once it runs: at once in Chrome, a moment later in others); false
+   * (REC_FAILED sent) when this browser cannot.
+   */
   start() {
-    try {
+    return this.#try(() => {
       if (!canRecordPage()) throw new Error('unsupported');
-      const [w, h] = videoSize(this.s.surface.width, this.s.surface.height);
-      this.canvas = Object.assign(document.createElement('canvas'), { width: w, height: h });
-      this.ctx2d = this.canvas.getContext('2d', { alpha: false });
-      drawPicture(this.ctx2d, this.s.surface, this.s.ptr, this.s.mouseAt);
-      const stream = this.stream = this.canvas.captureStream(0);   // a picture each time one is asked for (requestFrame)
-      this.track = stream.getVideoTracks()[0];
-      if (this.sound) {                                  // (the sound's, else the microphone's while it records)
-        const shared = [this.s.audio?.ctx, this.s.mic?.live?.ctx].find((c) => c?.state === 'running') ?? null;
-        this.actx = shared ?? new AudioContext();
-        this.ownCtx = !shared;
-        if (this.actx.state !== 'running') {             // (not allowed to start yet: the picture alone)
-          this.actx.close?.().catch?.(() => {});
-          this.actx = null;
-          this.sound = false;
+      if (this.sound) {
+        this.ownCtx = this.s.audio?.ctx?.state !== 'running';
+        this.actx = this.ownCtx ? new AudioContext() : this.s.audio.ctx;
+        if (this.actx.state !== 'running') {
+          this.begin = () => {
+            this.begin = this.actx.onstatechange = null;
+            clearTimeout(this.starting);
+            this.#try(() => this.#record());
+          };
+          this.actx.onstatechange = this.begin;
+          this.starting = setTimeout(this.begin, CTX_WAIT);
+          return;
         }
       }
-      if (this.sound) {
-        this.dest = this.actx.createMediaStreamDestination();
-        this.silence = this.actx.createConstantSource();
-        this.silence.offset.value = 0;
-        this.silence.connect(this.dest);
-        this.silence.start();
-        this.player = Object.assign(new AudioPlayer(), { ctx: this.actx, out: this.dest });
-        if (this.s.soundFormats) this.player.onMessage(this.s.soundFormats);   // (the formats came at the start of the session)
-        if (this.s.micFormatMsg) this.player.micFormat(this.s.micFormatMsg);
-        for (const t of this.dest.stream.getAudioTracks()) stream.addTrack(t);
-      }
-      this.mime = pickType(this.sound);
-      this.mr = new MediaRecorder(stream, { ...(this.mime ? { mimeType: this.mime } : {}), videoBitsPerSecond: pageBitrate(w, h),
-        ...(this.sound ? { audioBitsPerSecond: 64000 } : {}), videoKeyFrameIntervalDuration: 5000 });
-      this.info = { mime: this.mr.mimeType || this.mime || 'video/webm', w, h, sound: this.sound };
-      this.mr.ondataavailable = (e) => { if (e.data?.size) this.#piece(e.data, 0); };
-      this.mr.onstop = () => this.#piece(null, this.failed ? REC_FAILED : REC_LAST);
-      this.mr.onerror = () => { this.failed = true; this.#stopRecorder(); };
-      this.mr.start(SLICE);
-      this.#picture();
-      this.seen = { f: this.s.counts.frames, at: this.s.mouseAt, p: this.s.ptr, t: performance.now() };
-      this.timer = setInterval(() => this.#tick(), 1000 / FPS);
+      this.#record();
+    });
+  }
+
+  /** The recorder, on the picture and, if its context runs, the sound. */
+  #record() {
+    const [w, h] = videoSize(this.s.surface.width, this.s.surface.height);
+    this.canvas = Object.assign(document.createElement('canvas'), { width: w, height: h });
+    this.ctx2d = this.canvas.getContext('2d', { alpha: false });
+    drawPicture(this.ctx2d, this.s, this.s.mouseAt);
+    const stream = this.stream = this.canvas.captureStream(0);   // a picture each time one is asked for (requestFrame)
+    this.track = stream.getVideoTracks()[0];
+    if (this.sound && this.actx.state !== 'running') {   // (not allowed to start yet: the picture alone)
+      this.actx.close?.().catch?.(() => {});
+      this.actx = null;
+      this.sound = false;
+    }
+    if (this.sound) {
+      this.dest = this.actx.createMediaStreamDestination();
+      this.silence = this.actx.createConstantSource();
+      this.silence.offset.value = 0;
+      this.silence.connect(this.dest);
+      this.silence.start();
+      this.player = Object.assign(new AudioPlayer(), { ctx: this.actx, out: this.dest });
+      if (this.s.soundFormats) this.player.onMessage(this.s.soundFormats);   // (the formats came at the start of the session)
+      if (this.s.micFormatMsg) this.player.micFormat(this.s.micFormatMsg);
+      for (const t of this.dest.stream.getAudioTracks()) stream.addTrack(t);
+    }
+    this.mime = pickType(this.sound);
+    this.mr = new MediaRecorder(stream, { ...(this.mime ? { mimeType: this.mime } : {}), videoBitsPerSecond: pageBitrate(w, h),
+      ...(this.sound ? { audioBitsPerSecond: 64000 } : {}), videoKeyFrameIntervalDuration: 5000 });
+    this.info = { mime: this.mr.mimeType || this.mime || 'video/webm', w, h, sound: this.sound };
+    this.mr.ondataavailable = (e) => { if (e.data?.size) this.#piece(e.data, 0); };
+    this.mr.onstop = () => this.#piece(null, this.failed ? REC_FAILED : REC_LAST);
+    this.mr.onerror = () => { this.failed = true; this.#stopRecorder(); };
+    this.mr.start(SLICE);
+    this.#picture();
+    this.seen = { f: this.s.counts.frames, at: this.s.mouseAt, p: this.s.ptr, t: performance.now() };
+    this.timer = setInterval(() => this.#tick(), 1000 / FPS);
+  }
+
+  /** f, a step of its start; failed: false, and said (the gateway stops it and says why). */
+  #try(f) {
+    try {
+      f();
       return true;
     } catch {
       if (this.mr) this.mr.ondataavailable = this.mr.onstop = this.mr.onerror = null;
       this.#release();
       this.done = true;
       this.info ??= { mime: '', w: 0, h: 0, sound: false };
-      this.#queue(new Uint8Array(0), REC_FAILED);        // (the gateway stops it and says why)
+      this.#queue(new Uint8Array(0), REC_FAILED);
       return false;
     }
   }
@@ -149,7 +177,7 @@ export class PageRecorder {
     const s = this.s, seen = this.seen, now = performance.now();
     if (s.counts.frames === seen.f && s.mouseAt === seen.at && s.ptr === seen.p && now - seen.t < 1000) return;
     Object.assign(seen, { f: s.counts.frames, at: s.mouseAt, p: s.ptr, t: now });
-    drawPicture(this.ctx2d, s.surface, s.ptr, s.mouseAt);
+    drawPicture(this.ctx2d, s, s.mouseAt);
     this.#picture();
   }
 
@@ -170,6 +198,8 @@ export class PageRecorder {
   /** Stopped by the gateway: what it has left goes with REC_LAST. */
   stop() {
     if (this.done) return;
+    this.begin?.();                                      // (its audio context not running yet: what there is)
+    if (this.done) return;                               // (it could not, and said it)
     this.done = true;
     this.#stopRecorder();
   }
@@ -205,6 +235,8 @@ export class PageRecorder {
   /** Its canvas, tracks and audio let go (the pieces still being read are sent). */
   #release() {
     clearInterval(this.timer);
+    clearTimeout(this.starting);
+    if (this.begin) this.begin = this.actx.onstatechange = null;
     this.track?.stop();
     try { this.silence?.stop(); } catch { /* already stopped */ }
     this.silence?.disconnect();

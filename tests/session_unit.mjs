@@ -122,6 +122,7 @@ globalThis.fetch = (url, o) => {
 };
 
 const { RdpSession } = await import('../public/assets/session.js');
+const { drawPicture } = await import('../public/assets/pagerec.js');
 const { SCANCODES, typedText } = await import('../public/assets/keymap.js');
 const NAMES = {};
 for (const [k, v] of Object.entries(SCANCODES)) NAMES[v] ??= k;
@@ -1286,6 +1287,27 @@ const leftHeld = (ev) => ev.filter((e) => e === 'mouse:9000').length > ev.filter
     && JSON.stringify(here) === JSON.stringify(['1100 50 300 200 100 50 300 200', '1000 400 200 50 0 400 200 50'])
     && JSON.stringify(there) === JSON.stringify(['100 20 200 100 100 20 200 100', '900 400 100 50 900 400 100 50']),
     JSON.stringify({ layout, alpha, here, there }));
+  // a capture, and a recording's picture (half its size): the windows as they are now, those of every screen, nothing of
+  // what the desktop kept behind them (a window closed, one moved). Before, a capture had this window's screen alone
+  op({ op: 'window', id: 1, deleted: true });
+  op({ op: 'window', id: 3, x: -100, y: 500 });
+  const pic = new El().getContext(), made = [], ce = document.createElement;
+  pic.canvas = { width: 1012, height: 384 };
+  drawPicture(pic, s, null);
+  document.createElement = () => { const e = new El(); made.push(e); e.toBlob = (f) => f(new Blob(['png'])); return e; };
+  await s.capture();
+  document.createElement = ce;
+  const now = pic.calls.filter((c) => c[0] === 'rect' || c[0] === 'drawImage').map((c) => c.slice(c[0] === 'rect' ? 1 : 2).join(' '));
+  const png = painted(made[0].ctx).map((x) => x.slice(1, 5).join(' '));
+  check('RemoteApp: a capture and a recording made in the page show the windows there are, where they are, on every screen',
+    now.join() === '50 10 100 50,450 250 150 25,0 0 2024 768 0 0 1012 384' && png.join() === '100 20 200 100,900 500 300 50' && made[0].width === 2024, JSON.stringify({ now, png }));
+  // 512 windows of 64 visible parts each, all of them the whole desktop: one drawing, of at most 1,535 (before, 32,768 whole
+  // desktops drawn at each change of the screen)
+  for (let id = 1; id <= 512; id++) op({ op: 'window', id, new: true, show: 5, x: -1000, y: 0, w: 2024, h: 768, visX: -1000, visY: 0, vis: Array.from({ length: 64 }, () => [0, 0, 2024, 768]) });
+  pic.calls.length = 0;
+  drawPicture(pic, s, null);
+  const many = [pic.calls.filter((c) => c[0] === 'rect').length, pic.calls.filter((c) => c[0] === 'drawImage').length];
+  check('RemoteApp: its windows\' visible parts limited, drawn at once', many.join() === '1520,1', many.join());
   s.stop();
 }
 

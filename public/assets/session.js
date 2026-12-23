@@ -712,6 +712,7 @@ export class RdpSession {
       this.sctx.fillStyle = '#000';
       this.sctx.fillRect(0, 0, w, h);
       if (keep) this.sctx.drawImage(keep, 0, 0);
+      this.#desk();
     }
     if (this.rail) {
       if (!this.multi) {                                 // (several screens: each window's canvas is its monitor, see #setLayout)
@@ -1187,8 +1188,18 @@ export class RdpSession {
   #second(ms) {
     const b = this.spent, at = this.replay ? ms : performance.now();
     if (at === undefined || (at >= b.at && at - b.at <= 1000)) return;   // (before: played again from an earlier point)
-    const w = this.surface.width, h = this.surface.height;
-    Object.assign(b, { at, w, h, over: false, px: 0, rop: 0, built: 0, bits: 0, runs: 0, work: 0, logs: 0, most: { ...MOST, px: MOST.px * w * h, rop: MOST.rop * w * h } });
+    Object.assign(b, { at, over: false, px: 0, rop: 0, built: 0, bits: 0, runs: 0, work: 0, logs: 0, most: { ...MOST, px: 0, rop: 0 } });
+    this.#desk();
+  }
+
+  /**
+   * This second's budget by the desktop as it is now: a larger one raises it, and what was done stays done (a server that
+   * changes its size all the time gets no new one). Before, the second in which the size came went by the canvas it found
+   * (300 x 150): a fifth of the first picture of a 4K RemoteApp was left out.
+   */
+  #desk() {
+    const b = this.spent, w = b.w = this.surface.width, h = b.h = this.surface.height;
+    for (const k of ['px', 'rop']) b.most[k] = Math.max(b.most[k], MOST[k] * w * h);
   }
 
   /**
@@ -2365,6 +2376,7 @@ export class RdpSession {
     this.sctx.fillStyle = '#000';
     this.sctx.fillRect(0, 0, this.surface.width, this.surface.height);
     if (keep) { const [nx, ny] = this.#railOffset(); this.sctx.drawImage(keep, nx - ox, ny - oy); }
+    this.#desk();
     for (const v of this.views) {
       const m = this.mons.find((x) => x.i === v.mon);
       if (!m) { Object.assign(v, { x: null, y: null }); continue; }   // its monitor not there (yet)

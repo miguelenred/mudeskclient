@@ -2087,6 +2087,43 @@ const cutWatch = (s) => {
     fills === 150 && warned.filter((m) => /past 150 desktops/.test(m)).length === 1 && before === 0 && after === 1, JSON.stringify({ fills, warned, before, after }));
 }
 {
+  // ... by the desktop as it is, from the moment its size comes: a RemoteApp's canvas is 300 x 150 until then, and in that
+  // same second a whole 4K picture in bitmaps of 64 x 64 was drawn in part (1,647 of 2,040). A server that changes the size
+  // again and again gets no new budget: 150 of its largest desktop in all
+  const clock = testClock({ now: true }), ImageData0 = globalThis.ImageData;
+  globalThis.ImageData = class { constructor(data, w, h) { Object.assign(this, { data, w, h }); } };
+  const { s, wk } = await session();
+  Object.assign(s.surface, { width: 300, height: 150 });
+  await clock.advance(2000);
+  wk.onmessage({ data: { t: 'bytes', n: 0, at: 0 } });   // (a second begins, the desktop not known yet)
+  const size = (w, h) => wk.onmessage({ data: { t: 'frame', type: 2, d: Uint8Array.of(w & 255, w >> 8, h & 255, h >> 8, 16) } });
+  size(3840, 2160);
+  const calls = [], put = () => calls.filter((k) => k === 'putImageData').length;
+  s.sctx = new Proxy({}, { get: (o, k) => (k in o ? o[k] : (...a) => { calls.push(k); }), set: (o, k, v) => { o[k] = v; return true; } });
+  const rects = [];
+  for (let y = 0; y < 2160; y += 64) for (let x = 0; x < 3840; x += 64) rects.push({ x, y, w: 64, h: 64, cw: 64, ch: 64, px: { buffer: new ArrayBuffer(0) } });
+  wk.onmessage({ data: { t: 'rects', rects } });
+  const first = [put(), rects.length];
+  size(1280, 720);
+  await clock.advance(2000);
+  const warn0 = console.warn;
+  console.warn = () => {};
+  let px = 0;
+  for (let i = 0; i < 400; i++) {
+    const [w, h] = i % 2 ? [1920, 1080] : [1280, 720];
+    size(w, h);
+    const n = calls.filter((k) => k === 'fillRect').length;
+    wk.onmessage({ data: { t: 'ops', cmds: [{ op: 'fill', x: 0, y: 0, w, h, color: 0 }] } });
+    if (calls.filter((k) => k === 'fillRect').length > n) px += w * h;
+  }
+  console.warn = warn0;
+  clock.restore();
+  globalThis.ImageData = ImageData0;
+  s.stop();
+  check('drawing: the first picture whole in the second its size comes; no new budget for a server that changes the size all the time',
+    first[0] === first[1] && px <= 150 * 1920 * 1080 && px > 140 * 1920 * 1080, JSON.stringify({ first, desktops: px / (1920 * 1080) }));
+}
+{
   // ... one of a negative width and height too (the canvas draws it to the left and above: before, uncounted), and the
   // bitmaps of the updates
   const { s, wk } = await session();

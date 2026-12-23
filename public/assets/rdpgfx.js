@@ -402,7 +402,7 @@ function avcCodec(nal) {                         // codec string from the SPS (a
  * that first slice: before, every P frame was gone through whole twice (an IDR NAL looked for, then an SPS), 0.1 ms each
  * for 60 KB.
  */
-function avcChunk(nal, timestamp) {
+function avcChunk(nal, timestamp, own) {
   let type = 0, sps = false;
   for (let i = 0; i + 3 < nal.length; i++) {
     if (nal[i] !== 0 || nal[i + 1] !== 0 || nal[i + 2] !== 1) continue;
@@ -411,7 +411,7 @@ function avcChunk(nal, timestamp) {
     else if (t >= 1 && t <= 5) { type = t; break; }
     i += 2;
   }
-  return new EncodedVideoChunk({ type: type === 5 ? 'key' : 'delta', timestamp, data: sps ? fixColour(nal) : nal });
+  return new EncodedVideoChunk({ type: type === 5 ? 'key' : 'delta', timestamp, data: sps ? fixColour(nal, own) : nal });
 }
 
 // AVC420 in RDP is BT.709 full range, but the SPS usually does not say so and decoders then assume limited range.
@@ -443,7 +443,7 @@ const unescape = (n) => { const o = []; for (let i = 0; i < n.length; i++) { if 
 const escape = (r) => { const o = []; let z = 0; for (const b of r) { if (z >= 2 && b <= 3) { o.push(3); z = 0; } o.push(b); z = b ? 0 : z + 1; } return o; };
 
 /** SPS RBSP (without the NAL header) -> the same SPS declaring BT.709 full range. */
-export function spsFullRange(rbsp) {
+export function spsFullRange(rbsp, own = {}) {
   const r = new Bits(Uint8Array.from(rbsp)), w = new BitOut();
   const profile = r.u(8);
   r.u(16); r.ue();
@@ -464,8 +464,10 @@ export function spsFullRange(rbsp) {
   if (poc === 0) r.ue();
   else if (poc === 1) { r.u(1); r.se(); r.se(); const n = r.ue(); for (let i = 0; i < n; i++) r.se(); }
   const refs = r.ue();
-  r.u(1); r.ue(); r.ue();
-  if (!r.u(1)) r.u(1);
+  r.u(1);
+  const blocks = (r.ue() + 1) * (r.ue() + 1), whole = r.u(1);   // (of 16 x 16; of 16 x 32 when it may be interlaced)
+  own.px = Math.max(own.px ?? 0, blocks * (whole ? 256 : 512));
+  if (!whole) r.u(1);
   r.u(1);
   if (r.u(1)) { r.ue(); r.ue(); r.ue(); r.ue(); }
   w.copy(new Bits(r.u8), r.p);
@@ -534,7 +536,7 @@ function restrictionFlag(r, p) {
  * 16 MB of empty ones of 3 bytes made 5 million.
  */
 const SPS_MAX = 4096;
-export function fixColour(au) {
+export function fixColour(au, own) {
   const start = (i) => au[i] === 0 && au[i + 1] === 0 && au[i + 2] === 1;
   const parts = [];                                      // typed arrays: a key frame NAL is too long to spread into push()
   let from = 0, room = SPS_MAX;
@@ -549,7 +551,7 @@ export function fixColour(au) {
     if ((room -= end - i) < 0) break;
     const next = end;
     if (end < au.length && au[end - 1] === 0) end--;     // 4-byte start code
-    parts.push(au.subarray(from, i + 1), Uint8Array.from(escape(spsFullRange(unescape(au.subarray(i + 1, end))))));
+    parts.push(au.subarray(from, i + 1), Uint8Array.from(escape(spsFullRange(unescape(au.subarray(i + 1, end)), own))));
     from = end;
     i = next - 1;
   }
@@ -686,6 +688,11 @@ const MSG_SCREENS = 16;
 const OP_PX = 4096;
 // ... and an H.264 picture: its decoder's start, some milliseconds and hundreds of kilobytes (one for each new surface)
 const AVC_PX = 1 << 18;
+// ... and the most its own size, the one its SPS says, may be: this many times its surface's, or a Full HD one for a small
+// surface. A server's is its surface's, to 16 pixels (MS-RDPEGFX 2.2.4.4). Before, uncounted: ones of 4096 x 2304 for a
+// surface of 64 x 64 (28 KB each) froze the page for 9 s, and those of AVC444, kept for the next ones, took 1.1 GB
+const AVC_OVER = 4;
+const AVC_SMALL = 1 << 21;
 // the pieces of a message, at most: its PDUs, valid or not, known or not, and each rectangle or place of a fill or a copy
 // (some 5 microseconds of the page each; a bitmap cached, 4: a canvas of its own). Before, those of a pixel, of none or
 // refused counted as nothing: millions in a message
@@ -721,6 +728,7 @@ export class GfxPipeline {
     this.budget = 0;
     this.pieces = 0;                                // ... and its pieces (see PIECES_MAX)
     this.over = null;                               // past either: the error that said it
+    this.lied = false;                              // a picture out far larger than its SPS said (see #over)
     this.resets = 0;                                // the message's changes of output (the first one is free)
     this.videos = new Map();                        // surfaces with an H.264 decoder, the one used least lately first (AVC_MAX)
   }
@@ -997,7 +1005,7 @@ export class GfxPipeline {
         if (!sw) throw new Error('GFX: H.264 for a surface that is not there');
         // (the whole picture is decoded whatever its rectangle, AVC444's in two streams. Before, only the rectangle counted: with
         // one of 0 x 0, any number of pictures of the whole screen in a message)
-        this.#spend(Math.max(sw * sh, AVC_PX) * (codec === 0x000b ? 1 : 2) - w * h);
+        this.#spend(this.#avcRoom(id) * (codec === 0x000b ? 1 : 2) - w * h);
         if (codec === 0x000b) this.#avc(id, data);
         else this.#avc444(id, codec === 0x000f, data);
         return;
@@ -1054,6 +1062,31 @@ export class GfxPipeline {
     v.set(id, true);
   }
 
+  /** An access unit of surface id for its decoder d, once its picture's own size is within AVC_OVER and counted. */
+  #decode(d, id, nal) {
+    const own = {}, chunk = avcChunk(nal, this.ts++, own), room = this.#avcRoom(id), px = own.px ?? d.px ?? 0;   // (none: the SPS before goes on)
+    const [w, h] = this.sizes.get(id) || [0, 0], most = Math.max(AVC_OVER * w * h, AVC_SMALL);
+    if (this.lied || px > most) throw new Error('a picture far larger than its surface');
+    d.px = px;
+    d.most = Math.max(d.most ?? 0, most);            // (an id used again for a smaller one: its last pictures still to come)
+    this.#spend(Math.max(0, px - room));
+    d.dec.decode(chunk);
+    this.#watch();
+  }
+
+  /** The pixels an H.264 picture of surface id counts, at least. */
+  #avcRoom(id) {
+    const [w, h] = this.sizes.get(id) || [0, 0];
+    return Math.max(w * h, AVC_PX);
+  }
+
+  /** Whether a picture out is past AVC_OVER all the same (its SPS put where none goes, after a slice): no more are decoded then. */
+  #over(d, frame) {
+    const over = frame.codedWidth * frame.codedHeight > d.most;
+    this.lied ||= over;
+    return over;
+  }
+
   #avc(id, data) {
     const dv = new DataView(data.buffer, data.byteOffset, data.byteLength);
     const n = data.length >= 4 ? dv.getUint32(0, true) : -1;
@@ -1073,7 +1106,12 @@ export class GfxPipeline {
           // decoder dropped, go out without theirs; a picture whose entry was given up on (#unstall) is freed
           while (d.pending.length && d.pending[0].ts < frame.timestamp) d.pending.shift().ready = true;
           const entry = d.pending[0]?.ts > frame.timestamp ? null : d.pending.shift();
-          if (!entry) { frame.close(); this.#flush(); return; }
+          if (!entry || this.#over(d, frame)) {
+            frame.close();
+            if (entry) entry.ready = true;
+            this.#flush();
+            return;
+          }
           entry.op.frame = frame;
           entry.transfer = [frame];
           entry.ready = true;
@@ -1097,8 +1135,7 @@ export class GfxPipeline {
     d.pending.push(entry);
     try {
       if (nal.length) {
-        d.dec.decode(avcChunk(nal, this.ts++));
-        this.#watch();
+        this.#decode(d, id, nal);
         return;
       }
     } catch (e) {                                     // e.g. a delta frame first: nothing will come out for this entry
@@ -1162,8 +1199,7 @@ export class GfxPipeline {
       if (!d.pending.length) d.last = performance.now();
       d.pending.push(p);
       try {
-        d.dec.decode(avcChunk(nal, this.ts++));
-        this.#watch();
+        this.#decode(d, id, nal);
       } catch (e) {                                   // e.g. a delta frame first: nothing will come out for it
         this.emit({ op: 'log', msg: 'H.264: ' + e.message });
         const i = d.pending.indexOf(p);
@@ -1182,7 +1218,12 @@ export class GfxPipeline {
         // (in the order given, as #avc's: the jobs of chunks the decoder dropped go without this stream's picture)
         while (d.pending.length && d.pending[0].ts < frame.timestamp) d.pending.shift().job.need--;
         const job = d.pending[0]?.ts > frame.timestamp ? null : d.pending.shift()?.job;
-        if (!job) { frame.close(); this.#yuvFlush(id, st); return; }
+        if (!job || this.#over(d, frame)) {
+          frame.close();
+          if (job) job.need--;
+          this.#yuvFlush(id, st);
+          return;
+        }
         const done = (p) => { job[kind] = p; job.need--; this.#yuvFlush(id, st); };
         if (frame.format === 'I420' || frame.format === 'NV12') {
           const spare = st.spare[kind];                // (the planes this stream's picture before the last one had)

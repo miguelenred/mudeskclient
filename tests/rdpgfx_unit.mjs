@@ -904,6 +904,22 @@ check('ZGFX: match beyond the history refused', attempt(() => new Zgfx().decompr
   const shown = ops.filter((o) => o.op === 'video').map((o) => (o.frame === f0 ? 0 : o.frame === f2 ? 2 : o.frame ? 'other' : '-')).join();
   check('H.264: each picture with its own chunk, a dropped one\'s operations without', shown === '0,-,2' && ends() === '1,2,3' && late.closed, `${shown} | ${ends()}`);
 
+  // pictures of 4096 x 2304 for a surface of 64 x 64 (28 KB each, 9 s of the page's thread): none decoded, in either codec; one
+  // whose SPS did not say it, freed, and no more decoded
+  const vast = Buffer.concat([hex('0000000167 42c0338c8d400800090c80 0000000168ce3c80 0000000165'), Buffer.alloc(100, 0x55)]);
+  const vastAt = [];
+  for (const m of [avc(1, vast), avc444(1, [[[0, 0, 64, 64]], vast], [[[0, 0, 64, 64]], vast])]) {
+    start();
+    g.onData(msg(create(1), m, end(1)));
+    vastAt.push(decs.flatMap((x) => x.chunks).length, ops.filter((o) => o.op === 'log').length, ops.filter((o) => o.op === 'refresh').length, ends());
+  }
+  start();
+  g.onData(msg(create(1), create(2), both(1), avc(2, key(100)), end(1)));
+  const lied = decs.map((x) => { const f = { timestamp: x.chunks[0], codedWidth: 4096, codedHeight: 2304, close() { this.closed = true; } }; x.o.output(f); return f.closed; });
+  g.onData(msg(avc(2, key(100)), both(1), end(2)));
+  vastAt.push(lied.join(), decs.flatMap((x) => x.chunks).length, ops.filter((o) => o.op === 'video' && o.frame).length, ends());
+  check('H.264: a picture far larger than its surface not decoded, nor shown', vastAt.join('|') === '0|1|1|1|0|2|1|1|true,true,true|3|0|1,2', vastAt.join('|'));
+
   // a decoder failing: a full picture asked for (its next decoder needs a key frame, which may not come otherwise), once in a
   // while however often it fails
   start();
@@ -1131,7 +1147,8 @@ check('ZGFX: match beyond the history refused', attempt(() => new Zgfx().decompr
   check('... acknowledged as so many; the worker\'s mark answered', JSON.stringify(acks) === '[[1,1],[9,9]]' && marks === 1, JSON.stringify({ acks, marks }));
 
   // an H.264 picture counts the whole surface it is decoded for, whatever its rectangle (none: 0 x 0, any number of them in a
-  // message, each decoded whole), AVC444's twice; for a surface that is not there, refused (each new id made a decoder)
+  // message, each decoded whole), AVC444's twice, and its own
+  // size when larger (1024 x 768 for 8 x 8: 42; before, 126); for a surface that is not there, refused (each new id made a decoder)
   const Dec0 = globalThis.VideoDecoder;
   let decodes = 0, decoders = 0;
   globalThis.VideoDecoder = class { constructor() { decoders++; } configure() {} decode() { decodes++; } close() {} };
@@ -1145,7 +1162,7 @@ check('ZGFX: match beyond the history refused', attempt(() => new Zgfx().decompr
   v.dispose();
   globalThis.VideoDecoder = Dec0;
   check('H.264: a picture counts its whole surface in the message\'s budget, shown or not; none for a surface that is not there',
-    whole === 16 && full === 8 && small === 126 && none.join() === '0,0', JSON.stringify({ whole, full, small, none }));
+    whole === 16 && full === 8 && small === 42 && none.join() === '0,0', JSON.stringify({ whole, full, small, none }));
 }
 
 // changes of output, mappings and new surfaces counted too: thousands in a message (a few dozen bytes after ZGFX) stop at 16

@@ -23,6 +23,9 @@ const GLYPH_MAX = 2048;                                    // largest glyph cach
 // glyphs one text order places, at most: fragments of up to 254 glyphs used again and again made some 32,000 of a single
 // order of 260 bytes (a line of text has a few hundred at most)
 const GLYPHS_PER_ORDER = 1024;
+// ... and an update's orders, each glyph index counted, also one with no glyph (a whole 4K screen of small text has some
+// 170,000): 65,535 orders of a byte or two, each 32,000 indexes of glyphs never sent, took the worker minutes
+const GLYPHS_PER_UPDATE = 1 << 18;
 // the glyph caches as the gateway offers them (Client.php, capability 16): [entries, bytes of bitmap a cell holds]
 const GLYPH_CACHES = [[254, 4], [254, 4], [254, 8], [254, 8], [254, 16], [254, 32], [254, 64], [254, 128], [254, 256], [64, 2048]];
 const SOLID = [0, 0, 0, 0, 0, 0, 0, 0];                   // solid brush as a pattern: all in the clear colour (foreground field)
@@ -115,9 +118,11 @@ export function drawRop(ctx, o, b) {
   ctx.putImageData(img, x0, y0);
 }
 
+let tile = null;                                         // the brush being drawn (one canvas for all: a new one for each took 9 times as long)
+
 /** Main thread: a 'pattern' operation (8x8 brush rows, set/clear colours, brush origin) filling a rectangle (PATCOPY). */
 export function drawPattern(ctx, o) {
-  const tile = typeof OffscreenCanvas === 'function' ? new OffscreenCanvas(8, 8) : Object.assign(document.createElement('canvas'), { width: 8, height: 8 });
+  tile ??= typeof OffscreenCanvas === 'function' ? new OffscreenCanvas(8, 8) : Object.assign(document.createElement('canvas'), { width: 8, height: 8 });
   tile.getContext('2d').putImageData(new ImageData(new Uint8ClampedArray(brushTile(o).buffer), 8, 8), 0, 0);
   const pat = ctx.createPattern(tile, 'repeat');
   pat.setTransform(new DOMMatrix([1, 0, 0, 1, o.ox, o.oy]));
@@ -251,6 +256,7 @@ export class OrderParser {
     let x = t.x, y = t.y;
     const place = (bytes) => {
       for (let i = 0; i < bytes.length;) {
+        if (++this.placed > GLYPHS_PER_UPDATE) throw new Error('text: too many glyphs in an update');
         const op = bytes[i++];
         if (op === 0xff && bytes === data) {             // add fragment: the preceding bytes, of the given size
           const fid = bytes[i++], size = bytes[i++];

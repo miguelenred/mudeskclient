@@ -94,6 +94,18 @@ const LANE = 0xFFFFFFFF;                                 // out of order (Sessio
 const GUEST_MSG = new Set([MSG.INPUT, MSG.TEXT, MSG.PASTE, MSG.TOUCH]);   // what a guest given control sends (Sessions::GUEST_TYPES)
 const SC = { minimize: 0xF020, maximize: 0xF030, restore: 0xF120, close: 0xF060 };   // RemoteApp window commands (SC_*)
 const DIAG_MAX = 300;                                    // browser notes per session in diagnostic mode
+// what the server's data may make this page do in a second, at most (RdpSession#may). In desktops: px, the pixels drawn; rop,
+// those of pixel-by-pixel ROPs (a whole getImageData and putImageData each). built: cached bitmaps made into canvases; bits:
+// of the glyphs made into paths (every cell offered, filled whole, is about 2 million); runs: of pixels, of the text's
+// glyphs, and 10 more each (a letter has some 11 in the fonts of consoles and windows: 950,000 letters, or 14 whole 4K
+// screens of a console); work: microseconds, by WORK; logs: lines
+const MOST = { px: 150, rop: 20, built: 4096, bits: 8e6, runs: 2e7, work: 1e6, logs: 50 };
+const LEFT = { px: 'drawing: orders past 150 desktops, 4,096 new bitmaps or their 1 s of work', rop: 'drawing: ROP operations past 20 desktops',
+  bits: 'drawing: glyphs past 8 million bits', runs: 'drawing: text past 20 million runs', logs: 'messages past 50' };
+// what each order takes whatever its size, in microseconds, measured on a slow computer (2 cores, both busy): orders of one
+// pixel, or of none, went uncounted (65,535 pattern brushes of 1 x 1 in an update of 65 KB: 9 s of the page)
+const WORK = { fill: 4, invert: 4, copy: 12, mem: 10, pattern: 15, text: 5, rect: 5, window: 15, desktop: 15, pointer: 800 };
+const RAIL_RECTS = 1024;                                 // visible parts of a RemoteApp's windows, one by one, at most (then each window's whole)
 const REC_BACKLOG = 32 << 20;                            // bytes of a recording made in the page waiting to go, at most
 const CAM_QUEUE = 30;                                    // the camera's H.264 pictures waiting to go at most (about a second)
 const REC_TRIES = 10;                                    // times a piece of it is sent (again with each next piece, about a second apart)
@@ -152,13 +164,10 @@ export class RdpSession {
     this.views = [{ canvas: this.canvas, keyboard: this.keyboard, x: 0, y: 0 }];
     this.multi = false;
     this.pointers = new Map();
-    // pixel-by-pixel ROP drawing's budget (#ropOk): its second and the pixels drawn in it. Before, unset: in a page less than
-    // a second old the sum was NaN and every such order was left out
-    this.ropAt = -Infinity;
-    this.ropPx = 0;
-    // every other drawing order's budget (see #pxNow), the same way: its second, the pixels, the bitmaps and the glyph
-    // bits made in it, its most pixels and the desktop's size then (one small object: an addition and a comparison an order)
-    this.pxb = { at: -Infinity, px: 0, built: 0, bits: 0, max: 0, sw: 0, sh: 0 };
+    // what the server's data did in this second (see #may), and what was said of it
+    this.spent = { at: -Infinity };
+    this.saidLeft = new Set();
+    this.#second(0);
     this.counts = { frames: 0, bytes: 0, bytesAt: 0, rtt: 0 };   // quality indicator: painted frames, bytes received (and when), input latency (ms)
     this.tap = { at: 0, x: -1, y: -1, keyboard: null };   // last touch tap: the text cursor after it opens the keyboard
     this.touchOn = false;                                // multitouch to Windows (the gateway's {"touch": true})
@@ -299,23 +308,24 @@ export class RdpSession {
     wk.onmessage = ({ data: m }) => {
       if (wk !== this.worker) { m.op?.frame?.close?.(); for (const o of m.ops || []) o.frame?.close?.(); return; }   // (a video frame of a worker replaced: freed)
       spoke = true;
+      this.#second(m.ms);
       if (m.t === 'rects') {                             // bitmaps of an update
         for (const r of m.rects) {
-          if (r.w && r.h) {                              // a bitmap of no size draws nothing (ImageData of 0 threw)
+          // (a bitmap of no size draws nothing: ImageData of 0 threw)
+          if (r.w && r.h && this.#may('work', WORK.rect) && this.#may('px', this.#area(r))) {
             this.sctx.putImageData(new ImageData(new Uint8ClampedArray(r.px.buffer), r.w, r.h), r.x, r.y, 0, 0, r.cw, r.ch);
             this.#dirty(r.x, r.y, r.cw, r.ch);
           }
         }
       }
       else if (m.t === 'ops') {                          // the orders of an update (see stream-worker.js)
-        this.#pxNow();
         for (const c of m.cmds) {
           try { this.#order(c); } catch (e) { reportError(e); }   // (one that throws stops none of the others)
         }
       }
-      else if (m.t === 'op') { this.#pxNow(); this.#order(m.cmd); }
+      else if (m.t === 'op') this.#order(m.cmd);
       else if (m.t === 'gfx') { if (m.ops) this.gfx.applyAll(m.ops); else this.gfx.apply(m.op); }
-      else if (m.t === 'frame') this.#frame(m.type, m.d, m.ms);
+      else if (m.t === 'frame') this.#frame(m.type, m.d, m.ms, m.pal);
       else if (m.t === 'cap') {                          // a recording made into a video: its picture now, then the next frames
         Promise.resolve(this.onCapture?.(m.ms)).then(() => { if (wk === this.worker) wk.postMessage({ cmd: 'ack' }); }, () => this.stop());
       }
@@ -550,9 +560,9 @@ export class RdpSession {
   }
 
   /** A frame of the stream (ms: its time in a recording). */
-  #frame(type, d, ms) {
+  #frame(type, d, ms, pal) {
     switch (type) {
-      case 1: this.#update(d[0], d.subarray(1)); break;
+      case 1: this.#update(d[0], d.subarray(1), pal); break;
       case 2: this.#resize(d[0] | (d[1] << 8), d[2] | (d[3] << 8)); break;
       case 3: this.#status(JSON.parse(new TextDecoder().decode(d))); break;
       case 4: this.clipboard?.onMessage(d); break;
@@ -884,15 +894,15 @@ export class RdpSession {
   }
 
   #order(o) {
-    if (o.op === 'window' || o.op === 'desktop') { this.#railOrder(o); return; }
+    if (o.op === 'cache') { const key = o.id * 65536 + o.idx; this.braw.set(key, o); this.bcache.delete(key); return; }
     // a glyph made into its path within a budget (#glyph), a cached bitmap kept as it came (braw) and made into a canvas
     // when first drawn (#bitmap). Before, both made at once, unbudgeted: one cell defined again and again with a 2 KB glyph
     // made 65 million rectangles of paths an update, 65,535 bitmaps as many canvases, none of them ever drawn
     if (o.op === 'glyph') { this.#glyph(o); return; }
-    if (o.op === 'cache') { const key = o.id * 65536 + o.idx; this.braw.set(key, o); this.bcache.delete(key); return; }
+    if (!this.#may('work', WORK[o.op] ?? WORK.fill)) return;
+    if (o.op === 'window' || o.op === 'desktop') { this.#railOrder(o); return; }
     if (o.op === 'text') { if (this.#textOk(o)) drawText(this.sctx, o, this.gcache); this.#dirty(o.x, o.y, o.w, o.h); return; }
-    const pb = this.pxb;                                 // (its budget, see #pxNow)
-    if ((pb.px += Math.min(Math.max(0, o.w), pb.sw) * Math.min(Math.max(0, o.h), pb.sh)) > pb.max) { this.#pxLeft(); return; }
+    if (!this.#may('px', this.#area(o))) return;
     const c = this.sctx;
     if (o.clip) { c.save(); c.beginPath(); c.rect(o.clip.l, o.clip.t, o.clip.r - o.clip.l + 1, o.clip.b - o.clip.t + 1); c.clip(); }
     // (restored also when a drawing throws: before, its clip stayed on the desktop for good, and only that rectangle drew)
@@ -901,9 +911,9 @@ export class RdpSession {
     else if (o.op === 'mem') {
       const b = this.#bitmap(o.id * 65536 + o.idx);
       if (b && o.rop === 0xcc) c.drawImage(b, o.sx, o.sy, o.w, o.h, o.x, o.y, o.w, o.h);
-      else if (b && this.#ropOk(o)) drawRop(c, o, b);    // SRCAND, SRCPAINT, SRCINVERT...: pixel by pixel
+      else if (b && this.#may('rop', this.#area(o))) drawRop(c, o, b);    // SRCAND, SRCPAINT, SRCINVERT...: pixel by pixel
     }
-    else if (o.op === 'pattern') { if (o.rop === 0xf0) drawPattern(c, o); else if (this.#ropOk(o)) drawRop(c, o); }
+    else if (o.op === 'pattern') { if (o.rop === 0xf0) drawPattern(c, o); else if (this.#may('rop', this.#area(o))) drawRop(c, o); }
     else if (o.op === 'fill') {
       c.fillStyle = `rgb(${o.color & 255},${(o.color >> 8) & 255},${(o.color >> 16) & 255})`;
       c.fillRect(o.x, o.y, o.w, o.h);
@@ -920,12 +930,13 @@ export class RdpSession {
     this.#dirty(o.x, o.y, o.w, o.h);
   }
 
-  #update(code, d) {
+  #update(code, d, pal) {
     switch (code) {
       case 5: this.#cursor({ css: 'none' }); break;
       case 6: this.#cursor({ css: 'default' }); break;
       case 9: case 11: case 12: {
-        const p = pointerDecode(d, code);
+        if (!this.#may('work', WORK.pointer)) break;
+        const p = pointerDecode(d, code, pal);           // (of 256 or 16 colours: with the palette of then)
         const c = document.createElement('canvas');
         c.width = p.w;
         c.height = p.h;
@@ -1131,58 +1142,54 @@ export class RdpSession {
   }
 
   /**
-   * Pixel-by-pixel ROP drawing, 20 desktops of it a second at most (each a whole getImageData and putImageData): a server
-   * repeating one PatBlt of the whole desktop with one byte an order made the session unusable. Windows' own are small (a
-   * selection, a dragged outline); past the budget they are left out, said once in the diagnostic log.
+   * A new second of #may once the last one is over, for the message about to be drawn. A recording's by its own time (ms: the
+   * message's): played faster than it was recorded, or made into a video, what was drawn live is all drawn.
    */
-  #ropOk(o) {
-    const now = performance.now(), sw = this.surface.width, sh = this.surface.height;
-    if (now - this.ropAt > 1000) { this.ropAt = now; this.ropPx = 0; }
-    this.ropPx += Math.min(Math.max(0, o.w), sw) * Math.min(Math.max(0, o.h), sh);
-    if (this.ropPx <= 20 * sw * sh) return true;
-    if (!this.ropSaid) { this.ropSaid = true; this.#log('drawing: ROP operations past 20 desktops a second left out'); }
+  #second(ms) {
+    const b = this.spent, at = this.replay ? ms : performance.now();
+    if (at === undefined || (at >= b.at && at - b.at <= 1000)) return;   // (before: played again from an earlier point)
+    const w = this.surface.width, h = this.surface.height;
+    Object.assign(b, { at, w, h, over: false, px: 0, rop: 0, built: 0, bits: 0, runs: 0, work: 0, logs: 0, most: { ...MOST, px: MOST.px * w * h, rop: MOST.rop * w * h } });
+  }
+
+  /**
+   * Whether n more of a kind (see MOST) may be done in this second: the one budget of all that the server's data makes this
+   * page do. A server repeating one order with one byte (65,535 an update) froze it; Windows' own take a small part of each.
+   * Past it, left out until a second later (counted from then, so that the page has that second for its user), said once,
+   * and the whole picture asked for again: what was left out is missing until it comes.
+   */
+  #may(kind, n = 1) {
+    const b = this.spent;
+    if ((b[kind] += n) <= b.most[kind]) return true;
+    if (kind !== 'logs') {
+      if (!b.over && !this.replay) b.at = performance.now();
+      b.over = true;
+      this.late ||= setTimeout(() => { this.late = 0; if (this.sid) this.refresh(); }, 1000);
+    }
+    const what = LEFT[kind] ?? LEFT.px;
+    if (!this.saidLeft.has(what)) { this.saidLeft.add(what); this.#say(`${what} a second left out`); }
     return false;
   }
 
   /**
-   * The budget of every other drawing order (copies, fills, patterns, cached bitmaps: #order), 150 desktops of pixels a
-   * second at most, of the cached bitmaps made into canvases (#bitmap), 4,096, and of the glyphs made into paths (#glyph),
-   * started anew here each second, for the message about to be drawn: a server repeating one ScrBlt of the whole desktop
-   * with one byte an order (65,535 an update, from 65 KB) froze the page. Windows' own are a few desktops a second; past
-   * the budget they are left out, said once, and the whole picture asked for again a second later (what was left out is
-   * missing until then).
+   * The pixels an order draws, within the desktop. A width or a height below zero counts too: the canvas draws those the
+   * other way (before, taken as nothing: OpaqueRects of -1920 x -1080 were drawn by the thousand, uncounted).
    */
-  #pxNow() {
-    const now = performance.now(), b = this.pxb;
-    if (now - b.at > 1000) Object.assign(b, { at: now, px: 0, built: 0, bits: 0, sw: this.surface.width, sh: this.surface.height, max: 150 * this.surface.width * this.surface.height });
-  }
+  #area(o) { return Math.min(Math.abs(o.w), this.spent.w) * Math.min(Math.abs(o.h), this.spent.h); }
 
-  /**
-   * Glyphs made into paths, 8 million of their bits a second at most (every glyph cell offered, filled whole, is about 2
-   * million): one cell defined again and again with a 2 KB glyph made 65 million rectangles of paths an update. Past it, a
-   * glyph is left out (its cell emptied: its text draws without it) and said once.
-   */
+  /** A glyph made into its path; past the budget its cell is emptied: its text draws without it. */
   #glyph(o) {
-    const b = this.pxb;
-    if ((b.bits += o.w * o.h) <= 8e6) { this.gcache.set(o.key, glyphPath(o)); return; }
-    this.gcache.delete(o.key);
-    if (!this.glyphSaid) { this.glyphSaid = true; this.#log('drawing: glyphs past 8 million bits a second left out'); }
+    if (this.#may('bits', o.w * o.h)) this.gcache.set(o.key, glyphPath(o));
+    else this.gcache.delete(o.key);
   }
 
-  /** An order left out by #order or #bitmap: said once, and the whole picture asked for again a second later. */
-  #pxLeft() {
-    this.pxLate ||= setTimeout(() => { this.pxLate = 0; if (this.sid) this.refresh(); }, 1000);
-    if (!this.pxSaid) { this.pxSaid = true; this.#log('drawing: orders past 150 desktops (or 4,096 new bitmaps) a second left out'); }
-    return false;
-  }
-
-  /** Cached bitmap key's canvas for MemBlt, made from the bitmap as it came (braw) at its first use: 4,096 a second at most. */
+  /** Cached bitmap key's canvas for MemBlt, made from the bitmap as it came (braw) at its first use. */
   #bitmap(key) {
     const b = this.bcache.get(key);
     if (b) return b;
     const raw = this.braw.get(key);
     if (!raw) return undefined;
-    if (++this.pxb.built > 4096) { this.#pxLeft(); return undefined; }
+    if (!this.#may('built')) return undefined;
     const c = document.createElement('canvas');
     c.width = raw.w;
     c.height = raw.h;
@@ -1192,20 +1199,17 @@ export class RdpSession {
     return c;
   }
 
-  /**
-   * Text drawn as the glyphs' pixel runs, 10 million a second at most (a whole screen of text is a few hundred thousand): a
-   * hostile server's glyphs of a few hundred runs each, placed thousands of times an order, froze the page.
-   */
+  /** Text drawn as its glyphs' pixel runs, each glyph as 10 more: one run took as long to draw as 15 of a larger one. */
   #textOk(o) {
-    const now = performance.now();
-    if (now - (this.textAt || 0) > 1000) { this.textAt = now; this.textRuns = 0; }
-    for (let i = 0; i < o.glyphs.length; i += 3) this.textRuns += this.gcache.get(o.glyphs[i])?.runs || 0;
-    if (this.textRuns <= 1e7) return true;
-    if (!this.textSaid) { this.textSaid = true; this.#log('drawing: text past 10 million runs a second left out'); }
-    return false;
+    let runs = 0;
+    for (let i = 0; i < o.glyphs.length; i += 3) runs += 10 + (this.gcache.get(o.glyphs[i])?.runs || 0);
+    return this.#may('runs', runs);
   }
 
-  #log(msg) {
+  /** A line for the console and the trace, within #may: data refused by the million made a line each. */
+  #log(msg) { if (this.#may('logs')) this.#say(msg); }
+
+  #say(msg) {
     console.warn(msg);
     this.diag({ error: msg });
   }

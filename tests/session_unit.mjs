@@ -1633,24 +1633,56 @@ const cutWatch = (s) => {
 // ------------------------------------------------------------ from the code audit (after 1.3.0)
 
 {
-  // text drawn as its glyphs' pixel runs, 10 million a second at most (a hostile server's big glyphs placed thousands of times
+  // text drawn as its glyphs' pixel runs, 20 million a second at most (a hostile server's big glyphs placed thousands of times
   // froze the page): past it, left out and said once; the next second, drawn again
   const { s, wk } = await session();
   const fills = () => s.sctx.calls.filter(([k]) => k === 'fill').length;
   s.sctx = new El().getContext();
-  s.gcache.set(1, { runs: 4e6 });
+  s.gcache.set(1, { runs: 8e6 });
   const text = () => wk.onmessage({ data: { t: 'op', cmd: { op: 'text', color: 0, glyphs: [1, 0, 0], x: 0, y: 0, w: 8, h: 8 } } });
   const warn0 = console.warn, warned = [];
   console.warn = (m) => warned.push(String(m));
   const seen = [];
   for (let i = 0; i < 4; i++) { text(); seen.push(fills()); }
-  s.textAt = performance.now() - 1001;                // (a second later)
+  s.spent.at = performance.now() - 1001;              // (a second later)
   text();
   seen.push(fills());
   console.warn = warn0;
   s.stop();
-  check('drawing: text within 10 million pixel runs a second, past it left out and said once; drawn again the next second',
-    JSON.stringify([seen, warned.filter((w) => w.includes('10 million')).length]) === JSON.stringify([[1, 2, 2, 2, 3], 1]), JSON.stringify({ seen, warned }));
+  check('drawing: text within 20 million pixel runs a second, past it left out and said once; drawn again the next second',
+    JSON.stringify([seen, warned.filter((w) => w.includes('20 million')).length]) === JSON.stringify([[1, 2, 2, 2, 3], 1]), JSON.stringify({ seen, warned }));
+}
+{
+  // ... each glyph as 10 runs more, whatever it has: 1,024 with no run at all an order, or never sent, drew without end (each
+  // takes as long as 15 runs of a larger one)
+  const { s, wk } = await session();
+  s.sctx = new El().getContext();
+  s.gcache.set(1, { runs: 0 });
+  const text = (key) => ({ op: 'text', color: 0, glyphs: Array.from({ length: 1024 }, () => [key, 0, 0]).flat(), x: 0, y: 0, w: 8, h: 8 });
+  const warn0 = console.warn;
+  console.warn = () => {};
+  const drawn = [1, 2].map((key) => {
+    s.sctx.calls.length = 0;
+    s.spent.at = -Infinity;
+    wk.onmessage({ data: { t: 'ops', cmds: Array.from({ length: 4000 }, () => text(key)) } });
+    return s.sctx.calls.filter(([k]) => k === 'clip').length;
+  });
+  console.warn = warn0;
+  s.stop();
+  check('drawing: a glyph counts whatever it draws, one never sent too', drawn.join() === '1953,1953', drawn.join());
+}
+{
+  // ... and drawn in a page less than a second old (its sum was NaN there: all the text of that second left out)
+  const now = performance.now;
+  performance.now = () => 500;
+  const { s, wk } = await session();
+  s.sctx = new El().getContext();
+  s.gcache.set(1, { runs: 5 });
+  wk.onmessage({ data: { t: 'op', cmd: { op: 'text', color: 0, glyphs: [1, 0, 0], x: 0, y: 0, w: 8, h: 8 } } });
+  performance.now = now;
+  const fills = s.sctx.calls.filter(([k]) => k === 'fill').length;
+  s.stop();
+  check('drawing: text drawn in a page less than a second old', fills === 1, String(fills));
 }
 {
   // RemoteApp: 512 windows at most (each order and screen update walks them all: a hostile server's thousands froze the page);
@@ -1936,6 +1968,94 @@ const cutWatch = (s) => {
   s.stop();
   check('drawing orders: 150 desktops a second at most, the rest left out, said once, the picture asked for again',
     fills === 150 && warned.filter((m) => /past 150 desktops/.test(m)).length === 1 && before === 0 && after === 1, JSON.stringify({ fills, warned, before, after }));
+}
+{
+  // ... one of a negative width and height too (the canvas draws it to the left and above: before, uncounted), and the
+  // bitmaps of the updates
+  const { s, wk } = await session();
+  s.sctx = new El().getContext();
+  const warn0 = console.warn, I0 = globalThis.ImageData, W = s.surface.width, H = s.surface.height;
+  console.warn = () => {};
+  globalThis.ImageData = class { constructor(d, w, h) { Object.assign(this, { d, w, h }); } };
+  const count = (k, m) => { s.sctx.calls.length = 0; s.spent.at = -Infinity; wk.onmessage({ data: m }); return s.sctx.calls.filter(([c]) => c === k).length; };
+  const fills = count('fillRect', { t: 'ops', cmds: Array.from({ length: 200 }, () => ({ op: 'fill', x: W, y: H, w: -W, h: -H, color: 0 })) });
+  const puts = count('putImageData', { t: 'rects', rects: Array.from({ length: 200 }, () => ({ x: 0, y: 0, w: W, h: H, cw: W, ch: H, px: new Uint32Array(1) })) });
+  globalThis.ImageData = I0;
+  console.warn = warn0;
+  s.stop();
+  check('drawing orders: one of a negative size counts as it is drawn; an update\'s bitmaps count too', fills === 150 && puts === 150, `${fills} fills, ${puts} bitmaps`);
+}
+{
+  // what an order takes whatever its size: orders of a pixel, or of none, went by the 65,535 an update uncounted (a pattern
+  // brush each: 9 s of the page). 1 s of work a second (WORK), told once; then nothing more until a second after it was
+  // reached, however long the drawing took, so that the page has that second for its user; Windows' own still drawn after
+  const now = performance.now;
+  let at = 5000;
+  performance.now = () => at;
+  const { s, wk } = await session();
+  s.sctx = new El().getContext();
+  const warn0 = console.warn, warned = [];
+  console.warn = (m) => warned.push(String(m));
+  const orders = (n, o) => { s.sctx.calls.length = 0; wk.onmessage({ data: { t: 'ops', cmds: Array.from({ length: n }, () => o) } }); return s.sctx.calls.filter(([k]) => k === 'fillRect').length; };
+  const fill = { op: 'fill', x: 1, y: 1, w: 1, h: 1, color: 0 }, seen = [];
+  at += 1001;
+  seen.push(orders(200000, fill));                      // (4 us each: 100,000, and half of the second gone)
+  at += 1500;
+  seen.push(orders(200000, fill));
+  seen.push(orders(400000, { ...fill, w: 0, h: 0 }));   // (the rest, then nothing: 1.5 s went by drawing it)
+  s.sctx.fillRect = () => { at += 1; };                  // (each takes a whole millisecond of this clock)
+  at += 1001;
+  orders(300000, fill);
+  delete s.sctx.fillRect;
+  at += 900;
+  seen.push(orders(10, fill));                          // (0.9 s after the limit was reached: not yet)
+  at += 200;
+  seen.push(orders(10, fill));
+  console.warn = warn0;
+  performance.now = now;
+  s.stop();
+  check('drawing orders: 1 s of work a second at most whatever their size, told once, the second after it left to the page',
+    JSON.stringify(seen) === '[200000,200000,50000,0,10]' && warned.length === 1 && /1 s of work/.test(warned[0]), JSON.stringify({ seen, warned }));
+}
+{
+  // a recording measured by its own time: played 50 times as fast (made into a video), three seconds of it with 100
+  // desktops of drawing each are all drawn; more than the limit in one of its seconds, not (before, by the clock on the
+  // wall: a console's text or a scroll left out of the video)
+  const p = new RdpSession({ container: new El(), canvas: new El(), keyboard: new El(), conn: { id: '', name: '' }, csrf: 'x', retries: 0,
+    replay: { sid: 'abc', from: 0, speed: 1, video: true }, onState: () => {} });
+  p.start();
+  await tick();
+  const pw = workers.at(-1), warn0 = console.warn;
+  console.warn = () => {};
+  p.sctx = new El().getContext();
+  const whole = { op: 'fill', x: 0, y: 0, w: p.surface.width, h: p.surface.height, color: 0 };
+  const at = (ms, n) => { p.sctx.calls.length = 0; pw.onmessage({ data: { t: 'ops', ms, cmds: Array.from({ length: n }, () => whole) } }); return p.sctx.calls.filter(([k]) => k === 'fillRect').length; };
+  const seen = [at(10, 100), at(1020, 100), at(2030, 100), at(2040, 100), at(3040, 1), at(0, 100)];   // (the last: played again)
+  console.warn = warn0;
+  p.stop();
+  check('recording: its drawing measured by its own seconds, not the clock\'s', seen.join() === '100,100,100,50,1,100', seen.join());
+}
+{
+  // the console and the trace: 50 lines a second at most, said once (before, a line for each piece of refused data: 65,535
+  // an update, 0.1 ms each); new pointers, a second of work too (a picture encoded each)
+  const { s, wk } = await session();
+  const warn0 = console.warn, warned = [];
+  console.warn = (m) => warned.push(String(m));
+  for (let i = 0; i < 1000; i++) wk.onmessage({ data: { t: 'log', msg: 'bitmap: bad' } });
+  const lines = [warned.length, warned.filter((m) => /past 50 a second/.test(m)).length];
+  const I0 = globalThis.ImageData, ce = document.createElement;
+  let made = 0;
+  globalThis.ImageData = class {};
+  document.createElement = (t) => { const c = ce(t); c.toDataURL = () => { made++; return 'data:,'; }; return c; };
+  const d = new Uint8Array(1 + 16 + 4);                  // (a new pointer of 1 x 1 at 32 bits)
+  d[0] = 11; d[1] = 32; d[9] = 1; d[11] = 1; d[15] = 4;
+  s.spent.at = -Infinity;
+  for (let i = 0; i < 3000; i++) wk.onmessage({ data: { t: 'frame', type: 1, d } });
+  globalThis.ImageData = I0;
+  document.createElement = ce;
+  console.warn = warn0;
+  s.stop();
+  check('the console\'s lines and the new pointers of a second within limits, said once', lines.join() === '51,1' && made === 1250, JSON.stringify({ lines, made }));
 }
 {
   // cached bitmaps kept as they came, made into a canvas when first drawn: 1,000 cached, none drawn, made none (before,

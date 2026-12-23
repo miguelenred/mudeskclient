@@ -85,6 +85,30 @@ eq('fragment add and use', r.out[1].glyphs, [517, 100, 42, 517, 110, 42, 517, 14
   eq('a text order places 1024 glyphs at most', r.out[1]?.glyphs.length, 3 * 1024);
 }
 
+// 11c) ... and an update's orders, each index counted, also one with no glyph: a fragment of 250 indexes never sent, used 125
+// times by an order repeated with one byte, went through 65,535 x 31,250 of them (the worker for minutes); past 262,144 the
+// rest of the update is left out
+{
+  const p = new OrderParser();
+  run({ count: 1, data: gi([...Array(250).fill(9), 0xff, 3, 250]) }, 32, p);
+  const uses = gi(Array.from({ length: 125 }, () => [0xfe, 3]).flat());
+  uses[5] = 0; uses[6] = 0x20; uses[7] = 8;                // (fixed pitch: no deltas in the data)
+  r = run({ count: 65535, data: [...uses, ...Array.from({ length: 65534 }, () => [0xc1]).flat()] }, 32, p);
+  eq('an update\'s orders go through 262,144 glyph indexes at most, those never sent too', [r.ok, p.placed], [false, 262145]);
+  r = run({ count: 1, data: gi([5, 0, 5, 10]) }, 32, p);
+  eq('... the next update as always', [r.ok, r.out.length], [true, 1]);
+}
+// 11d) ... and the cached bitmaps of an update, what those of a bitmap update may take (pixelRoom): 65,535 of 64 x 64, 12
+// bytes each, made 1 GB
+{
+  const rle = [0xf3, ...i16(4096), 0x34, 0x12], one = [0x03, ...i16((4 + rle.length - 7) & 0xffff), ...i16(2 | (4 << 3) | (8 << 7)), 5, 64, 64, rle.length, 0, ...rle];
+  let px = 0;
+  const parser = new OrderParser();
+  const n = 20000, data = Uint8Array.from([n & 255, n >> 8, ...Array.from({ length: n }, () => one).flat()]);
+  const ok = parser.parse(data, 16, (c) => { px += c.px.length; }, new Uint32Array(256), 1920 * 1088);
+  eq('an update\'s cached bitmaps within what they may take', [ok, px <= 16 * 4999168, px >= 4 * 4999168], [false, true, true]);
+}
+
 // 12) FastGlyph: defines glyph 7 of cache 2 (offset 1,-4 with the 2-byte encodings, 2x1) and draws it; opaque rect from bk
 r = run({ count: 1, data: [0x09, 0x18, 0xff, 0x7f, 2, 0, 0x02, 0x11, 0x22, 0x33, 0x44, 0x55, 0x66, ...i16(10), ...i16(20), ...i16(30), ...i16(29),
   ...i16(0), ...i16(0x0f), ...i16(0), ...i16(-32768), ...i16(12), ...i16(28), 7, 7, 1, 0x44, 2, 1, 0xc0] }, 32, g);

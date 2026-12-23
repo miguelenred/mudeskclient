@@ -150,12 +150,15 @@ const answerTo = (cid, status) => new Out().u32(DEVICE).u32(cid).u32(status);
  * DOS wildcards Windows' own programs send (MS-FSCC 2.1.4.4: "*.txt" from cmd comes as "<.txt", "file?.doc" as
  * "file>.doc"): < any characters, > one that is not a dot (or none before a dot or the end), " a dot (or none at the end).
  * Before, those three were taken as themselves: "dir *.txt" in the folder found nothing (as in Rdpdr::maskRegex).
+ * steps: {left} for all the names of a listing, as the gateway's; past it, refused (before, a * and 200 letters over 20,000
+ * long names held the page for 12 s, at each request of the server).
  */
-export function matches(name, mask) {
+export function matches(name, mask, steps = { left: Infinity }) {
   if (mask === '*' || mask === '*.*') return true;
   const n = name.toLowerCase(), m = mask.toLowerCase();
   let i = 0, j = 0, star = -1, back = 0;
   while (i < n.length) {
+    if (--steps.left < 0) throw fail(ST.TOO_MANY_FILES);
     const c = j < m.length ? m[j] : '';
     if (c === '?' || (c === '>' && n[i] !== '.') || (c === '"' && n[i] === '.') || (c !== '' && c === n[i] && !'*<>"'.includes(c))) { i++; j++; }
     else if (c === '>') j++;                         // (none before a dot)
@@ -502,7 +505,8 @@ export class LocalFolder {
         const f = !x.dir && this.files.size ? this.files.get([...dir, x.name].join('\\').toLowerCase()) : null;
         if (f?.writer) x.size = f.size;
       }
-      h.list = { names: all.filter((x) => matches(x.name, mask)), i: 0 };
+      const steps = { left: Math.max(MATCH_STEPS, 1000 * all.length) };
+      h.list = { names: all.filter((x) => matches(x.name, mask, steps)), i: 0 };
       fresh = true;
     }
     const x = h.list.names[h.list.i++];

@@ -182,6 +182,47 @@ check('a folder listed one name at a time (FileBothDirectoryInformation: ".", ".
     JSON.stringify(got) === JSON.stringify([['a.txt', 'B.TXT', 'ÉTÉ.txt'], ['file1.doc', 'file.doc'], names, ['ÉTÉ.txt'], ['a.txt', 'B.TXT']]) && hits === 0 && ms < 200,
     JSON.stringify({ got, ms: Math.round(ms) }));
 }
+// ... and with its steps counted for all of a listing's names (as the gateway's): * and 200 letters over 20,000 names of 250
+// held the page for 12 s; now refused at once, a real pattern's never
+{
+  const made = [];
+  const many = { readonly: true, name: 'Many', at: 0, list: async () => made };
+  const out = [], f = new LocalFolder({ send: (no, b) => out.push([no, b]) }), ask3 = asker(f, out);
+  f.use(many);
+  f.handles.set(5, { parts: [], st: { dir: true } });
+  const list = async (names, mask) => {
+    made.splice(0, Infinity, ...names.map((name) => ({ name, dir: false, size: 1, time: 0 })));
+    const t0 = performance.now(), a = await ask3(5, 0x0C, dir(3, '\\' + mask), 1);
+    return [hex(a.status), performance.now() - t0, f.handles.get(5).list?.names.length];
+  };
+  const long = Array.from({ length: 20000 }, (_, i) => 'a'.repeat(244) + String(i).padStart(6, '0'));
+  const hostile = await list(long, '*' + 'a'.repeat(200) + 'b'), real = await list(long, '*a*9*9.*'), txt = await list(long.map((n) => n + '.txt'), '*.txt');
+  check('a listing\'s pattern: its steps within a limit for all the names, never reached by a real one',
+    hostile[0] === '0xc000011f' && real[0] === '0x80000006' && txt[0] === '0x0' && txt[2] === 20000, JSON.stringify([hostile, real, txt]));
+}
+// one answer at a time given to the session, the next one made when it takes it; the requests waiting within 128 MB, one
+// past them refused (a hostile server's writes, or its reads of 1 MB, were all held here)
+{
+  const out = [];
+  let take, reads = 0;
+  const f = new LocalFolder({ send: (no, b) => { out.push([no, b]); return new Promise((r) => { take = r; }); } });
+  f.use({ readonly: false, name: 'F', at: 0, read: async (st, off, len) => { reads++; return new Uint8Array(len); } });
+  f.handles.set(5, { parts: ['a'], st: { node: {} }, file: { writer: null } });
+  for (let i = 0; i < 20; i++) f.onRequest(irp(5, 100 + i, 0x03, rw(1 << 20, 0)));
+  await new Promise((r) => setTimeout(r, 20));
+  const first = [reads, out.length];
+  take();
+  await new Promise((r) => setTimeout(r, 20));
+  first.push(reads, out.length);
+  const big = new Uint8Array(24 + (48 << 20));
+  big.set(irp(5, 300, 0x04, rw(48 << 20, 0)));
+  out.length = 0;
+  for (let i = 0; i < 4; i++) f.onRequest(big);
+  const refused = out.map(([no, b]) => [no, new DataView(b.buffer).getUint32(4, true), hex(new DataView(b.buffer).getUint32(8, true))].join());
+  check('the folder makes an answer when the session takes the one before; requests past 128 MB refused', first.join() === '1,1,2,2' && refused.join('|') === '1300,300,0xc000009a|1300,300,0xc000009a' && f.held < 1 << 27,
+    JSON.stringify({ first, refused, held: f.held }));
+  f.stop();
+}
 // a write's end, or a size set, past 64 GB: the disk full (before, one request at a terabyte had the browser fill the gap with
 // zeros in the user's own folder)
 {

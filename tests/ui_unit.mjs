@@ -3594,7 +3594,11 @@ await settle();
   const vm = await import('node:vm');
   const fs = await import('node:fs');
   const page = fs.readFileSync(new URL('../tools/check.php', import.meta.url), 'utf8');
-  const code = page.slice(page.indexOf('>', page.indexOf('<script nonce=')) + 1, page.lastIndexOf('</script>')) + '\nglobalThis.checks = tests;';
+  // (its script: after its tag's line, whatever PHP is in it. Before, after the first ">", since the nonce the end of PHP's
+  // own tag: this and all the checks after it did not run)
+  const script = /<script nonce="[^\n]*">\n([\s\S]*)<\/script>/.exec(page)?.[1];
+  if (!script) throw new Error('tools/check.php: its script was not found (<script nonce="...">)');
+  const code = script + '\nglobalThis.checks = tests;';
   const texts = (lang) => JSON.stringify(Object.fromEntries([...page.matchAll(/'js_(\w+)'\s*=>\s*\['en'\s*=>\s*'((?:[^'\\]|\\.)*)',\s*'es'\s*=>\s*'((?:[^'\\]|\\.)*)'\]/g)]
     .map(([, key, en, es]) => [key, (lang === 'es' ? es : en).replace(/\\(['\\])/g, '$1')])));
   const run = async (served, other = 508, lang = 'es') => {

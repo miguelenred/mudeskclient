@@ -2319,6 +2319,43 @@ check('session over HTTP whose browser takes its frames slowly: sent in pieces, 
     json_decode($hhGot, true) ?? $hhGot, [[[60000, 65536, 10], true, false], [true, true, 3, 'killed', true], true, 3, false,
         [[60011, 10006, 65536, 65536, 65536, 3393, 17], true], [[270035], true]]);
 unset($hhP, $hhPipes, $hhGot);
+// ... and what is looked at each second then (rdp.php's own $over, with a clock and stores of its own): told to end, at once;
+// its account and its connection, four files, every 15 s, as in the session's loop, which always looks at them. Before 1.6.0
+// was released, each second as well
+preg_match('/^\$endOf +=.*?;\n/ms', $hoSrc = (string)file_get_contents(__DIR__ . '/../public/rdp.php'), $hoEnd);
+preg_match('/^Http::\$over = \$over = .*?^};/ms', $hoSrc, $hoOver);
+$hoGot = eval(<<<'HO'
+    namespace MuDeskTestOver;
+    class Http { public static ?\Closure $over = null; }
+    class Users {
+        public static int $now = 1000, $read = 0;
+        public static bool $on = true;
+        public static function get(string $id): array { self::$read++; return ['enabled' => self::$on]; }
+    }
+    class Connections { public static function isManaged(string $id): bool { return false; } }
+    function time(): int { return Users::$now; }
+    $sess = new class {
+        public ?string $end = null;
+        public function heartbeat(bool $touch = true): bool { return true; }
+        public function ending(): ?string { return $this->end; }
+    };
+    [$user, $conn, $started, $endsAt] = [['id' => 'u'], ['id' => 'c'], 1000, 9000];
+    HO . "\n" . ($hoEnd[0] ?? '') . ($hoOver[0] ?? '') . "\n" . <<<'HO'
+    $look = static function (int $at, ?bool ...$took) use ($over): array {
+        Users::$now = $at;
+        return [$over(...$took), Users::$read];
+    };
+    $got = [$look(1000, true), $look(1001, true), $look(1002, false)];
+    Users::$on = false;                      // (disabled, the message that ends it lost)
+    $got = [...$got, $look(1014, true), $look(1015, true), $look(1016)];
+    $sess->end = "\x09signed_out";
+    $got[] = $look(1017, true);
+    $sess->end = "\x09";
+    return [...$got, $look(1018, false)];
+    HO);
+check('session whose browser is slow: told to end, it ends at once; its account and its connection looked at every 15 s, not each second', $hoGot,
+    [[null, 1], [null, 1], [null, 1], [null, 1], ['signed_out', 2], ['signed_out', 3], ['signed_out', 3], ['killed', 3]]);
+unset($hoSrc, $hoEnd, $hoOver, $hoGot);
 // the service's opening: the request as the web server would give it to rdp.php. Through the proxy on this machine
 // (127.0.0.1, or [::1]: its address read whole, it was cut to "::1]"), the client's address is the last X-Forwarded-For
 // hop and the scheme X-Forwarded-Proto's; from elsewhere both headers are the client's own word: its own address and plain

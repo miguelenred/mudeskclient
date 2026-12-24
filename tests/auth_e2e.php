@@ -32,7 +32,7 @@ final class Browser
     public array $cookies = [];
     public string $csrf = '';
     public string $lang = 'es';
-    public string $at = '';       // the page's name the proxy says (X-Forwarded-Host), when it does not pass it on as Host
+    public string $at = '';       // the page's name, where the browser is (its Origin), when the proxy says it (X-Forwarded-Host) and does not pass it on as Host
     public string $text = '';     // the proxy's own text (X-MuDesk-Proxy), when it sends it
 
     public function __construct(public string $ip, public string $agent = 'TestBrowser/1')
@@ -48,7 +48,7 @@ final class Browser
             'method' => 'POST', 'ignore_errors' => true,
             'header' => "Content-Type: application/json\r\nX-CSRF: {$this->csrf}\r\nX-Forwarded-For: {$this->ip}\r\nX-Forwarded-Proto: https\r\n"
                       . "User-Agent: {$this->agent}\r\nAccept-Language: {$this->lang}\r\n" . ($cookie !== '' ? "Cookie: $cookie\r\n" : '')
-                      . ($this->at !== '' ? "X-Forwarded-Host: {$this->at}\r\n" : '') . ($this->text !== '' ? "X-MuDesk-Proxy: {$this->text}\r\n" : ''),
+                      . ($this->at !== '' ? "X-Forwarded-Host: {$this->at}\r\nOrigin: https://{$this->at}\r\n" : '') . ($this->text !== '' ? "X-MuDesk-Proxy: {$this->text}\r\n" : ''),
             'content' => json_encode(['action' => $action] + $data),
         ]]);
         $t    = microtime(true);

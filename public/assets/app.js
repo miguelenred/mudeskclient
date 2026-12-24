@@ -737,7 +737,7 @@ function viewLogin() {
   field(t('password'), h('input', { name: 'password', type: 'password', required: true, autocomplete: 'current-password' })),
   err, h('button', { class: 'btn primary', style: 'width:100%' }, t('login')),
   hasPasskeys && h('button', { type: 'button', class: 'btn', style: 'width:100%;margin-top:.6rem', onclick: () => attempt(passkeySignIn, err) }, t('passkey_signin')),
-  S.oidc && h('a', { class: 'btn', href: 'oidc.php?start=1', style: 'width:100%;margin-top:.6rem;text-align:center' }, t('oidc_signin', S.oidc)),
+  S.oidc && h('a', { class: 'btn', href: 'oidc.php?start=1&at=' + encodeURIComponent(location.origin), style: 'width:100%;margin-top:.6rem;text-align:center' }, t('oidc_signin', S.oidc)),
   h('div', { class: 'row end', style: 'margin-top:1rem' }, select('lang', LANGS, getLang())));
   form.lang.addEventListener('change', () => { tabPref('mudesk-lang', form.lang.value); setLang(form.lang.value); render(); });
   return form;

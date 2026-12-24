@@ -11358,7 +11358,8 @@ check('.rdp signing with the administrator\'s certificate: its key kept encrypte
 // organisation's: a name of the certificate itself (no wildcard, on no other port) or an address an administrator opened the
 // page at over HTTPS. A signed file asked for with another Host would send whoever opened it to that one's gateway under the
 // organisation's name. Behind one of trusted_proxies that asks for the page by another name, the one its X-Forwarded-Host
-// says; from anywhere else, or without proxy_secret when there is one, that header is nobody's
+// says, when the browser says that it is there (its Origin); from anywhere else, or without proxy_secret when there is one,
+// that header is nobody's
 $sgOf = static function (array $server, ?callable $do = null, array $conf = []) use ($tmp, $sgLines): mixed {   // signed or not, for that request
     $s0 = $_SERVER;
     $_SERVER = $server + ['HTTPS' => 'on', 'REMOTE_ADDR' => '203.0.113.5', 'SCRIPT_NAME' => '/api.php'] + array_diff_key($s0, ['HTTP_HOST' => 0]);
@@ -11371,8 +11372,10 @@ $sgOf = static function (array $server, ?callable $do = null, array $conf = []) 
 };
 $sgLearn = static fn(array $server, array $conf = []): mixed => $sgOf($server, MuDesk\RdGateway::learn(...), $conf);
 $sgNames = static fn(): array => MuDesk\Store::read('settings')['rdg_sign']['names'] ?? [];
-$sgHost  = static fn(string $h): array => ['HTTP_HOST' => $h];
-$sgProxy = static fn(string $h, string $to = 'interno', string $from = '192.0.2.8'): array => ['HTTP_HOST' => $to, 'REMOTE_ADDR' => $from, 'HTTP_X_FORWARDED_HOST' => $h, 'HTTPS' => '', 'HTTP_X_FORWARDED_PROTO' => 'https'];
+$sgHost  = static fn(string $h): array => ['HTTP_HOST' => $h, 'HTTP_ORIGIN' => "https://$h"];
+// ($at: the browser's Origin, where it is; the name in X-Forwarded-Host by default, as an attacker says it too; '': none)
+$sgProxy = static fn(string $h, string $to = 'interno', string $from = '192.0.2.8', ?string $at = null): array => array_filter(['HTTP_ORIGIN' => $at ?? 'https://' . explode(',', $h)[0]], strlen(...))
+    + ['HTTP_HOST' => $to, 'REMOTE_ADDR' => $from, 'HTTP_X_FORWARDED_HOST' => $h, 'HTTPS' => '', 'HTTP_X_FORWARDED_PROTO' => 'https'];
 $sgLearn($sgHost('mudesk.example.com'));                                  // (no certificate: nothing kept)
 $sgSeen = [$sgNames()];
 MuDesk\Settings::signingCertificate($sgLoaded);
@@ -11398,13 +11401,36 @@ $sgSaid = static fn(array $server, array $conf = []): array => $sgOf($server, st
 $sgPub  = array_fill(0, 4, 'rdp.example.com');
 $sgInt  = ['interno', null, 'interno', 'interno'];                         // (the .rdp file: that page came over http://)
 check('the page\'s name behind a proxy: X-Forwarded-Host of one of trusted_proxies that asks for it by another name (the first of a list, its port when not the scheme\'s), for the .rdp file, passkeys and OpenID Connect; the same name in both: the Host; from elsewhere, without its secret or no name: not taken',
-    [$sgSaid($sgProxy('rdp.example.com')), $sgSaid($sgProxy('RDP.example.com:443, interno')), $sgSaid($sgProxy('rdp.example.com:8443'))[0], $sgSaid($sgProxy('rdp.example.com', 'rdp.example.com:8443'))[0],
-     $sgSaid($sgProxy('rdp.example.com:443', 'rdp.example.com'))[0], $sgSaid($sgProxy('evil.test', 'interno', '203.0.113.66')), $sgSaid($sgProxy('evil.test'), ['proxy_secret' => 'texto-del-proxy']),
+    [$sgSaid($sgProxy('rdp.example.com')), $sgSaid($sgProxy('RDP.example.com:443, interno')), $sgSaid($sgProxy('rdp.example.com:8443'))[0],
+     $sgSaid($sgProxy('rdp.example.com', 'rdp.example.com:8443', at: 'https://rdp.example.com:8443'))[0], $sgSaid($sgProxy('rdp.example.com:443', 'rdp.example.com'))[0], $sgSaid($sgProxy('evil.test', 'interno', '203.0.113.66')), $sgSaid($sgProxy('evil.test'), ['proxy_secret' => 'texto-del-proxy']),
      $sgSaid(['HTTP_X_MUDESK_PROXY' => 'texto-del-proxy'] + $sgProxy('rdp.example.com'), ['proxy_secret' => 'texto-del-proxy']),
      $sgSaid($sgProxy("evil.test\r\nx: y"))[0], $sgSaid($sgProxy(''))[0], $sgSaid($sgProxy(', evil.test'))[0], $sgSaid($sgProxy(str_repeat('a', 8000)))[0]],
     [$sgPub, $sgPub, 'rdp.example.com:8443', 'rdp.example.com:8443', 'rdp.example.com', $sgInt, $sgInt, $sgPub, 'interno', 'interno', 'interno', 'interno']);
+// ... a proxy that passes the Host on and says another name of the site's there (nginx's $server_name): the browser's word,
+// its Origin, and without it the Host, as in 1.5.0. Before 1.6.0 was released, that other name: every passkey refused, and
+// OpenID Connect back at an address not registered with the provider. (What the page opens by an address says no Origin:
+// the policy with both names, and the provider sent back where the page's button says that it is, one of the two only)
+$sgWww  = array_fill(0, 4, 'www.example.com');
+$sgBack = static fn(?string $from, array $server): string => $sgOf($server, static fn(): string => (string)parse_url(MuDesk\Oidc::redirectUri($from), PHP_URL_HOST));
+$sgCsp  = static fn(array $server): array => $sgOf($server, static function (): array {
+    MuDesk\Settings::save(['rdg_enabled' => true]);
+    preg_match('/connect-src ([^;]*);/', MuDesk\Http::csp(), $m);
+    MuDesk\Settings::save(['rdg_enabled' => false]);
+    return explode(' ', $m[1]);
+});
+$sgTwo  = static fn(?string $at): array => $sgProxy('example.com', 'www.example.com', at: $at);
+check('the page\'s name behind a proxy that says two of the site\'s: the one the browser is at (its Origin, or the page\'s own word where there is none), the Host without it or with any other; the page\'s policy allows both',
+    [$sgSaid($sgTwo('https://www.example.com')), $sgSaid($sgTwo('')), $sgSaid($sgTwo('https://example.com'))[0], $sgSaid($sgTwo('https://evil.test')), $sgSaid($sgTwo('null'))[0], $sgSaid($sgTwo('http://example.com'))[0],
+     $sgSaid($sgTwo('https://example.com:8443'))[0], $sgSaid($sgTwo("https://example.com\r\nx: y"))[0], $sgSaid($sgProxy('rdp.example.com', at: ''))[0], $sgSaid($sgProxy('rdp.example.com:8443', 'rdp.example.com'))[0],
+     array_map(static fn(?string $f): string => $sgBack($f, $sgTwo('')), ['https://example.com', 'https://www.example.com', null, '', 'https://evil.test', 'example.com', str_repeat('https://', 9000)]),
+     $sgCsp($sgTwo('')), $sgCsp(['HTTP_X_FORWARDED_HOST' => 'evil.test'] + $sgHost('www.example.com')), $sgCsp($sgProxy("evil.test; script-src *", at: ''))],
+    [$sgWww, $sgWww, 'example.com', $sgWww, 'www.example.com', 'example.com', 'www.example.com', 'www.example.com', 'interno', 'rdp.example.com:8443',
+     ['example.com', 'www.example.com', 'www.example.com', 'www.example.com', 'www.example.com', 'www.example.com', 'www.example.com'],
+     ["'self'", 'wss://www.example.com', 'wss://example.com'], ["'self'", 'wss://www.example.com'], ["'self'", 'wss://interno']]);
 $sgLearn($sgProxy('evil.test', 'interno', '203.0.113.66'));
 $sgLearn($sgProxy('evil.test'), ['proxy_secret' => 'texto-del-proxy']);
+$sgLearn($sgProxy('evil.test', at: 'https://mudesk.example.com'));       // (a name only the proxy says: the administrator's browser is not there)
+$sgLearn($sgProxy('evil.test', at: ''));
 $sgSeen = [$sgNames()];
 $sgLearn($sgProxy('rdp.example.com'));
 $sgSeen[] = [$sgNames(), $sgOf($sgProxy('rdp.example.com')), $sgOf($sgProxy('evil.test')), $sgOf($sgProxy('rdp.example.com', 'evil.test', '203.0.113.66'))];
@@ -16501,12 +16527,12 @@ $cookiesOf = static function (array $h): array {
     return $out;
 };
 $b64u  = static fn(string $s): string => rtrim(strtr(base64_encode($s), '+/', '-_'), '=');
-$round = static function (array $claims, ?string $state = null, ?array $flowCookie = null) use ($get, $cookiesOf, $b64u): array {
-    [, $h] = $get('oidc.php?start=1');
+$round = static function (array $claims, ?string $state = null, ?array $flowCookie = null, string $at = '', string $more = '') use ($get, $cookiesOf, $b64u): array {
+    [, $h] = $get("oidc.php?start=1$at", [], $more);
     parse_str((string)parse_url($h['location'][0] ?? '', PHP_URL_QUERY), $q);
     $flow = $flowCookie ?? $cookiesOf($h);
-    $code = $b64u(json_encode(['nonce' => $q['nonce'] ?? '', 'challenge' => $q['code_challenge'] ?? '', 'claims' => $claims]));
-    [$st, $back] = $get('oidc.php?code=' . $code . '&state=' . rawurlencode($state ?? ($q['state'] ?? '')), $flow);
+    $code = $b64u(json_encode(['nonce' => $q['nonce'] ?? '', 'challenge' => $q['code_challenge'] ?? '', 'to' => $q['redirect_uri'] ?? '', 'claims' => $claims]));
+    [$st, $back] = $get('oidc.php?code=' . $code . '&state=' . rawurlencode($state ?? ($q['state'] ?? '')), $flow, $more);
     return [$st, $back['location'][0] ?? '', $cookiesOf($back), $q, $flow];
 };
 [, $loc0, , $q0]  = $round(['email' => 'nuevo@empresa.com', 'email_verified' => true]);
@@ -16519,6 +16545,19 @@ $fromSite = static function (string $site) use ($get, $cookiesOf): array {
 check('OpenID Connect: signing in begun only from this site\'s page (or typed): another site\'s sent to the page, no flow begun',
     [$fromSite('cross-site'), $fromSite('same-site'), $fromSite('same-origin')[0] !== './', $fromSite('none')[0] !== './', $fromSite('same-origin')[1] > 0],
     [['./', 0], ['./', 0], true, true, true]);
+// behind a proxy that says two names of the site's: the browser sent back where the page's button says that it is (&at=), the
+// Host without it or with any other name, and the provider told the same one at the end, which it checks (before 1.6.0 was
+// released, always the name in X-Forwarded-Host, which may not be the one registered there)
+$oKeep = (string)file_get_contents("$app/config.php");
+file_put_contents("$app/config.php", '<?php return ' . var_export(['data_dir' => "$tmp/data", 'trusted_proxies' => ['127.0.0.1']], true) . ';');
+$oTwo  = static function (string $at) use ($round): array {
+    [, $loc, , $q] = $round(['email' => 'nuevo@empresa.com', 'email_verified' => true], at: $at, more: "X-Forwarded-For: 203.0.113.9\r\nX-Forwarded-Proto: https\r\nX-Forwarded-Host: example.com\r\n");
+    return [$q['redirect_uri'] ?? '', $loc];
+};
+$oGot  = array_map($oTwo, ['&at=' . rawurlencode('https://example.com'), '&at=' . rawurlencode("https://127.0.0.1:$wport"), '', '&at=' . rawurlencode('https://evil.test'), '&at[]=x']);
+file_put_contents("$app/config.php", $oKeep);
+check('OpenID Connect behind a proxy that says two of the site\'s names: back where the page is, else at the Host, and the same address told to the provider at the end', $oGot,
+    array_map(static fn(string $h): array => ["https://$h/oidc.php", './?oidc_error=oidc_unknown_user'], ['example.com', "127.0.0.1:$wport", "127.0.0.1:$wport", "127.0.0.1:$wport", "127.0.0.1:$wport"]));
 MuDesk\Settings::save(['oidc_create' => true]);
 [$st1, $loc1, $ck1, , $flow1] = $round(['email' => 'nuevo@empresa.com', 'email_verified' => true]);
 $sessCookie = ['MUDESKSID' => current(array_filter($ck1, static fn($k) => str_starts_with((string)$k, 'MUDESKSID_'), ARRAY_FILTER_USE_KEY)) ?: ''];   // (this installation's name)
@@ -16576,7 +16615,7 @@ $linkStart = static function (array $who, string $pw = '') use ($wport, $cookies
 // then) links; where it sends, and the last one's headers
 $linkBack = static function (array $start, array $claims, ?array $who) use ($get, $cookiesOf, $b64u, &$linkHead, &$linkPage): string {
     parse_str((string)parse_url($start[1]['url'] ?? '', PHP_URL_QUERY), $q);
-    $code = $b64u(json_encode(['nonce' => $q['nonce'] ?? '', 'challenge' => $q['code_challenge'] ?? '', 'claims' => $claims]));
+    $code = $b64u(json_encode(['nonce' => $q['nonce'] ?? '', 'challenge' => $q['code_challenge'] ?? '', 'to' => $q['redirect_uri'] ?? '', 'claims' => $claims]));
     [$st, $h, $page] = $get('oidc.php?code=' . $code . '&state=' . rawurlencode($q['state'] ?? ''), $start[2]);
     if ($st !== 200 || !str_contains($page, 'content="0;url=./oidc.php?link=1"')) {
         return $h['location'][0] ?? "no page: $st";

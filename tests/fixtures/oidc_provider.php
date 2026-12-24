@@ -6,8 +6,8 @@ if (PHP_SAPI !== 'cli' && PHP_SAPI !== 'phpdbg' && PHP_SAPI !== 'cli-server') {
     exit;
 }
 // An OpenID Connect provider for the tests (a router for PHP's built-in server): its configuration, its key (RS256) and its
-// token endpoint, which checks the client's secret and its PKCE verifier. The authorization step is the test's: the "code"
-// carries what a real provider would have kept from it (base64url JSON: nonce, challenge, the claims to give).
+// token endpoint, which checks the client's secret, its PKCE verifier and where the browser was sent back to. The authorization step is the test's: the "code"
+// carries what a real provider would have kept from it (base64url JSON: nonce, challenge, to: the redirect_uri, the claims to give).
 //   IDP_KEY=key.pem IDP_ISS=http://127.0.0.1:port IDP_CLIENT=id IDP_SECRET=secret php -S 127.0.0.1:port oidc_provider.php
 $iss  = (string)getenv('IDP_ISS');
 $pem  = (string)file_get_contents((string)getenv('IDP_KEY'));
@@ -31,7 +31,7 @@ if ($path === '/token' && ($_SERVER['REQUEST_METHOD'] ?? '') === 'POST') {
     $code = json_decode((string)base64_decode(strtr((string)($_POST['code'] ?? ''), '-_', '+/')), true);
     if (!is_array($code) || ($_POST['client_id'] ?? '') !== getenv('IDP_CLIENT') || ($_POST['client_secret'] ?? '') !== getenv('IDP_SECRET')
         || $b64(hash('sha256', (string)($_POST['code_verifier'] ?? ''), true)) !== ($code['challenge'] ?? null)
-        || ($_POST['grant_type'] ?? '') !== 'authorization_code') {
+        || ($_POST['redirect_uri'] ?? '') !== ($code['to'] ?? null) || ($_POST['grant_type'] ?? '') !== 'authorization_code') {
         $json(['error' => 'invalid_grant'], 400);
     }
     $claims = ($code['claims'] ?? []) + ['iss' => $iss, 'aud' => getenv('IDP_CLIENT'), 'exp' => time() + 300, 'iat' => time(), 'nonce' => $code['nonce'], 'sub' => 'subject-1'];

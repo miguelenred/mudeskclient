@@ -4,7 +4,7 @@ declare(strict_types=1);
 
 /*
  * Signing in with OpenID Connect (see Oidc):
- *  GET ?start=1  the browser is sent to the provider
+ *  GET ?start=1  the browser is sent to the provider (&at= the page's origin, as its button says it: Oidc::start)
  *  GET ?code=&state=  back from it: the session is opened and the browser goes to the page (or to the page with ?oidc_error=)
  *  GET ?link=1  a user linking their account, back from it: asked again by the browser, with their session this time
  */
@@ -35,7 +35,7 @@ if (isset($_GET['start'])) {
         $back();
     }
     try {
-        $url = Oidc::start();
+        $url = Oidc::start(null, is_string($_GET['at'] ?? null) ? $_GET['at'] : null);
     } catch (\RuntimeException) {
         Audit::refused('login_fail', ['method' => 'oidc', 'reason' => 'oidc_provider']);
         $back('oidc_provider');

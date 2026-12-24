@@ -3681,7 +3681,7 @@ await settle();
   answers.state = answers.logout = () => ({ ...STATE, user: null, oidc: 'Prueba' });
   byText(t('logout')).click();
   await settle();
-  const button = appEl.querySelectorAll('a').find((a) => a.getAttribute('href') === 'oidc.php?start=1');
+  const button = appEl.querySelectorAll('a').find((a) => a.getAttribute('href') === 'oidc.php?start=1&at=' + encodeURIComponent(location.origin));
   const cleaned = [];
   globalThis.history = { replaceState: (...a) => cleaned.push(a[2]) };
   Object.assign(location, { search: '?oidc_error=oidc_unknown_user', pathname: '/mudesk/' });

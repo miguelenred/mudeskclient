@@ -65,14 +65,17 @@ final class Oidc
         return self::validIssuer($q === false ? $url : substr($url, 0, $q)) && !str_contains($url, '#');
     }
 
-    /** Where the provider sends the browser back: oidc.php next to the page (to be registered with the provider). */
-    public static function redirectUri(): string
+    /**
+     * Where the provider sends the browser back: oidc.php next to the page (to be registered with the provider). $from: the
+     * page's origin, as it says it (Http::host).
+     */
+    public static function redirectUri(?string $from = null): string
     {
         if (($pub = Config::publicUrl()) !== null) {        // fixed in config.php: never taken from the request
             return $pub['origin'] . $pub['path'] . '/oidc.php';
         }
         $dir = rtrim(str_replace('\\', '/', dirname((string)($_SERVER['SCRIPT_NAME'] ?? '/'))), '/');
-        return (Http::isHttps() ? 'https' : 'http') . '://' . (Http::host() ?: 'localhost') . $dir . '/oidc.php';
+        return (Http::isHttps() ? 'https' : 'http') . '://' . (Http::host($from) ?: 'localhost') . $dir . '/oidc.php';
     }
 
     /**
@@ -82,16 +85,18 @@ final class Oidc
      * version of now (its "sv": a password changed or reset, or a link undone, changes it) and the sign-in that asks for it:
      * oidc.php links only the account as it was, asked again by that sign-in (hold()). Before, a flow started before an
      * administrator's reset linked the account again after it; and whoever had the browser, or the cookie, after its user
-     * signed out ended the link with a provider account of their own, and signed in as that user from then on.
+     * signed out ended the link with a provider account of their own, and signed in as that user from then on. $from: the
+     * origin of the page whose button was used (its GET says none); where it comes back is kept in the flow too, asked for
+     * again as it was (finish()).
      */
-    public static function start(?string $link = null): string
+    public static function start(?string $link = null, ?string $from = null): string
     {
         $conf = self::configuration() ?? throw new \RuntimeException('oidc_provider');
-        $flow = ['state' => self::random(), 'nonce' => self::random(), 'verifier' => self::random()]
+        $flow = ['state' => self::random(), 'nonce' => self::random(), 'verifier' => self::random(), 'back' => self::redirectUri($from)]
             + ($link !== null ? ['link' => $link, 'sv' => (int)(Users::get($link)['sv'] ?? 1), 'wid' => Auth::wid()] : []);
         self::keep($flow, 'oidc-flow', self::FLOW);
         return $conf['authorization_endpoint'] . (str_contains($conf['authorization_endpoint'], '?') ? '&' : '?') . http_build_query([
-            'response_type' => 'code', 'client_id' => Settings::get('oidc_client_id'), 'redirect_uri' => self::redirectUri(),
+            'response_type' => 'code', 'client_id' => Settings::get('oidc_client_id'), 'redirect_uri' => $flow['back'],
             'scope' => 'openid email profile', 'state' => $flow['state'], 'nonce' => $flow['nonce'],
             'code_challenge' => self::b64(hash('sha256', $flow['verifier'], true)), 'code_challenge_method' => 'S256',
         ]);
@@ -144,7 +149,7 @@ final class Oidc
         }
         $secret = Crypto::decrypt(Crypto::appKey(), (string)Settings::get('oidc_secret'), 'oidc') ?? '';
         [$status, $body] = self::http($conf['token_endpoint'], [
-            'grant_type' => 'authorization_code', 'code' => $q['code'], 'redirect_uri' => self::redirectUri(),
+            'grant_type' => 'authorization_code', 'code' => $q['code'], 'redirect_uri' => is_string($flow['back'] ?? null) ? $flow['back'] : self::redirectUri(),
             'client_id' => Settings::get('oidc_client_id'), 'client_secret' => $secret, 'code_verifier' => $flow['verifier'],
         ]);
         $token = json_decode($body, true);

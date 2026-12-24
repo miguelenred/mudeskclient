@@ -452,12 +452,13 @@ final class RdGateway
      *    before it); one that opens by itself, once the service has it open.
      * [that address, '', fixed by the administrator], or [null, why, false]: 'https' when it is not HTTPS (a Remote Desktop
      * client reaches a gateway over TLS only) or the page was not opened over it (see pageHttps), 'host' when there is none
-     * or it is not one. A wrong gateway_url is no address, never public_url's or the page's in its place. $file false: the
-     * address alone, for the page's policy (Http::csp), which gives no identifier and whose request says no Origin.
+     * or it is not one. A wrong gateway_url is no address, never public_url's or the page's in its place. $page: the address
+     * alone for a page asked for by that name, for its policy (Http::csp), which gives no identifier and whose request says no
+     * Origin.
      *
      * @return array{0: ?string, 1: string, 2: bool}
      */
-    public static function address(bool $file = true): array
+    public static function address(?string $page = null): array
     {
         $tls  = self::tls();
         $tls  = $tls !== null && $tls['cert'] === '' && (!self::direct() || (self::port()['state'] ?? '') !== 'on') ? null : $tls;
@@ -469,16 +470,16 @@ final class RdGateway
             }
             [$https, $at] = [str_starts_with($pub['origin'], 'https://'), (string)substr($pub['origin'], (int)strpos($pub['origin'], '://') + 3)];
         } else {
-            [$https, $at] = [Http::isHttps(), Http::host()];
+            [$https, $at] = [Http::isHttps(), $page ?? Http::host()];
         }
-        $hp = Http::hostPort(strtolower($at));
+        $hp = Http::hostPort($at);
         if ($hp === null) {
             return [null, 'host', false];
         }
         if ($tls !== null && $conf !== 'gateway_url') {
             [$https, $hp[1]] = [$https || $conf !== null, $tls['port']];   // (that name, on the port where TLS is the service's)
         }
-        return $https && (!$file || self::pageHttps($conf !== null)) ? [self::at($hp), '', $conf !== null] : [null, 'https', false];
+        return $https && ($page !== null || self::pageHttps($conf !== null)) ? [self::at($hp), '', $conf !== null] : [null, 'https', false];
     }
 
     /** A name and its port (Http::hostPort) as an .rdp file gives a gateway's address: the port when it is not 443. */
@@ -494,20 +495,21 @@ final class RdGateway
      */
     private static function known(): bool
     {
-        [$c, $hp] = [Settings::get('rdg_sign'), Http::hostPort(strtolower(Http::host()))];
+        [$c, $hp] = [Settings::get('rdg_sign'), Http::at()];
         return is_array($c) && $hp !== null && in_array(self::at($hp), [...(array)($c['names'] ?? []), ...Certificate::sites(Certificate::read((string)($c['cert'] ?? '')))], true);
     }
 
     /**
      * An administrator opened the page (the caller knows it): over HTTPS and with a signing certificate, its address is kept
-     * as one of the organisation's own, for known(). One that cannot be kept (a full disk) is no failure of the page's.
+     * as one of the organisation's own, for known(), when their browser says it too (its Origin): not a name that only a
+     * proxy gives. One that cannot be kept (a full disk) is no failure of the page's.
      */
     public static function learn(): void
     {
-        $hp = Settings::get('rdg_sign') !== null && Http::isHttps() ? Http::hostPort(strtolower(Http::host())) : null;
+        $of = Settings::get('rdg_sign') !== null && Http::isHttps() ? Http::origin((string)($_SERVER['HTTP_ORIGIN'] ?? '')) : null;
         try {
-            if ($hp !== null && Settings::signingAddress(self::at($hp))) {
-                Audit::log('rdg_sign_address', ['gateway' => self::at($hp)], null, true);
+            if ($of !== null && $of === Http::origin('https://' . Http::host()) && Settings::signingAddress($at = self::at([$of[1], $of[2]]))) {
+                Audit::log('rdg_sign_address', ['gateway' => $at], null, true);
             }
         } catch (\RuntimeException $e) {
             error_log('MuDeskClient: the address that .rdp files are signed with could not be kept: ' . $e->getMessage());
@@ -534,13 +536,9 @@ final class RdGateway
         if (Http::undeclaredProxy()) {
             return true;
         }
-        $at = static function (string $url): ?array {
-            $hp = str_starts_with($url, 'https://') ? Http::hostPort(substr($url, 8)) : null;
-            return $hp === null ? null : [$hp[0], $hp[1] ?? 443];
-        };
-        $of = $at($origin);
-        return $of !== null && in_array($of, [$at('https://' . strtolower(Http::host())),
-            ...array_map(static fn(string $k): ?array => $at(Config::publicUrl($k)['origin'] ?? ''), ['gateway_url', 'public_url'])], true);
+        $of = Http::origin($origin);
+        return ($of[0] ?? '') === 'https' && in_array($of, [Http::origin('https://' . Http::host()),
+            ...array_map(static fn(string $k): ?array => Http::origin(Config::publicUrl($k)['origin'] ?? ''), ['gateway_url', 'public_url'])], true);
     }
 
     /**
@@ -602,7 +600,7 @@ final class RdGateway
             @unlink(Config::dir('run/gateway-site'));
             return;
         }
-        $hp = Http::isHttps() && self::direct() ? Http::hostPort(strtolower(Http::host())) : null;
+        $hp = Http::isHttps() && self::direct() ? Http::at() : null;
         if ($hp !== null && $hp[0] !== ($was[0] ?? null)) {
             Exposure::put(Config::dir('run/gateway-site'), implode("\n", array_slice(array_unique([$hp[0], ...$was]), 0, self::SITE_NAMES)));
         }

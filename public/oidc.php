@@ -37,7 +37,7 @@ if (isset($_GET['start'])) {
     try {
         $url = Oidc::start();
     } catch (\RuntimeException) {
-        Audit::anonymous() && Audit::log('login_fail', ['method' => 'oidc', 'reason' => 'oidc_provider'], null, false);
+        Audit::refused('login_fail', ['method' => 'oidc', 'reason' => 'oidc_provider']);
         $back('oidc_provider');
     }
     header('Location: ' . $url, true, 302);
@@ -49,7 +49,7 @@ $linked = static function (bool $ok): never {
 };
 $who = isset($_GET['link']) ? (Oidc::held() ?? $linked(false)) : Oidc::finish($_GET);
 if (is_string($who)) {
-    Audit::anonymous() && Audit::log('login_fail', ['method' => 'oidc', 'reason' => $who], null, false);
+    Audit::refused('login_fail', ['method' => 'oidc', 'reason' => $who]);
     $back($who);
 }
 $fail = static function (string $reason, string $name) use ($back): never {

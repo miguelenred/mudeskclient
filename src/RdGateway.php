@@ -269,14 +269,14 @@ final class RdGateway
     }
 
     /**
-     * A tunnel refused ($why; $more: for whom, to what), in the audit, within the refusals of someone not signed in that it
-     * takes from an address (Audit::anonymous): its own (serve) and the WebSocket service's before it (its gatewayDenied).
-     * Before (1.5.0), the tunnel's wrote a line at each try, without limit: a client refused for its network or hours, or
-     * losing the race for its identifier, 120 a minute.
+     * A tunnel refused ($why; $more: to what; $user: whose its identifier is, null when it is of nobody), in the audit, within
+     * the limits of someone not signed in (Audit::refused), a user's apart: its own (serve) and the WebSocket service's before
+     * it (its gatewayDenied). Before (1.5.0), the tunnel's wrote a line at each try, without limit: a client refused for its
+     * network or hours, or losing the race for its identifier, 120 a minute.
      */
     public static function denied(string $why, array $more = [], ?string $user = null): void
     {
-        Audit::anonymous() && Audit::log('rdg_denied', ['reason' => $why] + $more, $user, false);
+        Audit::refused('rdg_denied', ['reason' => $why] + $more, $user, (string)$user);
     }
 
     /**
@@ -1041,18 +1041,18 @@ final class RdGateway
         // hours, say) does not use it up. An address refused for its guesses is refused only those, never a good identifier
         // (before, 20 made-up ones from a shared address kept every user there out: see the WebSocket service)
         $rec  = self::find($token);
+        $who  = $rec === null ? [] : ['user' => $rec['n'], 'conn' => $rec['name']];
         $why  = $rec === null ? (self::blocked($ip) ? 'too_many_refused' : 'identifier_unknown')
             : (($r = self::refusedBecause($rec, time(), $ip)) !== null ? "identifier_$r" : null);
         if ($why !== null) {
             // (only a guess counted: a copy used up, an old file or one from another network is no guess, and its client's
             // own tries, some twenty of them, would keep that network out for FAIL_TIME, a new file too)
             $why === 'identifier_unknown' && self::failed($ip);
-            $deny(self::E_COOKIE_DENIED, $why);
+            $deny(self::E_COOKIE_DENIED, $why, $who);
             return;
         }
         // what the identifier is for, allowed now (read anew each time: the administrator may change any of it meanwhile)
         $user = $conn = $since = null;                  // ($since: when the tunnel started)
-        $who  = ['user' => $rec['n'], 'conn' => $rec['name']];
         $why  = self::policy($rec, $ip, $user, $conn, $since);
         if ($why !== null) {
             self::refused($token);

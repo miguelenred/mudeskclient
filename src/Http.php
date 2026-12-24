@@ -191,11 +191,11 @@ final class Http
         // this computer itself (development) needs no HTTPS, but not a proxy on it: every client would count as local
         $local = in_array($_SERVER['REMOTE_ADDR'] ?? '', ['127.0.0.1', '::1'], true) && !self::fromProxy();
         if (Config::get('force_https') && !self::isHttps() && !$local) {
-            Audit::anonymous() && Audit::log('access_denied', ['reason' => 'http_not_https', 'uri' => self::uri()], null, false);
+            Audit::refused('access_denied', ['reason' => 'http_not_https', 'uri' => self::uri()]);
             ErrorPage::send(403, 'https');
         }
         if (!Access::clientAllowed(self::clientIp())) {
-            Audit::anonymous() && Audit::log('access_denied', ['reason' => 'client_ip_not_allowed', 'uri' => self::uri()], null, false);
+            Audit::refused('access_denied', ['reason' => 'client_ip_not_allowed', 'uri' => self::uri()]);
             ErrorPage::send(403, 'client_ip');
         }
         Exposure::guard();                       // nothing works while the data folder can be read from the web
@@ -396,8 +396,9 @@ final class Http
     /** Answers {"error": key} (plus $more, e.g. why the session closed) and ends the request. */
     public static function fail(string $error, int $code = 400, array $more = []): never
     {
-        if (self::$auditFailures && (Auth::username() !== null || Audit::anonymous())) {
-            Audit::log('request_failed', ['action' => self::$action ?: self::uri(), 'error' => $error, 'status' => $code], null, false);
+        if (self::$auditFailures) {
+            $said = ['action' => self::$action ?: self::uri(), 'error' => $error, 'status' => $code];
+            Auth::username() !== null ? Audit::log('request_failed', $said, null, false) : Audit::refused('request_failed', $said);
         }
         self::json(['error' => $error] + $more, $code);
     }

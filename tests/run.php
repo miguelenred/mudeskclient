@@ -1018,14 +1018,16 @@ MuDesk\Store::update('ratelimit', static function (array &$d): void {
 MuDesk\WindowsLogin::$check = null;
 check('Windows accounts: a sign-in of one\'s own gives its attempt back once, the address keeps the failures tried before it', $winOnce, [['ok', 1], ['ok', 2], ['ok', 3]]);
 check('Windows accounts: a computer with a CredSSP without the 2018 update says the domain cannot check them, not counted against the user', $cdOld, ['ad_unavailable', true]);
-// ... and its line within the limit of refusals of someone not signed in from an address (before, one at each try, without
-// one, while the domain's computer was down)
+// ... and its line within a limit of its own, wide (1,000 an hour from an address: a whole office may be behind one), which
+// other refusals do not spend (before, none: one at each try, while the domain's computer was down)
 MuDesk\WindowsLogin::$check = static fn(string $u, string $d, string $p): string => 'unreachable';
 $duAl   = MuDesk\Store::read('auditlimit');
 $duSeen = [];
-foreach (['10.24.0.12' => 101, '10.24.0.13' => 0] as $duIp => $duN) {
+foreach (['10.24.0.12' => 1000, '10.24.0.13' => 999] as $duIp => $duN) {
     $_SERVER['REMOTE_ADDR'] = $duIp;
-    MuDesk\Store::update('auditlimit', static function (array &$a) use ($duIp, $duN): void { $a = ['hour' => intdiv(time(), 3600), 'all' => 0, 'ip' => [$duIp => $duN]]; });
+    MuDesk\Store::update('auditlimit', static function (array &$a) use ($duIp, $duN): void {
+        $a = ['hour' => intdiv(time(), 3600), 'all' => ['request_failed' => 5000], 'ip' => ['request_failed' => [$duIp => 100], 'login_fail unreachable' => [$duIp => $duN]]];
+    });
     $_SESSION = [];
     $duSeen[] = [$try('ana.win', 'Clave-Nueva-22'), count(array_filter(MuDesk\Audit::search(['event' => 'login_fail', 'ip' => $duIp], 0, 100)['rows'],
         static fn($r) => ($r['reason'] ?? '') === 'unreachable'))];
@@ -1033,7 +1035,7 @@ foreach (['10.24.0.12' => 101, '10.24.0.13' => 0] as $duIp => $duN) {
 MuDesk\Store::update('auditlimit', static function (array &$a) use ($duAl): void { $a = $duAl; });
 MuDesk\WindowsLogin::$check = null;
 MuDesk\WindowsLogin::noteUp();                                                 // (twice out of reach: see below)
-check('Windows accounts: the domain\'s computer unavailable, its line within the limit of refusals of someone not signed in from an address',
+check('Windows accounts: the domain\'s computer unavailable, its lines within a limit of their own from an address, which nobody else spends',
     $duSeen, [['ad_unavailable', 0], ['ad_unavailable', 1]]);
 // ... to the page, as a wrong password; and with Windows accounts on, a failed sign-in takes 3 s, a local user's as one checked
 // against the domain (before, "cannot be checked now" and the domain's longer answer told the names of local users)
@@ -2296,39 +2298,107 @@ check('shared folder: device names refused', array_map([MuDesk\Files::class, 'cl
     ['con', 'CON.txt', 'a/nul', 'Aux.', 'com1.log', 'LPT¹', 'conin$', 'CLOCK$.x', 'prn .txt', 'nul  ', 'console', 'com10', 'nul2.txt', 'a/conx/b']),
     [null, null, null, null, null, null, null, null, null, null, 'console', 'com10', 'nul2.txt', 'a/conx/b']);
 
-// audit of refused requests by someone not signed in: at most 100 lines an hour from an address, then one line saying so
-// (each such request wrote a line, without limit: a day's file could outgrow what reading it could hold)
-$was = $_SERVER['REMOTE_ADDR'] ?? null;
+// audit of refused requests by someone not signed in: at most 100 lines an hour from an address of each event and reason, then
+// one line saying so (each such request wrote a line, without limit: a day's file could outgrow what reading it could hold).
+// $anHour: that hour over (the next refusal starts another)
+$anWas  = $_SERVER['REMOTE_ADDR'] ?? null;
+$anLog  = static fn(string $ev, array $only): array => array_map(static fn($r) => array_intersect_key($r, array_flip($only)), MuDesk\Audit::search(['event' => $ev], 0, 1000)['rows']);
+$anOf   = static fn(string $ip, string $why): int => count(array_filter(MuDesk\Audit::search(['event' => 'access_denied', 'ip' => $ip], 0, 1000)['rows'], static fn($r) => ($r['reason'] ?? '') === $why));
+$anSet  = static function (array $all, array $ip): void {
+    MuDesk\Store::update('auditlimit', static function (array &$a) use ($all, $ip): void { $a = ['hour' => intdiv(time(), 3600), 'all' => $all, 'ip' => $ip, 'said' => []]; });
+};
+$anHour = static function () use ($tmp): void {
+    MuDesk\Store::update('auditlimit', static function (array &$a): void { $a['hour']--; });
+    foreach (glob("$tmp/data/run/omitted-*") as $f) {
+        rename($f, preg_replace_callback('/omitted-(\d+)/', static fn($m) => 'omitted-' . ($m[1] - 1), $f));
+    }
+};
+array_map('unlink', glob("$tmp/data/run/omitted-*") ?: []);
+$anSet([], []);
+$anFrom = count($anLog('audit_limited', []));
 $_SERVER['REMOTE_ADDR'] = '203.0.113.77';
-$anon = [];
 for ($i = 0; $i < 103; $i++) {
-    $anon[] = MuDesk\Audit::anonymous();
+    MuDesk\Audit::refused('access_denied', ['reason' => 'csrf'], $i < 101 ? 'uno' : 'dos');
 }
+MuDesk\Audit::refused('access_denied', ['reason' => 'http_not_https']);        // (another reason: its own limit)
 $_SERVER['REMOTE_ADDR'] = '203.0.113.78';
-$other = MuDesk\Audit::anonymous();
-$_SERVER['REMOTE_ADDR'] = $was;
-if ($was === null) {
-    unset($_SERVER['REMOTE_ADDR']);
+MuDesk\Audit::refused('access_denied', ['reason' => 'csrf']);                  // (another address: its own too)
+$anLimited = $anLog('audit_limited', ['ip', 'of', 'reason', 'per_hour', 'scope']);
+check('audit: at most 100 lines an hour about someone not signed in, of each reason and address, then one line saying so',
+    [$anOf('203.0.113.77', 'csrf'), $anOf('203.0.113.77', 'http_not_https'), $anOf('203.0.113.78', 'csrf'), count($anLimited) - $anFrom, $anLimited[0]],
+    [100, 1, 1, 1, ['ip' => '203.0.113.77', 'of' => 'access_denied', 'reason' => 'csrf', 'per_hour' => 100, 'scope' => 'ip']]);
+// ... and the hour over, one line says how many were left out, of what and whose: not before, once, whoever writes it (here
+// another's refusal), with neither its address nor its program; those beyond the bytes kept of it counted all the same
+$anKept = glob("$tmp/data/run/omitted-*") ?: [];
+MuDesk\Audit::omitted();
+$anSeen = [count($anKept), $anLog('audit_omitted', [])];
+$anHour();
+$_SERVER['HTTP_USER_AGENT'] = 'the-next-one';
+MuDesk\Audit::refused('access_denied', ['reason' => 'csrf']);
+MuDesk\Audit::omitted();
+unset($_SERVER['HTTP_USER_AGENT']);
+$anRow  = MuDesk\Audit::search(['event' => 'audit_omitted'])['rows'];
+$anSeen = [...$anSeen, count($anRow), array_diff_key($anRow[0] ?? [], ['t' => 0, 'hour' => 0, 'p' => 0, 'h' => 0, '_d' => 0, '_n' => 0]), strtotime($anRow[0]['hour'] ?? '') === (intdiv(time(), 3600) - 1) * 3600,
+    glob("$tmp/data/run/omitted-*") ?: []];
+$anFile = "$tmp/data/run/omitted-" . (intdiv(time(), 3600) - 1) . '-access_denied-csrf';
+file_put_contents($anFile, str_repeat('["203.0.113.9","' . str_repeat('x', 60) . "\",1]\n", 14000) . str_repeat("\n", 500000));
+MuDesk\Audit::omitted();
+$anBig = $anLog('audit_omitted', ['lines', 'at_least', 'from'])[0];
+file_put_contents($anFile, str_repeat("\n", 2 << 20));
+MuDesk\Audit::omitted();
+check('audit: what the limit left out said once the hour is over: how many, of what, whose, whatever they were', [...$anSeen, $anBig, $anLog('audit_omitted', ['lines', 'at_least', 'from'])[0]],
+    [1, [], 1, ['ip' => '', 'user' => '', 'event' => 'audit_omitted', 'ok' => false, 'of' => 'access_denied', 'reason' => 'csrf', 'lines' => 3, 'from' => ['203.0.113.77' => 3],
+        'users' => ['dos' => 2, 'uno' => 1], 'ua' => '', 'ws' => ''], true, [], ['lines' => 514000, 'from' => ['203.0.113.9' => 14000]], ['lines' => 2 << 20, 'at_least' => true]]);
+// ... what is kept of them to say it bounded too: 2 MB an hour of each event and reason
+$anFile = "$tmp/data/run/omitted-" . intdiv(time(), 3600) . '-access_denied-csrf';
+$anSet(['access_denied csrf' => 5000], []);
+$anSizes = [];
+foreach ([(1 << 20) - 1, 1 << 20, 2 << 20] as $n) {
+    file_put_contents($anFile, str_repeat("\n", $n));
+    MuDesk\Audit::refused('access_denied', ['reason' => 'csrf']);
+    clearstatcache();
+    $anSizes[] = filesize($anFile) - $n;
 }
-check('audit: at most 100 lines an hour about someone not signed in, per address, then one line saying so', [count(array_filter($anon)), $anon[99], $anon[100],
-    $other, MuDesk\Audit::search(['event' => 'audit_limited'])['total']], [100, true, false, true, 1]);
-MuDesk\Store::update('auditlimit', static function (array &$a): void { $a = []; });
-// ... an IPv6 address counted by its /64 (Auth::addressKey): a network does not spread its lines over its many addresses
-$_SERVER['REMOTE_ADDR'] = '2001:db8:1:2::1';
-for ($i = 0; $i < 100; $i++) {
-    MuDesk\Audit::anonymous();
-}
+unlink($anFile);
+check('audit: what is kept to say how many the limit left out, bounded', [$anSizes, $anLog('audit_limited', ['reason', 'per_hour', 'scope'])[0]],
+    [[strlen("[\"203.0.113.78\",\"\",1]\n"), 1, 0], ['reason' => 'csrf', 'per_hour' => 5000, 'scope' => 'all']]);
+// ... an IPv6 address counted by its /64 and by its /48 (Auth::addressKeys): a network does not spread its lines over its many
+// addresses, nor spend with them those of everybody (before, 51 /64s of one same /48 did)
+$anSet([], []);
 $anon6 = [];
-foreach (['2001:db8:1:2:ffff::9', '2001:db8:1:3::1'] as $a6) {
+foreach (['2001:db8:1:2::1' => [99, 0], '2001:db8:1:2::2' => [99, 0], '2001:db8:1:2:ffff::9' => [100, 0], '2001:db8:1:3::1' => [100, 399], '2001:db8:1:4::1' => [0, 400], '2001:db8:2:2::1' => [0, 0]] as $a6 => [$n64, $n48]) {
     $_SERVER['REMOTE_ADDR'] = $a6;
-    $anon6[] = MuDesk\Audit::anonymous();
+    $k = array_keys(MuDesk\Auth::addressKeys(100));
+    $anSet(['access_denied csrf' => 400], $n64 + $n48 === 0 ? ['access_denied csrf' => ['2001:db8:1::/48' => 400]] : ['access_denied csrf' => [$k[0] => $n64, $k[1] => $n48]]);
+    $n = $anOf($a6, 'csrf');
+    MuDesk\Audit::refused('access_denied', ['reason' => 'csrf']);
+    $anon6[] = $anOf($a6, 'csrf') - $n;
 }
-$_SERVER['REMOTE_ADDR'] = $was;
-if ($was === null) {
+check('audit: an IPv6 address counted by its /64 and its /48 for the lines about someone not signed in', $anon6, [1, 1, 0, 0, 0, 1]);
+// ... and nobody spends another's: the requests of anybody, at the same address or everywhere, leave a user's gateway
+// identifier, a sign-in the domain could not check and a shared session's guest their own (before, 101 requests did not)
+$_SERVER['REMOTE_ADDR'] = '203.0.113.79';
+$anSet(['request_failed' => 5000, 'access_denied csrf' => 5000, 'rdg_denied identifier_unknown' => 5000],
+    ['request_failed' => ['203.0.113.79' => 100], 'rdg_denied client_not_allowed otro' => ['203.0.113.79' => 100], 'login_fail unreachable' => ['203.0.113.79' => 999]]);
+MuDesk\Audit::refused('request_failed', ['error' => 'auth']);
+MuDesk\RdGateway::denied('identifier_unknown');
+MuDesk\RdGateway::denied('client_not_allowed', [], 'otro');
+MuDesk\RdGateway::denied('client_not_allowed', [], 'ana');
+MuDesk\Audit::refused('login_fail', ['method' => 'windows', 'reason' => 'unreachable'], 'ana', '', 1000);
+MuDesk\Audit::refused('login_fail', ['method' => 'windows', 'reason' => 'mitm'], 'ana', '', 1000);
+MuDesk\Audit::refused('login_fail', ['method' => 'windows', 'reason' => 'unreachable'], 'luis', '', 1000);
+MuDesk\Audit::refused('share_join', ['share' => 'abc', 'reason' => 'busy'], null, 'abc');
+$anSeen = array_map(static fn($r) => implode(' ', array_filter([$r['event'], $r['user'] ?? '', $r['of'] ?? '', $r['reason'] ?? ''])), array_reverse(MuDesk\Audit::search(['ip' => '203.0.113.79'], 0, 100)['rows']));
+$anSet([], []);
+array_map('unlink', glob("$tmp/data/run/omitted-*") ?: []);
+if ($anWas === null) {
     unset($_SERVER['REMOTE_ADDR']);
+} else {
+    $_SERVER['REMOTE_ADDR'] = $anWas;
 }
-MuDesk\Store::update('auditlimit', static function (array &$a): void { $a = []; });
-check('audit: an IPv6 address counted by its /64 for the lines about someone not signed in', $anon6, [false, true]);
+check('audit: the lines about someone not signed in: nobody spends those of another reason, nor of a user\'s gateway identifier or a shared session\'s link', $anSeen,
+    ['audit_limited request_failed', 'audit_limited rdg_denied identifier_unknown', 'audit_limited rdg_denied client_not_allowed', 'rdg_denied ana client_not_allowed',
+     'login_fail ana unreachable', 'login_fail ana mitm', 'audit_limited login_fail unreachable', 'share_join busy']);
 
 // audit read a line at a time, from the end in blocks of 1 MB (a day of hundreds of MB went whole into memory and stopped
 // sign-ins): the same lines with their numbers, also those across blocks, and little memory for a day of 40 MB
@@ -2403,6 +2473,55 @@ fclose($pipes[1]);
 fclose($pipes[2]);
 proc_close($proc);
 check('audit: a line of 40 MB written by 1.5.0 passed over at sign-in, the sign-ins around it found, in little memory', $bigOut, [[true, 3, true], '']);
+// ... and the log with it checked, its MAC made in pieces: right as it is, changed when a byte of it is (before, out of memory
+// where PHP has 128 MB). Those around the size of a piece too, whatever is cut by its edge
+unlink("$tmp/big/data/audit/" . date('Y-m-d') . '.jsonl');
+file_put_contents("$tmp/big/line.php", <<<'PHP'
+    <?php
+    require $argv[1];
+    MuDesk\Config::load($argv[2]);
+    MuDesk\Audit::log('login_ok', [], 'bob', true);
+    $f   = MuDesk\Config::dir('audit') . '/' . date('Y-m-d') . '.jsonl';
+    $p   = substr(rtrim(file_get_contents($f)), -34, 32);
+    $h   = fopen($f, 'ab');
+    $big = static function (int $pieces, int $size) use (&$p, $h): void {
+        $ctx = hash_init('sha256', HASH_HMAC, MuDesk\Crypto::appKey());
+        $put = static function (string $s) use ($h, $ctx): void {
+            fwrite($h, $s);
+            hash_update($ctx, $s);
+        };
+        $put('{"event":"clip_files_download","files":["x');
+        for ($i = 0; $i < $pieces; $i++) {
+            $put(str_repeat('y', $size));
+        }
+        $put('"],"p":"' . $p . '"');
+        hash_update($ctx, '}');
+        fwrite($h, ',"h":"' . ($p = substr(hash_final($ctx), 0, 32)) . "\"}\n");
+    };
+    $big(40, 1 << 20);
+    $big(1, 131071 - 120);
+    for ($i = 0; $i < 260; $i++) {                    // (from a line shorter than a piece to one with its end cut anywhere by it)
+        $big(1, 131071 - 240 + $i);
+    }
+    fclose($h);
+    (new ReflectionMethod(MuDesk\Audit::class, 'putLast'))->invoke(null, dirname($f), $p, '');
+    MuDesk\Audit::log('login_ok', [], 'bob', true);
+    gc_mem_caches();
+    ini_set('memory_limit', '64M');
+    $v  = MuDesk\Audit::verify();
+    $h  = fopen($f, 'r+b');
+    fseek($h, 20 << 20);
+    fwrite($h, 'z');
+    fclose($h);
+    $v2 = MuDesk\Audit::verify();
+    echo json_encode([$v['ok'], $v['lines'], $v['problems'], array_map(static fn($p) => array_slice($p, 1), $v2['problems'])]);
+    PHP);
+$proc = proc_open([PHP_BINARY, '-d', 'memory_limit=512M', "$tmp/big/line.php", __DIR__ . '/../src/bootstrap.php', "$tmp/big/config.php"], [1 => ['pipe', 'w'], 2 => ['pipe', 'w']], $pipes);
+$bigOut = [json_decode((string)stream_get_contents($pipes[1]), true), (string)preg_replace('/\s+/', ' ', trim((string)stream_get_contents($pipes[2])))];
+fclose($pipes[1]);
+fclose($pipes[2]);
+proc_close($proc);
+check('audit: a log with a line of 40 MB, and others cut anywhere by the pieces they are read in, checked in little memory', $bigOut, [[true, 264, [], [[2, 'changed']]], '']);
 MuDesk\Files::remove("$tmp/big");
 // a line longer than 64 KB written cut: its texts to 512 bytes and its lists to their first 50 entries, at any depth, or else
 // without its data, saying how long it was ("cut"), in the chain as any other; one within it as it was. Before (1.5.0), no
@@ -2473,55 +2592,6 @@ check('file manager: moved and renamed; never into itself, over something or out
 $seD = "$tmp/same";
 @mkdir($seD);
 file_put_contents("$seD/uno.txt", 'x');
-// ... and the log with it checked, its MAC made in pieces: right as it is, changed when a byte of it is (before, out of memory
-// where PHP has 128 MB). Those around the size of a piece too, whatever is cut by its edge
-unlink("$tmp/big/data/audit/" . date('Y-m-d') . '.jsonl');
-file_put_contents("$tmp/big/line.php", <<<'PHP'
-    <?php
-    require $argv[1];
-    MuDesk\Config::load($argv[2]);
-    MuDesk\Audit::log('login_ok', [], 'bob', true);
-    $f   = MuDesk\Config::dir('audit') . '/' . date('Y-m-d') . '.jsonl';
-    $p   = substr(rtrim(file_get_contents($f)), -34, 32);
-    $h   = fopen($f, 'ab');
-    $big = static function (int $pieces, int $size) use (&$p, $h): void {
-        $ctx = hash_init('sha256', HASH_HMAC, MuDesk\Crypto::appKey());
-        $put = static function (string $s) use ($h, $ctx): void {
-            fwrite($h, $s);
-            hash_update($ctx, $s);
-        };
-        $put('{"event":"clip_files_download","files":["x');
-        for ($i = 0; $i < $pieces; $i++) {
-            $put(str_repeat('y', $size));
-        }
-        $put('"],"p":"' . $p . '"');
-        hash_update($ctx, '}');
-        fwrite($h, ',"h":"' . ($p = substr(hash_final($ctx), 0, 32)) . "\"}\n");
-    };
-    $big(40, 1 << 20);
-    $big(1, 131071 - 120);
-    for ($i = 0; $i < 260; $i++) {                    // (from a line shorter than a piece to one with its end cut anywhere by it)
-        $big(1, 131071 - 240 + $i);
-    }
-    fclose($h);
-    (new ReflectionMethod(MuDesk\Audit::class, 'putLast'))->invoke(null, dirname($f), $p, '');
-    MuDesk\Audit::log('login_ok', [], 'bob', true);
-    gc_mem_caches();
-    ini_set('memory_limit', '64M');
-    $v  = MuDesk\Audit::verify();
-    $h  = fopen($f, 'r+b');
-    fseek($h, 20 << 20);
-    fwrite($h, 'z');
-    fclose($h);
-    $v2 = MuDesk\Audit::verify();
-    echo json_encode([$v['ok'], $v['lines'], $v['problems'], array_map(static fn($p) => array_slice($p, 1), $v2['problems'])]);
-    PHP);
-$proc = proc_open([PHP_BINARY, '-d', 'memory_limit=512M', "$tmp/big/line.php", __DIR__ . '/../src/bootstrap.php', "$tmp/big/config.php"], [1 => ['pipe', 'w'], 2 => ['pipe', 'w']], $pipes);
-$bigOut = [json_decode((string)stream_get_contents($pipes[1]), true), (string)preg_replace('/\s+/', ' ', trim((string)stream_get_contents($pipes[2])))];
-fclose($pipes[1]);
-fclose($pipes[2]);
-proc_close($proc);
-check('audit: a log with a line of 40 MB, and others cut anywhere by the pieces they are read in, checked in little memory', $bigOut, [[true, 264, [], [[2, 'changed']]], '']);
 file_put_contents("$seD/dos.txt", 'y');
 $seLink = @link("$seD/dos.txt", "$seD/cuatro.txt");
 $seCi   = is_file("$seD/UNO.TXT");
@@ -3208,7 +3278,8 @@ $alKeep = (string)@file_get_contents("$tmp/data/auditlimit.json");
 $alLog  = ini_set('error_log', "$tmp/auditlimit-errors.log");
 file_put_contents("$tmp/data/auditlimit.json", '{"hour":');
 try {
-    $alGot = [MuDesk\Audit::anonymous(), count(glob("$tmp/data/auditlimit.json.damaged-*") ?: []), MuDesk\Store::read('auditlimit')['all'] ?? null];
+    MuDesk\Audit::refused('access_denied', ['reason' => 'csrf']);
+    $alGot = [MuDesk\Audit::search(['event' => 'access_denied', 'ip' => '10.31.0.1'])['total'], count(glob("$tmp/data/auditlimit.json.damaged-*") ?: []), array_sum(MuDesk\Store::read('auditlimit')['all'] ?? [])];
 } catch (RuntimeException $e) {
     $alGot = $e->getMessage();
 }
@@ -3221,7 +3292,7 @@ if ($alAddr === null) {
     $_SERVER['REMOTE_ADDR'] = $alAddr;
 }
 check('data files: the count of the audit\'s lines about refused requests starts again when damaged (before, each such request stopped with an error)',
-    $alGot, [true, 1, 1]);
+    $alGot, [1, 1, 1]);
 check('data files: a damaged or empty one, or one that is no object or list, names itself, failed sign-ins start again; deleted under its lock',
     [array_map($jsonErr, $dmg), MuDesk\Store::read('storetest'), file_exists("$tmp/data/storetest.json"), file_exists("$tmp/data/storetest.json.lock")],
     [['Data file storetest.json damaged (Syntax error): restore it from a backup', 'Data file storetest.json damaged (empty file): restore it from a backup',
@@ -9580,14 +9651,14 @@ check('gateway: an address refused for its guesses refused a made-up identifier,
             && in_array($r['reason'] ?? '', ['too_many_refused', 'identifier_unknown'], true)), 'reason')],
     [['00000000', '800759F8'], ['00000000', '00000000'], 20, ['too_many_refused']]);
 // a tunnel's refusals (here its client's network not allowed; also outside its hours, its identifier just taken by another):
-// audited within the limit of refusals of someone not signed in, 100 an hour from an address, then one line saying so; the
-// client refused each time all the same. Before (1.5.0), a line at each try without limit: a native client tries again by
+// audited within the limits of refusals of someone not signed in, 100 an hour of a user from an address, then one line saying
+// so, however many others were refused there; the client refused each time all the same. Before (1.5.0), a line at each try without limit: a native client tries again by
 // itself, and one sending tunnels in a loop wrote up to 120 a minute
 $gdAl    = MuDesk\Store::read('auditlimit');
 $gdKeep  = MuDesk\Settings::get('clients');
 $gdFrom  = time();
 $gdTok   = MuDesk\RdGateway::issue($gUser, $gConn, 'wid-denied', '198.51.100.7')['token'];
-MuDesk\Store::update('auditlimit', static function (array &$a): void { $a = []; });
+$anSet(['request_failed' => 5000, 'rdg_denied identifier_unknown' => 5000], ['request_failed' => ['203.0.113.83' => 100], 'rdg_denied client_not_allowed' => ['203.0.113.83' => 100]]);
 MuDesk\Settings::save(['clients' => ['mode' => 'list', 'list' => ['127.0.0.1', '::1']]]);
 file_put_contents("$tmp/rdg-deny.php", '<?php require $argv[1]; $n = 0; for ($i = 0; $i < (int)$argv[3]; $i++) {'
     . ' [$a, $b] = stream_socket_pair(PHP_OS_FAMILY === "Windows" ? STREAM_PF_INET : STREAM_PF_UNIX, STREAM_SOCK_STREAM, STREAM_IPPROTO_IP);'
@@ -9601,16 +9672,16 @@ proc_close($gdP);
 MuDesk\Settings::save(['clients' => $gdKeep]);
 $gdRows = array_filter(MuDesk\Audit::search(['ip' => '203.0.113.83'], 0, 1000)['rows'], static fn($r) => ($r['ip'] ?? '') === '203.0.113.83' && strtotime((string)($r['t'] ?? 'now')) >= $gdFrom);
 MuDesk\Store::update('auditlimit', static function (array &$a) use ($gdAl): void { $a = $gdAl; });
-check('gateway: a tunnel\'s refusals audited within the limit of refusals of someone not signed in (100 an hour from an address, then one line saying so), each refused all the same',
-    [$gdRefused, array_count_values(array_map(static fn($r) => ($r['event'] ?? '') . ':' . ($r['reason'] ?? $r['scope'] ?? ''), $gdRows)),
+check('gateway: a tunnel\'s refusals audited within limits of its user\'s own (100 an hour from an address, then one line saying so), each refused all the same',
+    [$gdRefused, array_count_values(array_map(static fn($r) => ($r['event'] ?? '') . ':' . ($r['scope'] ?? $r['reason'] ?? '') . ':' . ($r['user'] ?? ''), $gdRows)),
      MuDesk\RdGateway::find($gdTok) !== null, preg_grep('/(Warning|Notice|Deprecated|Fatal error)/', (array)@file("$tmp/rdg-deny.err")),
      is_int(MuDesk\RdGateway::find($gdTok)['d'] ?? null)],                   // (marked refused: see the next check but one)
-    [105, ['audit_limited:ip' => 1, 'rdg_denied:client_not_allowed' => 100], true, [], true]);
-// ... and those of the WebSocket service (an unknown identifier, here), within the same limit (before, within its own only:
-// one a minute from an address, 30 a minute in all)
+    [105, ['audit_limited:ip:' => 1, 'rdg_denied:client_not_allowed:webuser' => 100], true, [], true]);
+// ... and those of the WebSocket service (an unknown identifier, here), within the same limits (before, within its own only:
+// one a minute from an address, 30 a minute in all), with the client's program
 [$gwP, $gwPipes, $gwPort] = $wsStart();
 $gwFrom = time();
-MuDesk\Store::update('auditlimit', static function (array &$a): void { $a = ['hour' => intdiv(time(), 3600), 'all' => 0, 'ip' => ['203.0.113.84' => 101]]; });
+MuDesk\Store::update('auditlimit', static function (array &$a): void { $a = ['hour' => intdiv(time(), 3600), 'all' => [], 'ip' => ['rdg_denied identifier_unknown' => ['203.0.113.84' => 100]]]; });
 $gwSeen = [];
 foreach (['203.0.113.84', '203.0.113.85'] as $gwIp) {
     $gw = $gOpen($gwPort, str_repeat('C', 43), $gwIp);
@@ -9621,8 +9692,49 @@ $wsEnd($gwP, $gwPipes);
 $gwRows = array_filter(MuDesk\Audit::search(['event' => 'rdg_denied'], 0, 1000)['rows'], static fn($r) => strtotime((string)($r['t'] ?? 'now')) >= $gwFrom);
 MuDesk\Store::update('auditlimit', static function (array &$a) use ($gdAl): void { $a = $gdAl; });
 check('gateway through the WebSocket service: its refusals audited within the limit of refusals of someone not signed in from an address',
-    [$gwSeen, array_values(array_map(static fn($r) => [$r['ip'] ?? null, $r['reason'] ?? null], $gwRows))],
-    [[['00000000', '800759F8'], ['00000000', '800759F8']], [['203.0.113.85', 'identifier_unknown']]]);
+    [$gwSeen, array_values(array_map(static fn($r) => [$r['ip'] ?? null, $r['reason'] ?? null, $r['ua'] ?? null], $gwRows))],
+    [[['00000000', '800759F8'], ['00000000', '800759F8']], [['203.0.113.85', 'identifier_unknown', 'MS-RDGateway/1.0']]]);
+// ... of a user, or of an identifier of nobody, from an address the first at once and the others counted, a line a minute; 30
+// a minute of each written at once, the rest one line for each reason; and nobody else's hides a user's (before, one line a
+// minute for an address, whoever they were, with neither how many nor the client's program). The service's function with a
+// clock of the test's
+preg_match('/^function gatewayDenied\(.*?^\}/ms', (string)file_get_contents("$app/tools/ws-server.php"), $gn);
+eval('namespace GatewayDeniedTest; use Throwable; function time(): int { return $GLOBALS["gnNow"]; } ' . $gn[0]);
+$gnNow  = 60 * intdiv(time(), 60);
+$gnFrom = count(MuDesk\Audit::search(['event' => 'rdg_denied'], 0, 1000)['rows']);
+$gnRows = static function () use (&$gnFrom): array {
+    $all = MuDesk\Audit::search(['event' => 'rdg_denied'], 0, 1000)['rows'];
+    [$new, $gnFrom] = [array_slice($all, 0, count($all) - $gnFrom), count($all)];
+    return array_map(static fn($r) => array_intersect_key($r, array_flip(['ip', 'user', 'reason', 'conn', 'count', 'from', 'users', 'ua'])), array_reverse($new));
+};
+MuDesk\Store::update('auditlimit', static function (array &$a): void { $a = []; });
+$gnTry = static fn(string $ip, ?string $user, int $n): array => array_map(static fn() => \GatewayDeniedTest\gatewayDenied($ip, $user === null ? 'identifier_unknown' : 'client_not_allowed',
+    $user === null ? null : ['n' => $user, 'name' => 'PC'], $user === null ? 'made-up' : 'MS-RDGateway/1.0'), range(1, $n));
+$gnTry('203.0.113.87', null, 3);
+$gnTry('203.0.113.87', 'ana', 3);
+$gnTry('203.0.113.87', 'luis', 2);
+\GatewayDeniedTest\gatewayDenied();
+$gnSeen = [$gnRows()];
+$gnNow += 60;
+\GatewayDeniedTest\gatewayDenied();
+$gnSeen[] = $gnRows();
+foreach (range(1, 55) as $i) {
+    $gnTry("198.51.100.$i", null, 1);
+}
+$gnTry('203.0.113.87', 'ana', 2);
+\GatewayDeniedTest\gatewayDenied(end: true);
+$gnFlood  = $gnRows();
+$gnSeen[] = [count($gnFlood), count(array_filter($gnFlood, static fn($r) => !isset($r['count']))), array_column($gnFlood, 'count'), count(end($gnFlood)['from'] ?? [])];
+\GatewayDeniedTest\gatewayDenied(end: true);
+$gnSeen[] = $gnRows();
+MuDesk\Store::update('auditlimit', static function (array &$a) use ($gdAl): void { $a = $gdAl; });
+$gnAna  = ['ip' => '203.0.113.87', 'user' => 'ana', 'reason' => 'client_not_allowed', 'conn' => 'PC', 'ua' => 'MS-RDGateway/1.0'];
+check('gateway through the WebSocket service: its refusals of each user and address said with how many and the client\'s program, a line a minute, whoever else is refused there', $gnSeen,
+    [[['ip' => '203.0.113.87', 'user' => null, 'reason' => 'identifier_unknown', 'ua' => 'made-up'], $gnAna, array_replace($gnAna, ['user' => 'luis'])],
+     [['ip' => '203.0.113.87', 'user' => 'ana', 'reason' => 'client_not_allowed', 'conn' => 'PC', 'count' => 2, 'ua' => 'MS-RDGateway/1.0'],
+      ['ip' => '203.0.113.87', 'user' => 'luis', 'reason' => 'client_not_allowed', 'conn' => 'PC', 'count' => 1, 'ua' => 'MS-RDGateway/1.0'],
+      ['ip' => '0.0.0.0', 'user' => null, 'reason' => 'identifier_unknown', 'count' => 2, 'from' => ['203.0.113.87' => 2], 'ua' => '']],
+     [33, 31, [1, 25], 20], []]);
 // the connections let go when others need their place or their memory: those of a session or tunnel that ended CLOSE_TIME ago
 // (its process, or its registration: ended by someone, replaced by another), of all addresses or one's; never one that goes on
 preg_match('/^function leaveEnded\(.*?^\}/ms', (string)file_get_contents("$app/tools/ws-server.php"), $leS);
@@ -9677,6 +9789,10 @@ MuDesk\Settings::save(['clients' => ['mode' => 'list', 'list' => ['127.0.0.1', '
 $gpSeen[] = [$gpTry(), array_key_exists('d', (array)MuDesk\RdGateway::find($gpTok))];
 MuDesk\Settings::save(['clients' => $gpKeep]);
 $wsEnd($gpP, $gpPipes);
+$gpLog  = array_map(static fn($r) => [$r['user'] ?? null, $r['conn'] ?? null, $r['reason'] ?? null, $r['ua'] ?? null],
+    array_filter(MuDesk\Audit::search(['event' => 'rdg_denied', 'ip' => '203.0.113.86'], 0, 1000)['rows'], static fn($r) => ($r['ip'] ?? '') === '203.0.113.86'));
+check('gateway through the WebSocket service: a refusal of a user\'s identifier says whose, by its tunnel and by the service', [count($gpLog) > 1, array_values(array_unique($gpLog, SORT_REGULAR))],
+    [true, [[$gUser['username'], $gConn['name'], 'client_not_allowed', 'MS-RDGateway/1.0']]]);
 check('gateway through the WebSocket service: an identifier its tunnel refused for its client\'s network refused again by the service, with no process, the same answer; allowed, its tunnel opens',
     [$gpSeen[0], is_int($gpSeen[1]), $gpSeen[2], $gpSeen[3]],
     [['00000000', '800759F8'], true, [['00000000', '800759F8'], ['00000000', '800759F8'], true], [['00000000', '00000000'], false]]);
@@ -13287,22 +13403,24 @@ if (here($sockIn, $noSock)) {
         MuDesk\Audit::search(['event' => $ev])['rows']);
     check('sharing: a guest joining and leaving is audited (whose session, which link)', [$shareLog('share_join')[0] ?? null, $shareLog('share_leave')[0] ?? null],
         [['webuser', $shView['id'], 'view'], ['webuser', $shView['id'], 'view']]);
-    // ... a guest refused for the limit of all users: its line within the limit of refusals of someone not signed in from an
-    // address (before, one at each try, without one)
+    // ... a guest refused for the limit of all users: its line within the limit of its link's own from an address, which other
+    // refusals there do not spend (before, one at each try, without one)
     $sbKeep = MuDesk\Settings::get('max_sessions_total');
     $sbAl   = MuDesk\Store::read('auditlimit');
     MuDesk\Settings::save(['max_sessions_total' => 1]);
     $sbBusy = static fn(): int => count(array_filter(MuDesk\Audit::search(['event' => 'share_join'], 0, 1000)['rows'], static fn($r) => ($r['reason'] ?? '') === 'busy'));
     $sbSeen = [];
-    foreach ([101, 0] as $sbN) {
-        MuDesk\Store::update('auditlimit', static function (array &$a) use ($sbN): void { $a = ['hour' => intdiv(time(), 3600), 'all' => 0, 'ip' => ['127.0.0.1' => $sbN]]; });
+    foreach ([100, 99] as $sbN) {
+        MuDesk\Store::update('auditlimit', static function (array &$a) use ($sbN, $shCtl): void {
+            $a = ['hour' => intdiv(time(), 3600), 'all' => ['request_failed' => 5000], 'ip' => ['request_failed' => ['127.0.0.1' => 100], "share_join busy {$shCtl['id']}" => ['127.0.0.1' => $sbN]]];
+        });
         $n = $sbBusy();
         [$sbSt, $sbBody] = $wres($anon('rdp.php?a=watch', json_encode(['link' => "$shSid.{$shCtl['secret']}"])));
         $sbSeen[] = [$sbSt, json_decode($sbBody, true)['error'] ?? null, $sbBusy() - $n];
     }
     MuDesk\Settings::save(['max_sessions_total' => $sbKeep]);
     MuDesk\Store::update('auditlimit', static function (array &$a) use ($sbAl): void { $a = $sbAl; });
-    check('sharing: a guest refused for the limit of all users audited within the limit of refusals of someone not signed in from an address',
+    check('sharing: a guest refused for the limit of all users audited within a limit of its link\'s own from an address',
         $sbSeen, [[503, 'busy', 0], [503, 'busy', 1]]);
     // a guest's input: a mouse move (input message, 1 event); with control only, on its own lane; nothing but keyboard, mouse, touch
     $gsend = static fn(string $secret, string $payload): int => $wres($anon("rdp.php?a=send&sid=$shSid", pack('V', 7) . $payload, "X-MuDesk-Share: $secret\r\n"))[0];

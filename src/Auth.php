@@ -201,9 +201,8 @@ final class Auth
 
     /**
      * Whether a new session may be made for this request's address (addressKey()), counted when it may: NEW_SESSIONS an hour
-     * from one address, those of more than NEW_SESSIONS_ADDRESSES addresses in one hour counted together; an IPv6 one's /48
-     * too, 4 * NEW_SESSIONS (before, a /48, as one home or office is given, had 65536 /64s of NEW_SESSIONS each: some 20
-     * million sessions an hour, as many files). Not this machine's (a proxy on it not in trusted_proxies gives every client
+     * from one address, those of more than NEW_SESSIONS_ADDRESSES addresses in one hour counted together; an IPv6 one's
+     * network too (addressKeys()). Not this machine's (a proxy on it not in trusted_proxies gives every client
      * its address: all of them would share one count). A browser that signed in here before (its cookie) has a count of its
      * own, NEW_SESSIONS_DEVICE: before, someone who used up an address's count, or that of all of them together, kept
      * everybody there out. Refused, the store is not written again; a store that cannot be read or written does not stop
@@ -211,14 +210,9 @@ final class Auth
      */
     private static function newSessionAllowed(): bool
     {
-        $ip  = Http::clientIp();
-        $key = self::addressKey($ip);
-        if ($ip === '::1' || str_starts_with($key, '127.')) {
+        $keys = self::addressKeys(self::NEW_SESSIONS);
+        if (Http::clientIp() === '::1' || str_starts_with((string)array_key_first($keys), '127.')) {
             return true;
-        }
-        $keys = [$key => self::NEW_SESSIONS];
-        if (str_ends_with($key, '/64') && ($b = Access::pton(substr($key, 0, -3))) !== false) {
-            $keys[inet_ntop(substr($b, 0, 6) . str_repeat("\0", 10)) . '/48'] = 4 * self::NEW_SESSIONS;
         }
         // the counts this one goes in (each address's, or all of them together past NEW_SESSIONS_ADDRESSES), or null if one is full
         $counts = static function (array $ips) use ($keys): ?array {
@@ -290,6 +284,21 @@ final class Auth
             return (string)inet_ntop(substr($b, 12));
         }
         return inet_ntop(substr($b, 0, 8) . str_repeat("\0", 8)) . '/64';
+    }
+
+    /**
+     * The counts this request's address goes in, each with its most: its addressKey(), $each, and an IPv6 one's /48 too, four
+     * times that. Before, a /48, as one home or office is given, had 65536 /64s of $each: some 20 million new sessions an
+     * hour, as many files.
+     */
+    public static function addressKeys(int $each): array
+    {
+        $key  = self::addressKey();
+        $keys = [$key => $each];
+        if (str_ends_with($key, '/64') && ($b = Access::pton(substr($key, 0, -3))) !== false) {
+            $keys[inet_ntop(substr($b, 0, 6) . str_repeat("\0", 10)) . '/48'] = 4 * $each;
+        }
+        return $keys;
     }
 
     /** Releases the session lock (long requests must call this early). */
@@ -402,7 +411,8 @@ final class Auth
             Http::fail('auth', 401, ['reason' => self::$closed]);
         }
         if (!hash_equals($_SESSION['csrf'] ?? '', (string)($_SERVER['HTTP_X_CSRF'] ?? ''))) {
-            (isset($_SESSION['uid']) || Audit::anonymous()) && Audit::log('access_denied', ['reason' => 'csrf', 'uri' => Http::uri()], null, false);
+            $said = ['reason' => 'csrf', 'uri' => Http::uri()];
+            isset($_SESSION['uid']) ? Audit::log('access_denied', $said, null, false) : Audit::refused('access_denied', $said);
             Http::$auditFailures = false;
             Http::fail('csrf', 403);
         }
@@ -651,7 +661,7 @@ final class Auth
         // the first run for as long as anyone liked
         $keys = ['ip:' . self::addressKey()];
         if ((Store::read('ratelimit')[$keys[0]]['until'] ?? 0) > time()) {
-            Audit::anonymous() && Audit::log('setup_fail', ['reason' => 'locked'], null, false);
+            Audit::refused('setup_fail', ['reason' => 'locked']);
             return false;
         }
         self::setupCode();                             // (an expired code: a new one, and this one refused)
@@ -766,7 +776,7 @@ final class Auth
         // passwords, anyone's) never keep its owner out. Before, five failed passwords for the name, from anywhere, kept the
         // administrator's passkey out of a new computer while the lock lasted
         if (($lock = self::lockedFor($keys)) === 'ip') {
-            Audit::anonymous() && Audit::log('login_fail', ['method' => 'passkey', 'reason' => 'locked_ip'], $u['username'] ?? null, false);
+            Audit::refused('login_fail', ['method' => 'passkey', 'reason' => 'locked_ip'], $u['username'] ?? null);
             return 'locked_ip';
         }
         $count = $pk === null || !$u['enabled'] ? null : WebAuthn::verify($u['passkeys'][$pk], $pending ? 'login2:' . $u['id'] : 'login',
@@ -822,7 +832,7 @@ final class Auth
         }
         $keys    = self::keys($pending['name'] ?? $name, $u);
         if (($lock = self::reserve($keys)) !== null) {   // (counted as a failure from here: given back when it is not one)
-            Audit::anonymous() && Audit::log('login_fail', ['method' => $pending !== null ? 'totp' : 'password', 'reason' => 'locked_' . $lock], $pending['name'] ?? $name, false);
+            Audit::refused('login_fail', ['method' => $pending !== null ? 'totp' : 'password', 'reason' => 'locked_' . $lock], $pending['name'] ?? $name);
             return $lock === 'ip' ? 'locked_ip' : 'invalid';
         }
         if ($pending === null) {
@@ -960,10 +970,10 @@ final class Auth
         }
         if (in_array($r, ['unreachable', 'timeout', 'nla_unavailable', 'ad_cert', 'mitm', 'protocol', 'kerberos', 'kerberos_integrity', 'credssp_unpatched'], true)) {
             // the computer that checks them did not (down, not the one pinned, or its CredSSP without the 2018 update): not
-            // the user's failure, so not counted, and its line within the limit of refusals of someone not signed in, by
-            // address (before, one at each try, without one, while the domain's computer was down)
+            // the user's failure, so not counted, and its line within the limits of someone not signed in: a wide one, a whole
+            // office may be behind one address (before, none: one at each try, while the domain's computer was down)
             self::giveBack($keys);
-            Audit::anonymous() && Audit::log('login_fail', ['method' => 'windows', 'reason' => $r], $name, false);
+            Audit::refused('login_fail', ['method' => 'windows', 'reason' => $r], $name, '', 1000);
             return 'ad_unavailable';
         }
         if ($r !== 'ok' || ($u !== null && !$u['enabled'])) {   // (counted: see reserve)

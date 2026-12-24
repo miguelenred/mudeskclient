@@ -210,6 +210,7 @@ final class Maintenance
         // what the retention settings let go, also on a site nobody signs in to for a while
         Rdp\Trace::cleanup();
         Recording::cleanup();
+        Audit::omitted();
         Audit::purge();
         Sessions::forgetUsed($now);                   // (the marks of the session ids used, as long as the audit's lines)
         // a folder of a user's being deleted when its request was cut off (Files::delete), or a deleted user's: the last, and

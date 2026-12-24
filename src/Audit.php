@@ -19,8 +19,9 @@ final class Audit
     private const DAY      = '/^\d{4}-\d{2}-\d{2}$/';
     /** A line of the chain: its body up to "p" (1), "p" (2) and "h" (3). */
     private const CHAINED  = '/^(.*,"p":"([0-9a-f]{32})?"),"h":"([0-9a-f]{32})"\}$/';
-    private const ANON_IP  = 100;                    // lines an hour about refused requests of someone not signed in, per address
+    private const ANON_IP  = 100;                    // lines an hour about refused requests of someone not signed in, per address (see refused())
     private const ANON_ALL = 5000;                   // and from all addresses
+    private const OMITTED  = 1 << 20;                // bytes an hour of whose were those left out, of each event and reason (see omitted())
     private const KEY_HEAD = "<?php exit; ?>\n";      // data/audit-key.php: PHP shows nothing even if the folder were served
     /**
      * The longest line written (bytes; see fit()), a clipboard copy's file names as far as it holds them: far below the 1 MB
@@ -31,15 +32,16 @@ final class Audit
 
     /**
      * $ok: outcome of the event (null when it is not a success/failure kind of event). In $data, a \Traversable is a list of
-     * texts (a copy's file names) of which the line keeps the first that fit in it. Returns the bytes written.
+     * texts (a copy's file names) of which the line keeps the first that fit in it. $own: the application's own line, not of
+     * the request that happens to write it: without its address, program and session. Returns the bytes written.
      */
-    public static function log(string $event, array $data = [], ?string $user = null, ?bool $ok = null): int
+    public static function log(string $event, array $data = [], ?string $user = null, ?bool $ok = null, bool $own = false): int
     {
-        $sid  = session_id();
+        $sid  = $own ? '' : session_id();
         $user = $user ?? Auth::username();
-        $lead = ['t' => (new \DateTimeImmutable())->format('Y-m-d\TH:i:s.vP'), 'ip' => Http::clientIp(), 'user' => $user === null ? null : substr($user, 0, 256), 'event' => $event]
+        $lead = ['t' => (new \DateTimeImmutable())->format('Y-m-d\TH:i:s.vP'), 'ip' => $own ? '' : Http::clientIp(), 'user' => $user === null ? null : substr($user, 0, 256), 'event' => $event]
               + ($ok === null ? [] : ['ok' => $ok]);
-        $tail = ['ua' => substr((string)($_SERVER['HTTP_USER_AGENT'] ?? ''), 0, 160), 'ws' => $sid === '' || $sid === false ? '' : substr(hash('sha256', $sid), 0, 12)];
+        $tail = ['ua' => $own ? '' : substr((string)($_SERVER['HTTP_USER_AGENT'] ?? ''), 0, 160), 'ws' => $sid === '' || $sid === false ? '' : substr(hash('sha256', $sid), 0, 12)];
         $rec  = $lead + $data + $tail + ['p' => str_repeat('0', 32)];
         foreach ($data as $k => $v) {
             if ($v instanceof \Traversable) {
@@ -142,37 +144,106 @@ final class Audit
     }
 
     /**
-     * Whether a line about a refused request of someone not signed in may be written: at most ANON_IP an hour from one
-     * address and ANON_ALL from all of them (then one line says the rest were left out). Before, each such request wrote
-     * a line, without limit and without an account: a day's file could outgrow what reading it at sign-in could hold.
-     * An address as Auth::addressKey gives it (an IPv6 one by its /64): before, each of a network's many addresses had
-     * its own ANON_IP.
+     * A line about a refused request of someone not signed in, within its limits: each event and reason ($data['reason']) has
+     * its own, $each lines an hour from one address (Auth::addressKeys: an IPv6 network's too) and ANON_ALL from all of them.
+     * $who: who it is for certain, by what the request brought (the user of a valid gateway identifier, the link of a shared
+     * session): counted apart from the others at its address. Past a limit, one line says so (audit_limited), and once the
+     * hour is over another says how many were left out and whose (omitted()). Before (1.5.0), one limit for all of them,
+     * and none for a sign-in the domain could not check, a tunnel or a guest refused; then theirs in that same one: 101
+     * requests of anybody at the same address, or those of 51 networks, and nobody else's refusals were written.
      */
-    public static function anonymous(): bool
+    public static function refused(string $event, array $data = [], ?string $user = null, string $who = '', int $each = self::ANON_IP): void
     {
-        $ip    = Auth::addressKey();
-        $hour  = intdiv(time(), 3600);
-        $state = [0, 0];
+        $hour = intdiv(time(), 3600);
+        $pool = rtrim($event . ' ' . ($data['reason'] ?? ''));
+        $mine = rtrim("$pool $who");
+        $keys = Auth::addressKeys($each);
+        // the limit reached: [its count's name, the lines, whose they are]
+        $full = static function (array $a) use ($hour, $keys, $pool, $mine): ?array {
+            if (($a['hour'] ?? 0) !== $hour || !is_array($a['all'] ?? null)) {
+                return null;
+            }
+            foreach ($keys as $k => $max) {
+                if (($a['ip'][$mine][$k] ?? 0) >= $max) {
+                    return ["$mine $k", $max, 'ip'];
+                }
+            }
+            return ($a['all'][$pool] ?? 0) >= self::ANON_ALL ? [$pool, self::ANON_ALL, 'all'] : null;
+        };
         $seen  = Store::read('auditlimit');
-        if (($seen['hour'] ?? 0) === $hour && (($seen['ip'][$ip] ?? 0) > self::ANON_IP || ($seen['all'] ?? 0) > self::ANON_ALL)) {
-            return false;                     // past the limit this hour: nothing more to count (the file was written again each time)
+        $limit = $full($seen);
+        $said  = $limit !== null && isset($seen['said'][$limit[0]]);
+        $first = false;
+        if (!$said) {                                  // (past the limit and said so: nothing more to count there, the file not written again each time)
+            $limit = Store::update('auditlimit', static function (array &$a) use ($hour, $keys, $pool, $mine, $full, &$said, &$first): ?array {
+                if (($a['hour'] ?? 0) !== $hour || !is_array($a['all'] ?? null)) {
+                    [$a, $first] = [['hour' => $hour, 'all' => [], 'ip' => [], 'said' => []], true];
+                }
+                if (($limit = $full($a)) !== null) {
+                    $said = isset($a['said'][$limit[0]]);
+                    $a['said'][$limit[0]] = 1;
+                    return $limit;
+                }
+                $a['all'][$pool] = ($a['all'][$pool] ?? 0) + 1;
+                foreach ($keys as $k => $_) {      // (so many addresses in all, as before: the file is read at each refusal)
+                    if (isset($a['ip'][$mine][$k]) || array_sum(array_map('count', $a['ip'])) < self::ANON_ALL) {
+                        $a['ip'][$mine][$k] = ($a['ip'][$mine][$k] ?? 0) + 1;
+                    }
+                }
+                return null;
+            });
         }
-        Store::update('auditlimit', static function (array &$a) use ($ip, $hour, &$state): void {
-            if (($a['hour'] ?? 0) !== $hour) {
-                $a = ['hour' => $hour, 'all' => 0, 'ip' => []];
-            }
-            $mine = ($a['ip'][$ip] ?? 0) + 1;
-            if ($mine <= self::ANON_IP + 1 && count($a['ip']) < 20000) {
-                $a['ip'][$ip] = $mine;
-            }
-            $state = [$mine, ++$a['all']];
-        });
-        [$mine, $all] = $state;
-        if ($mine === self::ANON_IP + 1 || $all === self::ANON_ALL + 1) {
-            self::log('audit_limited', ['per_hour' => $mine > self::ANON_IP ? self::ANON_IP : self::ANON_ALL, 'scope' => $mine > self::ANON_IP ? 'ip' : 'all'],
-                null, false);
+        $first && self::omitted();                     // (a new hour: those left out in the one before)
+        if ($limit === null) {
+            self::log($event, $data, $user, false);
+            return;
         }
-        return $mine <= self::ANON_IP && $all <= self::ANON_ALL;
+        // counted (without writing the store again, nor taking its lock): whose it was, and past OMITTED bytes a byte each
+        $mask = umask(0077);
+        $f    = @fopen(Config::dir("run/omitted-$hour-$event-" . preg_replace('/\W/', '_', $data['reason'] ?? '')), 'ab');
+        umask($mask);
+        if ($f !== false) {
+            $size = (int)(fstat($f)['size'] ?? 0);
+            $n    = $data['count'] ?? 1;
+            $size < 2 * self::OMITTED && fwrite($f, $size < self::OMITTED || $n > 1 ? json_encode([Auth::addressKey(), Text::cut((string)$user, 64), $n], self::JSON) . "\n" : "\n");
+            fclose($f);
+        }
+        $said || self::log('audit_limited', ['of' => $event] + array_intersect_key($data, ['reason' => 0]) + ['per_hour' => $limit[1], 'scope' => $limit[2]], null, false);
+    }
+
+    /**
+     * The refusals left out of the log in the hours before this one (see refused()), a line for each event and reason: how
+     * many, and the 20 addresses and the 20 names (as they were typed) with the most. Written by the first refusal of the next
+     * hour, the hourly housekeeping, or whoever opens the audit.
+     */
+    public static function omitted(): void
+    {
+        foreach (glob(Config::dir('run/omitted-*')) ?: [] as $f) {
+            if (!preg_match('/-(\d+)-(\w+)-(\w*)$/D', $f, $m) || (int)$m[1] >= intdiv(time(), 3600) || !@rename($f, $mine = "$f." . bin2hex(random_bytes(4)) . '.tmp')) {
+                continue;                              // (this hour's; another request took it)
+            }
+            $size  = $rest = (int)@filesize($mine);
+            $n     = 0;
+            $whose = ['from' => [], 'users' => []];
+            foreach (@file($mine, FILE_IGNORE_NEW_LINES | FILE_SKIP_EMPTY_LINES) ?: [] as $l) {
+                $rest -= strlen($l) + 1;
+                $one   = json_decode($l, true);
+                if (is_array($one) && count($one) === 3) {
+                    $n += $one[2];
+                    foreach (['from', 'users'] as $i => $k) {
+                        $one[$i] === '' || $whose[$k][$one[$i]] = ($whose[$k][$one[$i]] ?? 0) + $one[2];
+                    }
+                }
+            }
+            @unlink($mine);
+            foreach ($whose as &$of) {
+                arsort($of);
+                $of = array_slice($of, 0, 20, true);
+            }
+            unset($of);
+            self::log('audit_omitted', ['of' => $m[2]] + ($m[3] === '' ? [] : ['reason' => $m[3]]) + ['hour' => date('c', (int)$m[1] * 3600), 'lines' => $n + $rest]
+                + ($size < 2 * self::OMITTED ? [] : ['at_least' => true]) + array_filter($whose), '', false, true);
+        }
     }
 
     /**
@@ -221,6 +292,8 @@ final class Audit
                 yield ++$n => null;
                 continue;
             }
+            $ctx === null || hash_update($ctx, $m[1] . '}');
+            yield ++$n => [$m[2], $m[3], hash_equals($ctx === null ? self::mac($m[1] . '}') : substr(hash_final($ctx), 0, 32), $m[3])];
         }
         fclose($h);
     }
@@ -292,8 +365,6 @@ final class Audit
         fclose($h);
         return $n + preg_match('/[^\r\n]/', $tail);
     }
-            $ctx === null || hash_update($ctx, $m[1] . '}');
-            yield ++$n => [$m[2], $m[3], hash_equals($ctx === null ? self::mac($m[1] . '}') : substr(hash_final($ctx), 0, 32), $m[3])];
 
     /** Changed fields between two records, as {field: [old, new]}; secret fields only say that they changed. */
     public static function changes(array $old, array $new, array $secret = []): array

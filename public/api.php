@@ -827,6 +827,7 @@ switch ($action) {
             Audit::log('audit_export', ['filter' => $filter($res), 'rows' => $res['rows'], 'format' => $export === 'rows' ? 'csv' : 'json'] + array_filter(['sha256' => $res['sha256']]), null, true);
             exit($res['sig'] === null ? '' : base64_encode($res['sig']));
         }
+        Audit::omitted();          // (the refusals left out in the hours before: said before it is shown)
         $res = Audit::search($f, $offset, 100);
         if ($offset === 0) {
             Audit::log('audit_search', ['filter' => $filter($res), 'rows' => $res['total']], null, true);

@@ -77,8 +77,8 @@ if ($a === 'watch') { // a guest's view of a shared session: no account, the sec
     // a guest holds a PHP process as a session does: within the limit of all users (before, not counted)
     $total = Settings::get('max_sessions_total');
     if ($share !== null && $total > 0 && Sessions::inUse() >= $total) {
-        // (within the limit of refusals of someone not signed in, by address: before, a line at each try, without one)
-        Audit::anonymous() && Audit::log('share_join', ['sid' => $share[0], 'conn' => $share[3]['conn'] ?? '', 'owner' => $share[3]['user'] ?? '', 'share' => $share[1], 'reason' => 'busy'], null, false);
+        // (within the limits of someone not signed in, its link's own: before, a line at each try, without one)
+        Audit::refused('share_join', ['sid' => $share[0], 'conn' => $share[3]['conn'] ?? '', 'owner' => $share[3]['user'] ?? '', 'share' => $share[1], 'reason' => 'busy'], null, $share[1]);
         Http::$auditFailures = false;
         Http::fail('busy', 503);
     }

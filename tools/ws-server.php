@@ -864,7 +864,7 @@ function gatewayOpening(array &$c, int $now): void
             // (a guess counted for its address; not a copy used up, an old file or a reconnection from another address,
             // whose client tries again by itself and would keep its network out: refused, as RdGateway::serve does)
             $why === 'identifier_unknown' && \MuDesk\RdGateway::failed($ip, true);
-            gatewayDenied($ip, $why, $rec);
+            gatewayDenied($ip, $why, $rec, substr((string)($c['server']['HTTP_USER_AGENT'] ?? ''), 0, 400));
             $refuse(\MuDesk\RdGateway::refusal(\MuDesk\RdGateway::E_COOKIE_DENIED, false, !empty($c['shook'])));
         } else {
             startGateway($c);
@@ -1048,39 +1048,65 @@ function relayTurn(array &$c, array $rs, array $ws): void
 }
 
 /**
- * A native client refused by the service before its tunnel ($why; $rec: its identifier's record, if any), in the audit: one
- * entry per address a minute and 30 a minute at most (before, none: a copy of a file used while the first was open, or
- * after its time, left no trace), then as the tunnel's own (RdGateway::denied: within the audit's limit by address, which
- * all the processes share). This one is each process's own, in its memory: a flood of refusals reaches the audit's files
- * from its loop, which every connection through it waits on, 30 times a minute at most.
+ * A native client refused by the service before its tunnel ($why; $rec: its identifier's record, if any; $agent: its program),
+ * in the audit (RdGateway::denied: within the audit's limits, which all the processes share). The first of a user, or of an
+ * identifier of nobody, from an address is written at once, 30 a minute of each; those after it once the minute is over, how
+ * many they were ('count'): a line for each user and address, and one for each reason with the identifiers of nobody, and
+ * all that went past the 30 ('from', 'users': the first 20). The files are written from the service's loop, which every
+ * connection through it waits on: a flood gets there some 60 times a minute, or 90 with 30 users in it, whatever its size.
+ * Without $why (each second, and as it ends): what is due. Before, one line an address a minute, the rest not said, and one
+ * user's hid another's of the same office; in 1.5.0 a process for each try.
  */
-function gatewayDenied(string $ip, string $why, ?array $rec): void
+function gatewayDenied(string $ip = '', string $why = '', ?array $rec = null, string $agent = '', bool $end = false): void
 {
-    static $said = [], $minute = 0, $count = 0;
-    $now = time();
-    if (intdiv($now, 60) !== $minute) {
-        [$minute, $count, $said] = [intdiv($now, 60), 0, []];
+    static $said = [], $rest = [], $minute = 0, $left = [30, 30];
+    $log = static function (string $ip, string $agent, string $why, array $more, ?string $user): void {
+        $keep = $_SERVER;
+        [$_SERVER['REMOTE_ADDR'], $_SERVER['HTTP_X_FORWARDED_FOR'], $_SERVER['HTTP_USER_AGENT']] = [$ip, '', $agent];
+        try {
+            // as a request does (Http::guard): not written while a restore puts a backup in place, and with the key there is now.
+            // Before, those of the second after a restore were signed with the key it had replaced (see freshFiles), and the
+            // restored audit never passed its check again: anybody could cause it, sending identifiers while one ran
+            if (\MuDesk\Backup::enter(false)) {
+                \MuDesk\Crypto::forgetAppKey();
+                \MuDesk\RdGateway::denied($why, $more, $user);
+            }
+        } catch (Throwable) {
+            // (the audit could not be written: the refusal stands)
+        } finally {
+            \MuDesk\Backup::leave();
+            $_SERVER = $keep;
+        }
+    };
+    $now = intdiv(time(), 60);
+    if ($now !== $minute || $end) {
+        foreach ($said as [$i, $a, $w, $conn, $user, $n]) {
+            $n > 0 && $log($i, $a, $w, $conn + ['count' => $n], $user);
+        }
+        foreach ($rest as $w => $of) {
+            $log('', '', (string)$w, array_filter($of), null);
+        }
+        [$minute, $said, $rest, $left] = [$now, [], [], [30, 30]];
     }
-    $key = \MuDesk\RdGateway::addrKey($ip);
-    if (isset($said[$key]) || $count >= 30) {
+    if ($why === '') {
         return;
     }
-    [$said[$key], $count] = [true, $count + 1];
-    $keep = $_SERVER;
-    [$_SERVER['REMOTE_ADDR'], $_SERVER['HTTP_X_FORWARDED_FOR']] = [$ip, ''];
-    try {
-        // as a request does (Http::guard): not written while a restore puts a backup in place, and with the key there is now.
-        // Before, those of the second after a restore were signed with the key it had replaced (see freshFiles), and the
-        // restored audit never passed its check again: anybody could cause it, sending identifiers while one ran
-        if (\MuDesk\Backup::enter(false)) {
-            \MuDesk\Crypto::forgetAppKey();
-            \MuDesk\RdGateway::denied($why, $rec !== null ? ['conn' => $rec['name']] : [], $rec['n'] ?? null);
+    $user = $rec['n'] ?? null;
+    $addr = \MuDesk\Auth::addressKey($ip);
+    $key  = "$addr $why $user";
+    if ($user !== null && isset($said[$key])) {
+        $said[$key][5]++;
+    } elseif (!isset($said[$key]) && $left[(int)($user !== null)]-- > 0) {
+        $said[$key] = [$ip, $agent, $why, $rec !== null ? ['conn' => $rec['name']] : [], $user, 0];
+        $log(...array_slice($said[$key], 0, 5));
+    } else {
+        $rest[$why] ??= ['count' => 0, 'from' => [], 'users' => []];
+        $rest[$why]['count']++;
+        foreach (['from' => $addr, 'users' => $user] as $k => $v) {
+            if ($v !== null && (isset($rest[$why][$k][$v]) || count($rest[$why][$k]) < 20)) {
+                $rest[$why][$k][$v] = ($rest[$why][$k][$v] ?? 0) + 1;
+            }
         }
-    } catch (Throwable) {
-        // (the audit could not be written: the refusal stands)
-    } finally {
-        \MuDesk\Backup::leave();
-        $_SERVER = $keep;
     }
 }
 
@@ -1491,6 +1517,7 @@ for (;;) {
     if ($now !== $freshSeen) {
         $freshSeen = $now;
         freshFiles();
+        gatewayDenied();
         !WINDOWS && !$shard && $up === null && tlsTurn($now);   // (the first process: see tlsTurn)
     }
     if ($stopAt === null && $up === null && $now !== $cfgSeen) {
@@ -1502,6 +1529,7 @@ for (;;) {
     }
     if ($stopping && $stopAt === null) {
         $stopAt = $now;
+        gatewayDenied(end: true);
         $srv !== null && fclose($srv);                // (no new connection)
         [$srv, $accepting] = [null, false];
         foreach ($conns as &$c) {

@@ -35,7 +35,7 @@ const HIGH = 1 << 20;           // bytes waiting for one side past which the oth
 const DROP_MAX = 262144;        // bytes a closing client may still send, read and dropped (see 'closing')
 // the bytes all connections hold at once: 64 MB, less when its memory_limit leaves less (WebSocket::buffers). Past half of
 // it, a connection holding more than its share is not read until it gave some away, the others go on; at it, none is (as
-// the service: see ws-server.php BUFFERS). A client that takes nothing is the service's to let go (RDG_WRITE_STALL): it
+// the service: see ws-server.php BUFFERS). A client that takes nothing is the service's to let go (WRITE_STALL): it
 // is the one the bytes wait for, here as there
 define('BUFFERS', min(64 << 20, WebSocket::buffers((string)ini_get('memory_limit'), memory_get_usage())));
 
@@ -266,7 +266,7 @@ while (!$stop || $conns !== []) {
             stream_set_blocking($s, false);
             stream_set_read_buffer($s, 0);
             $conns[get_resource_id($s)] = ['c' => $s, 'b' => null, 'st' => 'shake', 'ip' => $ip, 'since' => $now, 'past' => false, 'buf' => '',
-                'toB' => '', 'toC' => '', 'closeAt' => 0.0, 'drained' => 0, 'again' => null, 'in' => false, 'doubt' => INF, 'told' => 0];
+                'toB' => '', 'toC' => '', 'closeAt' => 0.0, 'took' => 0, 'drained' => 0, 'again' => null, 'in' => false, 'doubt' => INF, 'told' => 0];
         }
     }
     foreach ($conns as $id => &$c) {
@@ -361,16 +361,22 @@ while (!$stop || $conns !== []) {
         }
         if (($c['st'] === 'relay' || $c['st'] === 'closing') && $c['toC'] !== '' && is_resource($c['c'])) {
             $n = @fwrite($c['c'], $c['toC']);
-            $n === false ? drop($c) : $c['toC'] = (string)substr($c['toC'], $n);
+            if ($n === false) {
+                drop($c);
+            } else {
+                $c['toC'] = (string)substr($c['toC'], $n);
+                WebSocket::took($n, $c['toC'] === '', $now, $c['closeAt'], $c['took']);   // (its time, if it is closing)
+            }
         }
         // a closing connection: its last bytes sent, what the client still sends is read and dropped until it closes too
         // (or CLOSE_TIME, or DROP_MAX bytes), as the service does. Closed with bytes unread, the system would reset the
-        // connection, and the client could lose what it was sent last: a refusal's answer, the tunnel's end
+        // connection, and the client could lose what it was sent last: a refusal's answer, the tunnel's end. Until they
+        // went, WRITE_STALL, as the service's own: before 1.6.0 was released, CLOSE_TIME in all, and a slow client was cut
         if ($c['st'] === 'closing' && isset($rs[get_resource_id($c['c'])])) {
             $d = take($c['c'], 65536);
             ($d === false || ($c['drained'] += strlen($d)) > DROP_MAX) && drop($c);
         }
-        if ($c['st'] === 'closing' && $now - $c['closeAt'] > WebSocket::CLOSE_TIME) {
+        if ($c['st'] === 'closing' && $now - $c['closeAt'] > ($c['toC'] === '' ? WebSocket::CLOSE_TIME : RdGateway::WRITE_STALL)) {
             drop($c);
         }
         if ($c['st'] === 'gone') {

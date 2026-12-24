@@ -11385,12 +11385,36 @@ if (here(!$wsWin, 'not on Windows: the service starts it on Linux and macOS')) {
     fclose($fpp[0]);
     $fr['ended'] = $tlsWait(static fn(): bool => !proc_get_status($fp)['running'], 5);
     proc_close($fp);
+    // a client still taking the service's last bytes once this closed (15 MB: more than the systems between them hold), slower
+    // than they come: all of them; the time a closing one has (none here) counts
+    // once they went. Before, it counted from the service's close: a slow client's were cut
+    file_put_contents("$app/tools/ws-tls.php", str_replace('WebSocket::CLOSE_TIME', '0', $tlsSrc));
+    $fp = proc_open([PHP_BINARY, "$app/tools/ws-tls.php", '--parent'], [0 => ['pipe', 'r'], 1 => ['file', $nul, 'w'], 2 => ['file', "$tmp/ws-tls.log", 'a']], $fpp);
+    $fb = stream_socket_server("tcp://127.0.0.1:$fbPort");
+    $tlsWait(static fn(): bool => $tlsUp($tlsPort), 10);
+    $cl = stream_socket_client("tls://127.0.0.1:$tlsPort", $en, $es, 5, STREAM_CLIENT_CONNECT, $tlsCtx());
+    fwrite($cl, "RDG_OUT_DATA /remoteDesktopGateway/ HTTP/1.1\r\nHost: gw.test\r\n\r\n");
+    $bk = stream_socket_accept($fb, 5);
+    $fbRead($bk, strlen($fbHead), 3.0);
+    stream_set_blocking($bk, false);
+    stream_set_blocking($cl, false);                             // (else feof() waits for its bytes, none sent yet)
+    $lot = str_repeat($big, 5);
+    for ([$sent, $got, $t0] = [0, '', microtime(true)]; !feof($cl) && microtime(true) - $t0 < 60; usleep(50000)) {
+        $sent < strlen($lot) && ($sent += (int)@fwrite($bk, substr($lot, $sent, 1 << 20))) >= strlen($lot) && fclose($bk);
+        $got .= $fbRead($cl, 131072, 0.05);
+    }
+    $fr['slow'] = strlen($lot) === 15 << 20 && $got === $lot;
+    fclose($cl);
+    fclose($fb);
+    fclose($fpp[0]);
+    proc_close($fp);
+    file_put_contents("$app/tools/ws-tls.php", $tlsSrc);
     file_put_contents("$app/config.php", $tlsKeep);
     check('gateway over HTTPS of its own, before a server that plays the service: the head as the service takes it and the bytes of its record past 8 KB at once; 3 MB read late; each side\'s last bytes and close; a closing client\'s bytes dropped up to DRAIN_MAX; after the older transport\'s sign-in, its next request\'s head passed on as the first\'s (another path 404, a second sign-in 400); each tunnel read up to its share; what refused ones sent let go; 503 without the service; it ends with its parent',
         $fr, ['up' => true, 'passed' => true, 'late' => [3 << 20, true], 'last' => 'bye', 'closed' => true, 'client_last' => [true, true], 'drained' => [true, true],
             'drain_max' => [true, true], 'office' => [40], 'gone' => $frGone, 'sign_in' => [true, $sOk, true, true, [$fbNo('404 Not Found'), ''], [$fbNo('400 Bad Request'), '']],
             'shares' => [10, 'ping', 'pong'], 'refused_held' => $tlsLinux ? 'ping' : 'no other loopback addresses here', 'no_service' => 'HTTP/1.1 503',
-            'ended' => true], (string)@file_get_contents("$tmp/ws-tls.log"));
+            'ended' => true, 'slow' => true], (string)@file_get_contents("$tmp/ws-tls.log"));
     @unlink("$tmp/ws-tls.log");
     // websocket_listen not on this computer: the front does not start (the service would believe no address it passed)
     $tlsKeep = (string)file_get_contents("$app/config.php");

@@ -234,11 +234,12 @@ final class Auth
         };
         $hour = intdiv(time(), 3600);
         try {
-            // (a browser its user still knows, and may sign in with: before, the cookie of one forgotten, or of a user
-            // disabled or deleted, had its own count for a year; each sign-in without a cookie makes one, without limit)
+            // (a browser its user still knows, and may sign in with; the user's others, forgotten or of a user disabled or
+            // deleted, one count together. Before, each had its own for a year; each sign-in without a cookie makes one,
+            // without limit)
             $c   = self::deviceCookie();
             $u   = $c !== null ? Users::get($c[0]) : null;
-            $dev = $u !== null && $u['enabled'] ? self::device($u) : null;
+            $dev = $c === null ? null : (($u !== null && $u['enabled'] ? self::device($u) : null) ?? "u:$c[0]");
             if ($dev !== null && Store::update('sessionlimit', static function (array &$s) use ($dev, $hour): bool {
                 if (($s['hour'] ?? 0) !== $hour) {
                     $s = ['hour' => $hour, 'ip' => []];

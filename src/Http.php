@@ -109,7 +109,8 @@ final class Http
 
     /**
      * Whether an X-Forwarded-Proto says HTTPS: every proxy that added to it ("https, https"), as clientOf() reads theirs.
-     * Before, the page took a list as plain HTTP and the WebSocket service its last value: "http, https" was HTTPS to it only.
+     * Before, the page took a list as plain HTTP and the WebSocket service its last value: "http, https" was HTTPS to it only
+     * (and refused: the page's address, its Origin, was not. One that is, see WebSocket::server).
      */
     public static function protoHttps(string $xfp): bool
     {

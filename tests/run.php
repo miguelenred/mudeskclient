@@ -3001,11 +3001,11 @@ $nsDev = [];
 foreach ([[], [$ckName => 'x.k00.' . str_repeat('0', 64)], $nsCookie, $nsCookie, $nsCookie] as $_COOKIE) {
     $nsDev[] = $nsAllowed->invoke(null);
 }
-// ... while its user knows it and may sign in: forgotten, its user disabled or gone, as any other (before, its cookie had a
-// count of its own for a year, and each sign-in without a cookie made another, their counts without limit: not more now than
-// of addresses)
-MuDesk\Store::update('sessionlimit', static function (array &$s): void {
-    $s['dev'] = ['k00' => 1];
+// ... while its user knows it and may sign in: forgotten, or its user disabled or gone, one count for all of that user's
+// (before, each had its own for a year, and each sign-in without a cookie made another, their counts without limit: not more
+// now than of addresses)
+MuDesk\Store::update('sessionlimit', static function (array &$s) use ($uo): void {
+    $s['dev'] = ['k00' => 1, "u:$uo[id]" => 99, 'u:gone' => 100];
 });
 $_COOKIE = $nsCookie;
 foreach ([static fn(array &$x) => $x['devices'] = [], static fn(array &$x) => $x = ['enabled' => false] + $nsUo, static fn(array &$x) => $x = $nsUo] as $nsSet) {
@@ -3022,8 +3022,8 @@ $nsDev[] = [$nsAllowed->invoke(null), count(MuDesk\Store::read('sessionlimit')['
 MuDesk\Users::update($uo['id'], static fn(array &$x) => $x = $nsWas);
 MuDesk\Store::delete('sessionlimit');
 $_SERVER['REMOTE_ADDR'] = '127.0.0.1';
-check('new web sessions: a browser known here not kept out by its address\'s count (100 an hour of its own); one with a cookie made up, forgotten, or of a user disabled or deleted, as any other',
-    $nsDev, [false, false, true, true, false, false, false, true, false, [false, 20000]]);
+check('new web sessions: a browser known here not kept out by its address\'s count (100 an hour of its own); a user\'s others (forgotten, or the user disabled or deleted) 100 together; one with a cookie made up, as any other',
+    $nsDev, [false, false, true, true, false, true, false, true, false, [false, 20000]]);
 // two used in the same second: this browser first (they came in any order, and the sign-in test failed now and then)
 $now = time();
 MuDesk\Users::update($uo['id'], static function (array &$x) use ($now): void {
@@ -9967,18 +9967,23 @@ MuDesk\Config::load("$tmp/config.php");
 check('client address: proxy_secret as a header carries it: no line ends, a number as its digits; one of spaces only or that is no text, matched by none',
     $tpText, [['abc-123', 6, false], ['abc  X-Real-IP: 1.2.3.4', 6, false], ["a\tb", 6, false], ['12345678', 6, false], [' ', 6, false], [' ', 6, false], ['', 5, true], ['', 5, true]]);
 // ... X-Forwarded-Proto with one value for each proxy read alike by the page and by the WebSocket service: HTTPS when all say
-// it (before, a list was plain HTTP to the page, and its last value counted for the service)
+// it (before, a list was plain HTTP to the page, and its last value counted for the service). The service, too, when the last
+// one says it and the page was opened over HTTPS: its web server's own, whatever a proxy before it says
 file_put_contents("$tmp/tp3.php", '<?php return ["data_dir" => ' . var_export("$tmp/data", true) . ', "trusted_proxies" => ["127.0.0.1"]];');
 MuDesk\Config::load("$tmp/tp3.php");
 $tpProto = [];
 foreach (['https', 'HTTPS , https', 'https, http', 'http, https', 'https,', ''] as $xfp) {
     $_SERVER = ['REMOTE_ADDR' => '127.0.0.1', 'HTTP_X_FORWARDED_PROTO' => $xfp];
-    $tpProto[$xfp] = [MuDesk\Http::isHttps(), isset(MuDesk\WebSocket::server(['x-forwarded-proto' => $xfp, 'host' => 'rdp.example.com'], '/ws', '127.0.0.1:50000')['HTTPS'])];
+    $tpProto[$xfp] = [MuDesk\Http::isHttps()];
+    foreach (['http', 'https'] as $x) {
+        $tpProto[$xfp][] = isset(MuDesk\WebSocket::server(['x-forwarded-proto' => $xfp, 'host' => 'rdp.example.com', 'origin' => "$x://rdp.example.com"], '/ws', '127.0.0.1:50000')['HTTPS']);
+    }
 }
 $_SERVER = $tpKeep;
 MuDesk\Config::load("$tmp/config.php");
-check('client address: X-Forwarded-Proto read alike by the page and the WebSocket service, HTTPS when every proxy says it', $tpProto,
-    ['https' => [true, true], 'HTTPS , https' => [true, true], 'https, http' => [false, false], 'http, https' => [false, false], 'https,' => [false, false], '' => [false, false]]);
+check('client address: X-Forwarded-Proto read alike by the page and the WebSocket service, HTTPS when every proxy says it, or for the service the last one and the page\'s address', $tpProto,
+    ['https' => [true, true, true], 'HTTPS , https' => [true, true, true], 'https, http' => [false, false, false], 'http, https' => [false, false, true], 'https,' => [false, false, false],
+     '' => [false, false, false]]);
 check('client address: with proxy_secret, X-Forwarded-For and -Proto believed only from a proxy that says it (the WebSocket service\'s too)', $tpSecSeen,
     [['10.0.0.1', false], ['10.0.0.1', false], ['198.51.100.9', true], ['127.0.0.1', false], ['127.0.0.1', ''], ['127.0.0.1', ''], ['198.51.100.9', 'on']]);
 check('client address behind trusted proxies: the right-most hop that is not one of them; from another address, or nothing usable said, the connection\'s own; the WebSocket service\'s too; as IIS\'s proxy writes them, IPv6 in brackets with its zone and a port after the address',

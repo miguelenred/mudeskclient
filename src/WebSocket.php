@@ -86,7 +86,11 @@ final class WebSocket
         $local = in_array($peer, ['127.0.0.1', '::1'], true) && $vouch;
         $addr  = $local && $fwd !== [] ? Http::bareAddr((string)array_pop($fwd)) : $peer;   // (IIS's proxy: "[fe80::1%8]", "192.0.2.1:51000")
         $addr  = Http::clientOf($addr, implode(', ', $fwd));   // (behind another trusted proxy, the client before it)
-        $https = $local && Http::protoHttps((string)($hdr['x-forwarded-proto'] ?? ''));
+        // (several proxies that do not agree, the last one saying HTTPS: the browser's own word, its Origin. A web server with a
+        // certificate of its own serves such a page over HTTPS)
+        $xfp   = (string)($hdr['x-forwarded-proto'] ?? '');
+        $https = $local && (Http::protoHttps($xfp)
+            || (preg_match('/,\s*https\s*$/iD', $xfp) === 1 && stripos((string)($hdr['origin'] ?? ''), 'https://') === 0));
         $host  = (string)($hdr['host'] ?? '');
         $base  = rtrim(str_replace('\\', '/', dirname($path)), '/');
         return array_filter([

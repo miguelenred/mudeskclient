@@ -765,6 +765,26 @@ check('H.264: SPS in the last bytes', avcLogs.length === 0, avcLogs.join());
   check('GFX: each surface no larger than the output', [ops.join(), logs.join()].join(' / ') === 'reset,create,log / gfx: GFX: surface of 7680 x 2160 larger than the output',
     [ops.join(), logs.join()].join(' / '));
 }
+// ... but for a window's (RemoteApp), as large as the desktop: its sides up to a multiple of 64, as Windows Server 2022 makes
+// them (before, that window was refused and not drawn): 1920 x 1088 for 1920 x 1080, three of them maximized with the desktop's
+// own; 1984 x 1152 for 1930 x 1100, only the window's part of it drawn. No more than that: a row or a column of pixels over it,
+// and as many windows as a hostile server likes, refused as before; and the output it declares, past the page's, gives it nothing
+{
+  const run = (w, h, surfaces, asked = 0) => {
+    const ops = [];
+    const g = new GfxPipeline((o) => ops.push(o));
+    g.asked = asked;
+    g.onData(msg(pdu(14, [...le32(w), ...le32(h), ...le32(0)]), ...surfaces));
+    return [ops.filter((o) => o.op === 'create').length, ...new Set(ops.filter((o) => o.op === 'log').map((o) => o.msg.replace(/^gfx: GFX: /, '')))].join(' / ');
+  };
+  const own = 1920 * 1080, win = (n, w = 1920, h = 1088) => Array.from({ length: n }, (_, i) => surface(10 + i, w, h));
+  const seen = [run(1920, 1080, [surface(1, 1920, 1080), ...win(3)]), run(1920, 1080, [surface(1, 1920, 1080), ...win(3)], own), run(1930, 1100, win(1, 1984, 1152), 1930 * 1100),
+    run(2560, 1440, win(1, 2560, 1472), 2560 * 1440), run(1920, 1080, win(1, 1920, 1089)), run(1920, 1080, win(1, 1984, 1088)), run(1930, 1100, win(1, 1984, 1153)),
+    run(1920, 1080, win(200)), run(8192, 8192, win(200, 2400, 1080), own)];
+  check('GFX: a window as large as the desktop has its surface, up to a multiple of 64 a side; no more, nor any number of them', seen.join(' | ')
+    === '4 | 4 | 1 | 1 | 0 / surface of 1920 x 1089 larger than the output | 0 / surface of 1984 x 1088 larger than the output | 0 / surface of 1984 x 1153 larger than the output'
+      + ' | 4 / surfaces of 10444800 pixels | 4 / surfaces of 12960000 pixels', seen.join(' | '));
+}
 // ... and measured against the desktop the page asked for when it said it (the worker's 'size': its bounding box, scaled),
 // not only against what the server declares: a hostile server declaring 8192 x 8192 for a 1920 x 1080 page gets surfaces
 // of 4 x (1920 x 1080 x 1.25) pixels at most (before, 4 x 8192 x 8192: a gigabyte); a page that asks for more later (a

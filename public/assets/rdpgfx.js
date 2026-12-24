@@ -696,6 +696,10 @@ const AVC_SMALL = 1 << 21;
 // (some 5 microseconds of the page each; a bitmap cached, 4: a canvas of its own). Before, those of a pixel, of none or
 // refused counted as nothing: millions in a message
 const PIECES_MAX = 1 << 15;
+// a RemoteApp window's surface: its window's size, each side up to a multiple of this (Windows Server 2022: 1984 x 1152 for a
+// window of 1930 x 1100). Before, not counted (#most): the window as large as the desktop was refused, not drawn
+const WIN_ALIGN = 64;
+const aligned = (n) => Math.ceil(n / WIN_ALIGN) * WIN_ALIGN;
 // surfaces with an H.264 decoder of their own, at most (a monitor's, a RemoteApp window's): past it, the one used least
 // lately is closed (its next picture asked for whole). Before, any number: 2,000 surfaces of 1 x 1 had 2,000 decoders
 const AVC_MAX = 8;
@@ -712,6 +716,7 @@ export class GfxPipeline {
     this.argb = new Set();                          // surfaces with an alpha channel
     this.sizes = new Map();                         // surfaceId -> [width, height]
     this.outArea = 0;                               // pixels of the graphics output (ResetGraphics)
+    this.outWin = 0;                                // ... and of a window's surface as large as it (WIN_ALIGN): see #most
     this.asked = 0;                                 // the most pixels the page asked for its desktop (0: not known): see #room
     this.slots = new Map();                         // cache slot -> its bytes (CACHE_MAX in all)
     this.cached = 0;
@@ -850,14 +855,17 @@ export class GfxPipeline {
   }
 
   /**
-   * The output's pixels the surfaces are measured against: the output the server declared, but no more than the page asked
+   * The output's pixels what the server sends is measured against: the output it declared, but no more than the page asked
    * for its desktop (a quarter more: a monitor of its own size, a scale) when the page said it (asked), and 1920 x 1080 at
    * least. Before, the server's word alone: a hostile one declaring a 8192 x 8192 output made the browser hold a gigabyte
    * of surfaces; now 4 times what this page shows, and a quarter, at most (some 40 MB for a 1920 x 1080 one).
    */
-  #room() {
-    return Math.max(this.asked > 0 ? Math.min(this.outArea, Math.ceil(this.asked * 1.25)) : this.outArea, 1920 * 1080);
+  #room(out = this.outArea) {
+    return Math.max(this.asked > 0 ? Math.min(out, Math.ceil(this.asked * 1.25)) : out, 1920 * 1080);
   }
+
+  /** The most pixels of a surface: the output's, its sides as those of the surface of a window as large. */
+  #most() { return this.#room(this.outWin); }
 
   #pdu(cmd, s, dv) {
     switch (cmd) {
@@ -869,15 +877,15 @@ export class GfxPipeline {
         // all the surfaces together within 4 times the output (each monitor has one; Windows adds a few more): a hostile
         // server could otherwise ask for any number of them, each up to 32766 x 32766
         // each no larger than the output (a monitor's: before, one of 16384 x 16384, a gigabyte, passed within the 4 times)
-        if (w * h > this.#room()) throw new Error(`GFX: surface of ${w} x ${h} larger than the output`);
+        if (w * h > this.#most()) throw new Error(`GFX: surface of ${w} x ${h} larger than the output`);
         const [ow, oh] = this.sizes.get(id) || [0, 0];
         let area = w * h - ow * oh;
         for (const [sw, sh] of this.sizes.values()) area += sw * sh;
-        if (area > 4 * this.#room()) throw new Error(`GFX: surfaces of ${area} pixels`);
+        if (area > 4 * this.#most()) throw new Error(`GFX: surfaces of ${area} pixels`);
         this.#spend(Math.max(w * h, OP_PX));
         if (s[6] === 0x21) this.argb.add(id); else this.argb.delete(id);
         this.prog.deleteSurface(id);                   // (an id used again: the progressive tiles of the surface before are not its)
-        this.prog.fit(4 * this.#room());               // (its tile states within the surfaces' bound, see fit)
+        this.prog.fit(4 * this.#most());               // (its tile states within the surfaces' bound, see fit)
         this.sizes.set(id, [w, h]);
         this.#window(id, 0);
         this.#out({ op: 'create', id, w, h });
@@ -914,8 +922,9 @@ export class GfxPipeline {
         const px = Math.max(w * h, OP_PX);
         if (this.resets++) this.#spend(px); else this.more = px;
         this.outArea = w * h;
+        this.outWin = aligned(w) * aligned(h);
         this.budget = Math.max(this.budget, MSG_SCREENS * this.#room());   // (the output it said, from now on)
-        this.prog.fit(4 * this.#room());
+        this.prog.fit(4 * this.#most());
         this.#out({ op: 'reset', w, h });
         break;
       }

@@ -844,7 +844,10 @@ final class Files
         foreach (self::partsIn($uid, $path) as $p) {
             $p !== null && is_file("$path/$p") && self::drop($uid, "$path/$p");
         }
-        self::deleteIn($uid, is_dir($path) && !self::isLink($path) ? self::aside($uid, $path) ?? $path : $path);
+        // (set aside under that lock too, as every other move: without it, Windows told two requests that moved one folder at the
+        // same moment that both had; the one that had not made a file in its place (touch) and gave the room of that file back)
+        self::deleteIn($uid, is_dir($path) && !self::isLink($path)
+            ? self::alone($uid, static fn(): ?string => self::aside($uid, $path)) ?? $path : $path);
     }
 
     /** A folder of the user's moved to tmp/gone-<uid>-..., to be deleted there (Maintenance does if this is cut off); null: it could not be. */

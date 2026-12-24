@@ -4789,6 +4789,42 @@ $q->release();
 MuDesk\Files::removeAll('costtest');
 check('drive quota: two files that two sessions of someone above the quota save over at the same moment both kept; no more room by it, and none left kept by a session cut off', $fcSeen,
     [...array_fill(0, 3, [0, 0, 0, 0xC000007F, -1, 0, 0, [0, 0]]), [0, 0xC000007F, [804096, 804096]], [[301 * 4096 + 100000, 0], 0, [0, 0]]]);
+// a folder deleted is set aside under the counter's lock, as it is moved: here another request that finds that lock free moves
+// it first, and both are told that they did, as Windows does. Before, its 4 KB came back with the folder still there
+final class MovedByAnother
+{
+    public $context;
+
+    private static function real(callable $do): mixed
+    {
+        stream_wrapper_restore('file');
+        $r = $do();
+        stream_wrapper_unregister('file');
+        stream_wrapper_register('file', self::class);
+        return $r;
+    }
+
+    public function url_stat(string $path, int $flags): array|false
+    {
+        return self::real(static fn() => $flags & STREAM_URL_STAT_LINK ? @lstat($path) : @stat($path));
+    }
+
+    public function rename(string $from, string $to): bool
+    {
+        stream_wrapper_restore('file');
+        $h    = fopen(MuDesk\Config::dir('files/costtest.quota'), 'r+');
+        $free = flock($h, LOCK_EX | LOCK_NB);
+        fclose($h);
+        return rename($from, $free ? MuDesk\Files::root('costtest') . '/moved' : $to);
+    }
+}
+$fcMade(0, 100000);
+mkdir(MuDesk\Files::root('costtest') . '/dir');
+MuDesk\Files::quotaLeft('costtest');
+stream_wrapper_unregister('file');
+stream_wrapper_register('file', 'MovedByAnother');
+MuDesk\Files::delete('costtest', MuDesk\Files::root('costtest') . '/dir');
+check('drive quota: a folder deleted set aside with the counter locked: never moved by another request at the same moment, its room given back all the same', $fcUsed(), [100000, 100000]);
 // the folder of a replacement half sent renamed: the part goes with it in one go, for whoever has the counter's lock. Before, it
 // was still there for a moment under the new name, counted and not known as a part: room for one file more past the quota, each time
 $fcMade(0, 10);

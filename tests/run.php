@@ -2268,7 +2268,9 @@ unset($wsdGot, $wsdCase, $wsdP, $wsdPipes);
 // over HTTP, where PHP itself waits for the browser (here one that takes 64 KB in 0.3 s): a long answer in pieces, whether the
 // session ended looked at once it waited a second and each second then; ended (here the third time), the write is left, what it
 // had not taken kept, for the session to end at once, and once it did all of it goes to the browser, in order, before what tells
-// it why, however long it takes. One taken at once: whole, nothing looked at. Before, one write, held in it
+// it why, however long it takes. One taken at once: whole, nothing looked at. Before, one write, held in it. And a turn's
+// frames (rdp.php's own $emit and $flush) as they come, up to 64 KB together: before 1.6.0 was released, all put together
+// first and then cut, each byte copied twice; through the WebSocket service, one message
 $hhP = proc_open([PHP_BINARY, '-r', <<<'HH'
     require $argv[1];
     [$asked, $sizes, $slow, $all, $from] = [0, [], 0, '', hrtime(true)];
@@ -2286,18 +2288,36 @@ $hhP = proc_open([PHP_BINARY, '-r', <<<'HH'
     $first = [$sizes, $asked === 0 || hrtime(true) - $from >= 1e9, MuDesk\Http::aborted()];   // (a second gone by, on a busy computer: looked at)
     [$sizes, $slow, $all, $asked] = [[], 300000, '', 0];
     $sent = random_bytes(40 * 65536);
-    MuDesk\Http::send($sent);
+    MuDesk\Http::send(substr($sent, 100000), [substr($sent, 0, 40000), substr($sent, 40000, 60000)]);
     $n    = count($sizes);
     MuDesk\Http::send('more');
     $left = [$n > 2 && $n < 40, count($sizes) === $n, $asked, MuDesk\Http::$ended, MuDesk\Http::aborted()];
     MuDesk\Http::$over = null;
     MuDesk\Http::send('why');
-    fwrite(STDERR, json_encode([$first, $left, $all === $sent . 'morewhy', $asked, MuDesk\Http::aborted()]));
-    HH, __DIR__ . '/../src/bootstrap.php'], [1 => ['file', PHP_OS_FAMILY === 'Windows' ? 'NUL' : '/dev/null', 'w'], 2 => ['pipe', 'w']], $hhPipes);
+    $got  = [$first, $left, $all === $sent . 'morewhy', $asked, MuDesk\Http::aborted()];
+    // a turn's frames
+    [$out, $outV, $outs, $watched, $rec, $sess, $slow, MuDesk\Http::$ended] = ['', '', [], false, null, null, 0, null];
+    preg_match_all('/^\$(?:emit|flush) +=.*?^};/ms', (string)file_get_contents($argv[2]), $m);
+    eval('use MuDesk\{Http, Sessions}; ' . implode("\n", $m[0]));
+    $turn = static function () use ($emit, $flush, &$sizes, &$all): array {
+        [$sizes, $all, $want] = [[], '', ''];
+        foreach ([60000, 10000, 200000, 5, 0] as $i => $n) {
+            $emit($i, $p = random_bytes($n + 1));
+            $want .= pack('CV', $i, $n + 1) . $p;
+        }
+        $flush();
+        return [$sizes, $all === $want];
+    };
+    $got[] = $turn();
+    MuDesk\Http::$serviceIn = fopen('php://memory', 'r');
+    $got[] = $turn();
+    fwrite(STDERR, json_encode($got));
+    HH, __DIR__ . '/../src/bootstrap.php', __DIR__ . '/../public/rdp.php'], [1 => ['file', PHP_OS_FAMILY === 'Windows' ? 'NUL' : '/dev/null', 'w'], 2 => ['pipe', 'w']], $hhPipes);
 $hhGot = (string)stream_get_contents($hhPipes[2]);
 proc_close($hhP);
 check('session over HTTP whose browser takes its frames slowly: sent in pieces, its end looked at between them and carried out at once, then all the rest and why it ended',
-    json_decode($hhGot, true) ?? $hhGot, [[[60000, 65536, 10], true, false], [true, true, 3, 'killed', true], true, 3, false]);
+    json_decode($hhGot, true) ?? $hhGot, [[[60000, 65536, 10], true, false], [true, true, 3, 'killed', true], true, 3, false,
+        [[60011, 10006, 65536, 65536, 65536, 3393, 17], true], [[270035], true]]);
 unset($hhP, $hhPipes, $hhGot);
 // the service's opening: the request as the web server would give it to rdp.php. Through the proxy on this machine
 // (127.0.0.1, or [::1]: its address read whole, it was cut to "::1]"), the client's address is the last X-Forwarded-For

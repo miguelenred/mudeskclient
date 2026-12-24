@@ -413,21 +413,31 @@ final class Http
 
     /**
      * A session's frames to its browser. Through the WebSocket service at once, as one message (write() there); over HTTP,
-     * where PHP itself waits, in pieces, held() looked at between them.
+     * where PHP itself waits, in pieces of 64 KB, held() looked at between them: those of $first, then $b. A turn's frames come
+     * as such pieces already: put together first, to be cut here, each byte was copied twice.
+     *
+     * @param list<string> $first over HTTP only
      */
-    public static function send(string $b): void
+    public static function send(string $b, array $first = []): void
     {
         // (one piece and nothing kept, as nearly all of them: there is nothing to look at before it)
-        if (self::$serviceIn !== null || (self::$rest === '' && self::$ended === null && strlen($b) <= 65536)) {
+        if (self::$serviceIn !== null || ($first === [] && self::$rest === '' && self::$ended === null && strlen($b) <= 65536)) {
             echo $b;
             return;
         }
-        self::$rest .= $b;
-        $since       = hrtime(true);
-        for ($at = 0, $len = strlen(self::$rest); $at < $len && self::held($since, $at); $at += 65536) {
-            echo $len <= 65536 ? self::$rest : substr(self::$rest, $at, 65536);
+        $all        = [self::$rest, ...$first, $b];
+        self::$rest = '';
+        $since      = hrtime(true);
+        $taken      = 0;
+        foreach ($all as $i => $s) {
+            for ($at = 0, $len = strlen($s); $at < $len; $at += 65536, $taken += 65536) {
+                if (!self::held($since, $taken)) {
+                    self::$rest = substr($s, $at) . implode('', array_slice($all, $i + 1));
+                    return;
+                }
+                echo $len <= 65536 ? $s : substr($s, $at, 65536);
+            }
         }
-        self::$rest = $at < $len ? substr(self::$rest, $at) : '';
     }
 
     /**

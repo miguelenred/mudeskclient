@@ -334,23 +334,34 @@ stream_start();
 
 // a shared session: what guests may see is copied for them while any watches ($outV), and sent with the owner's
 $out     = $outV = '';
+$outs    = [];                              // (over HTTP) the pieces before $out: see Http::send
 $watched = false;
 $rec     = null;                            // the session's recording, when the administrator records the connection
 $recBy   = null;                            // ... who started it: 'policy' (the connection's), 'admin' or 'owner' (in the session)
-$emit    = static function (int $type, string $payload) use (&$out, &$outV, &$watched, &$rec): void {
-    $h    = pack('CV', $type, strlen($payload));
+$emit    = static function (int $type, string $payload) use (&$out, &$outs, &$outV, &$watched, &$rec): void {
+    $h    = pack('CV', $type, $n = strlen($payload));
     $out .= $h;                               // (two appends: header . payload copied a large message once more)
-    $out .= $payload;
+    if ($n > 65536 - strlen($out) && Http::$serviceIn === null) {
+        $outs[] = $out;
+        $out    = $payload;
+        if ($n > 65536) {
+            $outs[] = $payload;
+            $out    = '';
+        }
+    } else {
+        $out .= $payload;
+    }
     if ($watched && isset(Sessions::GUEST_FRAMES[$type])) {
         $outV .= $h;
         $outV .= $payload;
     }
     $rec?->frame($type, $payload);
 };
-$flush   = static function () use (&$out, &$outV, &$watched, $sess): bool {
-    if ($out !== '') {
-        Http::send($out);
-        $out = '';
+$flush   = static function () use (&$out, &$outs, &$outV, &$watched, $sess): bool {
+    if ($out !== '' || $outs !== []) {
+        Http::send($out, $outs);
+        $out  = '';
+        $outs = [];
     }
     flush();
     if ($watched) {

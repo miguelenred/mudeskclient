@@ -593,21 +593,26 @@ $client = $dvc = $rail = $clip = $snd = null;
 $certEnd = static function (string $key, string $fp, string $sha1, ?string $host = null): never {
     throw new ProtocolException($fp . ' ' . ($sha1 !== '' ? $sha1 : '-') . ($host !== null ? ' ' . $host : ''), $key);
 };
-$pinFor = static function (string $host, string $fp, ?string $vouched = null, bool $gateway = false, string $sha1 = '') use ($conn, $user, $in, $audit, $certEnd): void {
-    $pinned = (string)(Connections::pins($user['id'], $conn)[1][Connections::certKey($host, $gateway)] ?? '');   // (read again: pinned
-    if ($pinned === $fp && ($vouched === null || hash_equals($vouched, $fp))) {                       // meanwhile, too)
+// $pinned: the one the user trusts for it, '' for none yet; $host null: the connection's own computer, else the page says which
+$decide = static function (string $pinned, string $fp, string $sha1, ?string $vouched, ?string $host = null, bool $gateway = false) use ($conn, $user, $in, $audit, $certEnd): void {
+    if ($pinned === $fp && ($vouched === null || hash_equals($vouched, $fp))) {
         return;
     }
+    $of = $audit + ($host !== null ? ['host' => $host] : []);
     if (($in['trust'] ?? '') === $fp || ($pinned === '' && ($vouched !== null ? hash_equals($vouched, $fp) : Config::get('confirm_new_certificates') === false))) {
         Connections::trust($user['id'], $conn, $fp, $host, $gateway);
-        Audit::log('cert_trusted', $audit + ['host' => $host, 'fingerprint' => $fp, 'first_use' => $pinned === '']
+        Audit::log('cert_trusted', $of + ['fingerprint' => $fp, 'first_use' => $pinned === '']
             + ($vouched !== null ? ['vouched_by_broker' => hash_equals($vouched, $fp)] : []), null, true);
     } elseif ($pinned === '' && $vouched === null) {
-        $certEnd('cert_new', $fp, $sha1, $host);   // (the page says which computer: not the connection's)
+        $certEnd('cert_new', $fp, $sha1, $host);
     } else {
-        Audit::log('cert_mismatch', $audit + ['host' => $host, 'expected' => $vouched ?? $pinned, 'received' => $fp], null, false);
+        Audit::log('cert_mismatch', $of + ['expected' => $vouched ?? $pinned, 'received' => $fp], null, false);
         $certEnd('cert_changed', $fp, $sha1, $host);
     }
+};
+$pinFor = static function (string $host, string $fp, ?string $vouched = null, bool $gateway = false, string $sha1 = '') use ($conn, $user, $decide): void {
+    $decide((string)(Connections::pins($user['id'], $conn)[1][Connections::certKey($host, $gateway)] ?? ''),   // (read again: pinned
+        $fp, $sha1, $vouched, $host, $gateway);                                                                // meanwhile, too)
 };
 // a gateway's consent message (its terms of use): shown on the page, the session going on only if the user accepts it there
 // (the page's answer comes as message 17; ten minutes at most, the browser checked meanwhile; leaving is declining). The
@@ -972,7 +977,7 @@ try {
     $sent = static function () use (&$redirect, $conn): bool { return $redirect !== null && strcasecmp($redirect[1], $conn['host']) !== 0; };
     // each computer's certificate checked against the one pinned for it, read again each time (a guest's join, a broker's
     // redirection back to a computer already seen)
-    $certify = static function (string $fp, string $sha1 = '') use ($conn, $user, $in, $audit, $sess, &$redirect, $sent, $pinFor, $certEnd, $ip, $gw, $poolMain): void {
+    $certify = static function (string $fp, string $sha1 = '') use ($conn, $user, $in, $audit, $sess, &$redirect, $sent, $pinFor, $decide, $certEnd, $ip, $gw, $poolMain): void {
         $sess->heartbeat();                   // mid-connection: the loop's first one comes 15 s after it
         if ($poolMain !== null && !$sent()) {   // (not one it sent the client to: below)
             // another computer of its balancing group: the certificate an administrator fixed for it only, else its own,
@@ -1020,19 +1025,7 @@ try {
             Audit::log('cert_mismatch', $audit + ['expected' => $fixed, 'received' => $fp, 'fixed_by_admin' => true], null, false);
             $certEnd('cert_unexpected', $fp, $sha1);
         }
-        if ($pinned === $fp && ($vouched === null || hash_equals($vouched, $fp))) {
-            return;
-        }
-        if (($in['trust'] ?? '') === $fp || ($pinned === '' && ($vouched !== null ? hash_equals($vouched, $fp) : Config::get('confirm_new_certificates') === false))) {   // (as $pinFor)
-            Connections::trust($user['id'], $conn, $fp);
-            Audit::log('cert_trusted', $audit + ['fingerprint' => $fp, 'first_use' => $pinned === '']
-                + ($vouched !== null ? ['vouched_by_broker' => hash_equals($vouched, $fp)] : []), null, true);
-        } elseif ($pinned === '' && $vouched === null) {
-            $certEnd('cert_new', $fp, $sha1);
-        } else {
-            Audit::log('cert_mismatch', $audit + ['expected' => $vouched ?? $pinned, 'received' => $fp], null, false);
-            $certEnd('cert_changed', $fp, $sha1);
-        }
+        $decide($pinned, $fp, $sha1, $vouched);
     };
     // ... and what goes to it. A computer that sends its data unsigned (Standard RDP Security's level "Low": someone in the
     // network can pass for it once connected) gets what the connection gives only as its user chose for that computer: not

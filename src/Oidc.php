@@ -72,7 +72,7 @@ final class Oidc
             return $pub['origin'] . $pub['path'] . '/oidc.php';
         }
         $dir = rtrim(str_replace('\\', '/', dirname((string)($_SERVER['SCRIPT_NAME'] ?? '/'))), '/');
-        return (Http::isHttps() ? 'https' : 'http') . '://' . ($_SERVER['HTTP_HOST'] ?? 'localhost') . $dir . '/oidc.php';
+        return (Http::isHttps() ? 'https' : 'http') . '://' . (Http::host() ?: 'localhost') . $dir . '/oidc.php';
     }
 
     /**

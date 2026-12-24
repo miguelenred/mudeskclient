@@ -43,7 +43,6 @@ config: ""
 # config: |
 #   <?php return [
 #       'trusted_proxies' => ['10.42.0.15'],
-#       'public_url' => 'https://mudesk.example.com',
 #   ];
 
 ingress:

@@ -72,12 +72,35 @@ final class Settings
 
     /**
      * The certificate that signs the gateway's .rdp files, as RdpSign::load checked it (its private key stored encrypted
-     * with the server key), or none (null).
+     * with the server key), or none (null). Another one in its place keeps the addresses learnt (signingAddress).
      */
     public static function signingCertificate(?array $c): void
     {
-        self::write(['rdg_sign' => $c === null ? null : ['cert' => (string)$c['cert'], 'key' => Crypto::encrypt(Crypto::appKey(), (string)$c['key'], 'rdg-sign')]
-            + array_intersect_key($c, array_flip(['subject', 'issuer', 'until', 'sha1']))]);
+        $new = $c === null ? null : ['cert' => (string)$c['cert'], 'key' => Crypto::encrypt(Crypto::appKey(), (string)$c['key'], 'rdg-sign')]
+            + array_intersect_key($c, array_flip(['subject', 'issuer', 'until', 'sha1']));
+        self::write(static fn(array $s): array => ['rdg_sign' => $new === null ? null : $new + array_intersect_key((array)$s['rdg_sign'], ['names' => 0])]);
+    }
+
+    /** Addresses kept at most: a site has a few names; one more takes the oldest's place. */
+    private const NAMES_MAX = 20;
+
+    /**
+     * $at, an address of the page the files with it may be signed for (RdGateway::learn), kept with the signing certificate:
+     * whether it was not there yet. Without one, nothing is.
+     */
+    public static function signingAddress(string $at): bool
+    {
+        $known = static fn(mixed $c): bool => !is_array($c) || in_array($at, (array)($c['names'] ?? []), true);
+        if ($known(self::get('rdg_sign'))) {
+            return false;
+        }
+        $new = false;
+        self::write(static function (array $s) use ($at, $known, &$new): array {
+            $c   = $s['rdg_sign'];
+            $new = !$known($c);                      // (another request may have kept it, or removed the certificate, meanwhile)
+            return $new ? ['rdg_sign' => ['names' => array_slice([...(array)($c['names'] ?? []), $at], -self::NAMES_MAX)] + $c] : [];
+        });
+        return $new;
     }
 
     /** The time zone the sign-in hours are read in: the setting, or PHP's own (date.timezone) when it is empty. */
@@ -125,12 +148,14 @@ final class Settings
 
     /**
      * The settings given written onto those stored now, under their lock: the whole copy read at the start of the request
-     * written back lost a change another administrator saved meanwhile (or the certificate pinned after a save).
+     * written back lost a change another administrator saved meanwhile (or the certificate pinned after a save). $changes: or
+     * what gives them from those stored now.
      */
-    private static function write(array $changes): void
+    private static function write(array|\Closure $changes): void
     {
         self::$cache = Store::update('settings', static function (array &$d) use ($changes): array {
-            return $d = array_replace(self::DEFAULTS, array_intersect_key($d, self::DEFAULTS), $changes);
+            $now = array_replace(self::DEFAULTS, array_intersect_key($d, self::DEFAULTS));
+            return $d = array_replace($now, is_array($changes) ? $changes : $changes($now));
         });
     }
 

@@ -42,11 +42,11 @@ return [
     // container: no one else signs in there, and their web server does not send it.
     // 'proxy_secret' => 'a long random text',
 
-    // The site's public address (where index.php is): signing in with OpenID Connect and passkeys use it instead of each
-    // request's Host header (behind a proxy that does not pass the public name on), and the data folder's check its port
-    // (without it, 443 or 80: a site on another port is then checked by the browsers only). The gateway for Remote Desktop
-    // Connection gives it, with https://, in its .rdp files, signed when there is a signing certificate. Without it, they
-    // give the address the page was opened with (its name as typed, its port), unsigned (docs/RD-GATEWAY.md).
+    // The site's public address (where index.php is). Not needed: its name comes from each request's Host header, or from the
+    // X-Forwarded-Host of one of trusted_proxies that does not pass it on. When it is set, signing in with OpenID Connect and
+    // passkeys and the .rdp files of the gateway for Remote Desktop Connection use it instead, whatever name the page was
+    // opened with, and the data folder's check its port (without it, 443 or 80: a site on another port is then checked by
+    // the browsers only).
     // 'public_url' => 'https://mudesk.example.com',
 
     // The address the .rdp files give for that gateway when it is on another layout than the page's: a port of its own

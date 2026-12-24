@@ -444,9 +444,9 @@ final class RdGateway
      *  - config.php's gateway_url (the gateway behind another web server than the page's) or else public_url: that one,
      *    fixed by the administrator, so a file with it may be signed with the organisation's certificate (RdpSign);
      *  - without them, exactly the address the page was opened at: its name as the user typed it (with or without www) and
-     *    its port, as its Host says (behind a proxy, the one it passes on unchanged, as the WebSocket service needs it too).
-     *    The user's own browser says it, so a file with it is never signed (one asked for with another Host, signed, would
-     *    send whoever opened it to that one's gateway). Before 1.6.0 there was none without public_url.
+     *    its port (Http::host). Whoever asks says it, so a file with it is signed only when it is one of the organisation's
+     *    own (see known()): one asked for with another Host, signed, would send whoever opened it to that one's gateway.
+     *    Before 1.6.0 there was none without public_url.
      *  - with gateway_tls (see tls(): OpenLiteSpeed and LiteSpeed, which refuse these clients' requests), that name on
      *    gateway_tls's port, where the WebSocket service itself takes them over HTTPS (gateway_url still before it).
      * [that address, '', fixed by the administrator], or [null, why, false]: 'https' when it is not HTTPS (a Remote Desktop
@@ -467,17 +467,49 @@ final class RdGateway
             }
             [$https, $at] = [str_starts_with($pub['origin'], 'https://'), (string)substr($pub['origin'], (int)strpos($pub['origin'], '://') + 3)];
         } else {
-            [$https, $at] = [Http::isHttps(), (string)($_SERVER['HTTP_HOST'] ?? '')];
+            [$https, $at] = [Http::isHttps(), Http::host()];
         }
-        $hp = self::hostPort(strtolower($at));
+        $hp = Http::hostPort(strtolower($at));
         if ($hp === null) {
             return [null, 'host', false];
         }
-        [$name, $port] = $hp;
         if ($tls !== null && $conf !== 'gateway_url') {
-            [$https, $port] = [$https || $conf !== null, $tls['port']];   // (that name, on the port where TLS is the service's)
+            [$https, $hp[1]] = [$https || $conf !== null, $tls['port']];   // (that name, on the port where TLS is the service's)
         }
-        return $https && (!$file || self::pageHttps($conf !== null)) ? [$name . ($port !== null && $port !== 443 ? ":$port" : ''), '', $conf !== null] : [null, 'https', false];
+        return $https && (!$file || self::pageHttps($conf !== null)) ? [self::at($hp), '', $conf !== null] : [null, 'https', false];
+    }
+
+    /** A name and its port (Http::hostPort) as an .rdp file gives a gateway's address: the port when it is not 443. */
+    private static function at(array $hp): string
+    {
+        return $hp[0] . ($hp[1] !== null && $hp[1] !== 443 ? ":$hp[1]" : '');
+    }
+
+    /**
+     * Whether the page was opened at one of the organisation's own addresses: a name of the signing certificate itself, or
+     * an address (its name and port) an administrator opened this page at over HTTPS since that certificate is there
+     * (learn()): their browser said it, and TLS that it was this site.
+     */
+    private static function known(): bool
+    {
+        [$c, $hp] = [Settings::get('rdg_sign'), Http::hostPort(strtolower(Http::host()))];
+        return is_array($c) && $hp !== null && in_array(self::at($hp), [...(array)($c['names'] ?? []), ...Certificate::sites(Certificate::read((string)($c['cert'] ?? '')))], true);
+    }
+
+    /**
+     * An administrator opened the page (the caller knows it): over HTTPS and with a signing certificate, its address is kept
+     * as one of the organisation's own, for known(). One that cannot be kept (a full disk) is no failure of the page's.
+     */
+    public static function learn(): void
+    {
+        $hp = Settings::get('rdg_sign') !== null && Http::isHttps() ? Http::hostPort(strtolower(Http::host())) : null;
+        try {
+            if ($hp !== null && Settings::signingAddress(self::at($hp))) {
+                Audit::log('rdg_sign_address', ['gateway' => self::at($hp)], null, true);
+            }
+        } catch (\RuntimeException $e) {
+            error_log('MuDeskClient: the address that .rdp files are signed with could not be kept: ' . $e->getMessage());
+        }
     }
 
     /**
@@ -501,41 +533,23 @@ final class RdGateway
             return true;
         }
         $at = static function (string $url): ?array {
-            $hp = str_starts_with($url, 'https://') ? self::hostPort(substr($url, 8)) : null;
+            $hp = str_starts_with($url, 'https://') ? Http::hostPort(substr($url, 8)) : null;
             return $hp === null ? null : [$hp[0], $hp[1] ?? 443];
         };
         $of = $at($origin);
-        return $of !== null && in_array($of, [$at('https://' . strtolower((string)($_SERVER['HTTP_HOST'] ?? ''))),
+        return $of !== null && in_array($of, [$at('https://' . strtolower(Http::host())),
             ...array_map(static fn(string $k): ?array => $at(Config::publicUrl($k)['origin'] ?? ''), ['gateway_url', 'public_url'])], true);
     }
 
     /**
-     * $at, a host as an address gives it (lower case: "name", "name:port", "[v6]", "[v6]:port"), as [its name or its
-     * bracketed address, its port or null]; null when it is none: a name's labels of 1 to 63 letters, digits and hyphens
-     * (not at their ends), a dot after the last as typed, 253 characters at most; an IPv6 address PHP takes as one; one
-     * port, 1 to 65535. (Before 1.6.0 was released, "host:443:443" gave "host:443", and "a..b" or "[::::]" were taken.)
-     *
-     * @return ?array{0: string, 1: ?int}
-     */
-    private static function hostPort(string $at): ?array
-    {
-        if (strlen($at) > 261 || !preg_match('/^((?:[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?\.)*[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?\.?|\[[0-9a-f:.]{2,45}\])(?::([1-9]\d{0,4}))?$/D', $at, $m)
-            || ($m[1][0] === '[' ? filter_var(substr($m[1], 1, -1), FILTER_VALIDATE_IP, FILTER_FLAG_IPV6) === false : strlen(rtrim($m[1], '.')) > 253)
-            || (int)($m[2] ?? 1) > 65535) {
-            return null;
-        }
-        return [$m[1], isset($m[2]) ? (int)$m[2] : null];
-    }
-
-    /**
      * The lines of an .rdp file signed with the administrator's certificate (RdpSign), when there is one and the gateway's
-     * address in them is one the administrator fixed ($fixed: see address()); else as they are. The page's own address is
-     * its browser's to say: a signed file asked for with another Host would send whoever opened it to that one's gateway
-     * under the organisation's name. Throws as RdpSign::sign does.
+     * address in them is one the administrator fixed ($fixed: see address()) or the page's at one of the organisation's own
+     * (known()); else as they are. Any other is only what whoever asked said: signed, it would send whoever opened the file
+     * to that one's gateway under the organisation's name. Throws as RdpSign::sign does.
      */
     public static function signedIf(array $lines, bool $fixed): array
     {
-        return $fixed ? RdpSign::withSettings($lines) : $lines;
+        return $fixed || self::known() ? RdpSign::withSettings($lines) : $lines;
     }
 
     /**

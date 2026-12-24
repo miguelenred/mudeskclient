@@ -32,6 +32,7 @@ final class Browser
     public array $cookies = [];
     public string $csrf = '';
     public string $lang = 'es';
+    public string $at = '';       // the page's name the proxy says (X-Forwarded-Host), when it does not pass it on as Host
 
     public function __construct(public string $ip, public string $agent = 'TestBrowser/1')
     {
@@ -45,7 +46,8 @@ final class Browser
         $ctx = stream_context_create(['http' => [
             'method' => 'POST', 'ignore_errors' => true,
             'header' => "Content-Type: application/json\r\nX-CSRF: {$this->csrf}\r\nX-Forwarded-For: {$this->ip}\r\nX-Forwarded-Proto: https\r\n"
-                      . "User-Agent: {$this->agent}\r\nAccept-Language: {$this->lang}\r\n" . ($cookie !== '' ? "Cookie: $cookie\r\n" : ''),
+                      . "User-Agent: {$this->agent}\r\nAccept-Language: {$this->lang}\r\n" . ($cookie !== '' ? "Cookie: $cookie\r\n" : '')
+                      . ($this->at !== '' ? "X-Forwarded-Host: {$this->at}\r\n" : ''),
             'content' => json_encode(['action' => $action] + $data),
         ]]);
         $t    = microtime(true);
@@ -551,6 +553,44 @@ $cut             = strrpos($body, "\n") + 1;
 [$file, $sig]    = [substr($body, 0, $cut), (string)base64_decode(substr($body, $cut), true)];
 check('signed audit export: file and signature, checked with the public key', [$c, openssl_verify($file, $sig, (string)($k['key'] ?? ''), OPENSSL_ALGO_SHA256),
     count(json_decode($file, true)['rows'] ?? []) > 50, ($find(['event' => 'audit_export'])[0]['sha256'] ?? '') === hash('sha256', $file)] === [200, 1, true, true], "HTTP $c");
+
+// the gateway's .rdp files signed: only with an address an administrator opened the page at (none in config.php): a visitor's
+// and a user's, whatever they say theirs is, neither learnt nor signed; the administrator's, from then on, signed for the
+// user too. Before 1.6.0, only with public_url
+$cnf = (string)tempnam(sys_get_temp_dir(), 'cnf');
+file_put_contents($cnf, "[req]\ndistinguished_name=dn\n[dn]\n");
+$opt = ['config' => $cnf, 'digest_alg' => 'sha256', 'private_key_type' => OPENSSL_KEYTYPE_RSA, 'private_key_bits' => 2048];
+$key = openssl_pkey_new($opt);
+openssl_x509_export(openssl_csr_sign(openssl_csr_new(['commonName' => 'Pruebas'], $key, $opt), null, $key, 30, $opt), $crt);
+openssl_pkey_export($key, $pem, null, $opt);
+unlink($cnf);
+$leo2->api('profile.password', ['old' => $pass, 'new' => $pass2]);   // (created by the administrator: their own first)
+$s1->at = 'mudesk.example.com';
+[$c1]   = $s1->api('admin.settings', ['settings' => ['rdg_enabled' => true, 'totp_required' => false]]);
+[$c2, $j] = $s1->api('admin.conn.save', ['conn' => ['name' => 'Para Leo', 'host' => 'pc.example.test', 'rdg' => true], 'users' => ['*']]);
+$rdg    = $j['conn']['id'] ?? '';
+[$c3]   = $s1->api('admin.rdg_sign', ['file' => base64_encode($crt . $pem), 'password' => '']);
+$names  = static fn(): array => json_decode((string)file_get_contents("$data/settings.json"), true)['rdg_sign']['names'] ?? [];
+$file   = static function (string $at) use ($leo2, $rdg): array {            // the user's file, the page opened at $at: [its gateway, signed]
+    $leo2->at = $at;
+    $leo2->api('state');
+    [, $j] = $leo2->api('conns.rdg', ['id' => $rdg]);
+    $gw = array_values(preg_grep('/^gatewayhostname:s:/', $j['lines'] ?? []))[0] ?? json_encode($j);
+    return [substr($gw, 18), preg_grep('/^signature:s:/', $j['lines'] ?? []) !== []];
+};
+$seen    = [[$c1, $c2, $c3], $names(), $file('mudesk.example.com'), $file('evil.test'), $file('otra.example.com')];
+$anon    = new Browser('10.13.1.66');
+$anon->at = 'evil.test';
+$anon->api('state');
+$anon->api('login', ['username' => 'admin', 'password' => 'no-es-esta-clave']);
+$seen[]  = $names();
+$s1->at  = 'otra.example.com';                                           // (the administrator opens the page by its other name)
+$s1->api('state');
+array_push($seen, $names(), $file('otra.example.com'), $file('evil.test'), array_column($find(['event' => 'rdg_sign_address']), 'gateway'));
+$s1->at  = '';
+check('.rdp files signed only at an address an administrator opened the page at: not at one a visitor or a user says', $seen === [[200, 200, 200], ['mudesk.example.com'],
+    ['mudesk.example.com', true], ['evil.test', false], ['otra.example.com', false], ['mudesk.example.com'], ['mudesk.example.com', 'otra.example.com'],
+    ['otra.example.com', true], ['evil.test', false], ['otra.example.com', 'mudesk.example.com']], json_encode($seen));
 
 // installable app: manifest linked from the page and served, its icons there
 $page     = (string)file_get_contents("$base/index.php", false, stream_context_create(['http' => ['header' => "X-Forwarded-Proto: https\r\n"]]));

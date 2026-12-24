@@ -9232,7 +9232,7 @@ check('gateway address for the .rdp file: public_url\'s, fixed by the administra
      $gAddr('https://192.168.1.10', 'otro', true), $gAddr('https://mudesk.empresa.local:443', 'otro', true), $gAddr('https://[fd00::10]:8443', 'otro', true)],
     [['mudesk.example.com', '', true], ['mudesk.example.com:8443', '', true], [null, 'https', false], ['192.168.1.10', '', true], ['mudesk.empresa.local', '', true],
      ['[fd00::10]:8443', '', true]]);
-// (before 1.6.0, without public_url there was none: now the page's own, as the user typed it, but never signed, see signedIf)
+// (before 1.6.0, without public_url there was none: now the page's own, as the user typed it, signed only when it is known, see signedIf)
 // (and before 1.6.0 was released, "host:443:443" gave "host:443", and "a..b" or "[::::]" were taken)
 check('gateway address without public_url: exactly the page\'s (its name as typed, with or without www, its port when not 443, in lower case), not fixed; not HTTPS, or a Host that is no name or address (CR LF, a space, a user, a port past 65535, two ports, an empty label, a hyphen at a label\'s end, an IPv6 one that is none, too long, none): none',
     [$gAddr(null, 'MuDesk.Example.com', true), $gAddr(null, 'www.example.com', true), $gAddr(null, 'example.com', true), $gAddr(null, 'example.com:8443', true),
@@ -11310,13 +11310,91 @@ check('.rdp signing with the administrator\'s certificate: its key kept encrypte
     [str_contains(json_encode($sgStored), 'PRIVATE KEY'), array_keys($sgView ?? []), str_starts_with((string)end($sgSigned), 'signature:s:'),
      MuDesk\RdpSign::withSettings($sgLines) === $sgLines, MuDesk\Settings::view()['rdg_sign']],
     [false, ['subject', 'issuer', 'until', 'sha1'], true, true, null]);
-// ... and only with an address the administrator fixed (gateway_url, public_url): with the page's own, as its Host says it
-// (RdGateway::address), unsigned. A signed file asked for with another Host would send whoever opened it to that one's
-// gateway under the organisation's name
+// ... and only with an address the administrator fixed (gateway_url, public_url) or, the page's own, one of the
+// organisation's: a name of the certificate itself (no wildcard, on no other port) or an address an administrator opened the
+// page at over HTTPS. A signed file asked for with another Host would send whoever opened it to that one's gateway under the
+// organisation's name. Behind one of trusted_proxies that asks for the page by another name, the one its X-Forwarded-Host
+// says; from anywhere else, or without proxy_secret when there is one, that header is nobody's
+$sgOf = static function (array $server, ?callable $do = null, array $conf = []) use ($tmp, $sgLines): mixed {   // signed or not, for that request
+    $s0 = $_SERVER;
+    $_SERVER = $server + ['HTTPS' => 'on', 'REMOTE_ADDR' => '203.0.113.5', 'SCRIPT_NAME' => '/api.php'] + array_diff_key($s0, ['HTTP_HOST' => 0]);
+    file_put_contents("$tmp/pub.php", '<?php return ' . var_export($conf + ['data_dir' => "$tmp/data", 'trusted_proxies' => ['192.0.2.8']], true) . ';');
+    MuDesk\Config::load("$tmp/pub.php");
+    $r = $do !== null ? $do() : str_starts_with((string)(MuDesk\RdGateway::signedIf($sgLines, false)[count($sgLines) + 2] ?? ''), 'signature:s:');
+    MuDesk\Config::load("$tmp/config.php");
+    $_SERVER = $s0;
+    return $r;
+};
+$sgLearn = static fn(array $server, array $conf = []): mixed => $sgOf($server, MuDesk\RdGateway::learn(...), $conf);
+$sgNames = static fn(): array => MuDesk\Store::read('settings')['rdg_sign']['names'] ?? [];
+$sgHost  = static fn(string $h): array => ['HTTP_HOST' => $h];
+$sgProxy = static fn(string $h, string $to = 'interno', string $from = '192.0.2.8'): array => ['HTTP_HOST' => $to, 'REMOTE_ADDR' => $from, 'HTTP_X_FORWARDED_HOST' => $h, 'HTTPS' => '', 'HTTP_X_FORWARDED_PROTO' => 'https'];
+$sgLearn($sgHost('mudesk.example.com'));                                  // (no certificate: nothing kept)
+$sgSeen = [$sgNames()];
 MuDesk\Settings::signingCertificate($sgLoaded);
-$sgFixed = MuDesk\RdGateway::signedIf($sgLines, true);
-check('.rdp signing only with an address the administrator fixed: the page\'s own, as its Host says it, never signed',
-    [MuDesk\RdGateway::signedIf($sgLines, false) === $sgLines, str_starts_with((string)end($sgFixed), 'signature:s:')], [true, true]);
+$sgFixed  = MuDesk\RdGateway::signedIf($sgLines, true);
+$sgSeen[] = [str_starts_with((string)end($sgFixed), 'signature:s:'), $sgOf($sgHost('mudesk.example.com'))];
+$sgLearn(['HTTPS' => ''] + $sgHost('mudesk.example.com'));                  // over http://
+$sgLearn(['HTTPS' => '', 'HTTP_X_FORWARDED_PROTO' => 'https'] + $sgHost('mudesk.example.com'));   // ... said HTTPS by nobody known
+$sgLearn($sgHost("evil.test\r\nx:s:y"));
+$sgLearn($sgHost(''));
+$sgSeen[] = $sgNames();
+$sgLearn($sgHost('MuDesk.Example.com:443'));
+$sgLearn($sgHost('mudesk.example.com'));                                  // (once)
+$sgLearn($sgHost('192.168.1.10:8443'));
+$sgSeen[] = [$sgNames(), array_column(array_reverse(MuDesk\Audit::search(['event' => 'rdg_sign_address'])['rows']), 'gateway')];
+$sgSeen[] = array_map(static fn(string $h): bool => $sgOf($sgHost($h)), ['mudesk.example.com', 'MUDESK.example.com:443', '192.168.1.10:8443',
+    'evil.test', 'mudesk.example.com:8443', '192.168.1.10', 'www.mudesk.example.com', 'mudesk.example.com.evil.test', "mudesk.example.com\r\nx:s:y", '']);
+check('.rdp signing: with an address the administrator fixed, or the page\'s at one an administrator opened it at over HTTPS since there is a certificate; another name, port or Host, none, or one of http://: unsigned, never kept',
+    $sgSeen, [[], [true, false], [], [['mudesk.example.com', '192.168.1.10:8443'], ['mudesk.example.com', '192.168.1.10:8443']],
+     [true, true, true, false, false, false, false, false, false, false]]);
+// behind a proxy: its X-Forwarded-Host, when it is one of trusted_proxies (and says proxy_secret, when there is one)
+$sgSaid = static fn(array $server, array $conf = []): array => $sgOf($server, static fn(): array => [MuDesk\Http::host(), MuDesk\RdGateway::address()[0], MuDesk\WebAuthn::rpId(),
+    parse_url(MuDesk\Oidc::redirectUri(), PHP_URL_HOST)], $conf);
+$sgPub  = array_fill(0, 4, 'rdp.example.com');
+$sgInt  = ['interno', null, 'interno', 'interno'];                         // (the .rdp file: that page came over http://)
+check('the page\'s name behind a proxy: X-Forwarded-Host of one of trusted_proxies that asks for it by another name (the first of a list, its port when not the scheme\'s), for the .rdp file, passkeys and OpenID Connect; the same name in both: the Host; from elsewhere, without its secret or no name: not taken',
+    [$sgSaid($sgProxy('rdp.example.com')), $sgSaid($sgProxy('RDP.example.com:443, interno')), $sgSaid($sgProxy('rdp.example.com:8443'))[0], $sgSaid($sgProxy('rdp.example.com', 'rdp.example.com:8443'))[0],
+     $sgSaid($sgProxy('rdp.example.com:443', 'rdp.example.com'))[0], $sgSaid($sgProxy('evil.test', 'interno', '203.0.113.66')), $sgSaid($sgProxy('evil.test'), ['proxy_secret' => 'texto-del-proxy']),
+     $sgSaid(['HTTP_X_MUDESK_PROXY' => 'texto-del-proxy'] + $sgProxy('rdp.example.com'), ['proxy_secret' => 'texto-del-proxy']),
+     $sgSaid($sgProxy("evil.test\r\nx: y"))[0], $sgSaid($sgProxy(''))[0], $sgSaid($sgProxy(', evil.test'))[0], $sgSaid($sgProxy(str_repeat('a', 8000)))[0]],
+    [$sgPub, $sgPub, 'rdp.example.com:8443', 'rdp.example.com:8443', 'rdp.example.com', $sgInt, $sgInt, $sgPub, 'interno', 'interno', 'interno', 'interno']);
+$sgLearn($sgProxy('evil.test', 'interno', '203.0.113.66'));
+$sgLearn($sgProxy('evil.test'), ['proxy_secret' => 'texto-del-proxy']);
+$sgSeen = [$sgNames()];
+$sgLearn($sgProxy('rdp.example.com'));
+$sgSeen[] = [$sgNames(), $sgOf($sgProxy('rdp.example.com')), $sgOf($sgProxy('evil.test')), $sgOf($sgProxy('rdp.example.com', 'evil.test', '203.0.113.66'))];
+// ... the certificate renewed: its addresses stay; removed: they go with it. Never more than 20, the latest; two requests at
+// once keep both; the page is not told them
+MuDesk\Settings::signingCertificate($sgFromP12);
+$sgSeen[] = [count($sgNames()), array_key_exists('names', MuDesk\Settings::view()['rdg_sign'])];
+for ($i = 0; $i < 25; $i++) {
+    $sgLearn($sgHost("n$i.example.com"));
+}
+MuDesk\Store::update('settings', static function (array &$d): void {       // (another request's, after this one read the settings)
+    $d['rdg_sign']['names'][] = 'otra.example.com';
+});
+$sgLearn($sgHost('esta.example.com'));
+$sgSeen[] = [count($sgNames()), array_slice($sgNames(), 0, 2), array_slice($sgNames(), -3)];
+MuDesk\Settings::signingCertificate(null);
+$sgSeen[] = [$sgNames(), $sgOf($sgHost('esta.example.com'))];
+MuDesk\Settings::signingCertificate($sgLoaded);
+$sgSeen[] = [$sgNames(), $sgOf($sgHost('esta.example.com'))];
+check('.rdp signing: the addresses learnt behind a proxy (never what a client says of itself), kept with the certificate, 20 at most, gone with it, not told to the page',
+    $sgSeen, [['mudesk.example.com', '192.168.1.10:8443'], [['mudesk.example.com', '192.168.1.10:8443', 'rdp.example.com'], true, false, false], [3, false],
+     [20, ['n7.example.com', 'n8.example.com'], ['n24.example.com', 'otra.example.com', 'esta.example.com']], [[], false], [[], false]]);
+// the names of the certificate itself: a page of one signed without an administrator there; not of its wildcard, of its
+// other names (an e-mail's, an address's), nor its common name (an organization's, for a code signing one)
+file_put_contents("$tmp/san.cnf", "[req]\ndistinguished_name=dn\n[dn]\n[san]\nsubjectAltName=DNS:RDP.example.com,DNS:*.example.com,email:DNS:evil.test@example.com,IP:192.0.2.9\n");
+$sgSanOpt = ['config' => "$tmp/san.cnf", 'digest_alg' => 'sha256', 'x509_extensions' => 'san', 'private_key_type' => OPENSSL_KEYTYPE_RSA, 'private_key_bits' => 2048];
+$sgSanK   = openssl_pkey_new($sgSanOpt);
+openssl_x509_export(openssl_csr_sign(openssl_csr_new(['commonName' => 'empresa'], $sgSanK, $sgSanOpt), null, $sgSanK, 30, $sgSanOpt), $sgSanC);
+openssl_pkey_export($sgSanK, $sgSanP, null, $sgSanOpt);
+MuDesk\Settings::signingCertificate(MuDesk\RdpSign::load($sgSanC . "\n" . $sgSanP));
+check('.rdp signing: a page opened at a name of the certificate itself signed; at one its wildcard takes, its common name, its other names or another port: not',
+    [MuDesk\Certificate::sites(MuDesk\Certificate::read($sgSanC)), array_map(static fn(string $h): bool => $sgOf($sgHost($h)),
+        ['rdp.example.com', 'RDP.example.com:443', 'otro.example.com', '*.example.com', 'empresa', 'evil.test', '192.0.2.9', 'rdp.example.com:8443'])],
+    [['rdp.example.com'], [true, true, false, false, false, false, false, false]]);
 MuDesk\Settings::signingCertificate(null);
 
 // The gateway over HTTPS on a port of its own (config.php's gateway_tls, for OpenLiteSpeed and LiteSpeed: they refuse the

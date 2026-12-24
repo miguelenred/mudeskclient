@@ -135,6 +135,40 @@ final class Http
             && self::proxyVouched((string)($_SERVER['HTTP_X_MUDESK_PROXY'] ?? ''));
     }
 
+    /**
+     * The name (with its port) this page was asked for, as in the browser's address: the request's Host or, behind one of
+     * trusted_proxies that asks for it by another name (it does not pass the site's on), the one in its X-Forwarded-Host (the
+     * first of a list: what the first proxy was asked for). The same name in both: the Host, a proxy may leave the port out
+     * there, or write it always. As with any Host, whoever asks may have said it: it proves nothing.
+     */
+    public static function host(): string
+    {
+        $host = (string)($_SERVER['HTTP_HOST'] ?? '');
+        $fwd  = self::fromProxy() ? self::hostPort(strtolower(trim(explode(',', (string)($_SERVER['HTTP_X_FORWARDED_HOST'] ?? ''), 2)[0]))) : null;
+        if ($fwd === null || $fwd[0] === (self::hostPort(strtolower($host))[0] ?? null)) {
+            return $host;
+        }
+        return $fwd[0] . ($fwd[1] !== null && $fwd[1] !== (self::isHttps() ? 443 : 80) ? ":$fwd[1]" : '');
+    }
+
+    /**
+     * $at, a host as an address gives it (lower case: "name", "name:port", "[v6]", "[v6]:port"), as [its name or its
+     * bracketed address, its port or null]; null when it is none: a name's labels of 1 to 63 letters, digits and hyphens
+     * (not at their ends), a dot after the last as typed, 253 characters at most; an IPv6 address PHP takes as one; one
+     * port, 1 to 65535. (Before 1.6.0 was released, "host:443:443" gave "host:443", and "a..b" or "[::::]" were taken.)
+     *
+     * @return ?array{0: string, 1: ?int}
+     */
+    public static function hostPort(string $at): ?array
+    {
+        if (strlen($at) > 261 || !preg_match('/^((?:[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?\.)*[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?\.?|\[[0-9a-f:.]{2,45}\])(?::([1-9]\d{0,4}))?$/D', $at, $m)
+            || ($m[1][0] === '[' ? filter_var(substr($m[1], 1, -1), FILTER_VALIDATE_IP, FILTER_FLAG_IPV6) === false : strlen(rtrim($m[1], '.')) > 253)
+            || (int)($m[2] ?? 1) > 65535) {
+            return null;
+        }
+        return [$m[1], isset($m[2]) ? (int)$m[2] : null];
+    }
+
     /** An IP address as PHP writes it (IPv6 in lower case and shortened); anything else as it is. */
     public static function canon(string $ip): string
     {

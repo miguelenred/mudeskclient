@@ -58,6 +58,7 @@ function state(): never
         Auth::setupCode();
     }
     $u = Auth::user();
+    ($u['role'] ?? '') === 'admin' && RdGateway::learn();   // (this page's address, one of the organisation's own for the .rdp files signed)
     Http::json([
         'setup'   => Users::all() === [],
         'csrf'    => Auth::csrf(),
@@ -499,7 +500,7 @@ switch ($action) {
         $t     = RdGateway::issue($u, $conn, Auth::wid(), Http::clientIp());
         $lines = RdGateway::rdpLines($conn, $gw, $t['token']);
         try {
-            $lines = RdGateway::signedIf($lines, $fixed);   // (with the administrator's certificate, and an address they fixed)
+            $lines = RdGateway::signedIf($lines, $fixed);   // (with the administrator's certificate, and an address of the organisation's own)
         } catch (RuntimeException) {
             Audit::log('rdg_sign_failed', ['conn' => $conn['name']], null, false);   // (the file goes unsigned: Windows warns as for any)
         }
@@ -801,6 +802,7 @@ switch ($action) {
             }
             Settings::signingCertificate($c);
             Audit::log('rdg_sign_set', ['subject' => $c['subject'], 'issuer' => $c['issuer'], 'until' => date('c', $c['until']), 'sha1' => $c['sha1']], null, true);
+            RdGateway::learn();
         }
         Http::json(['settings' => Settings::view()]);
 

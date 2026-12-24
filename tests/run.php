@@ -11560,7 +11560,8 @@ check('gateway\'s own port: of several certificates of the site, the one of an a
      $scFind($scPems(['a' => $scOwn . $scP, 'b' => $scOther . $scP]), ['other.example.com', 'app.example.com'])[0],
      $scFind($scPems(['w' => $scWild . $scP]), ['any.example.com'])[0], $scFind($scPems(['w' => $scWild . $scP]), ['a.b.example.com'])[0],
      $scFind($scPems(['w' => $scWild . $scP]), ['example.com'])[0]],
-    ['/etc/mudesk-gateway/own.pem', '/etc/mudesk-gateway/late.pem', '/etc/mudesk-gateway/b.pem', '/etc/mudesk-gateway/a.pem', '/etc/mudesk-gateway/w.pem', 'none', 'none']);
+    ['/etc/mudesk-gateway/own.pem', '/etc/mudesk-gateway/late.pem', '/etc/mudesk-gateway/b.pem', '/etc/mudesk-gateway/a.pem', '/etc/mudesk-gateway/b.pem', '/etc/mudesk-gateway/a.pem',
+        '/etc/mudesk-gateway/w.pem', 'none', 'none']);
 $scSan = MuDesk\Certificate::read($scMade('DNS:a.example.com,IP:192.0.2.9,IP:2001:db8:0:0:0:0:0:9', 5, cn: 'cn.example.com'));
 check('a certificate\'s sites: a name, an address (IPv6 however it is written), never its common name once it has others; without any, that one',
     array_map(static fn(string $n): bool => MuDesk\Certificate::covers($scSan, $n), ['A.example.com.', '192.0.2.9', '[2001:db8::9]', 'cn.example.com', '192.0.2.90', 'evil.test', ''])

@@ -377,7 +377,7 @@ final class Client
             $this->certFingerprint = (string)openssl_x509_fingerprint($cert, 'sha256');
             if ($this->trace) {
                 $x = Certificate::read($cert);
-                $this->trace->log('tls', $this->t->tlsInfo() + ['subject' => $x['subject']['CN'] ?? null, 'issuer' => $x['issuer']['CN'] ?? null,
+                $this->trace->log('tls', $this->t->tlsInfo() + ['subject' => Certificate::name($x), 'issuer' => Certificate::name($x, 'issuer'),
                     'validTo' => isset($x['end']) ? date('c', $x['end']) : null, 'fingerprint' => $this->certFingerprint]);
             }
             $verifyCert($this->certFingerprint, (string)openssl_x509_fingerprint($cert, 'sha1'));

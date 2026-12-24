@@ -10769,6 +10769,27 @@ foreach (['99991231235959Z', '20651310101010Z', 'XXXXXXXXXXXXXXZ', "2065\x000101
 restore_error_handler();
 check('certificates: one of the year 9999 taken for signing, one whose end is no date refused, without PHP\'s warning (nor for a gateway\'s binding)',
     [$sgEnds, $sgSaid], [[['9999-12-31', 16], ['sign_cert_expired', 16], ['sign_cert_expired', 16], ['sign_cert_expired', 16]], []]);
+// ... and one with two common names (this one's organization made another), as any computer may send: both, the one for signing
+// and the one the guided setup finds in a computer; one without any, its organization. Before, "Array" and a warning of PHP
+$sgTwoOf = static fn(string $pem, string $was, string $is): string => "-----BEGIN CERTIFICATE-----\n" . chunk_split(base64_encode(str_replace("\x06\x03\x55\x04$was",
+    "\x06\x03\x55\x04$is", (string)base64_decode((string)preg_replace('/-----[^-]+-----|\s/', '', $pem)))), 64, "\n") . "-----END CERTIFICATE-----\n";
+file_put_contents("$tmp/two-names.pem", ($sgTwo = $sgTwoOf($sgC, "\x0a", "\x03")) . $sgK);
+$sgSaid = [];
+set_error_handler(static function (int $no, string $msg) use (&$sgSaid): bool {
+    $sgSaid[] = $msg;
+    return true;
+}, E_ALL & ~E_DEPRECATED);
+$sgR     = MuDesk\RdpSign::load($sgTwo . $sgK);
+$sgOrg   = MuDesk\RdpSign::load($sgTwoOf($sgC, "\x03", "\x0b") . $sgK);
+$sgTwoP  = proc_open([PHP_BINARY, __DIR__ . '/fixtures/hostile_server.php', 'draw', "$tmp/two-names.pem", '5'],
+    [1 => ['pipe', 'w'], 2 => ['file', PHP_OS_FAMILY === 'Windows' ? 'NUL' : '/dev/null', 'w']], $sgPipes);
+$sgSetup = MuDesk\Setup::rdp('127.0.0.1', (int)trim((string)fgets($sgPipes[1])));
+proc_terminate($sgTwoP);
+proc_close($sgTwoP);
+restore_error_handler();
+check('certificates: one with two common names said with both (for signing, and a computer\'s in the guided setup), one without any by its organization; no warning',
+    [$sgR['subject'] ?? $sgR, $sgR['issuer'] ?? $sgR, $sgOrg['subject'] ?? $sgOrg, $sgSetup['cn'] ?? $sgSetup, strlen(MuDesk\Certificate::name(['subject' => ['CN' => array_fill(0, 5000, 'x')]])),
+     MuDesk\Certificate::name([]), $sgSaid], ['Pruebas MuDesk, Pruebas', 'Pruebas MuDesk, Pruebas', 'Pruebas', 'Pruebas MuDesk, Pruebas', 200, '', []]);
 // tools/check.php has a copy of Certificate::end() (it is used on its own, without src/): both read
 // every text the same, and as it is: two digits of the year or four, the change of century, the year 9999, what is no date
 $sgCopy = preg_match('/^function certificateEnd(\(string \$t\): \?int\s*\{.+?^\})/ms', (string)file_get_contents(__DIR__ . '/../tools/check.php'), $m)
@@ -17725,11 +17746,13 @@ foreach (["2712\x0001010101", 'XXXXXXXXXXXXZ', '271301101010Z', '270230101010Z',
     $cr = $crdp('loop.php', 'tls', 'check-end.pem')[0];
     $cends[strtr($cend, "\0", '?')] = [strlen($cend) === strlen($cm[1][0]), $cr['protocol'] ?? '', $cr['certificate'] ?? '', $cr['certificate_cn'] ?? '', $cr['certificate_expires'] ?? ''];
 }
-$cno = [true, 'TLS', 'its certificate could not be read', '', ''];
-check('hosting diagnostics: a certificate whose end is no date is said unreadable, without PHP\'s warning; the years 2049 and 9999 told as they are', [$cends, $csaid()],
+copy("$tmp/two-names.pem", "$tmp/check-two.pem");                 // (one with two common names: both; before, a list where the page wants text)
+$ctwo = $crdp('loop.php', 'tls', 'check-two.pem')[0]['certificate_cn'] ?? '';
+$cno  = [true, 'TLS', 'its certificate could not be read', '', ''];
+check('hosting diagnostics: a certificate whose end is no date is said unreadable, without PHP\'s warning; the years 2049 and 9999 told as they are; two common names, both', [$cends, $ctwo, $csaid()],
     [['2712?01010101' => $cno, 'XXXXXXXXXXXXZ' => $cno, '271301101010Z' => $cno, '270230101010Z' => $cno, '20651210101.50Z' => $cno,
-      '491231101010Z' => [true, 'TLS', '', 'Pruebas MuDesk', '2049-12-31'], '99991231235959Z' => [true, 'TLS', '', 'Pruebas MuDesk', '9999-12-31']], []]);
-foreach (['check-rdp.php', 'check-rdp.pem', 'check-end.pem'] as $cf) {
+      '491231101010Z' => [true, 'TLS', '', 'Pruebas MuDesk', '2049-12-31'], '99991231235959Z' => [true, 'TLS', '', 'Pruebas MuDesk', '9999-12-31']], 'Pruebas MuDesk, Pruebas', []]);
+foreach (['check-rdp.php', 'check-rdp.pem', 'check-end.pem', 'check-two.pem'] as $cf) {
     @unlink("$tmp/$cf");
 }
 // opened by its own address only, however a server reads one: the page's relative addresses start from it as the browser reads

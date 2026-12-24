@@ -9,6 +9,8 @@
  *         client to itself; the second is activated and closed.
  *   clip: at each connection (until none comes for a minute), once the session is open, copies a text <seconds> times over
  *         (here a number of copies, not seconds), the client asking for each, then ends the session.
+ *   draw: once the session is open, draws without end, as fast as the client takes it, for <seconds>; says 'full' once it
+ *         has taken nothing for two.
  */
 declare(strict_types=1);
 
@@ -122,6 +124,29 @@ for ($k = 0; $k < ($mode === 'pre' ? 2 : ($mode === 'clip' ? 100 : 1)); $k++) {
                 $next = microtime(true) + 10;
             }
             usleep($sent < strlen($batch) ? 200 : 20000);
+        }
+        $say(feof($c) ? 'the client left' : 'the client still there');
+    }
+    if ($mode === 'draw') {
+        // (64 x 64 pixels of 16 bits, not compressed: each a TS_UPDATE_BITMAP of 8 KB)
+        $rect  = pack('vv', 1, 1) . pack('v9', 0, 0, 63, 63, 64, 64, 16, 0, 8192);
+        $batch = '';
+        for ($i = 0; $i < 32; $i++) {
+            $draw   = $rect . random_bytes(8192);
+            $batch .= $sd(1003, pack('vvv', 18 + strlen($draw), 0x17, 1002) . pack('VCCvCCv', 0x103EA, 0, 1, 4 + strlen($draw), 2, 0, 0) . $draw);
+        }
+        stream_set_blocking($c, false);
+        for ([$sent, $moved, $full, $end] = [0, microtime(true), false, microtime(true) + (int)$secs]; microtime(true) < $end && !feof($c);) {
+            @fread($c, 65536);
+            if (($n = (int)@fwrite($c, substr($batch, $sent, 65536))) > 0) {
+                [$sent, $moved] = [($sent + $n) % strlen($batch), microtime(true)];
+                continue;
+            }
+            if (!$full && microtime(true) - $moved > 2) {
+                $say('full');
+                $full = true;
+            }
+            usleep(20000);
         }
         $say(feof($c) ? 'the client left' : 'the client still there');
     }

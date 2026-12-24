@@ -526,7 +526,7 @@ function rdp(): void
             $x           = $cert ? @openssl_x509_parse($cert) : false;   // (a malformed date in it: PHP's warning)
             $end         = certificateEnd((string)($x['validTo'] ?? ''));
             if ($end !== null) {
-                $r['certificate_cn']      = $x['subject']['CN'] ?? '';
+                $r['certificate_cn']      = implode(', ', (array)($x['subject']['CN'] ?? ''));   // (a list when it has several)
                 $r['certificate_expires'] = date('Y-m-d', $end);
             } elseif ($cert) {                        // (before, PHP's warning, and a date that is not the certificate's)
                 $r['certificate'] = t('cert_unreadable');

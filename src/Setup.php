@@ -120,7 +120,7 @@ final class Setup
                 }
                 $crypto = stream_get_meta_data($s)['crypto'] ?? [];
                 $cert   = stream_context_get_params($s)['options']['ssl']['peer_certificate'] ?? null;
-                $out   += ['tls' => (string)($crypto['protocol'] ?? ''), 'cn' => $cert ? (string)(Certificate::read($cert)['subject']['CN'] ?? '') : ''];
+                $out   += ['tls' => (string)($crypto['protocol'] ?? ''), 'cn' => $cert ? Certificate::name(Certificate::read($cert)) : ''];
             }
             return $out;
         } finally {

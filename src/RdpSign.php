@@ -140,9 +140,8 @@ final class RdpSign
         if (!$ok) {
             return 'sign_cert_key';
         }
-        $name = static fn(array $n): string => (string)($n['CN'] ?? $n['O'] ?? '');
-        return ['cert' => $certPem . ($chain !== '' ? "\n" . $chain : ''), 'key' => $keyPem, 'subject' => Text::cut($name((array)($info['subject'] ?? [])), 200),
-            'issuer' => Text::cut($name((array)($info['issuer'] ?? [])), 200), 'until' => $info['end'],
+        return ['cert' => $certPem . ($chain !== '' ? "\n" . $chain : ''), 'key' => $keyPem, 'subject' => Certificate::name($info),
+            'issuer' => Certificate::name($info, 'issuer'), 'until' => $info['end'],
             'sha1' => strtoupper((string)openssl_x509_fingerprint($x, 'sha1'))];
     }
 

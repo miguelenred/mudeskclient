@@ -20,6 +20,16 @@ final class Certificate
     }
 
     /**
+     * The name a certificate gives in what read() says ($x) of its 'subject' or its 'issuer': its common name, else its
+     * organization, else '' (200 characters at most). One said several times comes as a list: all of them, one after another.
+     * Before, the word "Array" and a warning of PHP: any computer's certificate may have two.
+     */
+    public static function name(array $x, string $of = 'subject'): string
+    {
+        return Text::cut(implode(', ', (array)($x[$of]['CN'] ?? $x[$of]['O'] ?? '')), 200);
+    }
+
+    /**
      * When a certificate ends, by its own text (validTo: YYMMDDhhmmssZ of the years 1950 to 2049, or YYYYMMDDhhmmssZ; RFC
      * 5280, 4.1.2.5); null when that is no date. Before, PHP's reading of it (validTo_time_t): a date made of anything (a
      * month 13, letters) and, on Windows, 1970 for the year 9999, a certificate's way to say that it has no end: one for

@@ -62,11 +62,11 @@ final class Config
             $proxies[] = (string)inet_ntop($b);
         }
         self::$c['trusted_proxies'] = $proxies;
-        // the secret as a header carries it: without spaces at its ends, or control characters (a space each). Before, one read
-        // from a file with its line end never matched (every client had the proxy's address), and one with lines inside added
-        // them to what gateway_tls passes on; a number was taken as none. One of spaces only, or that is no text: none matches
+        // the secret as a header carries it: no spaces at its ends, its control characters (not a tab) a space each. Before, one
+        // read from a file with its line end never matched (every client had the proxy's address), and one with lines inside
+        // added them to what gateway_tls passes on; a number was as none. One of spaces only, or that is no text: none matches
         $secret = self::$c['proxy_secret'];
-        $text   = is_scalar($secret) || $secret === null ? trim((string)preg_replace('/[\x00-\x1f\x7f]/', ' ', (string)$secret)) : '';
+        $text   = is_scalar($secret) || $secret === null ? trim((string)preg_replace('/[\x00-\x08\x0a-\x1f\x7f]/', ' ', (string)$secret)) : '';
         self::$c['proxy_secret'] = $text === '' && !in_array($secret, ['', null, false], true) ? ' ' : $text;
         $dir = self::$c['data_dir'];
         if ($live && (!is_string($dir) || !is_dir($dir))) {

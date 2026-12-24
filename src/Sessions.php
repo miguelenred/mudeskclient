@@ -163,10 +163,12 @@ final class Sessions
             return true;
         }
         $lock = Store::lockFile(Config::dir('run/register.lock'));
-        flock($lock, LOCK_EX);
+        $lock && flock($lock, LOCK_EX);              // (it cannot be opened: what is seen without it)
         $ok = $there();
-        flock($lock, LOCK_UN);
-        fclose($lock);
+        if ($lock) {
+            flock($lock, LOCK_UN);
+            fclose($lock);
+        }
         return $ok;
     }
 

@@ -1055,12 +1055,17 @@ function relayTurn(array &$c, array $rs, array $ws): void
  * many they were ('count'): a line for each user and address, and one for each reason with the identifiers of nobody, and
  * all that went past the 30 ('from', 'users': the first 20). The files are written from the service's loop, which every
  * connection through it waits on: a flood gets there some 60 times a minute, or 90 with 30 users in it, whatever its size.
- * Without $why (each second, and as it ends): what is due. Before, one line an address a minute, the rest not said, and one
- * user's hid another's of the same office; in 1.5.0 a process for each try.
+ * Without $why (each second, and as it ends): what is due; $end null, in a copy of the service: forgotten, its original says
+ * them (before 1.6.0 was released, both did). Before, one line an address a minute, the rest not said, and one user's hid
+ * another's of the same office; in 1.5.0 a process for each try.
  */
-function gatewayDenied(string $ip = '', string $why = '', ?array $rec = null, string $agent = '', bool $end = false): void
+function gatewayDenied(string $ip = '', string $why = '', ?array $rec = null, string $agent = '', ?bool $end = false): void
 {
     static $said = [], $rest = [], $minute = 0, $left = [30, 30];
+    if ($end === null) {
+        [$said, $rest, $left] = [[], [], [30, 30]];
+        return;
+    }
     $log = static function (string $ip, string $agent, string $why, array $more, ?string $user): void {
         $keep = $_SERVER;
         [$_SERVER['REMOTE_ADDR'], $_SERVER['HTTP_X_FORWARDED_FOR'], $_SERVER['HTTP_USER_AGENT']] = [$ip, '', $agent];
@@ -1114,11 +1119,12 @@ function gatewayDenied(string $ip = '', string $why = '', ?array $rec = null, st
 /**
  * In a copy of the service (pcntl_fork), before it runs anything: nothing of the service's kept, neither its listening sockets
  * nor the other connections (their sockets, their sessions' pipes, their buffers and cookies), nor the pipes between its
- * processes (the first's to its workers, a worker's to the first).
+ * processes (the first's to its workers, a worker's to the first), nor the refusals it counted and has not said yet.
  */
 function forgetService(mixed $keep = null): void
 {
     global $srv, $back, $conns, $workers, $up, $pairSrv, $pairs, $tlsFront;
+    gatewayDenied(end: null);
     // (the gateway's HTTPS port's pipe: held here, it would not end when the first process does. Its handle let go without
     // waiting for it, which is not this copy's)
     is_resource($tlsFront['in']) && fclose($tlsFront['in']);

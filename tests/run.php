@@ -1878,8 +1878,18 @@ proc_close($hbP);
 $hbR[] = $hbA->heartbeat(false);
 unlink("$tmp/data/run/$hbS.json");
 $hbR[] = $hbA->heartbeat();
+// ... and gone all the same when that lock cannot be opened (its permissions changed, too many files open; here a folder in
+// its place). Before 1.6.0 was released, a TypeError in the session's process, or in the WebSocket service's
+unlink("$tmp/data/run/register.lock");
+mkdir("$tmp/data/run/register.lock");
+try {
+    $hbR[] = @$hbA->heartbeat();
+} catch (TypeError $e) {
+    $hbR[] = $e->getMessage();
+}
+rmdir("$tmp/data/run/register.lock");
 $hbA->close();
-check('sessions: one whose registration is being written anew by another process at its heartbeat is alive; gone, it is not', $hbR, ['away', true, true, false]);
+check('sessions: one whose registration is being written anew by another process at its heartbeat is alive; gone, it is not, nor with that lock impossible to open', $hbR, ['away', true, true, false, false]);
 unset($hbS, $hbA, $hbP, $hbPipes, $hbR);
 // a session id that is a path: nothing written or removed out of the folder of the sessions
 file_put_contents("$tmp/data/decoy.json", '{}');
@@ -9698,10 +9708,12 @@ check('gateway through the WebSocket service: its refusals audited within the li
     [[['00000000', '800759F8'], ['00000000', '800759F8']], [['203.0.113.85', 'identifier_unknown', 'MS-RDGateway/1.0']]]);
 // ... of a user, or of an identifier of nobody, from an address the first at once and the others counted, a line a minute; 30
 // a minute of each written at once, the rest one line for each reason; and nobody else's hides a user's (before, one line a
-// minute for an address, whoever they were, with neither how many nor the client's program). The service's function with a
-// clock of the test's
-preg_match('/^function gatewayDenied\(.*?^\}/ms', (string)file_get_contents("$app/tools/ws-server.php"), $gn);
-eval('namespace GatewayDeniedTest; use Throwable; function time(): int { return $GLOBALS["gnNow"]; } ' . $gn[0]);
+// minute for an address, whoever they were, with neither how many nor the client's program). A copy of the service (another
+// of its processes, a tunnel) says none of those its original counted (before 1.6.0 was released, both did: five refusals
+// said as eight). The service's functions with a clock of the test's, and nothing else of the service for the copy to let go
+preg_match_all('/^function (?:gatewayDenied|forgetService)\(.*?^\}/ms', (string)file_get_contents("$app/tools/ws-server.php"), $gn);
+eval('namespace GatewayDeniedTest; use Throwable; function time(): int { return $GLOBALS["gnNow"]; } function pcntl_signal(): void {} '
+    . str_replace('global $srv, $back, $conns, $workers, $up, $pairSrv, $pairs, $tlsFront;', '$srv = $back = $up = $pairSrv = $tlsFront["in"] = null; $conns = $workers = $pairs = [];', implode(' ', $gn[0])));
 $gnNow  = 60 * intdiv(time(), 60);
 $gnFrom = count(MuDesk\Audit::search(['event' => 'rdg_denied'], 0, 1000)['rows']);
 $gnRows = static function () use (&$gnFrom): array {
@@ -9729,6 +9741,10 @@ $gnFlood  = $gnRows();
 $gnSeen[] = [count($gnFlood), count(array_filter($gnFlood, static fn($r) => !isset($r['count']))), array_column($gnFlood, 'count'), count(end($gnFlood)['from'] ?? [])];
 \GatewayDeniedTest\gatewayDenied(end: true);
 $gnSeen[] = $gnRows();
+$gnTry('203.0.113.87', 'luis', 3);
+\GatewayDeniedTest\forgetService();
+\GatewayDeniedTest\gatewayDenied(end: true);
+$gnSeen[] = array_column($gnRows(), 'count');
 MuDesk\Store::update('auditlimit', static function (array &$a) use ($gdAl): void { $a = $gdAl; });
 $gnAna  = ['ip' => '203.0.113.87', 'user' => 'ana', 'reason' => 'client_not_allowed', 'conn' => 'PC', 'ua' => 'MS-RDGateway/1.0'];
 check('gateway through the WebSocket service: its refusals of each user and address said with how many and the client\'s program, a line a minute, whoever else is refused there', $gnSeen,
@@ -9736,7 +9752,7 @@ check('gateway through the WebSocket service: its refusals of each user and addr
      [['ip' => '203.0.113.87', 'user' => 'ana', 'reason' => 'client_not_allowed', 'conn' => 'PC', 'count' => 2, 'ua' => 'MS-RDGateway/1.0'],
       ['ip' => '203.0.113.87', 'user' => 'luis', 'reason' => 'client_not_allowed', 'conn' => 'PC', 'count' => 1, 'ua' => 'MS-RDGateway/1.0'],
       ['ip' => '0.0.0.0', 'user' => null, 'reason' => 'identifier_unknown', 'count' => 2, 'from' => ['203.0.113.87' => 2], 'ua' => '']],
-     [33, 31, [1, 25], 20], []]);
+     [33, 31, [1, 25], 20], [], []]);
 // the connections let go when others need their place or their memory: those of a session or tunnel that ended CLOSE_TIME ago
 // (its process, or its registration: ended by someone, replaced by another), of all addresses or one's; never one that goes on
 preg_match('/^function leaveEnded\(.*?^\}/ms', (string)file_get_contents("$app/tools/ws-server.php"), $leS);

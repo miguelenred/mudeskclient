@@ -15,20 +15,25 @@ namespace MuDesk;
  * both: a web server that passes on what a proxy before it sent would be asked for a text its own rule does not add. Each
  * proxy is asked for its own only once it has said it ($at: its address, or 'service'); before, it is believed by its
  * address alone, as when there was no text. The mark, data/run/proxy-asked-<$at>: deleted, not asked again until it is said
- * again. None of them goes in a backup: another server's proxies do not know them. One written in config.php (proxy_secret)
- * is, instead, the text of all of them, always asked for.
+ * again. Not made by a request through two of trusted_proxies: either may have put the text, and the one that only passes it
+ * on would no longer be believed on what comes straight to it (as before 1.6.0 was released). None of them goes in a backup:
+ * another server's proxies do not know them. One written in config.php (proxy_secret) is, instead, the text of all of them,
+ * always asked for.
  */
 final class ProxySecret
 {
-    /** Whether the proxy $at that said $given (its X-MuDesk-Proxy header, '' for none) is believed. */
-    public static function vouched(string $given, string $at): bool
+    /**
+     * Whether the proxy $at that said $given (its X-MuDesk-Proxy header, '' for none) is believed; $alone: no other of
+     * trusted_proxies sent it that request (from then on, it is asked for its text).
+     */
+    public static function vouched(string $given, string $at, bool $alone = true): bool
     {
         $set = (string)Config::get('proxy_secret');
         if ($set !== '') {
             return hash_equals($set, $given);
         }
         if ($given !== '' && hash_equals(self::text($at), $given)) {
-            self::asked($at) || @touch(self::mark($at));       // (a full disk: not asked for yet, the next one tries again)
+            !$alone || self::asked($at) || @touch(self::mark($at));       // (a full disk: not asked for yet, the next one tries again)
             return true;
         }
         return !self::asked($at);

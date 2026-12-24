@@ -127,9 +127,12 @@ final class Http
         if (!in_array($ip, (array)Config::get('trusted_proxies'), true)) {
             return false;
         }
-        $now = [$_SERVER['REQUEST_TIME_FLOAT'] ?? null, $ip, (string)($_SERVER['HTTP_X_MUDESK_PROXY'] ?? ''), Config::get('proxy_secret')];
+        // (who sent it that request: the last address of its X-Forwarded-For, the one it saw itself; those before are what
+        // it was told, anybody's word)
+        $from = self::canon(self::bareAddr((string)substr((string)strrchr(',' . ($_SERVER['HTTP_X_FORWARDED_FOR'] ?? ''), ','), 1)));
+        $now  = [$_SERVER['REQUEST_TIME_FLOAT'] ?? null, $ip, (string)($_SERVER['HTTP_X_MUDESK_PROXY'] ?? ''), Config::get('proxy_secret'), $from];
         if ($now[0] === null || $now !== $of) {
-            [$of, $vouched] = [$now, ProxySecret::vouched($now[2], $ip)];
+            [$of, $vouched] = [$now, ProxySecret::vouched($now[2], $ip, !in_array($from, (array)Config::get('trusted_proxies'), true))];
         }
         return $vouched;
     }

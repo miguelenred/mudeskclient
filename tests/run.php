@@ -10400,6 +10400,23 @@ check('client address: a proxy asked for its text, made in the data folder, once
     [['198.51.100.9', true], ['2001:db8::a', false], false, false, 0600],
     ['MuDeskClient: proxy_secret', 'MuDeskClient: https', 'MuDeskClient: https'],
     [['10.0.0.2', false], ['10.0.0.2', false], ['198.51.100.9', true], 1]]);
+// ... through two of trusted_proxies, either may have put the text: neither asked for it from then on (before 1.6.0 was
+// released, the one nearer was, and who comes straight to it, without any text, was that proxy and over plain HTTP).
+// Attacked: someone who says that they are a proxy, through one alone, does not keep it from being asked for
+MuDesk\Config::load("$psDir/config.php");
+array_map('unlink', glob("$psDir/data/run/proxy-asked-*") ?: []);
+$pcVia  = static function (string $remote, string $xff, string $said) use ($psMarks): array {   // [the client, over HTTPS, the marks then]
+    $_SERVER = ['REMOTE_ADDR' => $remote, 'HTTP_X_FORWARDED_FOR' => $xff, 'HTTP_X_FORWARDED_PROTO' => 'https'] + ($said === '' ? [] : ['HTTP_X_MUDESK_PROXY' => $said]);
+    return [MuDesk\Http::clientIp(), MuDesk\Http::isHttps(), implode(' ', $psMarks())];
+};
+$pcSeen = [$pcVia('10.0.0.2', '198.51.100.9, 10.0.0.1', $psSite), $pcVia('10.0.0.2', '198.51.100.9,[2001:DB8::a]:51000', $psSite), $pcVia('10.0.0.2', '10.0.0.1', $psSite),
+    $pcVia('10.0.0.2', '198.51.100.9', ''), $pcVia('10.0.0.2', '10.0.0.1, 203.0.113.7', 'no-es'), $pcVia('10.0.0.2', '10.0.0.1, 10.0.0.1,203.0.113.7', $psSite),
+    $pcVia('10.0.0.2', '198.51.100.9', ''), $pcVia('10.0.0.2', '198.51.100.9, 10.0.0.1', ''), $pcVia('10.0.0.2', '198.51.100.9, 10.0.0.1', $psSite), $pcVia('10.0.0.1', '198.51.100.9', '')];
+$_SERVER = $tpKeep;
+MuDesk\Config::load("$tmp/config.php");
+check('client address: a text that came through two proxies makes neither asked for it; one that came through a single one does, whatever its client says of proxies before it',
+    $pcSeen, [['198.51.100.9', true, ''], ['198.51.100.9', true, ''], ['10.0.0.1', true, ''], ['198.51.100.9', true, ''], ['203.0.113.7', true, ''], ['203.0.113.7', true, '10.0.0.2'],
+        ['10.0.0.2', false, '10.0.0.2'], ['10.0.0.2', false, '10.0.0.2'], ['198.51.100.9', true, '10.0.0.2'], ['198.51.100.9', true, '10.0.0.2']]);
 // the WebSocket service's request: a cookie named twice taken as PHP takes it for the web server's requests, the first one
 // (before, the last: a cookie a sibling site planted after the page's own was taken there and not here)
 // (with the tests' own data folder: before 1.6.0 that of config.php, where its session left a secret.php)

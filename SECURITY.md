@@ -8,7 +8,7 @@ Please do not open a public issue. Use GitHub's **private vulnerability reportin
 
 ## Supported versions
 
-Only the latest release (1.5.0 now) receives security fixes.
+Only the latest release (1.6.0 now) receives security fixes.
 
 ## Disclaimer
 

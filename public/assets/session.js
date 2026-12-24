@@ -211,6 +211,7 @@ export class RdpSession {
     this.lane = newLane();
     this.recorder = null;                                // a recording started in the session, made in this page (pagerec.js)
     this.recLeft = false;                                // one stopped whose last piece is not in the gateway yet
+    this.gwRecords = false;                              // the gateway records what the server draws (a connection always recorded)
     this.recGen = 0;                                     // the last one's number
     this.#bindPointer(this.canvas, this.views[0]);
     this.#bindKeyboard(this.keyboard);
@@ -446,6 +447,7 @@ export class RdpSession {
   /** What went with the connection that ended: let go of here (its recording, microphone, camera, open files). */
   #dropConnection() {
     clearTimeout(this.renewTimer);
+    this.gwRecords = false;
     if (this.recorder) {                                 // the gateway closed its recording with the session (a new one, connected
       this.recorder.dispose();                           // again, is not recorded unless started again): no longer said
       this.recorder = null;
@@ -670,6 +672,7 @@ export class RdpSession {
         this.recorder?.stop();
         this.recorder = null;
       }
+      this.gwRecords = !!s.recording && !this.recorder;
     }
     if ('touch' in s) {                                // multitouch ready (or suspended, or gone): the fingers go as touch
       this.touchOn = !!s.touch && navigator.maxTouchPoints > 0 && !this.replay && !(this.guest && this.guest.mode !== 'control');
@@ -791,10 +794,11 @@ export class RdpSession {
 
   /**
    * The page is about to be held by a window of the browser's (its print dialog), or is back: the server does not draw
-   * meanwhile, as while no window of the session is seen. Before, all it drew waited in this page.
+   * meanwhile, as while no window of the session is seen. Before, all it drew waited in this page. Not while the gateway
+   * records the session: its recording would show a still picture.
    */
   setHeld(on) {
-    this.held = on;
+    this.held = on && !this.gwRecords;
     this.#visibility();
   }
 

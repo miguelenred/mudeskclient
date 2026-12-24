@@ -1485,6 +1485,24 @@ const leftHeld = (ev) => ev.filter((e) => e === 'mouse:9000').length > ev.filter
   await tick();
   const after = sent.slice(f2).filter((r) => r.payload[0] === 3 || r.payload[0] === 6).map((r) => r.payload.slice(0, 2).join(':'));
   check('visibility: the server does not draw while the print dialog holds the page', told.join() === '0' && after[0] === '3:0' && after[1] === '3:1' && after[2]?.startsWith('6'), JSON.stringify({ told, after }));
+  // ... but it goes on while the gateway records the session (its recording showed a still picture meanwhile), also after
+  // the status of a connection made again, which does not say who records; one made in the page, or none, is told as before
+  const dialog = async (st) => {
+    s.worker.onmessage({ data: { t: 'frame', type: 3, d: new TextEncoder().encode(JSON.stringify(st)) } });
+    await tick();
+    const f3 = sent.length;
+    s.setHeld(true);
+    s.setHeld(false);
+    await tick();
+    return sent.slice(f3).filter((r) => r.payload[0] === 3).map((r) => r.payload[1]).join('');
+  };
+  const MR = globalThis.MediaRecorder;
+  globalThis.MediaRecorder = undefined;                  // (one made in the page: this browser cannot, and says it)
+  const taped = [];
+  for (const st of [{ recording: true, record_by: 'policy' }, { connected: true, recording: true }, { recording: false },
+    { recording: true, record_by: 'owner', record_video: 1 }, { connected: true, recording: true }]) taped.push(await dialog(st));
+  globalThis.MediaRecorder = MR;
+  check('visibility: the server goes on drawing with the print dialog open while the gateway records the session', taped.join() === ',,01,01,01', JSON.stringify(taped));
   s.stop();
 }
 {

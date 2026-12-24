@@ -80,11 +80,11 @@ final class WebSocket
      */
     public static function server(array $hdr, string $path, string $peer): array
     {
-        // (with config.php's proxy_secret, X-Forwarded-For and X-Forwarded-Proto only from a proxy that says it: see
-        // Http::proxyVouched; without it, from this machine, the connection's own address and plain HTTP)
-        $vouch = Http::proxyVouched((string)($hdr['x-mudesk-proxy'] ?? ''));
-        $fwd   = !$vouch ? [] : array_values(array_filter(array_map('trim', explode(',', (string)($hdr['x-forwarded-for'] ?? ''))), static fn(string $a): bool => $a !== ''));
         $peer  = preg_match('~^\[(.*)\]:\d+$~', $peer, $pm) ? $pm[1] : (string)preg_replace('~:\d+$~', '', $peer);
+        // (X-Forwarded-For and X-Forwarded-Proto only from a proxy that says its secret, once it is asked for: see ProxySecret;
+        // without it, from this machine, the connection's own address and plain HTTP)
+        $vouch = ProxySecret::vouched((string)($hdr['x-mudesk-proxy'] ?? ''), 'service');
+        $fwd   = !$vouch ? [] : array_values(array_filter(array_map('trim', explode(',', (string)($hdr['x-forwarded-for'] ?? ''))), static fn(string $a): bool => $a !== ''));
         $local = in_array($peer, ['127.0.0.1', '::1'], true) && $vouch;
         $addr  = $local && $fwd !== [] ? Http::bareAddr((string)array_pop($fwd)) : $peer;   // (IIS's proxy: "[fe80::1%8]", "192.0.2.1:51000")
         $addr  = Http::clientOf($addr, implode(', ', $fwd));   // (behind another trusted proxy, the client before it)

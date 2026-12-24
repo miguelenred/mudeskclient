@@ -78,6 +78,8 @@ try {
         $dataArg = @('-DataDir', $Matches[1].Replace('\\', '\').Replace('/', '\'))
     }
     if ($cfg -match '(?m)^(?!\s*(//|#|\*|/\*)).*[''"]proxy_secret[''"]\s*=>\s*[''"][^''"]') { Stop-With (T 'config.php tiene proxy_secret, que la regla del servidor web tiene que enviar: instálalo como dice docs\es\WEBSOCKET.md, apartado 4.' 'config.php has proxy_secret, which the web server''s rule must send: install it as docs\WEBSOCKET.md says, section 4.') }
+    $dataDir = if ($dataArg) { $dataArg[1] } else { Join-Path $root 'data' }
+    if (Test-Path -LiteralPath (Join-Path $dataDir 'run\proxy-asked-service')) { Stop-With (T 'La regla del servidor web tiene que enviar el texto de data\proxy-service.php, que ya se le pide: instálalo como dice docs\es\WEBSOCKET.md, apartado 4, o borra data\run\proxy-asked-service y vuelve a abrir este instalador.' 'The web server''s rule must send the text of data\proxy-service.php, already asked of it: install it as docs\WEBSOCKET.md says, section 4, or delete data\run\proxy-asked-service and open this installer again.') }
     if ($cfg -match '(?m)^(?!\s*(//|#|\*|/\*)).*[''"]websocket[''"]\s*=>\s*false') { Stop-With (T "config.php tiene 'websocket' => false, que apaga el servicio: quita esa línea y vuelve a abrir este instalador." "config.php has 'websocket' => false, which turns the service off: remove that line and open this installer again.") }
 
     $iisApp = $null

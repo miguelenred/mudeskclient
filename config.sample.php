@@ -35,10 +35,11 @@ return [
     // address and get past the allowed clients and the sign-in locks.
     // 'trusted_proxies' => ['127.0.0.1'],
 
-    // A long random text those proxies (and the web server in front of the WebSocket service) send as the X-MuDesk-Proxy
-    // header: then X-Forwarded-For / X-Forwarded-Proto are believed only on requests that carry it. Set it where others sign
-    // in or run programs (a Remote Desktop server): any of their programs could connect as the proxy (docs/HOSTING.md). It
-    // only helps while they cannot read it, here or in the proxy's configuration. Not in the Docker image or the LXC
+    // The text those proxies (and the web server in front of the WebSocket service) send as the X-MuDesk-Proxy header: then
+    // X-Forwarded-For / X-Forwarded-Proto are believed only on requests that carry it. Not needed: one is made for them in
+    // data/proxy-site.php (and data/proxy-service.php), to put in their rules where others sign in or run programs (a Remote
+    // Desktop server): any of their programs could connect as the proxy (docs/HOSTING.md). One set here, a long random text,
+    // is used instead, always asked for. It only helps while they cannot read it, here or in the proxy's configuration. Not in the Docker image or the LXC
     // container: no one else signs in there, and their web server does not send it.
     // 'proxy_secret' => 'a long random text',
 

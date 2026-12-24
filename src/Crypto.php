@@ -17,7 +17,8 @@ final class Crypto
      */
     private const KDF_ITER = 600000;
 
-    private const KEY_HEAD = "<?php exit; ?>\n";
+    /** What a file of the data folder with something secret starts with: PHP shows nothing even if the folder were served */
+    public const KEY_HEAD = "<?php exit; ?>\n";
 
     private static ?string $appKey = null;
 

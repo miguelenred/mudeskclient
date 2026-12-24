@@ -2,7 +2,7 @@
 // MuDeskClient - https://miguelenred.es/mudeskclient - Apache License 2.0
 declare(strict_types=1);
 
-use MuDesk\{Access, Audit, Auth, Connections, Crypto, Groups, Http, Maintenance, Oidc, RdGateway, Recording, Sessions, Settings, Setup, Text, Totp, Users, WebAuthn, WindowsLogin};
+use MuDesk\{Access, Audit, Auth, Connections, Crypto, Groups, Http, Maintenance, Oidc, ProxySecret, RdGateway, Recording, Sessions, Settings, Setup, Text, Totp, Users, WebAuthn, WindowsLogin};
 use MuDesk\Rdp\{Trace, Transport};
 
 require __DIR__ . '/../src/bootstrap.php';
@@ -58,7 +58,11 @@ function state(): never
         Auth::setupCode();
     }
     $u = Auth::user();
-    ($u['role'] ?? '') === 'admin' && RdGateway::learn();   // (this page's address, one of the organisation's own for the .rdp files signed)
+    if (($u['role'] ?? '') === 'admin') {
+        RdGateway::learn();                  // (this page's address, one of the organisation's own for the .rdp files signed)
+        ProxySecret::text('site');           // (the proxies' texts made, for whoever puts them in their rules)
+        ProxySecret::text('service');
+    }
     Http::json([
         'setup'   => Users::all() === [],
         'csrf'    => Auth::csrf(),
@@ -82,7 +86,8 @@ function state(): never
                      // (a local user who may link their account to the single sign-on provider's: the profile offers it)
                      'oidc_link' => Oidc::linkable($u) ? Oidc::label() : null]
                      + ($u['role'] === 'admin' ? ['targets_all' => Settings::get('targets')['mode'] === 'all',   // warned in the panel
-                        'proxy_undeclared' => Http::undeclaredProxy(),   // (a proxy on this machine not in trusted_proxies)
+                        // (a proxy on this machine not in trusted_proxies; one that is, but does not say its secret)
+                        'proxy_undeclared' => Http::undeclaredProxy() && !Http::unvouchedProxy(), 'proxy_unvouched' => Http::unvouchedProxy(),
                         'check_php' => is_file(__DIR__ . '/check.php')] : []),   // the hosting diagnostics left in the web root
         'previous' => $u === null ? null : Auth::takePrevious(),   // right after signing in: last sign-in and failures since
         'session'  => $u === null ? null : ['idle' => Settings::get('session_idle_minutes') * 60, 'max' => Auth::maxLeft()],   // when it expires

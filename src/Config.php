@@ -29,7 +29,8 @@ final class Config
             'data_dir'         => dirname(__DIR__) . '/data',
             'trusted_proxies'  => [],     // IPs whose X-Forwarded-For is trusted
             // a text the proxies send as X-MuDesk-Proxy (the one in front of the WebSocket service, those in trusted_proxies):
-            // then X-Forwarded-For and X-Forwarded-Proto are believed only with it (see Http::proxyVouched). '': not asked
+            // then X-Forwarded-For and X-Forwarded-Proto are believed only with it. '': those made here, asked for once each
+            // has come (see ProxySecret)
             'proxy_secret'     => '',
             'force_https'      => true,   // refuse plain HTTP (except localhost)
             // a computer or gateway never seen confirmed by the user (its fingerprints shown) before anything is sent to it;

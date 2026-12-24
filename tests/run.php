@@ -577,20 +577,20 @@ $kfGot[] = [str_contains($kfPub, 'BEGIN PUBLIC KEY'), count(glob("$kf/data/audit
 array_map('unlink', glob("$kf/data/secret.php*") ?: []);
 $kfProcs = $kfOut = [];
 foreach (range(1, 4) as $i) {
-    $kfProcs[] = proc_open([PHP_BINARY, '-r', 'require $argv[1]; MuDesk\Config::load($argv[2]); echo bin2hex(MuDesk\Crypto::appKey());',
+    $kfProcs[] = proc_open([PHP_BINARY, '-r', 'require $argv[1]; MuDesk\Config::load($argv[2]); echo bin2hex(MuDesk\Crypto::appKey()), MuDesk\ProxySecret::text("site");',
         __DIR__ . '/../src/bootstrap.php', "$kf/config.php"], [1 => ['pipe', 'w'], 2 => ['pipe', 'w']], $kfPipes);
     $kfOut[] = $kfPipes[1];
 }
 $kfKeys = array_map(static fn($o) => stream_get_contents($o), $kfOut);
 array_map('proc_close', $kfProcs);
-$kfGot[] = [count(array_unique($kfKeys)), strlen($kfKeys[0]), glob("$kf/data/*.tmp") ?: []];
+$kfGot[] = [count(array_unique($kfKeys)), strlen($kfKeys[0]), (string)substr($kfKeys[0], 64) === MuDesk\ProxySecret::text('site'), glob("$kf/data/*.tmp") ?: []];
 MuDesk\Config::load("$tmp/config.php");
 MuDesk\Crypto::forgetAppKey();
 check('key files: never seen empty or cut; one left so made again while nothing needs it, else it stops naming what does', $kfGot, [
     ['key', 1, 60], ['key', 1, 60], ['key', true],
     [array_map(static fn($w) => "Data file secret.php damaged (needed by $w): restore it from a backup", ['the audit', 'session recordings', 'two-step codes', 'the OIDC secret',
         'the key that signs the .rdp files']), 0],
-    ['Invalid secret.key', false], [true, 1], [1, 64, []]]);
+    ['Invalid secret.key', false], [true, 1], [1, 112, true, []]]);
 // audit: daily files, chain, tamper detection, migration of monthly files, search. Nothing purged meanwhile: log() purges
 // once in 500 lines, and the day of 2020 is older than the retention (it went now and then, and the test failed at GitHub)
 MuDesk\Settings::save(['audit_retention_days' => 0]);
@@ -10326,7 +10326,7 @@ $tpText = array_map(static function (mixed $secret) use ($tmp): array {
     file_put_contents("$tmp/tp3.php", '<?php return ["data_dir" => ' . var_export("$tmp/data", true) . ', "proxy_secret" => ' . var_export($secret, true) . '];');
     MuDesk\Config::load("$tmp/tp3.php");
     $head = (string)MuDesk\RdGateway::proxyHead("RDG_OUT_DATA /remoteDesktopGateway/ HTTP/1.1\r\nHost: gw.example.com", '192.0.2.7')[0];
-    return [MuDesk\Config::get('proxy_secret'), substr_count($head, "\n"), MuDesk\Http::proxyVouched('')];
+    return [MuDesk\Config::get('proxy_secret'), substr_count($head, "\n"), MuDesk\ProxySecret::vouched('', '10.0.0.1')];
 }, ["abc-123\r\n", "abc\r\nX-Real-IP: 1.2.3.4", "\ta\tb ", 12345678, " \n", ['abc'], '', null]);
 MuDesk\Config::load("$tmp/config.php");
 check('client address: proxy_secret as a header carries it: no line ends, a number as its digits; one of spaces only or that is no text, matched by none',
@@ -10356,6 +10356,50 @@ check('client address behind trusted proxies: the right-most hop that is not one
               'fe80::89cc:4045:f251:9baf', '2001:db8::5', '192.0.2.7', 'fe80::1', '198.51.100.9', '2001:db8::9', '198.51.100.4',
               '[not:an:address]x', '192.0.2.1:99999999', '[::1]%x]']);
 unset($tpArr);
+// ... without proxy_secret, the texts made in the data folder: each proxy asked for its own only once it has said it (before,
+// believed by its address alone, as without any), the others as they were; never by what someone who is no proxy says. The
+// service has another one: what a web server passes on from a proxy before it does not make the service ask for it
+$psDir = "$tmp/ps";
+mkdir("$psDir/data", 0700, true);
+file_put_contents("$psDir/config.php", '<?php return ["data_dir" => ' . var_export("$psDir/data", true) . ', "trusted_proxies" => ["10.0.0.1", "10.0.0.2", "2001:db8::a", "127.0.0.1"]];');
+MuDesk\Config::load("$psDir/config.php");
+$psMarks = static fn(): array => array_map(static fn(string $f): string => substr(basename($f), 12), glob("$psDir/data/run/proxy-asked-*") ?: []);
+$psHead  = static fn(): int => substr_count((string)MuDesk\RdGateway::proxyHead("RDG_OUT_DATA /remoteDesktopGateway/ HTTP/1.1\r\nHost: gw.example.com", '192.0.2.7')[0], 'X-MuDesk-Proxy: ' . MuDesk\ProxySecret::text('service') . "\r\n");
+$psNo    = $tpSec('10.0.0.1', null);
+[$psSite, $psSvc] = [MuDesk\ProxySecret::text('10.0.0.1'), MuDesk\ProxySecret::text('service')];
+$psBad   = ['no-es', substr($psSite, 0, -1), "$psSite, $psSite", "$psSite ", strtoupper($psSite), $psSvc, str_repeat($psSite, 2000), '0', ''];
+$psSeen  = [[$psNo, preg_match('/^[0-9a-f]{48}$/D', $psSite), $psSite === $psSvc, $psSite === trim(explode("\n", (string)file_get_contents("$psDir/data/proxy-site.php"))[1])],
+    [array_unique(array_map(static fn(string $s): array => $tpSec('10.0.0.1', $s), $psBad), SORT_REGULAR), $tpSec('203.0.113.66', $psSite), $tpWs($psSite), $psHead(), $psMarks()]];
+$psSeen[] = [$tpSec('10.0.0.1', $psSite), $psMarks(), array_unique(array_map(static fn(string $s): array => $tpSec('10.0.0.1', $s), $psBad), SORT_REGULAR),
+    $tpSec('10.0.0.1', null), MuDesk\Http::unvouchedProxy(), $tpSec('10.0.0.1', $psSite), MuDesk\Http::unvouchedProxy(), $tpSec('10.0.0.2', null), MuDesk\Http::unvouchedProxy(), $tpWs(null)];
+$_SERVER = ['REMOTE_ADDR' => '10.0.0.1'];
+$psSeen[] = [MuDesk\Http::unvouchedProxy(), $tpSec('2001:DB8::A', $psSite), $tpWs($psSvc), $psMarks(), $tpWs(null), $tpWs($psSite), $tpWs($psSvc), $psHead()];
+unlink("$psDir/data/run/proxy-asked-10.0.0.1");
+$psSeen[] = [$tpSec('10.0.0.1', null), $tpSec('2001:db8::a', null), MuDesk\Backup::allowed('proxy-site.php'), MuDesk\Backup::allowed('proxy-service.php'),
+    here(PHP_OS_FAMILY !== 'Windows', 'Windows has no such modes', 'the proxies\' texts readable by the server\'s account only') ? fileperms("$psDir/data/proxy-site.php") & 0777 : 0600];
+// (the page that asks for HTTPS says it, to whoever comes through a proxy that does not say its text any more)
+$psPage = static function (array $more) use ($psDir): string {
+    $p = proc_open([PHP_BINARY, '-r', 'require $argv[1]; MuDesk\Config::load($argv[2]); $_SERVER = json_decode($argv[3], true); MuDesk\Http::guard();', __DIR__ . '/../src/bootstrap.php', "$psDir/config.php",
+        json_encode($more + ['REMOTE_ADDR' => '2001:db8::a'])], [1 => ['pipe', 'w'], 2 => ['pipe', 'w']], $pipes);
+    $said = trim(stream_get_contents($pipes[2]));
+    proc_close($p);
+    return $said;
+};
+$psSeen[] = [$psPage(['HTTP_X_FORWARDED_PROTO' => 'https']), $psPage(['HTTP_X_FORWARDED_PROTO' => 'http', 'HTTP_X_MUDESK_PROXY' => $psSite]), $psPage([])];
+// (one in config.php: always asked for, and it is that one)
+file_put_contents("$psDir/set.php", '<?php return ["data_dir" => ' . var_export("$psDir/data", true) . ', "trusted_proxies" => ["10.0.0.2"], "proxy_secret" => "proxy-secret-0123456789"];');
+MuDesk\Config::load("$psDir/set.php");
+$psSeen[] = [$tpSec('10.0.0.2', $psSite), $tpSec('10.0.0.2', null), $tpSec('10.0.0.2', 'proxy-secret-0123456789'), $psHead()];
+$_SERVER = $tpKeep;
+MuDesk\Config::load("$tmp/config.php");
+check('client address: a proxy asked for its text, made in the data folder, once it has said it: each one its own, the WebSocket service\'s another; no other value nor anyone else makes it asked for; its mark deleted, not asked again; not in a backup; config.php\'s before them',
+    $psSeen, [[['198.51.100.9', true], 1, false, true],
+    [[['198.51.100.9', true]], ['203.0.113.66', false], ['198.51.100.9', 'on'], 0, []],
+    [['198.51.100.9', true], ['10.0.0.1'], [['10.0.0.1', false]], ['10.0.0.1', false], true, ['198.51.100.9', true], false, ['198.51.100.9', true], false, ['198.51.100.9', 'on']],
+    [false, ['198.51.100.9', true], ['198.51.100.9', 'on'], ['10.0.0.1', '2001-db8--a', 'service'], ['127.0.0.1', ''], ['127.0.0.1', ''], ['198.51.100.9', 'on'], 1],
+    [['198.51.100.9', true], ['2001:db8::a', false], false, false, 0600],
+    ['MuDeskClient: proxy_secret', 'MuDeskClient: https', 'MuDeskClient: https'],
+    [['10.0.0.2', false], ['10.0.0.2', false], ['198.51.100.9', true], 1]]);
 // the WebSocket service's request: a cookie named twice taken as PHP takes it for the web server's requests, the first one
 // (before, the last: a cookie a sibling site planted after the page's own was taken there and not here)
 // (with the tests' own data folder: before 1.6.0 that of config.php, where its session left a secret.php)
@@ -18308,7 +18352,7 @@ check('error page: an exception or a fatal error (out of memory) gives our page,
     $s6, $b6, str_contains($log, 'secret detail'), str_contains($log, 'Allowed memory size')],
     [500, true, false, 500, true, false, 500, '{"error":"internal"}', true, true]);
 $texts = [];
-foreach (['data_dir', 'tmp_dir', 'php', 'https', 'client_ip', 'config_proxies', 'internal', 'other'] as $k) {
+foreach (['data_dir', 'tmp_dir', 'php', 'https', 'proxy_secret', 'client_ip', 'config_proxies', 'internal', 'other'] as $k) {
     foreach (['es', 'en'] as $l) {
         $h         = MuDesk\ErrorPage::html(403, $k, $l);
         $texts[]   = preg_match('#^<!doctype html><html lang="' . $l . '">.*<h1>[^<]+</h1><p>[^<]+</p><p class="muted">[^<]+</p>#', $h) === 1;
@@ -18316,7 +18360,7 @@ foreach (['data_dir', 'tmp_dir', 'php', 'https', 'client_ip', 'config_proxies', 
     }
 }
 check('error page: every error in both languages; "try again" only where reloading can help', [array_unique($texts), $retries],
-    [[true], [true, true, false, false, true, true, false, false, false, false, false, false, true, true, true, true]]);
+    [[true], [true, true, false, false, true, true, false, false, false, false, false, false, false, false, true, true, true, true]]);
 // ... and it needs nothing written for PHP 8 to say that the PHP is too old (before, it loaded Http, which an older PHP cannot
 // read: that page ended with a parse error); here, in a PHP of its own, which classes it loads
 $epCode = 'spl_autoload_register(static function (string $c): void { echo $c, "\n"; require ' . var_export(__DIR__ . '/../src/', true)

@@ -18,20 +18,7 @@ final class Http
 
     public static function clientIp(): string
     {
-        return self::clientOf((string)($_SERVER['REMOTE_ADDR'] ?? '0.0.0.0'),
-            self::proxyVouched((string)($_SERVER['HTTP_X_MUDESK_PROXY'] ?? '')) ? (string)($_SERVER['HTTP_X_FORWARDED_FOR'] ?? '') : '');
-    }
-
-    /**
-     * Whether a request's proxy said config.php's proxy_secret ($given: its X-MuDesk-Proxy header); always, when none is set.
-     * With one, X-Forwarded-For and X-Forwarded-Proto are believed only on requests that say it. Without, any program of a
-     * trusted proxy's computer (a user of a Remote Desktop server where the proxy is this same computer, say) could send them
-     * as the proxy: any address, past the allowed clients and the sign-in locks, and "HTTPS".
-     */
-    public static function proxyVouched(string $given): bool
-    {
-        $s = (string)Config::get('proxy_secret');
-        return $s === '' || hash_equals($s, $given);
+        return self::clientOf((string)($_SERVER['REMOTE_ADDR'] ?? '0.0.0.0'), self::fromProxy() ? (string)($_SERVER['HTTP_X_FORWARDED_FOR'] ?? '') : '');
     }
 
     /**
@@ -128,11 +115,34 @@ final class Http
         return in_array($from, ['127.0.0.1', '::1'], true) && !empty($_SERVER['HTTP_X_FORWARDED_FOR']) && !self::fromProxy();
     }
 
-    /** Whether the request came from a trusted proxy (its address compared as an address, however it is written). */
+    /**
+     * Whether the request came from a trusted proxy: its address (compared as an address, however it is written) and, when it
+     * is asked for, its text (ProxySecret): looked at once a request, which asks this often and must not be HTTPS at its
+     * start and plain HTTP at its end.
+     */
     private static function fromProxy(): bool
     {
-        return in_array(self::canon($_SERVER['REMOTE_ADDR'] ?? ''), (array)Config::get('trusted_proxies'), true)
-            && self::proxyVouched((string)($_SERVER['HTTP_X_MUDESK_PROXY'] ?? ''));
+        static $of = null, $vouched = false;
+        $ip = self::canon($_SERVER['REMOTE_ADDR'] ?? '');
+        if (!in_array($ip, (array)Config::get('trusted_proxies'), true)) {
+            return false;
+        }
+        $now = [$_SERVER['REQUEST_TIME_FLOAT'] ?? null, $ip, (string)($_SERVER['HTTP_X_MUDESK_PROXY'] ?? ''), Config::get('proxy_secret')];
+        if ($now[0] === null || $now !== $of) {
+            [$of, $vouched] = [$now, ProxySecret::vouched($now[2], $ip)];
+        }
+        return $vouched;
+    }
+
+    /**
+     * Whether it came from a proxy of trusted_proxies that does not say its text, once it is asked for (ProxySecret): all its
+     * clients count as that proxy, and what it says of HTTPS is not believed. Said to administrators in the panel, or by the
+     * page that asks for HTTPS.
+     */
+    public static function unvouchedProxy(): bool
+    {
+        return in_array(self::canon($_SERVER['REMOTE_ADDR'] ?? ''), (array)Config::get('trusted_proxies'), true) && !self::fromProxy()
+            && (!empty($_SERVER['HTTP_X_FORWARDED_FOR']) || !empty($_SERVER['HTTP_X_FORWARDED_PROTO']));
     }
 
     /**
@@ -226,7 +236,7 @@ final class Http
         $local = in_array($_SERVER['REMOTE_ADDR'] ?? '', ['127.0.0.1', '::1'], true) && !self::fromProxy();
         if (Config::get('force_https') && !self::isHttps() && !$local) {
             Audit::refused('access_denied', ['reason' => 'http_not_https', 'uri' => self::uri()]);
-            ErrorPage::send(403, 'https');
+            ErrorPage::send(403, self::unvouchedProxy() ? 'proxy_secret' : 'https');
         }
         if (!Access::clientAllowed(self::clientIp())) {
             Audit::refused('access_denied', ['reason' => 'client_ip_not_allowed', 'uri' => self::uri()]);

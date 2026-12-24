@@ -10,7 +10,7 @@ declare(strict_types=1);
  * It takes TLS on gateway_tls's address (0.0.0.0:8443 when not given) with the site's certificate, reads each request's
  * head (the gateway's path only), and passes it to the WebSocket service as the web server in front of it would: the
  * client's own forwarding headers dropped (this is the first proxy: they are its word), X-Forwarded-For with the client's
- * address, X-Forwarded-Proto https and, with proxy_secret, X-MuDesk-Proxy. Then it relays the bytes both ways, and the
+ * address, X-Forwarded-Proto https and, once the service asks for it, X-MuDesk-Proxy. Then it relays the bytes both ways, and the
  * service does everything else as for any web server in front (RdGateway: the identifier, the tunnel, the audit). A
  * connection carries one request, or two: the older transport's sign-in (answered by the service, which then reads the
  * same connection's next request), and the one after it, whose head is passed on the same way (before 1.6.0 was

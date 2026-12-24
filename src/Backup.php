@@ -24,8 +24,6 @@ final class Backup
     private const CHUNK = 1048576, ROUNDS = 400000, ROUNDS_MAX = 5000000;
     private const DIRS = ['connections', 'hosts', 'audit', 'files', 'recordings'];
     private const KEYS = ['secret.php', 'audit-key.php'];
-    /** What a key file starts with (as Crypto and Audit write them): PHP shows nothing even if the data folder were served */
-    private const KEY_HEAD = "<?php exit; ?>\n";
     // (rdg.json: the gateway's identifiers; brought back, one revoked after the copy was made would open again;
     // sessionlimit.json: the new web sessions of each address this hour, as ratelimit.json)
     private const SKIP = ['ratelimit.json', 'auditlimit.json', 'sessionlimit.json', 'tls.json', 'rdg.json'];
@@ -419,8 +417,8 @@ final class Backup
                 } elseif ($take > 0 && @fwrite($out, substr($pending, 0, $take)) !== $take) {
                     return $fail('backup_restore');      // (the disk full: before, taken as read, and put in place cut short)
                 }
-                if (in_array($rec[0], self::KEYS, true) && strlen($rec[2]) < strlen(self::KEY_HEAD)) {   // (its start: see below)
-                    $rec[2] .= substr($pending, 0, min($take, strlen(self::KEY_HEAD) - strlen($rec[2])));
+                if (in_array($rec[0], self::KEYS, true) && strlen($rec[2]) < strlen(Crypto::KEY_HEAD)) {   // (its start: see below)
+                    $rec[2] .= substr($pending, 0, min($take, strlen(Crypto::KEY_HEAD) - strlen($rec[2])));
                 }
                 $pending = (string)substr($pending, $take);
                 $rec[1] -= $take;
@@ -446,7 +444,7 @@ final class Backup
                     }
                     // a key file only behind the exit that keeps PHP from running or showing it (KEY_HEAD). Before, a backup
                     // made by hand could put any PHP in its place
-                    if (in_array($rec[0], self::KEYS, true) && $rec[2] !== self::KEY_HEAD) {
+                    if (in_array($rec[0], self::KEYS, true) && $rec[2] !== Crypto::KEY_HEAD) {
                         return $fail('backup_damaged');
                     }
                 }

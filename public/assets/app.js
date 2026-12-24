@@ -512,7 +512,8 @@ function layout(active, content) {
       }), 'small')),
     h('main', { class: 'page' }, previousNotice(), admin && S.user.targets_all && h('p', { class: 'warn banner' }, t('targets_all_warn')),
       admin && S.user.check_php && h('p', { class: 'error banner' }, t('check_php_left')),   // (tools/check.php copied there)
-      admin && S.user.proxy_undeclared && h('p', { class: 'warn banner' }, t('proxy_undeclared_warn')), content),   // (Http::undeclaredProxy)
+      admin && S.user.proxy_undeclared && h('p', { class: 'warn banner' }, t('proxy_undeclared_warn')),   // (Http::undeclaredProxy)
+      admin && S.user.proxy_unvouched && h('p', { class: 'warn banner' }, t('proxy_unvouched_warn')), content),   // (Http::unvouchedProxy)
     h('footer', { class: 'project small' }, h('a', { href: 'https://miguelenred.es/mudeskclient', target: '_blank', rel: 'noopener' }, 'miguelenred.es/mudeskclient')));
 }
 

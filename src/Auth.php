@@ -639,7 +639,7 @@ final class Auth
             $tmp  = $file . '.' . bin2hex(random_bytes(4)) . '.tmp';
             $old  = umask(0077);
             try {
-                $ok = file_put_contents($tmp, "<?php exit; ?>\n" . $code . "\n") !== false;
+                $ok = file_put_contents($tmp, Crypto::KEY_HEAD . $code . "\n") !== false;
             } finally {
                 umask($old);
             }

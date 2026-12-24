@@ -41,6 +41,12 @@ final class ErrorPage
             'en' => ['A secure connection is required', 'For security, MuDeskClient only opens over https://.',
                 'Open this same address with https:// instead of http://.'],
         ],
+        'proxy_secret' => [
+            'es' => ['El proxy no se identifica', 'El proxy por el que has llegado a MuDeskClient no envía el texto que lo identifica: no se puede saber si la conexión es segura ni desde dónde entras.',
+                'Para el administrador: pon en la regla del proxy la cabecera X-MuDesk-Proxy con el texto de data/proxy-site.php (o, si está puesto, el proxy_secret de config.php). Para dejar de pedir el de data/proxy-site.php, borra los archivos data/run/proxy-asked-*. Está explicado en docs/es/HOSTING.md, «Proxy inverso / CDN».'],
+            'en' => ['The proxy does not identify itself', 'The proxy you reached MuDeskClient through does not send the text that identifies it: it cannot be known whether the connection is secure, or where you come from.',
+                'For the administrator: put the X-MuDesk-Proxy header in the proxy\'s rule, with the text of data/proxy-site.php (or, when it is set, proxy_secret in config.php). To stop asking for the one of data/proxy-site.php, delete the files data/run/proxy-asked-*. It is explained in docs/HOSTING.md, “Reverse proxy / CDN”.'],
+        ],
         'client_ip' => [
             'es' => ['Acceso no permitido', 'MuDeskClient no admite conexiones desde la dirección IP de este equipo.',
                 'Si necesitas entrar desde aquí, pide al administrador que la añada en Administración → Ajustes → IPs que pueden acceder a la web.'],

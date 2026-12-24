@@ -33,6 +33,7 @@ final class Browser
     public string $csrf = '';
     public string $lang = 'es';
     public string $at = '';       // the page's name the proxy says (X-Forwarded-Host), when it does not pass it on as Host
+    public string $text = '';     // the proxy's own text (X-MuDesk-Proxy), when it sends it
 
     public function __construct(public string $ip, public string $agent = 'TestBrowser/1')
     {
@@ -47,7 +48,7 @@ final class Browser
             'method' => 'POST', 'ignore_errors' => true,
             'header' => "Content-Type: application/json\r\nX-CSRF: {$this->csrf}\r\nX-Forwarded-For: {$this->ip}\r\nX-Forwarded-Proto: https\r\n"
                       . "User-Agent: {$this->agent}\r\nAccept-Language: {$this->lang}\r\n" . ($cookie !== '' ? "Cookie: $cookie\r\n" : '')
-                      . ($this->at !== '' ? "X-Forwarded-Host: {$this->at}\r\n" : ''),
+                      . ($this->at !== '' ? "X-Forwarded-Host: {$this->at}\r\n" : '') . ($this->text !== '' ? "X-MuDesk-Proxy: {$this->text}\r\n" : ''),
             'content' => json_encode(['action' => $action] + $data),
         ]]);
         $t    = microtime(true);
@@ -591,6 +592,30 @@ $s1->at  = '';
 check('.rdp files signed only at an address an administrator opened the page at: not at one a visitor or a user says', $seen === [[200, 200, 200], ['mudesk.example.com'],
     ['mudesk.example.com', true], ['evil.test', false], ['otra.example.com', false], ['mudesk.example.com'], ['mudesk.example.com', 'otra.example.com'],
     ['otra.example.com', true], ['evil.test', false], ['otra.example.com', 'mudesk.example.com']], json_encode($seen));
+
+// the proxy's own text, made in the data folder when an administrator signs in: once a request carries it, one without it is
+// that computer's own (its address, what it says of HTTPS not believed), and the page says so to administrators; a wrong one
+// does not make it asked for. Its mark deleted, as before
+$s1->api('admin.user.save', ['username' => 'eva', 'password' => $pass, 'role' => 'admin', 'enabled' => true]);
+$text = trim(explode("\n", (string)@file_get_contents("$data/proxy-site.php"))[1] ?? '');
+$mark = "$data/run/proxy-asked-127.0.0.1";
+$eva  = static function (string $said) use ($pass, $find): array {      // an administrator who comes in through the proxy: [said by the page, their address]
+    $b = new Browser('10.14.0.1');
+    $b->text = $said;
+    $b->api('state');
+    $b->api('login', ['username' => 'eva', 'password' => $pass]);
+    [, $j] = $b->api('state');
+    return [$j['user']['proxy_unvouched'] ?? null, $j['user']['proxy_undeclared'] ?? null, $find(['event' => 'login_ok', 'user' => 'eva'])[0]['ip'] ?? ''];
+};
+$seen     = [strlen($text), $eva(''), $eva("$text-no"), is_file($mark)];
+$s1->text = $text;
+array_push($seen, $eva($text), is_file($mark), $eva(''), $eva("$text-no"), $eva($text));
+@unlink($mark);
+$s1->text = '';
+$seen[]   = $eva('');
+check('the proxy\'s own text: asked for once it has come, then one without it is that computer\'s own and the page says so; its mark deleted, not asked for',
+    $seen === [48, [false, false, '10.14.0.1'], [false, false, '10.14.0.1'], false, [false, false, '10.14.0.1'], true, [true, false, '127.0.0.1'],
+    [true, false, '127.0.0.1'], [false, false, '10.14.0.1'], [false, false, '10.14.0.1']], json_encode($seen));
 
 // installable app: manifest linked from the page and served, its icons there
 $page     = (string)file_get_contents("$base/index.php", false, stream_context_create(['http' => ['header' => "X-Forwarded-Proto: https\r\n"]]));

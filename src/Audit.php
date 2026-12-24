@@ -22,7 +22,6 @@ final class Audit
     private const ANON_IP  = 100;                    // lines an hour about refused requests of someone not signed in, per address (see refused())
     private const ANON_ALL = 5000;                   // and from all addresses
     private const OMITTED  = 1 << 20;                // bytes an hour of whose were those left out, of each event and reason (see omitted())
-    private const KEY_HEAD = "<?php exit; ?>\n";      // data/audit-key.php: PHP shows nothing even if the folder were served
     /**
      * The longest line written (bytes; see fit()), a clipboard copy's file names as far as it holds them: far below the 1 MB
      * blocks the log is read back in. SEAL: what log() adds to its end, its own "h".
@@ -827,14 +826,14 @@ final class Audit
     {
         // made as the server key (Crypto::keyFile: never seen empty or cut); one found damaged is made again (only exports
         // signed before depend on it, and they can no longer be checked with it anyway)
-        $parse = static fn(string $c) => openssl_pkey_get_private(substr($c, strlen(self::KEY_HEAD)));
+        $parse = static fn(string $c) => openssl_pkey_get_private(substr($c, strlen(Crypto::KEY_HEAD)));
         $c     = Crypto::keyFile(Config::dir('audit-key.php'), static function (): string {
             $cnf = (string)tempnam(Config::dir('tmp'), 'cnf');
             $opt = ['private_key_type' => OPENSSL_KEYTYPE_RSA, 'private_key_bits' => 3072, 'config' => $cnf];
             $key = openssl_pkey_new($opt);
             $ok  = $key !== false && openssl_pkey_export($key, $pem, null, $opt);
             @unlink($cnf);
-            return $ok ? self::KEY_HEAD . $pem : throw new \RuntimeException('Cannot create the audit signing key (OpenSSL): ' . openssl_error_string());
+            return $ok ? Crypto::KEY_HEAD . $pem : throw new \RuntimeException('Cannot create the audit signing key (OpenSSL): ' . openssl_error_string());
         }, static fn(string $c): bool => $parse($c) !== false);
         return $parse($c) ?: throw new \RuntimeException('Invalid audit-key.php');
     }

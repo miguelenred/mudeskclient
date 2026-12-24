@@ -577,7 +577,7 @@ final class RdGateway
      * (tools/ws-tls.php) The head of a request for the gateway ($head: without its blank line) from $ip, as the WebSocket
      * service takes it from a web server in front: the client's own forwarding headers dropped (that port is the first
      * proxy: what they say is the client's word, however they are written), X-Forwarded-For with $ip, X-Forwarded-Proto
-     * https and, with proxy_secret, X-MuDesk-Proxy added. [that head, ''] or [null, the HTTP status it is refused with]:
+     * https and, once the service asks for it (ProxySecret), X-MuDesk-Proxy added. [that head, ''] or [null, the HTTP status it is refused with]:
      * 404 when it is not the gateway's path, 400 when it is no request's head (a line folded onto the one before, one that
      * is no header, a control character, more than 60 lines). The service reads the rest strictly itself (handshake()).
      *
@@ -604,7 +604,7 @@ final class RdGateway
                 $keep[] = $l;
             }
         }
-        $secret = (string)Config::get('proxy_secret');
+        $secret = ProxySecret::asked('service') ? ProxySecret::text('service') : '';
         array_push($keep, "X-Forwarded-For: $ip", 'X-Forwarded-Proto: https', ...($secret !== '' ? ["X-MuDesk-Proxy: $secret"] : []));
         return [$first . "\r\n" . implode("\r\n", $keep) . "\r\n\r\n", ''];
     }

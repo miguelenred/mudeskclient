@@ -17206,13 +17206,14 @@ $pgOddR2->describe(['mime' => [], 'w' => [], 'h' => null, 'sound' => []]);   // 
 restore_error_handler();
 $pgOddR2->close();
 // (its clock set to now before each look: the time a busy computer takes to write them is not the page's)
-$pgClock = new ReflectionProperty(MuDesk\Recording::class, 'rateT0');
+$pgPages = new ReflectionProperty(MuDesk\Recording::class, 'pages');
+$pgClock = static fn(string $ses) => $pgPages->setValue(null, [$ses => [microtime(true)] + $pgPages->getValue()[$ses]] + $pgPages->getValue());
 $pgRate  = MuDesk\Recording::start($pgRateId = MuDesk\Recording::newId(), ['kind' => 'video']);
 $pgRate->frame(MuDesk\Recording::VIDEO, str_repeat('v', 5 << 20));
-$pgClock->setValue($pgRate, microtime(true));
+$pgClock($pgRateId);
 $pgSlow = $pgRate->overRate();
 $pgRate->frame(MuDesk\Recording::VIDEO, str_repeat('v', 6 << 20));        // (11 MB in its first second: no video makes it)
-$pgClock->setValue($pgRate, microtime(true));
+$pgClock($pgRateId);
 $pgFast = $pgRate->overRate();
 $pgRate->close();
 $stRec  = MuDesk\Recording::newId();                            // one of the stream's frames does not take a video's
@@ -17235,17 +17236,24 @@ $pgSes = bin2hex(random_bytes(16));
 $pgA   = MuDesk\Recording::start($pgAId = MuDesk\Recording::newId(), ['kind' => 'video', 'sid' => $pgSes]);
 $pgA->frame(MuDesk\Recording::VIDEO, str_repeat('v', 9 << 20));
 $pgA->close();
+$pgT0 = $pgPages->getValue()[$pgSes][0];
 $pgB = MuDesk\Recording::start($pgBId = MuDesk\Recording::newId(), ['kind' => 'video', 'sid' => $pgSes]);
 $pgB->frame(MuDesk\Recording::VIDEO, str_repeat('v', 4 << 20));
-$pgC = MuDesk\Recording::start($pgCId = MuDesk\Recording::newId(), ['kind' => 'video', 'sid' => bin2hex(random_bytes(16))]);
+$pgC = MuDesk\Recording::start($pgCId = MuDesk\Recording::newId(), ['kind' => 'video', 'sid' => $pgSes2 = bin2hex(random_bytes(16))]);
 $pgC->frame(MuDesk\Recording::VIDEO, str_repeat('v', 4 << 20));
 // (the session's clock, from its first recording, kept by the next; then set to now, as above)
-$pgShared = $pgClock->getValue($pgB) === $pgClock->getValue($pgA) && $pgClock->getValue($pgC) !== $pgClock->getValue($pgA);
-$pgClock->setValue($pgB, microtime(true));
-$pgClock->setValue($pgC, microtime(true));
+$pgShared = $pgPages->getValue()[$pgSes][0] === $pgT0;
+$pgClock($pgSes);
+$pgClock($pgSes2);
 $pgSesSeen = [$pgB->overRate(), $pgC->overRate(), $pgShared];
 $pgB->close();
+// ... also two at once: one stopped whose rest is still coming (4 MB so far) and the next one, that takes 7 more
+$pgD = MuDesk\Recording::start($pgDId = MuDesk\Recording::newId(), ['kind' => 'video', 'sid' => $pgSes2]);
+$pgD->frame(MuDesk\Recording::VIDEO, str_repeat('v', 7 << 20));
+$pgClock($pgSes2);
+$pgSesSeen[] = [$pgC->overRate(), $pgD->overRate()];
 $pgC->close();
+$pgD->close();
 // ... and what a user's may take together (config.php record_user_max_mb, here 1): past it, no new one for that user
 $pgCfg  = new ReflectionProperty(MuDesk\Config::class, 'c');
 $pgCfg0 = $pgCfg->getValue();
@@ -17258,11 +17266,11 @@ $pgV = MuDesk\Recording::start($pgVId = MuDesk\Recording::newId(), ['kind' => 'v
 $pgSesSeen[] = $pgV !== null;
 $pgV?->close();
 $pgCfg->setValue(null, $pgCfg0);
-foreach ([$pgAId, $pgBId, $pgCId, $pgUId, $pgVId] as $pgX) {
+foreach ([$pgAId, $pgBId, $pgCId, $pgDId, $pgUId, $pgVId] as $pgX) {
     @unlink("$tmp/data/recordings/$pgX.rec");
     @unlink("$tmp/data/recordings/$pgX.json");
 }
-check('recording made in the page: its rate counted over all those of its session (their clock from its first); past what its user\'s may take, none more', $pgSesSeen, [true, false, true, null, true]);
+check('recording made in the page: its rate counted over all those of its session (their clock from its first), also two at once; past what its user\'s may take, none more', $pgSesSeen, [true, false, true, [true, true], null, true]);
 // a recording made in the page stops once what its user's take together reaches config.php record_user_max_mb (here 2):
 // looked at as it grows, it ends there, whole up to it, said in its details; the next one of that user does not start.
 // Before, only when one started: one already running went on past it for as long as its session lasted
@@ -18355,10 +18363,41 @@ MuDesk\Sessions::send($rsSid2, $rsPiece(4, 2, 0, 'P2'));
 $rsGap     = $rsWait(static fn() => isset(MuDesk\Recording::info($rsRec4)['ended']));
 $rsInfo4   = MuDesk\Recording::info($rsRec4);
 $rsVideo4  = array_map(static fn(array $f): string => $f[1], $rsFrames($rsRec4));
+// ... another one started while the rest of the one before is still to come: both kept whole, each piece in its own (before,
+// the first one was closed as it was, and its rest left out). And one stopped after another whose rest never comes: 16 of
+// them wait, the oldest closed as it is
+$rsOnOff = static function (string $before, ?string $first, int $gen) use ($rsSid2, $rsWait, $rsNewRec, $rsFrames, $rsPiece): string {   // one started and stopped, its first piece there
+    MuDesk\Sessions::record($rsSid2, true, 'webadmin', true);
+    $rsWait(static fn() => (MuDesk\Sessions::info($rsSid2)['record_by'] ?? null) === 'admin');
+    $id = $rsNewRec($before);
+    if ($first !== null) {
+        MuDesk\Sessions::send($rsSid2, $rsPiece($gen, 0, 1, $first, ['mime' => 'video/webm', 'w' => 800, 'h' => 600, 'sound' => false]));
+        $rsWait(static fn() => $rsFrames($id) !== []);
+    }
+    MuDesk\Sessions::record($rsSid2, false, 'webadmin', true);
+    $rsWait(static fn() => empty(MuDesk\Sessions::info($rsSid2)['record']));
+    return $id;
+};
+$rsRec6  = $rsOnOff($rsRec4, 'S0', 5);
+$rsRec7  = $rsOnOff($rsRec6, 'T0', 6);
+$rsBoth  = [isset(MuDesk\Recording::info($rsRec6)['ended']), isset(MuDesk\Recording::info($rsRec7)['ended'])];
+foreach ([[5, 1, 0, 'S1'], [6, 1, 0, 'T1'], [5, 2, 2, 'S2'], [6, 2, 2, 'T2']] as $a) {
+    MuDesk\Sessions::send($rsSid2, $rsPiece(...$a));
+}
+$rsBoth[] = $rsWait(static fn() => isset(MuDesk\Recording::info($rsRec6)['ended'], MuDesk\Recording::info($rsRec7)['ended']));
+foreach ([$rsRec6, $rsRec7] as $id) {
+    array_push($rsBoth, implode(array_map(static fn(array $f): string => $f[1], $rsFrames($id))), isset(MuDesk\Recording::info($id)['failed']));
+}
+$rsRec8 = $rsLastId = $rsOnOff($rsRec7, 'U0', 7);
+for ($gen = 8; $gen <= 23; $gen++) {
+    $rsOldest = isset(MuDesk\Recording::info($rsRec8)['ended']);          // (the last one looks before the 17th)
+    $rsLastId = $rsOnOff($rsLastId, null, $gen);
+}
+array_push($rsBoth, $rsOldest, $rsWait(static fn() => isset(MuDesk\Recording::info($rsRec8)['ended'])), MuDesk\Recording::info($rsRec8)['failed'] ?? null);
 // ... a page sending more than a video makes (24 MB in its first seconds: filling the disk): stopped, said why
 MuDesk\Sessions::record($rsSid2, true, 'webadmin', true);
 $rsWait(static fn() => (MuDesk\Sessions::info($rsSid2)['record_by'] ?? null) === 'admin');
-$rsRec5    = $rsNewRec($rsRec4);
+$rsRec5    = $rsNewRec($rsLastId);
 $rsBig = str_repeat('F', (4 << 20) - 200);
 // (4 MB at once until it stops: past 1 MB a second and 10 s more, counted from the session's first recording made in the
 // page, which on a busy computer started a while ago: always four more than that takes by then, for 90 s at most. Before,
@@ -18368,7 +18407,7 @@ for ($i = 0, $end = microtime(true) + 90; microtime(true) < $end && !isset(MuDes
         usleep(50000);
         continue;
     }
-    MuDesk\Sessions::send($rsSid2, $rsPiece(5, $i, $i === 0 ? 1 : 0, $rsBig, $i === 0 ? ['mime' => 'video/webm', 'w' => 8, 'h' => 8, 'sound' => false] : null));
+    MuDesk\Sessions::send($rsSid2, $rsPiece(24, $i, $i === 0 ? 1 : 0, $rsBig, $i === 0 ? ['mime' => 'video/webm', 'w' => 8, 'h' => 8, 'sound' => false] : null));
     $i++;
 }
 unset($rsBig);
@@ -18398,10 +18437,14 @@ check('recording in a session, made in the page: started at once (no new connect
     str_contains($rsLater, 'confirm ok') || str_contains($rsLater, 'x224')],
     ['confirm ok', true, true, true, true, true, true, true, true, ['33:AAAA', '33:BBBB', '33:CCCC'],
      [[true, 'admin', 1, null], [false, null, null, null], [true, 'owner', 2, null], [false, null, null, 'record_page'], [true, 'admin', 3, null],
-      [false, null, null, null], [true, 'admin', 4, null], [false, null, null, 'record_page'], [true, 'admin', 5, null], [false, null, null, 'record_page']],
+      [false, null, null, null], [true, 'admin', 4, null], [false, null, null, 'record_page'],
+      ...array_merge(...array_map(static fn(int $g): array => [[true, 'admin', $g, null], [false, null, null, null]], range(5, 23))),
+      [true, 'admin', 24, null], [false, null, null, 'record_page']],
      ['video', 'video/webm', 800, 600, true, $rsSid2, 'admin', 'webadmin', false],
      [$rsRec, 'webadmin', 'admin', $rsRec, 'webadmin', true, 32],
      [true, true, null, null, $rsRec2, 'record_page'], [true, true, 'webadmin', true, true, ['P0'], true, true], false], $rsWhy($rsSecond, $rsBody));
+check('recording in a session, made in the page: one started while the rest of the one before is still to come, both kept whole, each piece in its own; 16 stopped wait for their rest, the oldest closed as it is',
+    $rsBoth, [false, false, true, 'S0S1S2', false, 'T0T1T2', false, false, true, true]);
 MuDesk\Connections::delete($wu['id'], $rsConn['id']);
 
 // a computer that sends its data unsigned (Standard RDP Security's level "Low": whoever is in the network between can pass

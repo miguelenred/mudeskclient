@@ -115,7 +115,9 @@ const CAM_QUEUE = 30;                                    // the camera's H.264 p
 /** The desktop some monitors make: [left, top, right, bottom], where the server has them. */
 const layoutBox = (mons) => boundsOf(mons.map(({ vx = 0, vy = 0, w, h }) => [vx, vy, vx + w, vy + h]));
 /** The out-of-order lane: what waits to go, how many are out and their bytes (out: told by the worker, through the WebSocket service). */
-const newLane = () => ({ busy: 0, bytes: 0, out: [], cam: null, camQ: [], camKey: false, folder: [], rec: [], recOut: false, recWait: false });
+const newLane = () => ({ busy: 0, bytes: 0, out: [], cam: null, camQ: [], camKey: false, folder: [], rec: [], recOut: 0, recWait: false });   // (recOut: the recording whose piece is out)
+/** The number of the recording a piece is of (see PageRecorder). */
+const recOf = (m) => m[1] | (m[2] << 8);
 const REC_TRIES = 10;                                    // times a piece of it is sent (again with each next piece, about a second apart)
 const INPUT_RETRY = [50, 100, 200, 400, 800];            // ms before each new try of an input request that did not get there (1.55 s in all)
 const REFUSED = new Set([429, 503, 508]);                // answered without being run (a hosting's limit of processes at once, its own rate limit)
@@ -212,9 +214,8 @@ export class RdpSession {
     this.folder = null;                                  // LocalFolder: a folder of this computer shared in the session
     this.lane = newLane();
     this.recorder = null;                                // a recording started in the session, made in this page (pagerec.js)
-    this.recLeft = false;                                // one stopped whose last piece is not in the gateway yet
+    this.recEnds = new Map();                            // those stopped whose last piece is not in the gateway yet, by their number
     this.gwRecords = false;                              // the gateway records what the server draws (a connection always recorded)
-    this.recGen = 0;                                     // the last one's number
     this.#bindPointer(this.canvas, this.views[0]);
     this.#bindKeyboard(this.keyboard);
     this.#bindWindow();
@@ -241,8 +242,7 @@ export class RdpSession {
     clearTimeout(this.hushTimer);
     this.hushSince = 0;
     this.hushKeys = null;
-    this.recorder?.dispose();                            // (the gateway closes its recording with the session)
-    this.recorder = null;
+    this.#recDrop();                                     // (the gateway closes its recordings with the session)
     this.mic?.stop();
     this.cam?.stop();
     if (!this.worker && this.again) {                   // waiting to connect again: no stream to end, so it ends here (before,
@@ -271,8 +271,7 @@ export class RdpSession {
   /** The page is done with this session: its window listeners go, and its worker (no more memory held by the tab). */
   dispose() {
     this.disposed = true;                                // (never started again: see start)
-    this.recorder?.dispose();                            // (the page left the session: nothing more drawn, recorded or sent)
-    this.recorder = null;
+    this.#recDrop();                                     // (the page left the session: nothing more drawn, recorded or sent)
     this.leaveWindow?.abort();
     this.resizeObs?.disconnect();
     this.audio?.close?.();
@@ -451,13 +450,8 @@ export class RdpSession {
   #dropConnection() {
     clearTimeout(this.renewTimer);
     this.gwRecords = false;
-    if (this.recorder) {                                 // the gateway closed its recording with the session (a new one, connected
-      this.recorder.dispose();                           // again, is not recorded unless started again): no longer said
-      this.recorder = null;
-      this.recLeft = true;
-    }
-    this.#recSent();
     this.lane.rec = [];
+    this.#recDrop();
     this.mic?.stop();                                    // a new connection opens it again if a program there records
     this.cam?.stop();                                    // ... or uses the camera
     this.folder?.reset();                                // its open files went with the connection (the folder stays chosen)
@@ -479,7 +473,7 @@ export class RdpSession {
       if (this.stopped || !this.token) return;
       const now = Date.now();
       // (nor while files go through the clipboard or this computer's folder: before, a transfer was cut halfway)
-      if (this.recorder || this.recLeft || this.viewers > 0 || this.clipboard?.busy || this.folder?.busy) {   // (looked at again while the cut has not come)
+      if (this.recorder || this.recEnds.size || this.viewers > 0 || this.clipboard?.busy || this.folder?.busy) {   // (looked at again while the cut has not come)
         if (now < t0 + ms) this.renewTimer = setTimeout(look, 1000);
         return;
       }
@@ -660,23 +654,22 @@ export class RdpSession {
     // recording started in the session that could not be written
     if ('recording' in s && !this.replay) {
       this.recBy = s.record_by || null;
-      this.recLeft = !s.recording && !this.guest && (this.recorder ? !this.recorder.sentLast || this.#recWaits() : this.recLeft);
+      // one started in the session: made in this page, the gateway's number for it in record_video; stopped, it is kept until
+      // the rest is sent, also while the next one is made (before, that one took its place, and the rest was lost)
+      const next = !!s.recording && !!s.record_video && !this.guest && this.recorder?.gen !== s.record_video;
+      const was = next || !s.recording ? this.recorder : null;
+      if (was) {
+        this.recorder = null;
+        if (!was.sentLast || this.#recWaits(was.gen)) this.recEnds.set(was.gen, was);
+      }
       // (the end of one stopped for the upload, sent whole: said then, see #sendRec)
-      this.onRecording?.(!!s.recording, this.recBy, s.record_error === 'record_page' && this.recorder?.full ? null : s.record_error || null, this.recLeft);
-    }
-    // one started in the session: made in this page, the gateway's number for it in record_video; stopped, the rest sent
-    if ('recording' in s && !this.replay && !this.guest) {
-      if (s.recording && s.record_video && this.recorder?.gen !== s.record_video) {
-        this.recorder?.stop();
-        this.lane.rec = [];                              // (the gateway closed the one before: its pieces no longer taken)
-        this.recGen = s.record_video;
+      this.onRecording?.(!!s.recording, this.recBy, s.record_error === 'record_page' && was?.full ? null : s.record_error || null, !s.recording && this.recEnds.size > 0);
+      was?.stop();
+      if (next) {
         this.recorder = new PageRecorder({ session: this, gen: s.record_video, send: (m) => this.#sendRec(m), sound: !!(this.audio || this.mic) });
         this.recorder.start();
-      } else if (!s.recording) {
-        this.recorder?.stop();
-        this.recorder = null;
       }
-      this.gwRecords = !!s.recording && !this.recorder;
+      this.gwRecords = !!s.recording && !this.recorder && !this.guest;
     }
     if ('touch' in s) {                                // multitouch ready (or suspended, or gone): the fingers go as touch
       this.touchOn = !!s.touch && navigator.maxTouchPoints > 0 && !this.replay && !(this.guest && this.guest.mode !== 'control');
@@ -1524,7 +1517,7 @@ export class RdpSession {
    * place of an older one not sent yet.
    */
   /**
-   * A piece of the recording made in this page, on the out-of-order lane: one at a time, in order. More than REC_BACKLOG
+   * A piece of a recording made in this page, on the out-of-order lane: one at a time, in order. More than REC_BACKLOG
    * bytes waiting (an upload slower than the video): no more is recorded, its user told, and what waits still goes (before,
    * it was left out). The page says it records until all of it is there, as the gateway does.
    */
@@ -1540,22 +1533,38 @@ export class RdpSession {
     this.#lanePump();
   }
 
-  #recGiveUp() {
-    this.lane.rec = [];
-    if (this.recorder) this.recorder.abandon();          // (its REC_FAILED, the next piece: the gateway finds the gap and ends it)
-    else this.#recSent();
+  /** Recording gen's pieces cannot reach the gateway. */
+  #recGiveUp(gen) {
+    this.lane.rec = this.lane.rec.filter((m) => recOf(m) !== gen);
+    const r = this.recorder?.gen === gen ? this.recorder : this.recEnds.get(gen);
+    this.#recSent(gen);
+    r?.abandon();                                        // (its REC_FAILED, the next piece: the gateway finds the gap and ends it)
   }
 
-  #recWaits() { return this.lane.recOut || this.lane.rec.length > 0; }
+  /** Whether a piece of recording gen is out or waits to go. */
+  #recWaits(gen) { return this.lane.recOut === gen || this.lane.rec.some((m) => recOf(m) === gen); }
 
   /**
-   * Nothing is left to send of a recording that was stopped: no longer said. Before, it was as soon as it was stopped, with
-   * up to all of its video still to go, and its user, who is told not to close the session until then, lost it.
+   * Nothing is left to send of recording gen: if it was stopped, and no other is made or has something left, no longer said.
+   * Before, it was as soon as it was stopped, with up to all of its video still to go, and its user, who is told not to
+   * close the session until then, lost it.
    */
-  #recSent() {
-    if (!this.recLeft) return;
-    this.recLeft = false;
-    this.onRecording?.(false, null, null);
+  #recSent(gen) {
+    if (this.recEnds.delete(gen) && !this.recEnds.size && !this.recorder) this.onRecording?.(false, null, null);
+  }
+
+  /**
+   * The session is over, and the gateway closed its recordings with it (a new one, connected again, is not recorded unless
+   * started again): let go here, the one being made and those stopped that were still ending (up to some 10 s), and no
+   * longer said. Before, not those: their last pieces went to the session connected again, and ended its first recording,
+   * which has the same number.
+   */
+  #recDrop() {
+    const all = [this.recorder, ...this.recEnds.values()].filter(Boolean);
+    this.recorder = null;
+    this.recEnds.clear();
+    for (const r of all) r.dispose();
+    if (all.length) this.onRecording?.(false, null, null);
   }
 
   /**
@@ -1649,7 +1658,7 @@ export class RdpSession {
       if (payload === this.lane.cam) this.lane.cam = null;
       payload.gone?.();
       const rec = payload[0] === MSG.REC;
-      if (rec) this.lane.recOut = true;
+      if (rec) this.lane.recOut = recOf(payload);
       const body = new Uint8Array(payload.length + 4);
       new DataView(body.buffer).setUint32(0, LANE, true);
       body.set(payload, 4);
@@ -1680,12 +1689,11 @@ export class RdpSession {
           this.lane.busy--;
           this.lane.bytes -= payload.length;
           if (rec) {
-            this.lane.recOut = false;
-            // (one of the recording before, whose answer comes once another began: before, refused it gave that one up, and the
-            // last one said it sent, with its video still to go)
-            const old = (payload[1] | (payload[2] << 8)) !== this.recGen;
-            if (refused && !old) this.#recGiveUp();
-            else if (!again && !old && payload[7] & (REC_LAST | REC_FAILED)) this.#recSent();
+            this.lane.recOut = 0;
+            // (each answer is its own recording's: before, one of a recording stopped, refused once another began, gave that
+            // one up, and the last one said it sent, with its video still to go)
+            if (refused) this.#recGiveUp(recOf(payload));
+            else if (!again && payload[7] & (REC_LAST | REC_FAILED)) this.#recSent(recOf(payload));
             else if (again) {                            // (it waits ahead of the next ones: sent again with the next piece)
               this.lane.rec.unshift(payload);
               this.lane.recWait = true;

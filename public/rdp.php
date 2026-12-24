@@ -392,11 +392,14 @@ $drive   = null;
 $localDir = null;   // [name, read only]: a folder of this computer shared from the browser (see Rdpdr::addLocal)
 $cleaned = false;
 $bytesIn = $bytesOut = 0;                  // of the connections before this one (made again for guests)
-$recEnd  = null;                            // a recording made in the browser being stopped: how it ends, once its page sent the rest
-$cleanup = static function () use (&$cleaned, &$drive, &$rec, &$recEnd, $sess, $sid, $user, $clipBytes): void {
+$recs    = [];                              // the recordings made in the browser whose video is not all here yet (see $startRec)
+$cleanup = static function () use (&$cleaned, &$drive, &$rec, &$recs, $sess, $sid, $user, $clipBytes): void {
     if (!$cleaned) {
         $cleaned = true;
-        $rec?->close($recEnd ?? []);                           // what waits is written, its details completed
+        foreach ($recs as $r) {                                // what waits is written, their details completed
+            $r['rec']->close($r['end'] ?? []);
+        }
+        $rec?->close();
         $drive?->closeAll();                                   // the shared folder's files the server left open: closed, audited
         $drive?->removeLocal(false);                           // this computer's folder: its files still open audited
         $drive?->release();                                    // drive quota taken in advance and not used
@@ -1065,16 +1068,20 @@ try {
     // a recording started in the session (an administrator from the active sessions, or its user when allowed: see
     // api.php): made at once in the user's browser, of what its page shows and plays (no new connection: the stream's
     // frames cannot start halfway), the page told by its number ($recGen) and sending its video in numbered pieces on its
-    // out-of-order lane (message 22); stopped, the page sends what it has left, then it is closed. One the connection's or
-    // an administrator's is stopped only by an administrator.
-    $recGen   = 0;                           // the page's recordings in this session, the current one's number
-    $recNext  = 0;                           // the number of the piece of its video expected next
-    $closeRec = static function (bool $failed = false) use (&$rec, &$recBy, &$recEnd): void {
-        $rec?->close(($recEnd ?? []) + ($failed ? ['failed' => true] : []));
-        $rec = $recBy = $recEnd = null;
+    // out-of-order lane (message 22); stopped, the page sends what it has left, then it is closed, also while the next one
+    // is made (before, that one closed it as it was, and what it had left was lost). One the connection's or an
+    // administrator's is stopped only by an administrator.
+    // $recs, by their number: ['rec' => it, 'next' => the piece of its video expected next, 'end' => how it was stopped
+    // (null: being made, it is $rec)]
+    $recGen   = 0;                           // the page's recordings in this session, the last one's number
+    $closeRec = static function (int $gen, bool $failed) use (&$recs): void {
+        $recs[$gen]['rec']->close(($recs[$gen]['end'] ?? []) + ($failed ? ['failed' => true] : []));
+        unset($recs[$gen]);
     };
-    $startRec = static function (array $w) use (&$rec, &$recBy, &$recGen, &$recNext, &$recEnd, $closeRec, $sid, $user, $conn, $audit, $status, $area): void {
-        $recEnd !== null && $closeRec();     // one stopped whose page has not sent the rest yet: closed as it is
+    $startRec = static function (array $w) use (&$rec, &$recBy, &$recGen, &$recs, $closeRec, $sid, $user, $conn, $audit, $status, $area): void {
+        if (count($recs) >= 16) {            // (a page that never sends the rest: 16 stopped wait for it, the oldest closed as it is)
+            $closeRec(array_key_first($recs), true);
+        }
         Recording::cleanup();
         $id  = Recording::newId();
         $rec = Recording::start($id, ['sid' => $sid, 'uid' => $user['id'], 'user' => $user['username'], 'conn' => $conn['name'], 'host' => $conn['host'],
@@ -1084,23 +1091,27 @@ try {
             $status(['recording' => false, 'record_error' => 'record_failed']);
             return;
         }
-        [$recBy, $recGen, $recNext] = [$w['as'], $recGen % 65535 + 1, 0];
+        [$recBy, $recGen] = [$w['as'], $recGen % 65535 + 1];
+        $recs[$recGen] = ['rec' => $rec, 'next' => 0, 'end' => null];
         Audit::log('recording_start', $audit + ['rec' => $id, 'by' => $w['by'], 'as' => $w['as'], 'recording' => true], null, true);
         Sessions::recording($sid, $recBy);                 // (after its audit line: whoever sees it recorded finds that line)
         $status(['recording' => true, 'record_by' => $recBy, 'record_video' => $recGen, 'area' => $area()]);
     };
-    $stopRec = static function (string $by, bool $asAdmin, ?string $failed = null) use (&$rec, &$recBy, &$recEnd, $closeRec, $sid, $audit, $status): void {
-        if ($rec === null || $recEnd !== null || ($recBy !== 'owner' && !$asAdmin && $failed === null)) {
+    $stopRec = static function (string $by, bool $asAdmin, ?string $failed = null) use (&$rec, &$recBy, &$recGen, &$recs, $closeRec, $sid, $audit, $status): void {
+        if ($rec === null || ($recBy !== 'owner' && !$asAdmin && $failed === null)) {
             return;
         }
         Audit::log('recording_stop', $audit + ['rec' => $rec->sid, 'by' => $by, 'recording' => true] + ($failed !== null ? ['reason' => $failed] : []),
             null, $failed === null);
         Sessions::recording($sid, null);
         $status(['recording' => false] + ($failed !== null ? ['record_error' => $failed] : []));
-        $recEnd = ['stopped_by' => $by] + ($failed !== null ? ['failed' => true] : []);
-        if (!$rec->video || $failed !== null) {
-            $closeRec();                     // (the stream's frames: all of it is here already)
+        if (!$rec->video) {
+            $rec->close(['stopped_by' => $by] + ($failed !== null ? ['failed' => true] : []));   // (the stream's frames: all of it is here already)
+        } else {
+            $recs[$recGen]['end'] = ['stopped_by' => $by];
+            $failed !== null && $closeRec($recGen, true);
         }
+        $rec = $recBy = null;
     };
     $idle     = Settings::get('rdp_idle_minutes') * 60;
     $lastIn   = $lastBeat = time();
@@ -1191,10 +1202,10 @@ try {
                         $as = ($rw['as'] ?? '') === 'admin' ? 'admin' : 'owner';
                         if (empty($rw['on'])) {
                             $stopRec((string)($rw['by'] ?? ''), $as === 'admin');
-                        } elseif (($rec === null || $recEnd !== null || ($recBy === 'owner' && $as === 'admin')) && $rail === null) {   // (RemoteApp: its windows are no one picture)
+                        } elseif (($rec === null || ($recBy === 'owner' && $as === 'admin')) && $rail === null) {   // (RemoteApp: its windows are no one picture)
                             // (an administrator's while the user records: the user's ends, theirs starts, which only an
                             // administrator stops. Before, it was answered as started, and nothing was)
-                            $recBy === 'owner' && $recEnd === null && $stopRec((string)($rw['by'] ?? ''), true);
+                            $recBy === 'owner' && $stopRec((string)($rw['by'] ?? ''), true);
                             $startRec(['by' => (string)($rw['by'] ?? ''), 'as' => $as]);
                         }
                     }
@@ -1260,26 +1271,27 @@ try {
                 }
             } elseif ($type === 18) {               // camera: u8 its start (F_CAM), an H.264 or JPEG picture at the size it was told; nothing, it could not open it
                 $dvc->camData(substr($m, 1));
-            } elseif ($type === 22 && strlen($m) >= 8) {   // the page's recording: u16 its number, u32 the piece's, u8 flags, the video's next bytes
+            } elseif ($type === 22 && strlen($m) >= 8) {   // the page's recordings: u16 which one, u32 the piece's number, u8 flags, the video's next bytes
                 ['g' => $g, 'n' => $n, 'f' => $f] = unpack('vg/Vn/Cf', $m, 1);
-                if ($rec !== null && $rec->video && $g === $recGen && $n >= $recNext) {   // (one sent twice, or of a recording before: left out)
+                if (isset($recs[$g]) && $n >= $recs[$g]['next']) {   // (one sent twice, or of a recording closed: left out)
                     // a piece missing (lost on the way, or left out by a page that gave up): what comes after it cannot be
                     // read, so the recording ends there, whole up to it
-                    $gap = $n > $recNext;
+                    $of  = $recs[$g]['rec'];
+                    $gap = $n > $recs[$g]['next'];
                     if (!$gap) {
                         $o = 8;
                         if ($n === 0 && $f & 1 && strlen($m) >= 10) {   // the first: u16 length + JSON, what the page records
                             $o += 2 + unpack('v', $m, 8)[1];
-                            $rec->describe((array)json_decode(substr($m, 10, $o - 10), true));
+                            $of->describe((array)json_decode(substr($m, 10, $o - 10), true));
                         }
-                        $recNext = $n + 1;
-                        strlen($m) > $o && $rec->frame(Recording::VIDEO, substr($m, $o));
+                        $recs[$g]['next'] = $n + 1;
+                        strlen($m) > $o && $of->frame(Recording::VIDEO, substr($m, $o));
                     }
                     // ended: the rest after it was stopped (2); else the page cannot record or gave up (4), a piece missing,
                     // more than a video makes (a page filling the disk), or the page stopped on its own: stopped, said why
-                    $failed = $gap || $f & 4 || $rec->overRate();
+                    $failed = $gap || $f & 4 || $of->overRate();
                     if ($failed || $f & 2) {
-                        $recEnd !== null ? $closeRec($failed) : $stopRec('', true, 'record_page');
+                        $recs[$g]['end'] !== null ? $closeRec($g, $failed) : $stopRec('', true, 'record_page');
                     }
                 }
             } elseif ($type === 19 && strlen($m) >= 2 && strlen($m) <= 300) {   // this computer's folder: 1 shared (u8 read only + name), 0 no longer
@@ -1349,6 +1361,9 @@ try {
         $client->catchUp();                      // the history of what was forwarded, now that frames and input went out
         $clip?->tick();
         $rec?->tick();
+        foreach ($recs as $r) {
+            $r['rec']->tick();
+        }
         if ($rec?->failed && $recBy === 'policy') {   // the connection's recording cannot be written: no recording, no session
             $reason = 'record_failed';
             break;

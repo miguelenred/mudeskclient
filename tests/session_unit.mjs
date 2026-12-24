@@ -2126,13 +2126,14 @@ const cutWatch = (s) => {
 {
   // pixel-by-pixel ROP drawing, 20 desktops a second at most: 50 PatBlts of the whole desktop (one byte each from a server)
   // drew 20, the rest left out (before, all of them: a whole getImageData and putImageData each)
-  const { s, wk } = await session();
+  const { s, wk } = await session(), clock = testClock({ now: true });   // (all in the same second, however busy the computer)
   let reads = 0;
   s.sctx.getImageData = (x, y, w, h) => { reads++; return { data: new Uint8ClampedArray(w * h * 4) }; };
   s.sctx.putImageData = () => {};
   for (let i = 0; i < 50; i++) {
     wk.onmessage({ data: { t: 'op', cmd: { op: 'pattern', rop: 0x5a, x: 0, y: 0, w: s.surface.width, h: s.surface.height, brush: { style: 0, color: 0 }, color: 0, back: 0 } } });
   }
+  clock.restore();
   check('ROP drawing: 20 desktops a second at most', reads === 20, `${reads} reads`);
   s.stop();
 }
@@ -2196,11 +2197,11 @@ const cutWatch = (s) => {
   // a recording stopped, its last piece on its way, and another one started and stopped before that piece is answered: said
   // that it is being sent until the second's own last piece is there (before, no longer once the first's was, with the second
   // still to go: its user told that all was sent, and a connection made again could cut it). And a piece of the first refused
-  // by the gateway while the second is made: it goes on (before, given up for it)
+  // by the gateway while the second is made: it goes on (before, given up for it), and the first alone is given up
   const { s, wk } = await session();
   const status = (j) => wk.onmessage({ data: { t: 'frame', type: 3, d: new TextEncoder().encode(JSON.stringify(j)) } });
   const said = [], fetch0 = globalThis.fetch;
-  let out = [], given = 0;
+  let out = [], given = [];
   s.onRecording = (on, by, err, sending) => said.push(on ? 'on' : sending ? 'sending' : 'off');
   globalThis.fetch = () => new Promise((r) => out.push(r));
   const settle = async () => { for (let i = 0; i < 6; i++) await tick(); };
@@ -2210,7 +2211,7 @@ const cutWatch = (s) => {
     await settle();
     const { send } = s.recorder, piece = (n, flags) => send(Uint8Array.of(22, gen, 0, n, 0, 0, 0, flags, 65));
     s.lane.rec = [];
-    s.recorder = { gen, sentLast: false, done: false, dispose() {}, abandon() { given++; }, stop() { if (!this.done) { this.done = this.sentLast = true; piece(1, 2); } } };
+    s.recorder = { gen, sentLast: false, done: false, dispose() {}, abandon() { given.push(gen); }, stop() { if (!this.done) { this.done = this.sentLast = true; piece(1, 2); } } };
     return piece;
   };
   const first = await begin(1);
@@ -2225,24 +2226,81 @@ const cutWatch = (s) => {
   status({ recording: false });
   await settle();
   await answer(last1);
-  const before = [said.at(-1), s.recLeft];
+  const before = [said.at(-1), s.recEnds.size];
   await answer(out.splice(0));
   await answer(out.splice(0));
-  const after = [said.at(-1), s.recLeft];
+  const after = [said.at(-1), s.recEnds.size];
   const third = await begin(3);
   await answer(out.splice(0));
   third(0, 1);
   await settle();
   const old = out.splice(0);
   (await begin(4))(0, 1);
-  given = 0;
+  given = [];
   await answer(old, 404);
   await settle();
-  const going = [given, s.recorder.gen, out.length];
+  const going = [given.join('+'), s.recorder.gen, out.length];
   globalThis.fetch = fetch0;
   s.stop();
   check('recordings in the page one after the other: the second said until its own last piece is there, and not given up for a piece of the first',
-    before.join() === 'sending,true' && after.join() === 'off,false' && going.join() === '0,4,1', JSON.stringify({ before, after, going }));
+    before.join() === 'sending,1' && after.join() === 'off,0' && going.join() === '3,4,1', JSON.stringify({ before, after, going }));
+}
+{
+  // a recording started while what is left of the one before goes: all of both sent, the first's before, its last piece too,
+  // which its recorder made later (before, what waited of the first was left out); said as recorded while the second is
+  // made, then as being sent until both last pieces are there. And the connection cut, the session ended by its user or its
+  // page left while one stopped is still ending (up to some 10 s): that one let go too, and nothing of it goes to the
+  // session connected again, whose first recording has the same number (before, its last piece ended that one)
+  const said = [], sent = [], fetch0 = globalThis.fetch;
+  let out = [];
+  globalThis.fetch = (url, o) => { if (o.body?.[4] === 22) sent.push([o.body[5], new DataView(o.body.buffer).getUint32(7, true), o.body[11]].join(':')); return new Promise((r) => out.push(r)); };
+  const settle = async () => { for (let i = 0; i < 6; i++) await tick(); };
+  const all = async () => { for (let i = 0; i < 12; i++) { out.splice(0).forEach((r) => r({ ok: true, status: 200 })); await settle(); } };
+  const open = async () => {
+    const x = await session(), status = (j, w = x.wk) => w.onmessage({ data: { t: 'frame', type: 3, d: new TextEncoder().encode(JSON.stringify(j)) } });
+    x.s.onRecording = (on, by, err, sending) => said.push(on ? 'on' : sending ? 'sending' : 'off');
+    const begin = async (gen, w) => {                    // (a double of the page's recorder, which makes its last piece when told)
+      status({ recording: true, record_by: 'owner', record_video: gen }, w);
+      const { send } = x.s.recorder;
+      await all();
+      sent.length = 0;
+      let n = 0;
+      const r = x.s.recorder = { gen, sentLast: false, done: false, gone: 0, abandon() {}, stop() { this.done = true; }, dispose() { this.gone++; },
+        piece: (flags = 0) => { if (r.gone) return; if (flags & 2) r.sentLast = true; send(Uint8Array.of(22, gen, 0, n++, 0, 0, 0, flags, 65)); } };
+      return r;
+    };
+    return { ...x, status, begin };
+  };
+  const a = await open();
+  const one = await a.begin(1);
+  one.piece(1); one.piece(); one.piece();                // (the first out, two waiting)
+  a.status({ recording: false });
+  await settle();
+  const gone = [];
+  // (the real one of the second says at once that this browser cannot record: 2:0:5, as the page's own test of it)
+  a.status({ recording: true, record_by: 'owner', record_video: 2 });
+  one.piece(2);
+  const real = a.s.recorder;
+  a.status({ recording: false });
+  const both = [said.join(), a.s.recEnds.size];
+  await all();
+  both.push(said.at(-1), a.s.recEnds.size, sent.join(' '));
+  for (const end of [(x) => x.wk.onmessage({ data: { t: 'end', err: 'network' } }), (x) => x.s.stop(), (x) => x.s.dispose()]) {
+    const x = await open(), r = await x.begin(1);
+    r.piece(1);
+    x.status({ recording: false });                      // (still ending: its last piece not made yet)
+    await all();
+    said.length = 0;
+    end(x);
+    await settle();
+    gone.push([r.gone, x.s.recEnds.size, said.join()].join());
+    x.s.stop();
+  }
+  globalThis.fetch = fetch0;
+  a.s.stop();
+  check('recordings in the page: the rest of one stopped goes while the next one is made, its last piece too; one still ending let go with the connection, the session or the page, and no longer said',
+    real.gen === 2 && JSON.stringify(both) === JSON.stringify(['on,sending,on,sending', 2, 'off', 0, '1:0:1 1:1:0 1:2:0 2:0:5 1:3:2'])
+      && gone.join(' ') === '1,0,off 1,0,off 1,0,off', JSON.stringify({ both, gone }));
 }
 {
   // the server's sound, 8 million bytes decoded a second at most, 2,048 more a piece: of 65,535 pieces of a sample (before,
@@ -3283,7 +3341,8 @@ const cutWatch = (s) => {
   const sameKept = s.recorder?.gen === 3 && typeof s.recorder.onSound === 'function' && !fed.includes('stop');
   recStatus({ recording: false });
   const stopped = [fed.join(), s.recorder, s.micFormatMsg?.[0]];
-  const piece = (n) => { const m = new Uint8Array(12), dv = new DataView(m.buffer); m[0] = 22; dv.setUint16(1, s.recGen, true); dv.setUint32(3, n, true); return m; };
+  let of = 3;                                        // (which recording's)
+  const piece = (n) => { const m = new Uint8Array(12), dv = new DataView(m.buffer); m[0] = 22; dv.setUint16(1, of, true); dv.setUint32(3, n, true); return m; };
   const l0 = recLane.length;
   realRec.send(piece(0));                            // out at once
   realRec.send(piece(1));                            // waits: one at a time
@@ -3342,7 +3401,7 @@ const cutWatch = (s) => {
   hold = [];
   globalThis.fetch = (url, o) => { full.push(o.body.length > 1000 ? 'big' : 'last'); return new Promise((r) => hold.push(r)); };
   const big = new Uint8Array(10 << 20);
-  big[0] = 22;
+  big[0] = 22; big[1] = 3;
   s.recorder = { gen: 3, done: false, abandon() {}, dispose() {}, unlock() {}, stop() { if (this.done) return; this.done = this.sentLast = true; full.push('stop'); realRec.send(piece(99)); } };
   for (let n = 0; n < 27; n++) realRec.send(big);       // (one out, 26 waiting: stopped; what the recorder had left goes too)
   const waits = s.lane.rec.length;
@@ -3351,7 +3410,7 @@ const cutWatch = (s) => {
   s.recorder = { gen: 3, full: false, sentLast: true, stop() {} };
   recStatus({ recording: false, record_error: 'record_page' });
   const slow = [waits, full.join(' ').replace(/(big ?)+/g, (x) => x.match(/big/g).length + ' ').trim(), s.lane.rec.length];
-  // another one started with pieces of the last still waiting: they go no more (the gateway closed it), the new one's do
+  // another one started with pieces of the last still waiting: they go first, then the new one's (before, no more)
   s.onRecording = said0;
   hold = [];
   for (let n = 0; n < 4; n++) realRec.send(piece(n));
@@ -3359,10 +3418,9 @@ const cutWatch = (s) => {
   recStatus({ recording: true, record_by: 'owner', record_video: 4 });
   await tick(); await tick();
   const another = [before, s.recorder.gen, s.lane.rec.map((x) => new DataView(x.buffer).getUint16(1, true)).join()];
-  hold.splice(0).forEach((r) => r({ ok: true }));
-  await tick(); await tick();
-  hold.splice(0).forEach((r) => r({ ok: true }));
-  await tick(); await tick();
+  for (let i = 0; i < 6; i++) { hold.splice(0).forEach((r) => r({ ok: true })); await tick(); await tick(); }
+  of = 5;
+  s.recEnds.clear();
   // stopped by hand with two pieces still to go: no longer recording, but said until the last one is there (before, not said
   // at once, its user told to keep the session open until then); nothing more to say of one all sent, or given up
   const notice = [];
@@ -3408,7 +3466,7 @@ const cutWatch = (s) => {
     JSON.stringify(begun) === JSON.stringify([3, true, '22:0:5', 70]) && sameKept && JSON.stringify(stopped) === JSON.stringify(['sound87,micfmt1,mic4,stop', null, 1])
       && JSON.stringify(order1) === JSON.stringify(['22:0:0', '20:70:0']) && JSON.stringify(order2) === JSON.stringify(['22:1:0', '18:4:0'])
       && JSON.stringify(waited) === '["2",1]' && resent === '2,2,2,3,4' && JSON.stringify(rest) === '["40",3,"40,40,40,41,42",0]' && JSON.stringify(gaveUp) === '[10,"abandon",0,2,0]'
-      && JSON.stringify(slow) === '[27,"true,owner,,false 1 stop true,owner,record_slow 26 last false,,,false false,,record_page,false",0]' && JSON.stringify(another) === '[3,4,"4"]'
+      && JSON.stringify(slow) === '[27,"true,owner,,false 1 stop true,owner,record_slow 26 last false,,,false false,,record_page,false",0]' && JSON.stringify(another) === '[3,4,"3,3,3,4"]'
       && notice.join(' ') === 'false,-,-,true / / false,-,- / / false,-,-,false false,-,-,true false,-,-'
       && JSON.stringify(left) === '["disposed on stop",null,"disposed on dispose",null]' && JSON.stringify(ended) === JSON.stringify(['ended,said false', null, 0]) && guestNone,
     JSON.stringify({ begun, sameKept, stopped, order1, order2, waited, resent, rest, gaveUp, slow, another, notice, left, ended, guestNone }));

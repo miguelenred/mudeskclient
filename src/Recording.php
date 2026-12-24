@@ -53,9 +53,10 @@ final class Recording
     private const CAP_EVERY = 10;
 
     /**
-     * Of each session (its sid), when its first recording made in the browser started and the bytes of those already closed:
-     * the rate a page may send is counted over all its recordings of that session. Before, each new one could send 10 s
-     * more at once, and stopping and starting again without end went past PAGE_RATE
+     * Of each session (its sid), when its first recording made in the browser started and the bytes written of them all: the
+     * rate a page may send is counted over all its recordings of that session, also two at once (one stopped that sends its
+     * rest while the next one is made). Before, each new one could send 10 s more at once, and stopping and starting again
+     * without end went past PAGE_RATE
      * @var array<string, array{float, int}>
      */
     private static array $pages = [];
@@ -64,8 +65,6 @@ final class Recording
      * @var array<string, float>
      */
     private static array $begun = [];
-    private float $rateT0;
-    private int $rateBefore = 0;
 
     /** @var resource|null */
     private $fh;
@@ -82,11 +81,11 @@ final class Recording
 
     private function __construct(public readonly string $sid, private array $meta, private int $max)
     {
-        $this->t0     = $this->last = $this->rateT0 = microtime(true);
+        $this->t0     = $this->last = microtime(true);
         $this->size   = strlen(self::MAGIC);
         $this->video  = ($meta['kind'] ?? '') === 'video';
         if ($this->video) {
-            [$this->rateT0, $this->rateBefore] = self::$pages[(string)($meta['sid'] ?? '')] ??= [$this->t0, 0];
+            self::$pages[(string)($meta['sid'] ?? '')] ??= [$this->t0, 0];
         }
     }
 
@@ -222,7 +221,8 @@ final class Recording
      */
     public function overRate(): bool
     {
-        return $this->video && $this->rateBefore + $this->size + strlen($this->buf) > (microtime(true) - $this->rateT0 + 10) * self::PAGE_RATE;
+        [$t0, $bytes] = self::$pages[(string)($this->meta['sid'] ?? '')] ?? [0.0, 0];
+        return $this->video && $bytes + strlen($this->buf) > (microtime(true) - $t0 + 10) * self::PAGE_RATE;
     }
 
     /**
@@ -292,6 +292,9 @@ final class Recording
         }
         $this->size += strlen($rec);
         $this->piece++;
+        if ($this->video) {
+            self::$pages[(string)($this->meta['sid'] ?? '')][1] += strlen($rec);
+        }
         // one made in the browser, once its user's take together what they may (userFull, looked at after its first piece
         // and then each CAP_EVERY): it stops there, whole up to it (failed: rdp.php stops it, the session goes on). Before,
         // only when one started: one already running went on past it for as long as its session lasted
@@ -314,9 +317,6 @@ final class Recording
         $this->write();
         fclose($this->fh);
         $this->fh   = null;
-        if ($this->video) {                        // (what the session's next one may send counts this one's bytes too)
-            self::$pages[(string)($this->meta['sid'] ?? '')][1] = $this->rateBefore + $this->size;
-        }
         // one made in the browser of which no video came (stopped at once, or its page could not record): nothing to watch,
         // removed with its details (its start and stop stay in the audit). Before, kept: started and stopped in a loop, a
         // recording more each time

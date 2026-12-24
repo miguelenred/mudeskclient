@@ -761,7 +761,7 @@ final class Rdpdr implements Channel
             }
             clearstatcache(true, $p);
             if (!$ok && $again > 0 && file_exists($p)) {
-                $this->count['drive_made']--;
+                $this->counted->made(-1);
                 $r->pos = $at;
                 $this->create($r, $cid, $again - 1);
                 return;

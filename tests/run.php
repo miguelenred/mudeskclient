@@ -4991,10 +4991,11 @@ file_put_contents("$tmp/twice.php", '<?php require $argv[1]; MuDesk\Config::load
     . ' return $was - MuDesk\Files::cost(0); }); }');
 $fcP = proc_open([PHP_BINARY, "$tmp/twice.php", __DIR__ . '/../src/bootstrap.php', "$tmp/config.php"], [['pipe', 'r'], ['pipe', 'w']], $fcPipes);
 foreach ([['\f3', 3], ['\f2', 2]] as [$n, $fcDisp]) {
-    $q = new Rdpdr($client, 'costtest', true, false, $dir);
+    $q = new Rdpdr($client, 'costtest', true, false, $dir, counted: $fcC = new Counted());
     fwrite($fcPipes[0], "\n");
     fgets($fcPipes[1]);
     $fcSeen[] = $st($q, $dirp(0, 45, 0x00, $open($n, 0x2, $fcDisp, 0x40)));
+    $fcSeen[] = $fcC->counts()['drive_made'];                                   // (made by the other session, not by this one)
     $q->closeAll();
     $q->release();
 }
@@ -5015,7 +5016,7 @@ unlink("$tmp/twice.php");
 $fcSeen[] = $fcUsed();
 MuDesk\Files::removeAll('costtest');
 check('drive quota: the room of a file emptied used by another where both fit; a deleted one still written to, a folder renamed over a file, and two sessions making one file at once, or one writing it as the other empties it, counted right', $fcSeen,
-    [0, 0xC000007F, 0, true, [1000000, 1000000], [0, 0, 0, 0, 0, true, 0xC000007F, 0, 0], [500000, 500000], [0, false], [0, 0], [true, 0], 0, 0xC0000035, [3 * 4096, 3 * 4096], 0, 0, [2 * 4096 + 200001, 2 * 4096 + 200001]]);
+    [0, 0xC000007F, 0, true, [1000000, 1000000], [0, 0, 0, 0, 0, true, 0xC000007F, 0, 0], [500000, 500000], [0, false], [0, 0], [true, 0], 0, 0, 0xC0000035, 0, [3 * 4096, 3 * 4096], 0, 0, [2 * 4096 + 200001, 2 * 4096 + 200001]]);
 // ... and never lost either with the replacement of another file half sent, or while a request of theirs has the uploads' lock
 // (before 1.6.0 was released, the room was not kept for it then: the document stayed empty); no more room by it
 $fcSeen = [];

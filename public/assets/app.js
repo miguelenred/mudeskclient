@@ -1286,6 +1286,15 @@ async function uploadFile(path, file, progress, signal, started) {
 // kept while the page changes folder; kids: the folders of each folder of the tree read so far (only open ones are read, as
 // a file explorer does: walking every folder took seconds with many files)
 const FX = { open: new Set(['']), kids: new Map(), dir: '', root: null, reload: null, last: 0 };
+/** A new folder's name that none of items has: "New folder", "New folder (2)"... */
+const newFolderName = (items) => {
+  const have = new Set(items.map((f) => f.name.toLowerCase()));
+  let name = t('new_folder');
+  for (let i = 2; have.has(name.toLowerCase()); i++) name = `${t('new_folder')} (${i})`;
+  return name;
+};
+/** Errors of several files: the first said, and how many more. */
+const sayErrors = (errs) => { if (errs.length) toast(errs[0] + (errs.length > 1 ? ` (+${errs.length - 1})` : ''), true); };
 const DRAG_TYPE = 'application/x-mudesk-files';          // items of the list being dragged (to a folder: moved)
 let fxDrag = null;                                       // what is being dragged from the list: { from, names, key }
 /** This browser's key for drags between windows of the application (another web page cannot know it). */
@@ -1840,9 +1849,7 @@ function viewFiles(arg) {
     if (p === dir) return newFolder();
     const j = await attempt(() => filesApi('list', p));
     if (!j) return;
-    const have = new Set(j.items.map((f) => f.name.toLowerCase()));
-    let name = t('new_folder');
-    for (let i = 2; have.has(name.toLowerCase()); i++) name = `${t('new_folder')} (${i})`;
+    const name = newFolderName(j.items);
     if (!await attempt(() => filesApi('mkdir', p, { q: '&n=' + encodeURIComponent(name) }))) return;
     FX.open.add(p);
     await loadTree([p]);
@@ -1905,9 +1912,7 @@ function viewFiles(arg) {
     try { await makeFolder(); } finally { making = false; }
   };
   const makeFolder = async () => {
-    const have = new Set(items.map((f) => f.name.toLowerCase()));
-    let name = t('new_folder');
-    for (let i = 2; have.has(name.toLowerCase()); i++) name = `${t('new_folder')} (${i})`;
+    const name = newFolderName(items);
     if (!await attempt(() => filesApi('mkdir', dir, { q: '&n=' + encodeURIComponent(name) }))) return;
     filter = search.value = '';
     sel = new Set([name]);
@@ -1921,7 +1926,7 @@ function viewFiles(arg) {
     if (!await confirmDialog(names.length > 1 ? t('fx_delete_many', names.length) : dirs ? t('fx_delete_folder', names[0]) : t('confirm_delete', names[0]))) return;
     const errs = [];
     for (const n of names) await filesApi('delete', joinPath(dir, n)).catch((e) => gone(e) || errs.push(errOf(e)));
-    if (errs.length) toast(errs[0] + (errs.length > 1 ? ` (+${errs.length - 1})` : ''), true);
+    sayErrors(errs);
     sel = new Set();
     await reload(dirs > 0);
   };
@@ -1932,7 +1937,7 @@ function viewFiles(arg) {
       const from = joinPath(d.from, n), to = joinPath(target, n);
       await filesApi('move', from, { q: '&to=' + encodeURIComponent(to) }).then(() => { ok++; next = followMove(from, to) ?? next; }, (e) => gone(e) || errs.push(errOf(e)));
     }
-    if (errs.length) toast(errs[0] + (errs.length > 1 ? ` (+${errs.length - 1})` : ''), true);
+    sayErrors(errs);
     if (ok) toast(ok === 1 ? t('fx_moved', label(target)) : t('fx_moved_many', ok, label(target)));
     sel = new Set();
     if (next !== null) go(next); else await reload(true);
@@ -2164,17 +2169,12 @@ function viewMyRecordings() {
       h('thead', {}, h('tr', {}, [t('started'), t('conn_name'), t('rec_length'), t('size'), ''].map((x) => h('th', {}, x)))),
       h('tbody', {}, list.map((r) => h('tr', {},
         h('td', { class: 'small nowrap' }, fmtDate(r.started)), h('td', {}, r.conn),
-        h('td', { class: 'small nowrap' }, r.running ? h('span', { class: 'badge rec' }, t('rec_badge')) : r.ended ? clockText((r.seconds || 0) * 1000) : '—'),
+        recLength(r),
         h('td', { class: 'small nowrap' }, fmtSize(r.bytes || 0)),
         h('td', { style: 'text-align:right;white-space:nowrap' },
-          btn('', () => { location.hash = '#/rec/' + r.id; }, 'small', 'play', t('rec_play')),
-          canDownload(r) && btn('', () => downloadRecordingVideo(r.id, r), 'small', 'download', t('rec_video')),
-          !r.running && btn('', () => attempt(async () => {   // (one left unclosed by a process killed: deleted too)
-            if (!await confirmDialog(t('rec_delete_q'))) return;
-            await api('recordings.delete', { id: r.id });
-            toast(t('rec_deleted'));
-            load();
-          }, err), 'small danger', 'trash', t('delete')))))))
+          recPlayBtn(r),
+          canDownload(r) && recVideoBtn(r),
+          !r.running && recDeleteBtn(r, 'recordings.delete', load, err))))))   // (one left unclosed by a process killed: deleted too)
       : h('p', { class: 'muted' }, t('my_recs_none')), err);
   }, err);
   load();
@@ -2838,17 +2838,13 @@ function adminRecordings() {
       h('thead', {}, h('tr', {}, [t('started'), t('username'), t('conn_name'), t('rec_who'), t('rec_length'), t('size'), ''].map((x) => h('th', {}, x)))),
       h('tbody', {}, list.map((r) => h('tr', {},
         h('td', { class: 'small nowrap' }, fmtDate(r.started)), h('td', {}, r.user || ''), h('td', {}, r.conn || ''), h('td', { class: 'small' }, who(r)),
-        h('td', { class: 'small nowrap' }, r.running ? h('span', { class: 'badge rec' }, t('rec_badge')) : r.ended ? clockText((r.seconds || 0) * 1000) : '—'),
+        recLength(r),
         h('td', { class: 'small nowrap' }, fmtSize(r.bytes || 0)),
         // (one whose session goes on: played once it ends, see rdp.php's replay)
-        h('td', { style: 'text-align:right;white-space:nowrap' }, !r.running && !r.live && btn('', () => { location.hash = '#/rec/' + r.id; }, 'small', 'play', t('rec_play')),
-          !r.live && canDownload(r) && btn('', () => downloadRecordingVideo(r.id, r), 'small', 'download', t('rec_video')),
-          S.user.role === 'admin' && !r.running && btn('', () => attempt(async () => {   // (an auditor only reads)
-            if (!await confirmDialog(t('rec_delete_q'))) return;
-            await api('admin.recordings.delete', { id: r.id });
-            toast(t('rec_deleted'));
-            load();
-          }), 'small danger', 'trash', t('delete'))))))) : h('p', { class: 'muted' }, t('recs_none')));
+        h('td', { style: 'text-align:right;white-space:nowrap' }, !r.running && !r.live && recPlayBtn(r),
+          !r.live && canDownload(r) && recVideoBtn(r),
+          // (an auditor only reads)
+          S.user.role === 'admin' && !r.running && recDeleteBtn(r, 'admin.recordings.delete', load)))))) : h('p', { class: 'muted' }, t('recs_none')));
   });
   load();
   return withRefresh(load, box);
@@ -2972,6 +2968,13 @@ async function viewSession(id) {
   forgetRdp = () => { extra = {}; s.extra = {}; savePw = null; };
   // the password typed for the session, sealed with the web session's key (see sealPassword): {password_sealed}, or as it
   // was where the page has no WebCrypto (not on HTTPS); whichever it is replaces the other in extra
+  /** The gateway's own password, as typed, for the next start: sealed as the computer's. */
+  const giveGwPw = async (typed) => {
+    const g = await sealPassword(typed, s.csrf).catch(() => null);
+    delete extra.gw_password;
+    delete extra.gw_password_sealed;
+    extra = { ...extra, ...(g ? { gw_password_sealed: g } : { gw_password: typed }) };
+  };
   const sealedPw = async (pw) => { delete extra.password; delete extra.password_sealed; const x = await sealPassword(pw ?? '', s.csrf).catch(() => null); return x ? { password_sealed: x } : { password: pw ?? '' }; };
   const popups = screenWindows = [], clipHistory = [];  // the clipboard history lives as long as this window
   let osk = null;                                        // the on-screen keyboard, while it is shown
@@ -3716,12 +3719,7 @@ async function viewSession(id) {
         extra = { ...extra, opts: { ...opts, trace: !!d.trace }, ...(ask ? { ...pw, ...(d.user ? { user: d.user } : {}) } : {}),
           cam: opts.mic && await CamCapture.present() };   // (a camera offered to the remote computer only if this one has one)
         if (extra.cam) extra.cam_h264 = await CamCapture.h264();   // (its pictures in H.264 when this browser encodes it)
-        if (askGw) {                                     // (the gateway's own password: sealed as the computer's)
-          const g = await sealPassword(d.gw_password ?? '', s.csrf).catch(() => null);
-          delete extra.gw_password;
-          delete extra.gw_password_sealed;
-          extra = { ...extra, ...(g ? { gw_password_sealed: g } : { gw_password: d.gw_password ?? '' }) };
-        }
+        if (askGw) await giveGwPw(d.gw_password ?? '');
         if (s.leave.signal.aborted) return;
         setup(opts);
         s.start(extra);
@@ -3849,11 +3847,7 @@ async function viewSession(id) {
       e.preventDefault();
       if (sent) return;
       sent = true;
-      const typed = formData(form).gw_password ?? '';
-      const g = await sealPassword(typed, s.csrf).catch(() => null);
-      delete extra.gw_password;
-      delete extra.gw_password_sealed;
-      extra = { ...extra, ...(g ? { gw_password_sealed: g } : { gw_password: typed }) };
+      await giveGwPw(formData(form).gw_password ?? '');
       s.start(extra);
     } },
       h('h2', {}, t('ask_gw_credentials', conn.gw)),
@@ -3977,28 +3971,46 @@ const clockText = (ms) => {
 async function downloadRecordingVideo(sid, info) {
   if (info.kind === 'video') return downloadPageVideo(sid, info);
   const room = videoEstimate(info);
-  const go = await modal(t('rec_video'), h('p', {}, t('rec_video_size', fmtSize(room.most), fmtSize(room.about))),
-    (close) => [btn(t('cancel'), () => close(false)), btn(t('download'), () => close(true), 'primary', 'download')]);
-  if (!go) return;
+  if (!await askVideo(t('rec_video_size', fmtSize(room.most), fmtSize(room.about)))) return;
   const total = info.ended ? (info.seconds || 0) * 1000 : Math.max(1000, Date.now() - (Date.parse(info.started) || Date.now()));
   const ctrl = new AbortController();
   const done = h('progress', { max: Math.max(1000, total), value: 0 });
   const at = h('span', { class: 'small muted' }, clockText(0) + ' / ' + clockText(total));
-  let closeIt = null;
-  modal(t('rec_video'), h('div', { class: 'rec-video' }, h('p', { class: 'small' }, t('rec_video_making')), done, at),
-    (close) => { closeIt = close; return [btn(t('cancel'), () => close(null))]; }).then(() => ctrl.abort());
+  const close = videoWindow(ctrl, t('rec_video_making'), done, at);
   const name = recFileName(info, 'webm');
   recordingVideo({ sid, info, csrf: S.csrf, signal: ctrl.signal, onProgress: (ms) => { done.value = ms; at.textContent = clockText(ms) + ' / ' + clockText(total); } })
-    .then((blob) => { saveBlob(blob, name); closeIt?.(true); }, (e) => {
+    .then((blob) => { saveBlob(blob, name); close(true); }, (e) => {
       if (e?.message === 'stopped') return;
-      closeIt?.(false);
+      close(false);
       const known = ['video_unsupported', 'recording_damaged', 'not_found', 'forbidden'];
       toast(errText(known.includes(e?.message) ? e.message : 'video_failed'), true);
     });
 }
 
+/** A recording in a list: its length ("Recording" while it is made), and the buttons that play, save and delete it. */
+const recLength = (r) => h('td', { class: 'small nowrap' }, r.running ? h('span', { class: 'badge rec' }, t('rec_badge')) : r.ended ? clockText((r.seconds || 0) * 1000) : '—');
+const recPlayBtn = (r) => btn('', () => { location.hash = '#/rec/' + r.id; }, 'small', 'play', t('rec_play'));
+const recVideoBtn = (r) => btn('', () => downloadRecordingVideo(r.id, r), 'small', 'download', t('rec_video'));
+const recDeleteBtn = (r, action, load, err) => btn('', () => attempt(async () => {
+  if (!await confirmDialog(t('rec_delete_q'))) return;
+  await api(action, { id: r.id });
+  toast(t('rec_deleted'));
+  load();
+}, err), 'small danger', 'trash', t('delete'));
+
 /** A recording's file name: mudesk-<connection>-<when it started>.<ext>. */
 const recFileName = (info, ext) => ('mudesk-' + (info.conn || 'session') + '-' + String(info.started || '').slice(0, 16)).replace(/[^\w.-]+/g, '_') + '.' + ext;
+
+/** A recording's video about to be saved, its size said (text): whether the user goes on. */
+const askVideo = (text) => modal(t('rec_video'), h('p', {}, text),
+  (close) => [btn(t('cancel'), () => close(false)), btn(t('download'), () => close(true), 'primary', 'download')]);
+/** The window of a video being made or read (text, then how far it got), its Cancel stopping ctrl; returns what closes it. */
+const videoWindow = (ctrl, text, ...far) => {
+  let closeIt = null;
+  modal(t('rec_video'), h('div', { class: 'rec-video' }, h('p', { class: 'small' }, text), ...far),
+    (close) => { closeIt = close; return [btn(t('cancel'), () => close(null))]; }).then(() => ctrl.abort());
+  return (v) => closeIt?.(v);
+};
 
 /** Whether this browser downloads recording r as a video: one made in the page is one already; another is made here (WebCodecs). */
 const canDownload = (r) => r.kind === 'video' || canMakeVideo();
@@ -4008,20 +4020,16 @@ const canDownload = (r) => r.kind === 'video' || canMakeVideo();
  * from the gateway (blob: already read by the player), a window showing how far it got, its Cancel stopping it.
  */
 async function downloadPageVideo(sid, info, blob = null) {
-  const go = await modal(t('rec_video'), h('p', {}, t('rec_file_size', fmtSize(info.bytes || 0))),
-    (close) => [btn(t('cancel'), () => close(false)), btn(t('download'), () => close(true), 'primary', 'download')]);
-  if (!go) return;
+  if (!await askVideo(t('rec_file_size', fmtSize(info.bytes || 0)))) return;
   const name = recFileName(info, info.mime === 'video/mp4' ? 'mp4' : 'webm');
   if (blob) { saveBlob(blob, name); return; }
   const ctrl = new AbortController();
   const done = h('progress', { max: Math.max(1, info.bytes || 1), value: 0 });
-  let closeIt = null;
-  modal(t('rec_video'), h('div', { class: 'rec-video' }, h('p', { class: 'small' }, t('rec_loading')), done),
-    (close) => { closeIt = close; return [btn(t('cancel'), () => close(null))]; }).then(() => ctrl.abort());
+  const close = videoWindow(ctrl, t('rec_loading'), done);
   loadPageVideo({ sid, csrf: S.csrf, mime: info.mime, signal: ctrl.signal, onProgress: (n) => { done.value = n; } })
-    .then((b) => { saveBlob(b, name); closeIt?.(true); }, (e) => {
+    .then((b) => { saveBlob(b, name); close(true); }, (e) => {
       if (ctrl.signal.aborted) return;
-      closeIt?.(false);
+      close(false);
       if (e?.blob) saveBlob(e.blob, name);               // (what could be read of it)
       toast(errText(['not_found', 'forbidden'].includes(e?.message) ? e.message : 'recording_damaged'), true);
     });

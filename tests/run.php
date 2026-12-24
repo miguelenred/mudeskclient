@@ -5519,6 +5519,24 @@ foreach (['drive', 'clip'] as $ev) {
 check('sessions: the clipboard\'s and the shared folder\'s audit lines: 2,000 an hour or 16 MB, whatever connections made them, then one saying how many, those left out counted for each session\'s end',
     $rlSeen, array_merge(...array_map(static fn(string $ev): array => [[[1, 1, 1, 1, 1, 1, 3, 0], [[$ev . '_audit_cut', 2000]], [[], [], [], [], [], [], [1], [3]]],
         [[$ev . '_audit_cut', 301], [$ev . '_big', null], [$ev . '_next', null]]], ['drive', 'clip'])));
+// ... and one that could not be written (a full disk; here the log's lock impossible to open) counted as left out, not as
+// written: tried no more than 2,000 times an hour all the same, and the line that says how many were written without them
+$loLock = MuDesk\Config::dir('audit/.lock');
+$loHour = intdiv(time(), 3600);
+$lo     = new Counted('', [], ['clip_hour' => $loHour, 'clip_lines' => 1997]);
+$loOf   = ['sid' => bin2hex(random_bytes(16))];
+$lo->audit('clip', 'clip_lost', $loOf, []);
+unlink($loLock);
+mkdir($loLock);
+foreach (range(1, 2) as $i) {
+    @$lo->audit('clip', 'clip_lost', $loOf, []);
+}
+rmdir($loLock);
+$lo->audit('clip', 'clip_lost', $loOf, []);
+$lo->audit('clip', 'clip_lost', $loOf, []);
+check('sessions: an audit line that could not be written counted for the session\'s end as left out, and not among those written',
+    [array_map(static fn(array $r): array => [$r['event'], $r['lines'] ?? null], MuDesk\Audit::search(['q' => $loOf['sid']], 0, 9)['rows']), Counted::missed($lo->counts())],
+    [[['clip_audit_cut', 1998], ['clip_lost', null]], ['clip_missed' => 4]]);
 // ... a quota the administrator sets during a session taken up by it (before, never while it lasted: sessions last days)
 $c7 = new Rdpdr($client, 'chantest', true, false, $dir);
 $st($c7, $dirp(0, 81, 0x00, $open('\cuota.bin', 0x2, 2, 0x40)));

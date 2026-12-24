@@ -20,9 +20,9 @@ final class Counted
 {
     /** Audit lines an hour of each channel, and their bytes: a line may take 64 KB (the names of the files copied). */
     public const LINES = 2000, BYTES = 16 << 20;
-    /** @var array<string, int> in the order the file holds them; _hour: the one _lines, _bytes and _cut (said) are of; _missed: this session's lines not written */
-    private const NONE = ['drive_made' => 0, 'drive_hour' => 0, 'drive_lines' => 0, 'drive_bytes' => 0, 'drive_cut' => 0, 'drive_missed' => 0,
-        'clip_hour' => 0, 'clip_lines' => 0, 'clip_bytes' => 0, 'clip_cut' => 0, 'clip_missed' => 0];
+    /** @var array<string, int> in the order the file holds them; _hour: the one _lines, _lost (of them, not written), _bytes and _cut (said) are of; _missed: this session's lines not written */
+    private const NONE = ['drive_made' => 0, 'drive_hour' => 0, 'drive_lines' => 0, 'drive_lost' => 0, 'drive_bytes' => 0, 'drive_cut' => 0, 'drive_missed' => 0,
+        'clip_hour' => 0, 'clip_lines' => 0, 'clip_lost' => 0, 'clip_bytes' => 0, 'clip_cut' => 0, 'clip_missed' => 0];
     private array $n = self::NONE;
     /** @var resource|null */
     private $h = null;
@@ -69,30 +69,35 @@ final class Counted
 
     /**
      * An audit line of channel $k ('drive' or 'clip'), $of saying which session it is of: at most LINES and BYTES an hour, then
-     * one that says so (<$k>_audit_cut, with how many were written) and those left out counted for the session's end (missed()).
+     * one that says so (<$k>_audit_cut, with how many were written) and those left out, or that could not be written, counted for
+     * the session's end (missed()).
      * An hour at a time, and not once for all (1.5.0, at each connection): each connection made again writes a few by itself (the
      * clipboard of both sides, told again), and a session of days with cuts used the limit up without anybody copying anything.
      */
     public function audit(string $k, string $event, array $of, array $d, bool $ok = true): void
     {
         if ($this->n[$k . '_hour'] !== ($hour = intdiv(time(), 3600))) {
-            $this->n = array_replace($this->n, [$k . '_hour' => $hour, $k . '_lines' => 0, $k . '_bytes' => 0, $k . '_cut' => 0]);
+            $this->n = array_replace($this->n, [$k . '_hour' => $hour, $k . '_lines' => 0, $k . '_lost' => 0, $k . '_bytes' => 0, $k . '_cut' => 0]);
         }
         if ($this->n[$k . '_lines'] < self::LINES && $this->n[$k . '_bytes'] < self::BYTES) {
+            $bytes = Audit::log($event, $of + $d, null, $ok);
+            $lost  = $bytes > 0 ? 0 : 1;               // (it could not be written, a full disk: tried 2,000 times an hour all the same, no more)
             $this->n[$k . '_lines']++;
-            $this->n[$k . '_bytes'] += Audit::log($event, $of + $d, null, $ok);
+            $this->n[$k . '_lost']   += $lost;
+            $this->n[$k . '_missed'] += $lost;
+            $this->n[$k . '_bytes']  += $bytes;
         } else {
             $this->n[$k . '_missed']++;
             if ($this->n[$k . '_cut'] === 0) {
                 $this->n[$k . '_cut'] = 1;
-                Audit::log($k . '_audit_cut', $of + ['lines' => $this->n[$k . '_lines']], null, false);
+                Audit::log($k . '_audit_cut', $of + ['lines' => $this->n[$k . '_lines'] - $this->n[$k . '_lost']], null, false);
             }
         }
         $this->keep();
     }
 
     /**
-     * Writes them in place (11 numbers of 8 bytes, then whose they are, written once), the file made at the first count: a few
+     * Writes them in place (13 numbers of 8 bytes, then whose they are, written once), the file made at the first count: a few
      * microseconds, against the milliseconds of the session's registration. One that could not be written whole (a full disk)
      * is made again at the next.
      */

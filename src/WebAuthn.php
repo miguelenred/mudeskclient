@@ -35,15 +35,6 @@ final class WebAuthn
         return Config::publicUrl()['origin'] ?? (Http::isHttps() ? 'https://' : 'http://') . strtolower(Http::host());
     }
 
-    public static function b64u(string $s): string
-    {
-        return rtrim(strtr(base64_encode($s), '+/', '-_'), '=');
-    }
-
-    public static function unb64u(string $s): string
-    {
-        return (string)base64_decode(strtr($s, '-_', '+/'), true);
-    }
 
     /** Challenges waiting in a session at most (a sign-in and adding a passkey in two tabs, the sign-in page opened again). */
     private const CHALLENGES = 8;
@@ -61,7 +52,7 @@ final class WebAuthn
             static fn($w): bool => is_array($w) && is_string($w['c'] ?? null) && ($w['exp'] ?? 0) >= $now);   // (a version's single one: dropped)
         $wait[] = ['c' => $c, 'p' => $purpose, 'exp' => $now + 120];
         $_SESSION['wa'] = array_values(array_slice($wait, -self::CHALLENGES));
-        return self::b64u($c);
+        return Crypto::b64url($c);
     }
 
     // ---- registration ----
@@ -71,7 +62,7 @@ final class WebAuthn
         return [
             'challenge'              => self::challenge('create:' . $u['id']),
             'rp'                     => ['id' => self::rpId(), 'name' => 'MuDeskClient'],
-            'user'                   => ['id' => self::b64u($u['id']), 'name' => $u['username'], 'displayName' => $u['username']],
+            'user'                   => ['id' => Crypto::b64url($u['id']), 'name' => $u['username'], 'displayName' => $u['username']],
             'pubKeyCredParams'       => [['type' => 'public-key', 'alg' => -7], ['type' => 'public-key', 'alg' => -257]],
             'authenticatorSelection' => ['residentKey' => 'required', 'requireResidentKey' => true, 'userVerification' => 'required'],
             'excludeCredentials'     => array_map(static fn($p) => ['type' => 'public-key', 'id' => $p['id']], $u['passkeys'] ?? []),
@@ -94,7 +85,7 @@ final class WebAuthn
         }
         $pem = self::coseToPem($ad['key']);
         return $pem === null ? null : [
-            'id' => self::b64u($ad['credId']), 'pem' => $pem, 'count' => $ad['count'], 'name' => '',
+            'id' => Crypto::b64url($ad['credId']), 'pem' => $pem, 'count' => $ad['count'], 'name' => '',
             'created' => date('c'), 'used' => null, 'dek' => null,
         ];
     }
@@ -110,7 +101,7 @@ final class WebAuthn
             'allowCredentials' => array_map(static fn($p) => ['type' => 'public-key', 'id' => $p['id']], $creds),
             'userVerification' => 'required',
             'timeout'          => self::TIMEOUT,
-            'extensions'       => ['prf' => ['eval' => ['first' => self::b64u(self::PRF_SALT)]]],
+            'extensions'       => ['prf' => ['eval' => ['first' => Crypto::b64url(self::PRF_SALT)]]],
         ];
     }
 
@@ -144,7 +135,7 @@ final class WebAuthn
         $wa = null;
         if (is_array($c) && is_string($c['challenge'] ?? null) && is_array($_SESSION['wa'] ?? null)) {   // (a list there: warnings)
             foreach ($_SESSION['wa'] as $i => $w) {
-                if (is_array($w) && is_string($w['c'] ?? null) && hash_equals(self::b64u($w['c']), $c['challenge'])) {
+                if (is_array($w) && is_string($w['c'] ?? null) && hash_equals(Crypto::b64url($w['c']), $c['challenge'])) {
                     $wa = $w;
                     unset($_SESSION['wa'][$i]);
                 }

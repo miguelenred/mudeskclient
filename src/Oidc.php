@@ -98,7 +98,7 @@ final class Oidc
         return $conf['authorization_endpoint'] . (str_contains($conf['authorization_endpoint'], '?') ? '&' : '?') . http_build_query([
             'response_type' => 'code', 'client_id' => Settings::get('oidc_client_id'), 'redirect_uri' => $flow['back'],
             'scope' => 'openid email profile', 'state' => $flow['state'], 'nonce' => $flow['nonce'],
-            'code_challenge' => self::b64(hash('sha256', $flow['verifier'], true)), 'code_challenge_method' => 'S256',
+            'code_challenge' => Crypto::b64url(hash('sha256', $flow['verifier'], true)), 'code_challenge_method' => 'S256',
         ]);
     }
 
@@ -106,14 +106,14 @@ final class Oidc
     private static function keep(array $what, string $as, int $secs): void
     {
         $what['exp'] = time() + $secs;
-        self::cookie(self::b64(Crypto::encrypt(Crypto::appKey(), json_encode($what), $as)), $what['exp']);
+        self::cookie(Crypto::b64url(Crypto::encrypt(Crypto::appKey(), json_encode($what), $as)), $what['exp']);
     }
 
     /** What keep() left there as $as, once whatever happens; null: nothing, or too late. */
     private static function kept(string $as): ?array
     {
-        $raw  = self::unb64((string)($_COOKIE[Auth::cookie(self::COOKIE)] ?? ''));
-        $what = $raw === false ? null : json_decode((string)Crypto::decrypt(Crypto::appKey(), $raw, $as), true);
+        $raw  = Crypto::unb64url((string)($_COOKIE[Auth::cookie(self::COOKIE)] ?? ''));
+        $what = json_decode((string)Crypto::decrypt(Crypto::appKey(), $raw, $as), true);
         self::cookie('', 1);
         return is_array($what) && is_int($what['exp'] ?? null) && $what['exp'] >= time() ? $what : null;
     }
@@ -183,9 +183,9 @@ final class Oidc
         if (count($parts) !== 3) {
             return 'oidc_token';
         }
-        $head   = json_decode((string)self::unb64($parts[0]), true);
-        $claims = json_decode((string)self::unb64($parts[1]), true);
-        $sig    = (string)self::unb64($parts[2]);
+        $head   = json_decode(Crypto::unb64url($parts[0]), true);
+        $claims = json_decode(Crypto::unb64url($parts[1]), true);
+        $sig    = Crypto::unb64url($parts[2]);
         if (!is_array($head) || !is_array($claims) || !in_array($head['alg'] ?? '', ['RS256', 'RS384', 'RS512', 'ES256', 'ES384'], true)) {
             return 'oidc_token';
         }
@@ -290,13 +290,13 @@ final class Oidc
     {
         $tlv = static fn(int $tag, string $v): string => Der::tlv($tag, $v);
         if (($k['kty'] ?? '') === 'RSA' && $alg[0] === 'R' && is_string($k['n'] ?? null) && is_string($k['e'] ?? null)) {
-            $rsa  = Der::seq(self::uint((string)self::unb64($k['n'])), self::uint((string)self::unb64($k['e'])));
+            $rsa  = Der::seq(self::uint(Crypto::unb64url($k['n'])), self::uint(Crypto::unb64url($k['e'])));
             $spki = Der::seq(Der::seq($tlv(0x06, "\x2A\x86\x48\x86\xF7\x0D\x01\x01\x01"), "\x05\x00"), $tlv(0x03, "\0" . $rsa));
         } elseif (($k['kty'] ?? '') === 'EC' && $alg[0] === 'E' && is_string($k['x'] ?? null) && is_string($k['y'] ?? null)
             && in_array($k['crv'] ?? '', ['P-256', 'P-384'], true)) {
             $curve = $k['crv'] === 'P-256' ? "\x2A\x86\x48\xCE\x3D\x03\x01\x07" : "\x2B\x81\x04\x00\x22";
             $spki  = Der::seq(Der::seq($tlv(0x06, "\x2A\x86\x48\xCE\x3D\x02\x01"), $tlv(0x06, $curve)),
-                $tlv(0x03, "\0\x04" . self::unb64($k['x']) . self::unb64($k['y'])));
+                $tlv(0x03, "\0\x04" . Crypto::unb64url($k['x']) . Crypto::unb64url($k['y'])));
         } else {
             return null;
         }
@@ -344,16 +344,6 @@ final class Oidc
 
     private static function random(): string
     {
-        return self::b64(random_bytes(32));
-    }
-
-    private static function b64(string $s): string
-    {
-        return rtrim(strtr(base64_encode($s), '+/', '-_'), '=');
-    }
-
-    private static function unb64(string $s): string|false
-    {
-        return base64_decode(strtr($s, '-_', '+/'), true);
+        return Crypto::b64url(random_bytes(32));
     }
 }

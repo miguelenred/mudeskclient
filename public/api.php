@@ -208,7 +208,7 @@ switch ($action) {
 
     case 'passkey.create':
         $u  = reauthed();
-        $pk = WebAuthn::register($u, WebAuthn::unb64u($str('clientData')), WebAuthn::unb64u($str('attestation')));
+        $pk = WebAuthn::register($u, Crypto::unb64url($str('clientData')), Crypto::unb64url($str('attestation')));
         if ($pk === null) {
             Http::fail('passkey_invalid');
         }
@@ -228,11 +228,11 @@ switch ($action) {
     case 'passkey.prf':            // right after creating it: the passkey's PRF output wraps the data key
         $u   = reauthed();
         $i   = array_search($str('id'), array_column($u['passkeys'] ?? [], 'id'), true);
-        $prf = WebAuthn::unb64u($str('prf'));
+        $prf = Crypto::unb64url($str('prf'));
         $dek = Auth::dek();
         if ($i === false || strlen($prf) !== 32 || $dek === null
-            || WebAuthn::verify($u['passkeys'][$i], 'prf:' . $u['id'], WebAuthn::unb64u($str('clientData')),
-                                WebAuthn::unb64u($str('authData')), WebAuthn::unb64u($str('signature'))) === null) {
+            || WebAuthn::verify($u['passkeys'][$i], 'prf:' . $u['id'], Crypto::unb64url($str('clientData')),
+                                Crypto::unb64url($str('authData')), Crypto::unb64url($str('signature'))) === null) {
             Http::fail('passkey_invalid');
         }
         $wrapped = Crypto::encrypt(WebAuthn::prfKey($prf, $u['passkeys'][$i]['id']), $dek, 'passkey:' . $u['id']);

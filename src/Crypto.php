@@ -139,6 +139,18 @@ final class Crypto
         return $pt === false ? null : $pt;
     }
 
+    /** $s in base64url (RFC 4648, 5: for an address, a cookie or WebAuthn's JSON), without its padding. */
+    public static function b64url(string $s): string
+    {
+        return rtrim(strtr(base64_encode($s), '+/', '-_'), '=');
+    }
+
+    /** What b64url() makes, back; '' for what is not base64url. */
+    public static function unb64url(string $s): string
+    {
+        return (string)base64_decode(strtr($s, '-_', '+/'), true);
+    }
+
     /** Wrap a data key with a key derived from the user's password. */
     public static function wrapKey(string $password, string $dek, string $uid): array
     {

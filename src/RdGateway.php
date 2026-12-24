@@ -130,7 +130,7 @@ final class RdGateway
      */
     public static function issue(array $user, array $conn, string $wid, string $ip): array
     {
-        $token = rtrim(strtr(base64_encode(random_bytes(32)), '+/', '-_'), '=');
+        $token = Crypto::b64url(random_bytes(32));
         $now   = time();
         $until = $now + 3600 * max(1, min(24, (int)Settings::get('rdg_hours')));
         $rec   = ['u' => (string)$user['id'], 'n' => (string)$user['username'], 'w' => $wid, 'c' => (string)$conn['id'], 'name' => (string)$conn['name'],

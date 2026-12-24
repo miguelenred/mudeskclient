@@ -964,7 +964,7 @@ final class Sessions
             return null;
         }
         $id     = bin2hex(random_bytes(8));
-        $secret = rtrim(strtr(base64_encode(random_bytes(24)), '+/', '-_'), '=');
+        $secret = Crypto::b64url(random_bytes(24));
         $full   = false;
         $saved  = self::rewrite($sid, static function (array &$i) use ($id, $secret, $mode, $minutes, &$full): void {
             if ($full = count((array)($i['shares'] ?? [])) >= self::MAX_SHARES) {

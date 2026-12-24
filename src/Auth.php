@@ -771,7 +771,7 @@ final class Auth
     private static function passkeyAttempt(array $in): string
     {
         $pending = self::pending();
-        $uid     = $pending['uid'] ?? WebAuthn::unb64u((string)($in['userHandle'] ?? ''));
+        $uid     = $pending['uid'] ?? Crypto::unb64url((string)($in['userHandle'] ?? ''));
         $u       = $uid === '' ? null : Users::get($uid);
         $keys    = self::keys($u['username'] ?? '#passkey', $u);
         $pk      = null;
@@ -788,8 +788,8 @@ final class Auth
             return 'locked_ip';
         }
         $count = $pk === null || !$u['enabled'] ? null : WebAuthn::verify($u['passkeys'][$pk], $pending ? 'login2:' . $u['id'] : 'login',
-            WebAuthn::unb64u((string)($in['clientData'] ?? '')), WebAuthn::unb64u((string)($in['authData'] ?? '')),
-            WebAuthn::unb64u((string)($in['signature'] ?? '')));
+            Crypto::unb64url((string)($in['clientData'] ?? '')), Crypto::unb64url((string)($in['authData'] ?? '')),
+            Crypto::unb64url((string)($in['signature'] ?? '')));
         if ($count === null) {
             self::failure($keys);
             Audit::log('login_fail', ['method' => 'passkey', 'reason' => $u === null ? 'unknown_user' : ($pk === null ? 'unknown_passkey'
@@ -801,7 +801,7 @@ final class Auth
             return 'passkey_password';                    // the domain must say the account is still valid
         }
         if (!$pending) {                                   // passwordless: the data key comes from the passkey
-            $prf = WebAuthn::unb64u((string)($in['prf'] ?? ''));
+            $prf = Crypto::unb64url((string)($in['prf'] ?? ''));
             // (one that wraps no data key, also one without the field: written by hand or restored from an older copy)
             $wrapped = $u['passkeys'][$pk]['dek'] ?? null;
             $dek     = !is_string($wrapped) || strlen($prf) !== 32 ? null
@@ -1208,13 +1208,13 @@ final class Auth
 
     private static function cookieKey(): ?string
     {
-        $k = base64_decode(strtr(self::cookieValue(self::KEY_COOKIE), '-_', '+/'), true);
-        return $k === false || strlen($k) !== 32 ? null : $k;
+        $k = Crypto::unb64url(self::cookieValue(self::KEY_COOKIE));
+        return strlen($k) !== 32 ? null : $k;
     }
 
     private static function keyCookie(string $k): void
     {
-        self::setCookie(self::cookie(self::KEY_COOKIE), rtrim(strtr(base64_encode($k), '+/', '-_'), '='), 0);
-        $_COOKIE[self::cookie(self::KEY_COOKIE)] = rtrim(strtr(base64_encode($k), '+/', '-_'), '=');
+        self::setCookie(self::cookie(self::KEY_COOKIE), Crypto::b64url($k), 0);
+        $_COOKIE[self::cookie(self::KEY_COOKIE)] = Crypto::b64url($k);
     }
 }

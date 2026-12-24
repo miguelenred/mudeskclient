@@ -372,7 +372,7 @@ if ($sess === 'conn_in_use') {
     // its computer has as many sessions as the administrator allows: said with who has the first of them, since when (as its
     // card says: Connections::inUse), for a connection the administrator gives only. A user's own or occasional one is counted
     // here before its computer is checked against the allowed targets: who uses a computer they may not reach is not said
-    $first = Connections::isManaged((string)$conn['id']) ? Connections::inUse([$conn], true)[(string)$conn['id']]['sessions'][0] ?? ['', ''] : ['', ''];
+    $first = Connections::firstOn($conn);
     Audit::log('rdp_denied', ['conn' => $conn['name'], 'reason' => $sess, 'limit' => $perTarget] + $occasional, null, false);
     $status(['end' => $sess, 'by' => $first[0], 'since' => $first[1], 'limit' => $perTarget]);
     exit;
@@ -450,8 +450,7 @@ if (count($poolOrder) > 1 && $conn['gw'] === '') {
             $perTarget = Connections::targetLimit($moved);
             $moveSaid  = Sessions::retarget($sid, (string)$moved['host'], Connections::targetKey($moved), $perTarget);
             if ($moveSaid !== 'ok') {
-                $first = $moveSaid === 'conn_in_use' && Connections::isManaged((string)$moved['id'])
-                    ? Connections::inUse([$moved], true)[(string)$moved['id']]['sessions'][0] ?? ['', ''] : ['', ''];
+                $first = $moveSaid === 'conn_in_use' ? Connections::firstOn($moved) : ['', ''];
                 Audit::log('rdp_denied', $audit + ['host' => $moved['host'], 'port' => $moved['port'], 'reason' => $moveSaid, 'pool' => 'failover']
                     + ($moveSaid === 'conn_in_use' ? ['limit' => $perTarget] : []), null, false);
                 $cleanup();

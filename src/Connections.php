@@ -346,11 +346,17 @@ final class Connections
     {
         $all ??= array_values(Users::all());
         foreach (array_diff(self::reach($before, $all), self::reach($after, $all)) as $uid) {
-            if (isset(Store::read('connections/' . $uid)[$id])) {
-                Store::update('connections/' . $uid, static function (array &$d) use ($id): void {
-                    unset($d[$id]);
-                });
-            }
+            self::forgetKept($uid, $id);
+        }
+    }
+
+    /** What user $uid kept of the administrator's connection $id goes (their file written again only when it holds something of it). */
+    private static function forgetKept(string $uid, string $id): void
+    {
+        if (isset(Store::read('connections/' . $uid)[$id])) {
+            Store::update('connections/' . $uid, static function (array &$d) use ($id): void {
+                unset($d[$id]);
+            });
         }
     }
 
@@ -376,11 +382,8 @@ final class Connections
         foreach ($gone === [] ? [] : $list as $id => $m) {
             if (in_array($gid, (array)($m['users'] ?? []), true)) {
                 foreach ($gone as $uid) {               // (one still given it otherwise keeps it)
-                    if (!in_array($uid, self::reach(array_values(array_diff((array)$m['users'], [$gid])), $all), true)
-                        && isset(Store::read('connections/' . $uid)[$id])) {
-                        Store::update('connections/' . $uid, static function (array &$d) use ($id): void {
-                            unset($d[$id]);
-                        });
+                    if (!in_array($uid, self::reach(array_values(array_diff((array)$m['users'], [$gid])), $all), true)) {
+                        self::forgetKept($uid, (string)$id);
                     }
                 }
                 if (!empty($m['rdg'])) {
@@ -568,6 +571,16 @@ final class Connections
             }
         }
         return $out;
+    }
+
+    /**
+     * Who has had $conn's computer the longest and since when, for whom it has no session left: [user, since], ['', ''] for a
+     * user's own or occasional connection: who uses a computer they may not reach is not said (see inUse()).
+     */
+    public static function firstOn(array $conn): array
+    {
+        $id = (string)$conn['id'];
+        return self::isManaged($id) ? self::inUse([$conn], true)[$id]['sessions'][0] ?? ['', ''] : ['', ''];
     }
 
     /**
@@ -1054,9 +1067,9 @@ final class Connections
             return $d[$id];
         });
         if (is_array($r) && $old !== null && !self::sameTarget($old, $r)) {
-            self::forgetEverywhere($id, false);
+            self::forgetEverywhere($id);
         } elseif (is_array($r) && $old !== null && !self::sameGateway($old, $r)) {
-            self::forgetEverywhere($id, false, true);  // (another gateway account: each user's password of the one before goes)
+            self::forgetEverywhere($id, true);  // (another gateway account: each user's password of the one before goes)
         }
         // the gateway for native clients no longer allowed for it, another computer, other users: the files downloaded for it
         // open nothing more, and its tunnels end (before, a tunnel went on, and a file was good again once it was marked again)
@@ -1193,23 +1206,23 @@ final class Connections
             return $o;
         });
         if ($old !== null) {
-            self::forgetEverywhere($id, true);
+            foreach (Users::all() as $u) {
+                self::forgetKept((string)$u['id'], $id);
+            }
             !empty($old['rdg']) && RdGateway::revokeConn($id);
         }
         return $old;
     }
 
-    /** What users keep of a managed connection: its saved passwords and certificate, everything ($all), or the gateway's password only ($gw). */
-    private static function forgetEverywhere(string $id, bool $all, bool $gw = false): void
+    /** What users keep of a managed connection goes: its saved passwords and certificate, or the gateway's password only ($gw). */
+    private static function forgetEverywhere(string $id, bool $gw = false): void
     {
         foreach (Users::all() as $u) {
             if (!isset(Store::read('connections/' . $u['id'])[$id])) {   // only the files that hold it are written again
                 continue;
             }
-            Store::update('connections/' . $u['id'], static function (array &$d) use ($id, $all, $gw): void {
-                if ($all) {
-                    unset($d[$id]);
-                } elseif (isset($d[$id])) {
+            Store::update('connections/' . $u['id'], static function (array &$d) use ($id, $gw): void {
+                if (isset($d[$id])) {
                     $d[$id] = ($gw ? ['gwpass' => null] : ['pass' => null, 'gwpass' => null, 'cert' => '', 'certs' => []]) + $d[$id];
                 }
             });

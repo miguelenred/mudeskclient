@@ -20,7 +20,7 @@ services:
       - mudesk-tls:/etc/mudesk/tls         # the self-signed certificate (for your cert.pem and key.pem: ./tls:/etc/mudesk/tls)
     # environment:
     #   MUDESK_HOSTNAME: mudesk.example.com   # the name in the self-signed certificate
-    #   MUDESK_WORKERS: 256                   # Apache processes at once (docs/HOSTING.md, Capacity)
+    #   MUDESK_WORKERS: 300                   # Apache processes at once: by the memory without it (docs/HOSTING.md, Capacity)
     #   MUDESK_GATEWAY_OLDER_TRANSPORT: 1     # the gateway's older transport, clients before Windows 10 (docs/RD-GATEWAY.md)
     # its logs rotated (Docker keeps them without limit otherwise) and no privilege gained inside; its health (health.php,
     # every 30 s, from the image) shows in `docker compose ps`

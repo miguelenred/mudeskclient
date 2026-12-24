@@ -28,14 +28,8 @@ if [ -n "$(find -L /etc/mudesk/tls/key.pem \( ! -user root -o -perm /077 \) 2> /
         || echo "MuDeskClient: /etc/mudesk/tls/key.pem can be read by others and could not be changed (a read-only mount?): give it to root, mode 600"
 fi
 chown -R www-data:www-data /var/www/mudesk/data
-# Apache processes at once (docker/apache.conf): a whole number from 10 to 20000, else 256
-case "${MUDESK_WORKERS:-}" in
-    ''|*[!0-9]*) MUDESK_WORKERS=256 ;;
-esac
-if [ "${#MUDESK_WORKERS}" -gt 5 ] || [ "$MUDESK_WORKERS" -lt 10 ] || [ "$MUDESK_WORKERS" -gt 20000 ]; then
-    echo "MuDeskClient: MUDESK_WORKERS must be from 10 to 20000; 256 taken"
-    MUDESK_WORKERS=256
-fi
+# Apache processes at once: the number given, or those the memory is enough for (docker/workers.sh)
+MUDESK_WORKERS="$(mudesk-workers)"
 export MUDESK_WORKERS
 echo "MuDeskClient: up to $MUDESK_WORKERS Apache processes at once"
 # a request's body at Debian's pace (docker/apache.conf), unless the gateway's older transport (clients before Windows 10:

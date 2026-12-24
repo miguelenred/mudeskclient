@@ -18688,6 +18688,33 @@ $apText = preg_replace('/^\s*#.*$/m', '', (string)@file_get_contents(__DIR__ . '
 preg_match_all('/\$\{(MUDESK\w*)\}/', (string)$apText, $apM);
 check('Apache: Docker\'s configuration takes no value but MUDESK_WORKERS; the WebSocket service tried at once after a restart, there and in the documentation',
     [array_values(array_unique($apM[1])), $apDocs], [is_file(__DIR__ . '/../docker/apache.conf') ? ['MUDESK_WORKERS'] : [], []]);
+// Apache's processes at once, by the memory (docker/workers.sh: the image and the installer for Debian and Ubuntu; before, 256
+// whatever there was): the lower of the container's limit and the computer's memory, 256 at least, 20000 at most; a limit that
+// says nothing (none, no number, too long) left out; a number given in MUDESK_WORKERS kept, one that is not good said
+$wkSh = proc_open(['sh', '-c', 'exit 7'], [1 => ['pipe', 'w'], 2 => ['pipe', 'w']], $wkPipes);
+if (here(is_file(__DIR__ . '/../docker/workers.sh') && $wkSh && proc_close($wkSh) === 7, 'no sh here, or this copy has no docker/', 'the count of Apache processes')) {
+    $wkGb   = 1 << 30;
+    $wkRun  = static function (string $max, string $v1, string $kb, string $given = '') use ($tmp): string {
+        $root = "$tmp/workers";
+        MuDesk\Files::remove($root);
+        mkdir("$root/sys/fs/cgroup/memory", 0700, true);
+        mkdir("$root/proc", 0700, true);
+        $max === '' || file_put_contents("$root/sys/fs/cgroup/memory.max", "$max\n");
+        $v1 === '' || file_put_contents("$root/sys/fs/cgroup/memory/memory.limit_in_bytes", "$v1\n");
+        $kb === '' || file_put_contents("$root/proc/meminfo", "MemTotal:       $kb kB\nMemFree:          100 kB\n");
+        $p   = proc_open(['sh', __DIR__ . '/../docker/workers.sh', $root], [1 => ['pipe', 'w'], 2 => ['pipe', 'w']], $pipes, null, ['MUDESK_WORKERS' => $given] + getenv());
+        $out = trim((string)stream_get_contents($pipes[1])) . (trim((string)stream_get_contents($pipes[2])) === '' ? '' : ' said');
+        return proc_close($p) === 0 ? $out : "$out failed";
+    };
+    $wk8 = (string)(8 * $wkGb / 1024);
+    check('Apache processes at once by the memory: the container\'s limit (cgroup v2 and v1) or the computer\'s, 256 at least and 20000 at most; absurd limits left out; a number given kept',
+        [$wkRun('max', '', $wk8), $wkRun((string)(4 * $wkGb), '', $wk8), $wkRun('', (string)(4 * $wkGb), $wk8), $wkRun('', '9223372036854771712', $wk8), $wkRun((string)(64 * $wkGb), '', $wk8),
+            $wkRun('max', '', '2097152'), $wkRun('100', '', $wk8), $wkRun('', '', ''), $wkRun('max', '', '999999999999999999'),
+            $wkRun('0', '', $wk8), $wkRun(str_repeat('9', 40), '', $wk8), $wkRun('12abc; exit 9', '-5', $wk8), $wkRun('max', '', '$(exit 9)'),
+            $wkRun('max', '', $wk8, '300'), $wkRun('max', '', $wk8, '10'), $wkRun('max', '', $wk8, '5'), $wkRun('max', '', $wk8, 'x'), $wkRun('max', '', $wk8, str_repeat('9', 30))],
+        ['875', '416', '416', '875', '875', '256', '256', '256', '20000', '875', '875', '875', '256', '300', '10', '875 said', '875 said', '875 said']);
+    MuDesk\Files::remove("$tmp/workers");
+}
 @unlink(MuDesk\Config::dir('hosts/x.json.0a1b2c3d.tmp'));
 MuDesk\Files::remove(MuDesk\Config::dir('tmp/restore-old-0123456789ab'));
 @unlink(MuDesk\Config::dir("run/$liveS.json"));

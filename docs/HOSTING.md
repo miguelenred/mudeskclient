@@ -236,7 +236,7 @@ An estimate for office use from those figures (not a load test): about 50 MB and
 | 4 vCPU, 4 GB | 60–70 | memory; from about 50, bandwidth (100 KB/s each: 40 Mbit/s) |
 | 8 vCPU, 8 GB | 120–140 | bandwidth (100 Mbit/s for about 120) |
 
-Video or animations on a full screen take 2–3 MB/s each, which fills a 100 Mbit/s link with 4 or 5 sessions. Set `max_sessions_total` (and, in Docker, `MUDESK_WORKERS`: about 7 per session) by the row that fits, and check *Administration → Status* (the memory of the largest session, the PHP processes) with your own use.
+Video or animations on a full screen take 2–3 MB/s each, which fills a 100 Mbit/s link with 4 or 5 sessions. Set `max_sessions_total` by the row that fits (in Docker, Apache's processes, about 7 per session, are set by the memory), and check *Administration → Status* (the memory of the largest session, the PHP processes) with your own use.
 
 ### Calculating what you need
 
@@ -256,18 +256,18 @@ Plus, once, about 300 MB for the system and the web server. For **N sessions at 
 - **Bandwidth** ≈ N × 0.8 Mbit/s for office work; each full-screen video adds 16–24 Mbit/s.
 - **PHP processes at once** ≥ N + 10 (PHP-FPM's `pm.max_children`, the `maxInstances` of IIS's PHP FastCGI application); without the WebSocket service and with many people typing at once, up to 5 × N. With PHP inside Apache (the Docker image, `deploy/lxc/install.sh`), about 7 × N Apache processes.
 
-For example, 40 sessions of office work through the graphics pipeline: 300 + 40 × 50 = 2,300 MB, about 2.9 GB with the margin, so 3 GB; 40 × 0.03 = 1.2 cores, so 2 vCPU; 32 Mbit/s; *RDP sessions at once* 40, `pm.max_children` 50 (more without the WebSocket service); in Docker, `MUDESK_WORKERS` 280 and a limit of 3 GB and 2 CPUs.
+For example, 40 sessions of office work through the graphics pipeline: 300 + 40 × 50 = 2,300 MB, about 2.9 GB with the margin, so 3 GB; 40 × 0.03 = 1.2 cores, so 2 vCPU; 32 Mbit/s; *RDP sessions at once* 40, `pm.max_children` 50 (more without the WebSocket service); in Docker, a limit of 3 GB and 2 CPUs (301 Apache processes by themselves).
 
 ### Raising memory and sessions
 
 - **MuDeskClient's own limits**: *Administration → Settings → RDP sessions at once (all users)* (`max_sessions_total`, 20 by default) and *Concurrent remote sessions per user*; for one user, *Concurrent sessions* in their editor. Raise them only as far as the server's processes and memory allow (above).
 - **PHP's `memory_limit`** (`php.ini`; on a hosting, its PHP settings): the most each PHP process may take, not what it uses; 256M (the Docker image's) lets large clipboard copies through. Restart PHP-FPM or the web server after changing it. With `deploy/lxc/install.sh` it is in `/etc/php/<version>/apache2/conf.d/99-mudesk.ini` (running the script again puts its 256M back).
 - **PHP-FPM**: in its pool (`/etc/php/<version>/fpm/pool.d/www.conf` on Debian and Ubuntu, where it comes with 5: some 3 sessions) set `pm.max_children` to the sessions + 10 or more, then `systemctl restart php<version>-fpm`. A child takes memory only while it runs.
-- **Apache with PHP inside it (mod_php)**: `MaxRequestWorkers` and `ServerLimit`, the same number, about 7 per session (Debian's `mpm_prefork.conf` comes with 150); restart Apache. With `deploy/lxc/install.sh`: run it again with `--workers N`.
+- **Apache with PHP inside it (mod_php)**: `MaxRequestWorkers` and `ServerLimit`, the same number, about 7 per session (Debian's `mpm_prefork.conf` comes with 150); restart Apache. With `deploy/lxc/install.sh`: it sets them by this machine's memory; after changing it, run it again.
 - **IIS**: in *FastCGI Settings*, the PHP application's *Max Instances* (`maxInstances`) at the sessions + 10 or more, with its `requestTimeout` and `activityTimeout` long (above).
-- **Docker**: `MUDESK_WORKERS` (in `compose.yaml` under `environment:`, or `docker run -e MUDESK_WORKERS=280`) and the container's memory and CPUs (in `compose.yaml`, uncomment `deploy: resources: limits:`; or `docker run --memory 4g --cpus 2`), then `docker compose up -d`.
-- **Kubernetes (the Helm chart)**: `workers` and `resources` in the values (`--set workers=280 --set resources.limits.memory=4Gi`), then `helm upgrade`.
-- **Proxmox VE (LXC)**: `create-lxc.sh --memory 4096 --cores 2` for a new container; for one made already, on the host: `pct set <ID> --memory 4096 --cores 2` (at once, without restarting it).
+- **Docker**: the container's memory and CPUs (in `compose.yaml`, uncomment `deploy: resources: limits:`; or `docker run --memory 4g --cpus 2`), then `docker compose up -d`. Apache's processes follow by themselves each time it starts: 7 for each 50 MB of that limit (of the computer's memory without one), less a fifth of it and 300 MB, 256 at least: 416 with 4 GB. `MUDESK_WORKERS` (in `compose.yaml` under `environment:`, or `docker run -e MUDESK_WORKERS=300`) sets another number.
+- **Kubernetes (the Helm chart)**: `resources` in the values (`--set resources.limits.memory=4Gi`), then `helm upgrade`; Apache's processes follow as with Docker (`workers` sets another number).
+- **Proxmox VE (LXC)**: `create-lxc.sh --memory 4096 --cores 2` for a new container; for one made already, on the host: `pct set <ID> --memory 4096 --cores 2` (at once, without restarting it), then its installer again for Apache's processes.
 - **Shared hosting**: the plan's PHP processes or entry processes, and its memory, are the ceiling (`tools/check.php` measures them); more sessions need a larger plan.
 - **WebSocket service**: no number of connections of its own, while the server has memory for them; 60 of them from one client address in each of its processes, past which sessions go over HTTP and need the processes above. Its sessions get the service's `memory_limit`: start it as `php -d memory_limit=512M tools/ws-server.php` to give them more.
 

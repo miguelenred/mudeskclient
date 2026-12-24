@@ -236,7 +236,7 @@ Una estimación para uso de oficina a partir de esas cifras (no una prueba de ca
 | 4 vCPU, 4 GB | 60–70 | la memoria; desde unas 50, el ancho de banda (100 KB/s cada una: 40 Mbit/s) |
 | 8 vCPU, 8 GB | 120–140 | el ancho de banda (100 Mbit/s para unas 120) |
 
-Un vídeo o animaciones a pantalla completa ocupan 2–3 MB/s cada uno, lo que llena un enlace de 100 Mbit/s con 4 o 5 sesiones. Pon `max_sessions_total` (y, en Docker, `MUDESK_WORKERS`: unos 7 por sesión) según la fila que corresponda, y comprueba *Administración → Estado* (la memoria de la sesión más grande, los procesos PHP) con tu propio uso.
+Un vídeo o animaciones a pantalla completa ocupan 2–3 MB/s cada uno, lo que llena un enlace de 100 Mbit/s con 4 o 5 sesiones. Pon `max_sessions_total` según la fila que corresponda (en Docker, los procesos de Apache, unos 7 por sesión, salen de la memoria), y comprueba *Administración → Estado* (la memoria de la sesión más grande, los procesos PHP) con tu propio uso.
 
 ### Calcular lo que necesitas
 
@@ -256,18 +256,18 @@ Más, una sola vez, unos 300 MB para el sistema y el servidor web. Para **N sesi
 - **Ancho de banda** ≈ N × 0,8 Mbit/s para trabajo de oficina; cada vídeo a pantalla completa suma 16–24 Mbit/s.
 - **Procesos PHP a la vez** ≥ N + 10 (`pm.max_children` de PHP-FPM, el `maxInstances` de la aplicación FastCGI de PHP en IIS); sin el servicio WebSocket y con mucha gente escribiendo a la vez, hasta 5 × N. Con PHP dentro de Apache (la imagen de Docker, `deploy/lxc/install.sh`), unos 7 × N procesos de Apache.
 
-Por ejemplo, 40 sesiones de trabajo de oficina por el canal gráfico: 300 + 40 × 50 = 2.300 MB, unos 2,9 GB con el margen, así que 3 GB; 40 × 0,03 = 1,2 núcleos, así que 2 vCPU; 32 Mbit/s; *Sesiones RDP a la vez* 40, `pm.max_children` 50 (más sin el servicio WebSocket); en Docker, `MUDESK_WORKERS` 280 y un límite de 3 GB y 2 CPU.
+Por ejemplo, 40 sesiones de trabajo de oficina por el canal gráfico: 300 + 40 × 50 = 2.300 MB, unos 2,9 GB con el margen, así que 3 GB; 40 × 0,03 = 1,2 núcleos, así que 2 vCPU; 32 Mbit/s; *Sesiones RDP a la vez* 40, `pm.max_children` 50 (más sin el servicio WebSocket); en Docker, un límite de 3 GB y 2 CPU (301 procesos de Apache por sí solo).
 
 ### Aumentar la memoria y las sesiones
 
 - **Los límites de MuDeskClient**: *Administración → Ajustes → Sesiones RDP a la vez (todos los usuarios)* (`max_sessions_total`, 20 de serie) y *Sesiones remotas simultáneas por usuario*; para un usuario, *Sesiones simultáneas* en su editor. Súbelos solo hasta donde permitan los procesos y la memoria del servidor (arriba).
 - **`memory_limit` de PHP** (`php.ini`; en un hosting, su configuración de PHP): lo máximo que puede ocupar cada proceso PHP, no lo que ocupa; 256M (el de la imagen de Docker) deja pasar copias grandes del portapapeles. Reinicia PHP-FPM o el servidor web después de cambiarlo. Con `deploy/lxc/install.sh` está en `/etc/php/<versión>/apache2/conf.d/99-mudesk.ini` (volver a ejecutar el script pone otra vez sus 256M).
 - **PHP-FPM**: en su pool (`/etc/php/<versión>/fpm/pool.d/www.conf` en Debian y Ubuntu, donde viene con 5: unas 3 sesiones) pon `pm.max_children` en las sesiones + 10 o más, y después `systemctl restart php<versión>-fpm`. Un proceso hijo solo ocupa memoria mientras funciona.
-- **Apache con PHP dentro (mod_php)**: `MaxRequestWorkers` y `ServerLimit`, el mismo número, unos 7 por sesión (el `mpm_prefork.conf` de Debian viene con 150); reinicia Apache. Con `deploy/lxc/install.sh`: vuelve a ejecutarlo con `--workers N`.
+- **Apache con PHP dentro (mod_php)**: `MaxRequestWorkers` y `ServerLimit`, el mismo número, unos 7 por sesión (el `mpm_prefork.conf` de Debian viene con 150); reinicia Apache. Con `deploy/lxc/install.sh`: los pone según la memoria de la máquina; después de cambiarla, vuelve a ejecutarlo.
 - **IIS**: en la configuración de FastCGI, el máximo de instancias (`maxInstances`) de la aplicación de PHP en las sesiones + 10 o más, con su `requestTimeout` y `activityTimeout` largos (arriba).
-- **Docker**: `MUDESK_WORKERS` (en `compose.yaml` bajo `environment:`, o `docker run -e MUDESK_WORKERS=280`) y la memoria y las CPU del contenedor (en `compose.yaml`, descomenta `deploy: resources: limits:`; o `docker run --memory 4g --cpus 2`), y después `docker compose up -d`.
-- **Kubernetes (el chart de Helm)**: `workers` y `resources` en los valores (`--set workers=280 --set resources.limits.memory=4Gi`), y después `helm upgrade`.
-- **Proxmox VE (LXC)**: `create-lxc.sh --memory 4096 --cores 2` para un contenedor nuevo; para uno ya creado, en el anfitrión: `pct set <ID> --memory 4096 --cores 2` (en el momento, sin reiniciarlo).
+- **Docker**: la memoria y las CPU del contenedor (en `compose.yaml`, descomenta `deploy: resources: limits:`; o `docker run --memory 4g --cpus 2`), y después `docker compose up -d`. Los procesos de Apache salen solos cada vez que arranca: 7 por cada 50 MB de ese límite (de la memoria del equipo si no tiene), menos un quinto y 300 MB, y 256 como mínimo: 416 con 4 GB. `MUDESK_WORKERS` (en `compose.yaml` bajo `environment:`, o `docker run -e MUDESK_WORKERS=300`) pone otro número.
+- **Kubernetes (el chart de Helm)**: `resources` en los valores (`--set resources.limits.memory=4Gi`), y después `helm upgrade`; los procesos de Apache salen solos como con Docker (`workers` pone otro número).
+- **Proxmox VE (LXC)**: `create-lxc.sh --memory 4096 --cores 2` para un contenedor nuevo; para uno ya creado, en el anfitrión: `pct set <ID> --memory 4096 --cores 2` (en el momento, sin reiniciarlo), y después otra vez su instalador, para los procesos de Apache.
 - **Hosting compartido**: los procesos PHP o entry processes del plan, y su memoria, son el techo (`tools/check.php` los mide); más sesiones necesitan un plan mayor.
 - **Servicio WebSocket**: no tiene un número de conexiones propio, mientras el servidor tenga memoria para ellas; 60 de ellas desde una misma dirección de cliente en cada uno de sus procesos, pasadas las cuales las sesiones van por HTTP y necesitan los procesos de arriba. Sus sesiones reciben el `memory_limit` del servicio: arráncalo como `php -d memory_limit=512M tools/ws-server.php` para darles más.
 

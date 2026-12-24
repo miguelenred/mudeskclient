@@ -18,9 +18,10 @@ RUN docker-php-ext-install pcntl \
 COPY docker/apache.conf /etc/apache2/sites-available/mudesk.conf
 COPY docker/php.ini /usr/local/etc/php/conf.d/mudesk.ini
 COPY docker/entrypoint.sh /usr/local/bin/mudesk-entrypoint
+COPY docker/workers.sh /usr/local/bin/mudesk-workers
 COPY . /var/www/mudesk
 RUN a2ensite mudesk \
- && chmod 755 /usr/local/bin/mudesk-entrypoint \
+ && chmod 755 /usr/local/bin/mudesk-entrypoint /usr/local/bin/mudesk-workers \
  && rm -rf /var/www/mudesk/docker /var/www/mudesk/Dockerfile /var/www/mudesk/.dockerignore \
  && chown -R www-data:www-data /var/www/mudesk/data   # only the data is the web server's to write (not the code)
 

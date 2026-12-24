@@ -437,16 +437,7 @@ final class Sessions
                 return 'register_failed';
             }
             [$info['host'], $info['target']] = [$host, $target];
-            if (!self::put($sid, $info)) {
-                return 'register_failed';
-            }
-            // ended while it was written (as in rewrite(): its end takes no lock): its file not left behind
-            clearstatcache(true, self::file($sid, 'mode'));
-            if (!is_file(self::file($sid, 'mode'))) {
-                @unlink(self::file($sid, 'json'));
-                return 'register_failed';
-            }
-            return 'ok';
+            return self::putRunning($sid, $info) ? 'ok' : 'register_failed';
         } finally {
             self::$registering = false;
             flock($lock, LOCK_UN);
@@ -653,10 +644,7 @@ final class Sessions
             // as it came, a large one (a paste) arriving in pieces had the browser's other requests in between, and the
             // session's input stopped for good
             foreach ($this->conns as $i => $c) {
-                while (($d = fread($c, 65536)) !== false && $d !== '') {
-                    $this->parts[$i] = ($this->parts[$i] ?? '') . $d;
-                }
-                $b = $this->parts[$i] ?? '';
+                $b = $this->part($i, $c);
                 // dropped: more than a message can be, never finished, or (TCP: any process of this computer can connect) not
                 // started with the session's secret, as soon as its 32 bytes are there. Before, such a connection was kept until
                 // its 10 s, 128 at once with up to 4 MB each, and one that said it was a guest never: a local process held the
@@ -1087,6 +1075,24 @@ final class Sessions
         return $c === false ? null : $c;
     }
 
+    /**
+     * A running session's file, written under the registry's lock: false when it could not be, or when the session ended
+     * while it was written (its end, without this lock, removes the mode file first: see cleanup), its file not left behind.
+     * Before, made again after its end: counted in the limits and listed as running for up to a minute.
+     */
+    private static function putRunning(string $sid, array $info): bool
+    {
+        if (!self::put($sid, $info)) {
+            return false;
+        }
+        clearstatcache(true, self::file($sid, 'mode'));
+        if (!is_file(self::file($sid, 'mode'))) {
+            @unlink(self::file($sid, 'json'));
+            return false;
+        }
+        return true;
+    }
+
     /** Changes the file of a running session under the registry's lock: false when it has ended or could not be written. */
     private static function rewrite(string $sid, callable $fn): bool
     {
@@ -1100,17 +1106,7 @@ final class Sessions
                 return false;
             }
             $fn($info);
-            if (!self::put($sid, $info)) {
-                return false;
-            }
-            // ended while it was written (its end, without this lock, removes the mode file first: see cleanup): its file not
-            // left behind. Before, made again after its end: counted in the limits and listed as running for up to a minute
-            clearstatcache(true, self::file($sid, 'mode'));
-            if (!is_file(self::file($sid, 'mode'))) {
-                @unlink(self::file($sid, 'json'));
-                return false;
-            }
-            return true;
+            return self::putRunning($sid, $info);
         } finally {
             flock($lock, LOCK_UN);
             fclose($lock);
@@ -1182,6 +1178,15 @@ final class Sessions
         return true;
     }
 
+    /** What connection $c, the one numbered $i, has brought so far, with what has just come. */
+    private function part(int $i, $c): string
+    {
+        while (($d = fread($c, 65536)) !== false && $d !== '') {
+            $this->parts[$i] = ($this->parts[$i] ?? '') . $d;
+        }
+        return $this->parts[$i] ?? '';
+    }
+
     /**
      * (TCP) With 128 connections being read, the oldest that has not shown the session's secret (what it brought read first)
      * makes room for a new one; false when all have. Before, the new one was refused: a local process (any account can
@@ -1190,10 +1195,7 @@ final class Sessions
     private function makeRoom(): bool
     {
         foreach ($this->conns as $i => $c) {
-            while (($d = fread($c, 65536)) !== false && $d !== '') {
-                $this->parts[$i] = ($this->parts[$i] ?? '') . $d;
-            }
-            $b = $this->parts[$i] ?? '';
+            $b = $this->part($i, $c);
             if ($this->secret !== null && (strlen($b) < 32 || !hash_equals($this->secret, substr($b, 0, 32)))) {
                 fclose($c);
                 unset($this->conns[$i], $this->parts[$i], $this->since[$i]);

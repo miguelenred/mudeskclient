@@ -556,6 +556,24 @@ function spawner(array $m): bool
     return sendFrom($spawnerIn, $spawnerOut, $spawnerAt);
 }
 
+/** (Windows) A PHP for a session asked of the spawner: the token it connects back with, null when the spawner is gone. */
+function spawnPhp(string $mem): ?string
+{
+    global $backPort;
+    $token = bin2hex(random_bytes(16));
+    if (!spawner(['start' => $token, 'port' => $backPort, 'mem' => $mem])) {
+        fwrite(STDERR, "MuDeskClient WebSocket: its sessions' spawner is gone\n");
+        return null;
+    }
+    return $token;
+}
+
+/** The input of a session's process ($pipes: [in, out]) ended. Windows: one connection both ways, only its input ends. */
+function endInput(array $pipes): void
+{
+    $pipes[0] === $pipes[1] ? @stream_socket_shutdown($pipes[0], STREAM_SHUT_WR) : fclose($pipes[0]);
+}
+
 /** What the code is now (the names, sizes and dates of src/ and rdp.php): a copy of this process runs the code it compiled. */
 function codePrint(): string
 {
@@ -634,10 +652,8 @@ function startSession(array &$c, string $csrf, string &$body, string &$frame, ar
             stream_set_blocking($pout[0], false);
             stream_set_read_buffer($pout[0], 0);
             if ($direct) {
-                // its copy of the connection kept, never read nor shut down here (that would end it for the session too):
-                // only looked at to see whether the browser left (see the main loop), and closed once the session ended
-                [$c['held'], $c['sock'], $c['buf'], $c['frag'], $c['out'], $c['outAt'], $c['pong']] = [$c['sock'], null, '', null, '', 0, null];
-                [$c['proc'], $c['pid'], $c['pipes'], $c['mode'], $c['peekAt']] = [true, $pid, [null, $pout[0]], 'direct', time()];
+                holdDirect($c);
+                [$c['proc'], $c['pid'], $c['pipes']] = [true, $pid, [null, $pout[0]]];
             } else {
                 fclose($pin[1]);
                 stream_set_blocking($pin[0], false);
@@ -654,10 +670,8 @@ function startSession(array &$c, string $csrf, string &$body, string &$frame, ar
     }
     if (WINDOWS) {
         // the spawner starts it; its request waits here (in memory only) until it connects back with its token
-        global $backPort;
-        $token = bin2hex(random_bytes(16));
-        if (!spawner(['start' => $token, 'port' => $backPort, 'mem' => $mem])) {
-            fwrite(STDERR, "MuDeskClient WebSocket: its sessions' spawner is gone\n");
+        $token = spawnPhp($mem);
+        if ($token === null) {
             closeWith($c, WebSocket::frame(WebSocket::TEXT, '{"error":"internal"}') . WebSocket::frame(WebSocket::CLOSE, pack('n', 1011)));
             forgetRequest($frame, $msg, $body);
             return;
@@ -692,7 +706,7 @@ function startSession(array &$c, string $csrf, string &$body, string &$frame, ar
  */
 function startGateway(array &$c): void
 {
-    global $forking, $codeAt, $backPort;
+    global $forking, $codeAt;
     $c['sid'] = bin2hex(random_bytes(16));           // (its registration's: see leaveEnded)
     $ctx = ['ip' => (string)($c['server']['REMOTE_ADDR'] ?? ''), 'agent' => (string)($c['server']['HTTP_USER_AGENT'] ?? ''),
             'shook' => !empty($c['shook']),            // (its handshake answered already: see gatewayOpening)
@@ -730,9 +744,8 @@ function startGateway(array &$c): void
     }
     $line = json_encode(['rdg' => $ctx], JSON_INVALID_UTF8_SUBSTITUTE) . "\n";
     if (WINDOWS) {
-        $token = bin2hex(random_bytes(16));
-        if (!spawner(['start' => $token, 'port' => $backPort, 'mem' => $mem])) {
-            fwrite(STDERR, "MuDeskClient WebSocket: its sessions' spawner is gone\n");
+        $token = spawnPhp($mem);
+        if ($token === null) {
             closeWith($c, WebSocket::frame(WebSocket::CLOSE, pack('n', 1011)));
             return;
         }
@@ -895,7 +908,7 @@ function legacyOut(array &$c, int $now): void
     // its IN ended (the client closed it, or its body did): the tunnel's input ends once what came before reached it; its
     // output still goes out on the OUT until it ends
     if ($c['iend'] && !$c['inClosed'] && $c['toProc'] === '' && $c['pipes'] !== null && is_resource($c['pipes'][0])) {
-        $c['pipes'][0] === $c['pipes'][1] ? @stream_socket_shutdown($c['pipes'][0], STREAM_SHUT_WR) : fclose($c['pipes'][0]);
+        endInput($c['pipes']);
         $c['inClosed'] = true;
         $c['left'] ??= $now;
     }
@@ -1419,11 +1432,20 @@ function backFor(array &$c, $sock, int $pid = 0): void
     }
     $c['pipes'] = [$sock, $sock];                     // (one connection both ways: its input ending is a shutdown, see leave())
     if ($id !== null) {
-        // its browser's connection kept here too, never read nor shut down (on Windows, letting it go here shuts it down for
-        // the session too): only looked at to see whether the browser left (see the main loop), let go once the session ended
-        [$c['held'], $c['sock'], $c['buf'], $c['frag'], $c['out'], $c['outAt'], $c['pong']] = [$c['sock'], null, '', null, '', 0, null];
-        [$c['mode'], $c['peekAt'], $c['wsa']] = ['direct', time(), [$id, $so]];
+        holdDirect($c);
+        $c['wsa'] = [$id, $so];
     }
+}
+
+/**
+ * A session that has its browser's connection itself: the one here kept, never read nor shut down (that would end it for the
+ * session too; on Windows, letting it go as well): only looked at to see whether the browser left (see the main loop), and
+ * closed once the session ended.
+ */
+function holdDirect(array &$c): void
+{
+    [$c['held'], $c['sock'], $c['buf'], $c['frag'], $c['out'], $c['outAt'], $c['pong']] = [$c['sock'], null, '', null, '', 0, null];
+    [$c['mode'], $c['peekAt']] = ['direct', time()];
 }
 
 /**
@@ -1490,8 +1512,7 @@ function leave(array &$c): void
     // (nobody to send it to: the session's output is read on, and dropped; nor input to give it)
     [$c['out'], $c['outAt'], $c['toProc'], $c['toAt'], $c['rbuf'], $c['pong']] = ['', 0, '', 0, '', null];
     if ($c['pipes'] !== null && is_resource($c['pipes'][0])) {
-        // (Windows: its connection back, which also brings its output: only its input ends)
-        $c['pipes'][0] === $c['pipes'][1] ? @stream_socket_shutdown($c['pipes'][0], STREAM_SHUT_WR) : fclose($c['pipes'][0]);
+        endInput($c['pipes']);
     }
     if ($c['proc'] === 'spawned' && $c['pipes'] === null && $c['req'] !== '') {
         Secret::wipe($c['req']);                      // (not connected back yet: it is told the end when it does)

@@ -1945,11 +1945,11 @@ unset($hbDo, $hbS, $hbA, $hbP, $hbPipes, $hbR);
 // (1.5.0 too), two requests at once could each give its files' room back
 [$dsA, $dsD] = [bin2hex(random_bytes(16)), bin2hex(random_bytes(16))];
 $dsS = MuDesk\Sessions::register($dsA, ['uid' => 'u-live', 'user' => 'q', 'token' => 't', 'via' => 'rdg', 'from' => '127.0.0.1:50001']);
-file_put_contents("$tmp/data/run/$dsD.json", json_encode(['uid' => 'u-dead', 'user' => 'd', 'sid' => $dsD, 'token' => 't', 'via' => 'rdg', 'from' => '127.0.0.1:50002']));
+file_put_contents("$tmp/data/run/$dsD.json", json_encode(['uid' => 'u-buried', 'user' => 'd', 'sid' => $dsD, 'token' => 't', 'via' => 'rdg', 'from' => '127.0.0.1:50002']));
 touch("$tmp/data/run/$dsD.json", time() - 600);
 @mkdir("$tmp/data/tmp/$dsD", 0700, true);
 file_put_contents("$tmp/data/tmp/$dsD/0", str_repeat('x', 1000));
-$dsQ = "$tmp/data/files/u-dead.quota";
+$dsQ = "$tmp/data/files/u-buried.quota";
 @mkdir($dsQ, 0700, true);
 $dsSee = static function () use ($tmp, $dsD, $dsQ): array {
     try {
@@ -1965,9 +1965,9 @@ rmdir($dsQ);
 file_put_contents($dsQ, 'f9000');
 @unlink("$tmp/data/run/register.lock");
 mkdir("$tmp/data/run/register.lock");
-$dsR[] = [count(@MuDesk\Sessions::active('u-dead')), ...$dsSee()];
+$dsR[] = [count(@MuDesk\Sessions::active('u-buried')), ...$dsSee()];
 rmdir("$tmp/data/run/register.lock");
-$dsR[] = [count(MuDesk\Sessions::active('u-dead')), ...$dsSee()];
+$dsR[] = [count(MuDesk\Sessions::active('u-buried')), ...$dsSee()];
 $dsS->close();
 MuDesk\Files::closeCounters('');
 unlink($dsQ);
@@ -2462,6 +2462,7 @@ check('shared folder: device names refused', array_map([MuDesk\Files::class, 'cl
 // one line saying so (each such request wrote a line, without limit: a day's file could outgrow what reading it could hold).
 // $anHour: that hour over (the next refusal starts another)
 $anWas  = $_SERVER['REMOTE_ADDR'] ?? null;
+MuDesk\Auth::reload();                                 // (nobody signed in: the one of a check before still kept here)
 $anLog  = static fn(string $ev, array $only): array => array_map(static fn($r) => array_intersect_key($r, array_flip($only)), MuDesk\Audit::search(['event' => $ev], 0, 1000)['rows']);
 $anOf   = static fn(string $ip, string $why): int => count(array_filter(MuDesk\Audit::search(['event' => 'access_denied', 'ip' => $ip], 0, 1000)['rows'], static fn($r) => ($r['reason'] ?? '') === $why));
 $anSet  = static function (array $all, array $ip): void {

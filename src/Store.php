@@ -145,6 +145,27 @@ final class Store
         }
     }
 
+    /**
+     * Writes $data whole to $tmp, a new file that will take another's place; false when it could not (a full disk: a part
+     * written is no store, no key). With $sync, on the disk before it takes that place: a power cut or a crash right after the
+     * rename left an empty or cut users.json, settings.json... (the rename can reach the disk before the data).
+     */
+    public static function writeNew(string $tmp, string $data, bool $sync = true): bool
+    {
+        // made this account's only (umask), not only after it is written: before, another account of a shared server could
+        // open it in the moment between (the users' store, password hashes and two-step secrets; a key) and read it whole
+        $old = umask(0077);
+        try {
+            $h  = @fopen($tmp, 'xb');
+            $ok = $h !== false && fwrite($h, $data) === strlen($data) && fflush($h) && (!$sync || fsync($h));
+            $h !== false && fclose($h);
+        } finally {
+            umask($old);
+        }
+        @chmod($tmp, 0600);                           // (also where umask is not honoured) before it takes the file's place
+        return $ok;
+    }
+
     /** Read-modify-write under an exclusive lock. $fn receives the data by reference and may return a value. */
     public static function update(string $name, callable $fn): mixed
     {
@@ -162,22 +183,9 @@ final class Store
             } catch (\JsonException $e) {               // (written, "false" was an empty file that replaced the store; too deep, the store kept as it was)
                 throw new RuntimeException('Cannot encode store ' . $name . ': ' . $e->getMessage(), 0, $e);
             }
-            // made this account's only (umask), not only after it is written: before, another account of a shared server could
-            // open it in the moment between (the users' store, password hashes and two-step secrets) and read it whole
-            $old = umask(0077);
-            try {
-                $h  = @fopen($tmp, 'xb');
-                $ok = $h !== false && fwrite($h, $json) === strlen($json) && fflush($h);   // (a full disk: a part written is no store)
-                // on the disk before it takes the store's place: a power cut or a crash right after the rename left an empty or
-                // cut users.json, settings.json... (the rename can reach the disk before the data). Not for the stores written
-                // on every failed sign-in, refused request or session start (NO_SYNC)
-                $durable = !in_array($name, self::NO_SYNC, true);
-                $ok      = $ok && (!$durable || fsync($h));
-                $h !== false && fclose($h);
-            } finally {
-                umask($old);
-            }
-            @chmod($tmp, 0600);                       // (also where umask is not honoured) before it takes the file's place
+            // (on the disk first, but for the stores written on every failed sign-in, refused request or session start)
+            $durable = !in_array($name, self::NO_SYNC, true);
+            $ok      = self::writeNew($tmp, $json, $durable);
             // on Windows a file another process has open cannot be replaced ("Access denied"): a reader that does not take the
             // lock (a backup being made, an antivirus) made the update fail at once (500). Tried again for up to half a second
             for ($i = 0; $ok && !@rename($tmp, $file); $i++) {   // (said by the exception below, not by a warning as well)

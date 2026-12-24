@@ -91,18 +91,7 @@ final class Crypto
             }
             $c   = $make();
             $tmp = $file . '.' . bin2hex(random_bytes(4)) . '.tmp';
-            // made this account's only (umask), not only once it is written: before, made with the server's umask (0644),
-            // another account of a shared server could open it in the moment between and read the key whole
-            $old = umask(0077);
-            try {
-                $h  = @fopen($tmp, 'xb');                          // (a full disk: a part written is no key; on the disk before it
-                $ok = $h !== false && fwrite($h, $c) === strlen($c) && fflush($h) && fsync($h);   // takes the name, as the stores)
-                $h && fclose($h);
-            } finally {
-                umask($old);
-            }
-            @chmod($tmp, 0600);                                   // (also where umask is not honoured) before it takes the name
-            if (!$ok || !@rename($tmp, $file)) {
+            if (!Store::writeNew($tmp, $c) || !@rename($tmp, $file)) {
                 @unlink($tmp);
                 throw new RuntimeException("Cannot write $name");
             }

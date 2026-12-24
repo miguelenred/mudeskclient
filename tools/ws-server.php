@@ -31,13 +31,8 @@ require_once __DIR__ . '/../src/bootstrap.php';
 // no core file of it or of its sessions (they would hold the users' cookies, passwords and screens: see forgetService)
 function_exists('posix_setrlimit') && defined('POSIX_RLIMIT_CORE') && posix_setrlimit(POSIX_RLIMIT_CORE, 0, 0);
 
-const HANDSHAKE_MAX = 8192;          // bytes of the opening request
-const HANDSHAKE_TIME = 10;           // seconds for it
 const FIRST_TIME = 10;               // seconds for the session's request after the answer (the page sends it as soon as it opened)
 const STARTS_TURN = 8;               // sessions started in one turn of the loop at most (each a process: the rest at the next)
-const PRE_MAX = 0.5;                 // share of MAX_CONNS that may be opened without a session's request yet (the rest wait);
-                                     // and native clients without their identifier yet, apart
-const TEXT_MAX = 1024;               // bytes of a text message once the session is open (its input token)
 const SECRETS = ['password', 'password_sealed', 'gw_password', 'gw_password_sealed'];   // a session's request: overwritten once used
 const FIRST_MAX = 65536;             // bytes of a message before the session is open (its request is small)
 // bytes waiting for the browser past which neither the session nor the browser is read: 2 MB (twice READ_MAX). Before, 8 MB:
@@ -46,8 +41,6 @@ const OUT_HIGH = 2 << 20;
 const IN_HIGH = 8 << 20;             // bytes of the browser's waiting for the session past which the browser is not read
 const RDG_MESSAGE_MAX = 262144;      // bytes of a native client's message through the gateway (its data packets are 64 KB at most)
 const RDG_PRE_FRAMES = 16;           // messages and control frames of one before its tunnel (its handshake and request: two)
-const CLOSE_TIME = 5;                // seconds a closing connection has to take its last bytes
-const DRAIN_MAX = 16 << 20;          // bytes read and dropped from a closing connection, at most
 const STOP_AFTER = 15;               // seconds a session has to end once its browser left
 const STOP_KILL = 10;                // and once it was told to (see stop()): then it is ended
 const STOP_TERM = 5;                 // a tunnel told its client left (see stop()): told to end this much later
@@ -65,7 +58,6 @@ const READ_MAX = 1 << 20;            // bytes read or written at once
 const WRITE_STALL = 90;              // seconds a browser may take nothing of what waits for it before it is taken as gone
 const RDG_WRITE_STALL = 40;          // and a native client through the gateway (less than a session's registration lives:
                                      // its tunnel, held writing to it meanwhile, never reads as gone while it is there)
-const STALL_TAKE = 65536;            // bytes a client must take for that time to start again (a trickle does not)
 const FRAMES_TURN = 256;             // frames of one connection read each turn of the loop (the rest at the next ones)
 const CHUNKS_TURN = 1000;            // (the gateway's older transport) chunks of one client's read each turn of the loop
 const PRE_FRAMES = 32;               // frames a page may send before its session's request (it sends that first)
@@ -488,7 +480,7 @@ function held(array $c): int
  * What connection $o, its opening request answered, has not brought yet: 'page' (its session's request), 'id' (a native
  * client's identifier, by either transport), 'in' (the older transport's next request, after its IN channel's sign-in), or
  * null: nothing. It counts for its address and for the total for as long as it waits, whatever its state. Before (1.5.0), a
- * sign-in answered did not until its next request came: one address held as many as it liked, each HANDSHAKE_TIME.
+ * sign-in answered did not until its next request came: one address held as many as it liked, each HEAD_TIME.
  */
 function waits(array $o): ?string
 {
@@ -1744,7 +1736,7 @@ for (;;) {
                 $c['out']   .= hash_hmac('sha256', substr($c['buf'], 0, 32), $secret, true);
                 $c['buf']    = (string)substr($c['buf'], 32);
                 $c['proved'] = true;
-            } elseif ($now - $c['since'] > HANDSHAKE_TIME) {
+            } elseif ($now - $c['since'] > WebSocket::HEAD_TIME) {
                 leave($c);
             }
         }
@@ -1755,7 +1747,7 @@ for (;;) {
                 $c['skip'] -= $n;
             }
             $end = strpos($c['buf'], "\r\n\r\n");
-            if (($end === false && (strlen($c['buf']) > HANDSHAKE_MAX || $now - $c['since'] > HANDSHAKE_TIME)) || ($end !== false && $end > HANDSHAKE_MAX)) {
+            if (($end === false && (strlen($c['buf']) > WebSocket::HEAD_MAX || $now - $c['since'] > WebSocket::HEAD_TIME)) || ($end !== false && $end > WebSocket::HEAD_MAX)) {
                 leave($c);
             } elseif ($end !== false) {
                 // the gateway's path (native clients, or the page checking it reaches here: RdGateway::handshake), else a page's
@@ -1777,8 +1769,8 @@ for (;;) {
                 $c['server'] = [];                    // (its sign-in, answered before this one: not counted against it)
                 $key  = \MuDesk\RdGateway::addrKey($server !== false ? ($server['REMOTE_ADDR'] ?? '') : '');
                 $from = array_filter($conns, static fn(array $o): bool => $o['server'] !== [] && \MuDesk\RdGateway::addrKey($o['server']['REMOTE_ADDR'] ?? '') === $key);
-                // pages not past their request yet: PRE_MAX of the connections at most (before, a few addresses' idle ones,
-                // each held FIRST_TIME, could take them all); native clients not past their identifier, PRE_MAX too (the older
+                // pages not past their request yet: WAITING of the connections at most (before, a few addresses' idle ones,
+                // each held FIRST_TIME, could take them all); native clients not past their identifier, WAITING too (the older
                 // transport's OUT channel waits PAIR_TIME for its IN: those of many addresses could take them all)
                 $wait = $server !== false ? waits(['server' => $server] + $c) : null;
                 $page = $wait === 'page';
@@ -1787,7 +1779,7 @@ for (;;) {
                         >= min(\MuDesk\RdGateway::PRE_PER_IP, MAX_CONNS >> 2)))) {
                     [$server, $answer] = [false, "HTTP/1.1 503 Service Unavailable\r\nConnection: close\r\nContent-Length: 0\r\n\r\n"];
                 } elseif ($wait !== null && count($waiting = array_filter($conns, static fn(array $o): bool => $o['sock'] !== null && !$o['closing']
-                    && ($w = waits($o)) !== null && ($w === 'page') === $page)) >= MAX_CONNS * PRE_MAX) {
+                    && ($w = waits($o)) !== null && ($w === 'page') === $page)) >= MAX_CONNS * WebSocket::WAITING) {
                     // full of them: the oldest of the address that has the most let go (a page sends its request at once; a
                     // native client may have two, its OUT and its IN channels). Before, the new one was refused: two
                     // addresses' idle connections kept everybody else out
@@ -1906,7 +1898,7 @@ for (;;) {
                         // the session's request (FIRST_MAX at most), then only its input token (TEXT_MAX), neither nested
                         // deeper than they are: a larger one closes the connection (before, one of 4 MB of [[[0]]] took
                         // 334 MB of the service's memory to decode, past its memory_limit: every session ended)
-                        if (strlen($data) > ($c['proc'] === null ? FIRST_MAX : TEXT_MAX)) {
+                        if (strlen($data) > ($c['proc'] === null ? FIRST_MAX : WebSocket::TEXT_MAX)) {
                             closeWith($c, WebSocket::frame(WebSocket::CLOSE, pack('n', 1009)));
                             break;
                         }
@@ -1997,7 +1989,7 @@ for (;;) {
                 // did, and a client that took one now and then held its connection, and the session or tunnel behind it,
                 // for ever)
                 $c['took'] += $took;
-                if ($c['took'] >= STALL_TAKE || $c['out'] === '') {
+                if ($c['took'] >= WebSocket::STALL_TAKE || $c['out'] === '') {
                     [$c['stall'], $c['took']] = [$now, 0];
                 }
             }
@@ -2019,7 +2011,7 @@ for (;;) {
             @stream_socket_shutdown($c['sock'], STREAM_SHUT_WR);
             $c['shut'] = true;
         }
-        if ($c['sock'] !== null && $c['closing'] && ($now - (int)$c['closingAt'] > CLOSE_TIME || $c['drained'] > DRAIN_MAX)) {
+        if ($c['sock'] !== null && $c['closing'] && ($now - (int)$c['closingAt'] > WebSocket::CLOSE_TIME || $c['drained'] > WebSocket::DRAIN_MAX)) {
             leave($c);
         }
         // a session holding its browser itself (see startSession, backFor): whether the browser left, looked at each second

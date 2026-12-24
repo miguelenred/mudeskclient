@@ -78,16 +78,17 @@ if ($who['link'] !== null) {
     Auth::hasCookie() && Auth::start();
     $u     = Users::get($who['link']);
     $other = Users::byOidc($link);
-    $moved = $u !== null && (!$u['enabled'] || ($u['sv'] ?? 1) !== $who['sv']);
+    $same  = static fn(array $x): bool => $x['enabled'] && ($x['sv'] ?? 1) === $who['sv'];   // (the account as it was when the flow began)
+    $moved = $u !== null && !$same($u);
     $mine  = Auth::wid() !== '' && hash_equals(Auth::wid(), $who['wid']) && (Auth::user()['id'] ?? null) === $who['link'];
-    if ($u === null || $moved || !$mine || ($u['source'] ?? null) !== null || $u['role'] === 'admin' || isset($u['oidc']) || ($other !== null && $other['id'] !== $u['id'])) {
+    if ($u === null || $moved || !$mine || !Oidc::linkable($u) || ($other !== null && $other['id'] !== $u['id'])) {
         Audit::log('oidc_link', ['target' => $u['username'] ?? '', 'reason' => $moved ? 'account_changed' : (!$mine ? 'other_session' : ($other !== null ? 'other_account' : 'not_linkable'))],
             $u['username'] ?? null, false);
         $linked(false);
     }
     $done = false;                            // (looked at again under the users' lock: changed meanwhile, not linked)
-    Users::update($u['id'], static function (array &$x) use ($link, $who, &$done): void {
-        if (!isset($x['oidc']) && $x['enabled'] && ($x['sv'] ?? 1) === $who['sv']) {
+    Users::update($u['id'], static function (array &$x) use ($link, $same, &$done): void {
+        if (!isset($x['oidc']) && $same($x)) {
             [$x['oidc'], $done] = [$link, true];
         }
     });

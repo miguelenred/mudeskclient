@@ -79,8 +79,7 @@ function state(): never
                      'no_key' => Settings::get('save_passwords') && Auth::dek() === null,   // (a session opened with OpenID Connect)
                      'create_conns' => Auth::createsConns($u), 'record_own' => Auth::recordsOwn($u),
                      // (a local user who may link their account to the single sign-on provider's: the profile offers it)
-                     'oidc_link' => Oidc::enabled() && ($u['source'] ?? null) === null && $u['role'] !== 'admin' && !isset($u['oidc'])
-                         && ($_SESSION['via'] ?? '') !== 'oidc' ? Oidc::label() : null]
+                     'oidc_link' => Oidc::linkable($u) ? Oidc::label() : null]
                      + ($u['role'] === 'admin' ? ['targets_all' => Settings::get('targets')['mode'] === 'all',   // warned in the panel
                         'proxy_undeclared' => Http::undeclaredProxy(),   // (a proxy on this machine not in trusted_proxies)
                         'check_php' => is_file(__DIR__ . '/check.php')] : []),   // the hosting diagnostics left in the web root
@@ -994,7 +993,7 @@ switch ($action) {
 
     case 'oidc.link':                      // a local user links their account to the single sign-on provider's (see oidc.php)
         $u = Auth::require();
-        if (!Oidc::enabled() || ($u['source'] ?? null) !== null || $u['role'] === 'admin' || isset($u['oidc']) || ($_SESSION['via'] ?? '') === 'oidc') {
+        if (!Oidc::linkable($u)) {
             Http::fail('oidc_not_linkable', 403);
         }
         // with the password again, as a passkey or an authenticator app: whoever borrows an open session must not link a

@@ -8596,19 +8596,22 @@ MuDesk\Connections::delete($wu['id'], $vc['id']);
             $wsRun([], 'held'), [...$wsHeld, [], 1, 1, 'input 001e011e events 2', true, true, [], [8, 1008], [8, 1002]]);
     }
 
-    // the service on a port of its own, $args given ($patch: constants of a copy of it changed, to reach a limit at once;
+    // the service on a port of its own, $args given ($patch: constants of a copy of it changed, to reach a limit at once, or
+    // the shared ones it uses, 'WebSocket::…';
     // $stdin: what it reads first; $conf: more of config.php's, kept there until $wsEnd): [its process, its pipes, the port
     // of config.php, its first line]
     $wsKept  = null;                                                        // (config.php as it was, while $conf is there)
     $wsStart = static function (array $args = [], array $patch = [], ?string $stdin = null, array $php = ['-d', 'memory_limit=-1'], array $conf = []) use ($app, $nul, $tmp, $wsWin, &$wsKept): array {
+        static $made = 0;                                                   // (a name for each copy: on Windows a process of the one before may still hold its file)
         $script = "$app/tools/ws-server.php";
         if ($patch !== []) {
             $src = (string)file_get_contents($script);
             foreach ($patch as $const => $value) {
-                $src = (string)preg_replace('/^const ' . $const . ' = [^;]+;/m', "const $const = $value;", $src, 1, $n);
-                $n === 1 || throw new RuntimeException("no constant $const to change");
+                $src = str_contains($const, '::') ? str_replace($const, $value, $src, $n)
+                    : (string)preg_replace('/^const ' . $const . ' = [^;]+;/m', "const $const = $value;", $src, 1, $n);
+                $n > 0 || throw new RuntimeException("no constant $const to change");
             }
-            file_put_contents($script = "$app/tools/ws-server-test.php", $src);
+            file_put_contents($script = "$app/tools/ws-server-test" . ++$made . '.php', $src);
         }
         $free = stream_socket_server('tcp://127.0.0.1:0');
         $port = (int)substr((string)strrchr((string)stream_socket_get_name($free, false), ':'), 1);
@@ -8628,7 +8631,7 @@ MuDesk\Connections::delete($wu['id'], $vc['id']);
             is_resource($h) && fclose($h);
         }
         proc_close($p);
-        @unlink("$app/tools/ws-server-test.php");
+        array_map(static fn(string $f): bool => @unlink($f), glob("$app/tools/ws-server-test*.php") ?: []);
         $wsKept !== null && file_put_contents("$app/config.php", $wsKept);
         $wsKept = null;
     };
@@ -8654,7 +8657,7 @@ MuDesk\Connections::delete($wu['id'], $vc['id']);
     // knows it is its own PHP; before, the secret itself was sent to whatever connected), then the same opening as ever; a
     // connection that brings no challenge in time is let go
     $secret = bin2hex(random_bytes(32));
-    [$shP, $shPipes, $shCfg, $shLine] = $wsStart(['--shard'], ['HANDSHAKE_TIME' => '2'], "$secret\n");
+    [$shP, $shPipes, $shCfg, $shLine] = $wsStart(['--shard'], ['WebSocket::HEAD_TIME' => '2'], "$secret\n");
     preg_match('/^MuDeskClient WebSocket: listening on 127\.0\.0\.1:(\d+) for its service at 127\.0\.0\.1:(\d+), (\d+) connections at most$/', $shLine, $shm);
     $shNonce = random_bytes(32);
     [$shS, $shStatus, $shHello] = isset($shm[1]) ? $wsOpen((int)$shm[1], 'https://mudesk.test', null, 32, $shNonce) : [null, 0, ''];
@@ -8765,10 +8768,10 @@ MuDesk\Connections::delete($wu['id'], $vc['id']);
         file_put_contents("$app/config.php", '<?php return ["data_dir" => ' . var_export("$tmp/data", true) . ', "confirm_new_certificates" => false, "websocket_listen" => "127.0.0.1:'
             . $hPort . '", "trusted_proxies" => ["127.0.0.1"]];');
         $hLog = "$tmp/ws-host.log";
-        // (its PHPs taking these idle pages as pages that sent their request: PRE_MAX and FIRST_TIME keep only some of
+        // (its PHPs taking these idle pages as pages that sent their request: WAITING and FIRST_TIME keep only some of
         // them, for a few seconds, as they should; here they are all held on purpose)
-        file_put_contents("$app/tools/ws-server-many.php", (string)preg_replace(['/^const PRE_MAX = [^;]+;/m', '/^const FIRST_TIME = [^;]+;/m'],
-            ['const PRE_MAX = 1.0;', 'const FIRST_TIME = 120;'], (string)file_get_contents("$app/tools/ws-server.php")));
+        file_put_contents("$app/tools/ws-server-many.php", (string)preg_replace(['/\bWebSocket::WAITING\b/', '/^const FIRST_TIME = [^;]+;/m'],
+            ['1.0', 'const FIRST_TIME = 120;'], (string)file_get_contents("$app/tools/ws-server.php")));
         $whProc = proc_open([$hostExe, '--console', PHP_BINARY, "$app/tools/ws-server-many.php", '-d', 'memory_limit=-1'], [1 => ['file', $hLog, 'w'], 2 => ['file', $hLog, 'a']], $hPipes,
             null, null, ['bypass_shell' => true, 'create_process_group' => true]);
         for ($end = microtime(true) + 20; microtime(true) < $end && !str_contains((string)@file_get_contents($hLog), 'Taking connections on'); usleep(100000)) {
@@ -8849,11 +8852,11 @@ MuDesk\Connections::delete($wu['id'], $vc['id']);
             [$nlSt['running'] ? 'running' : $nlSt['exitcode'], str_contains((string)@file_get_contents($nlLog), 'must be an address of this computer only'), $nlTry !== false],
             [1, true, false]);
 
-        // connections that say nothing, let go by their PHP (HANDSHAKE_TIME) but never closed by their client: closed by the
+        // connections that say nothing, let go by their PHP (HEAD_TIME) but never closed by their client: closed by the
         // program too after a grace, their places given back (before, it kept each for ever, counted its PHPs full, and
         // started more PHPs for them). Four places a PHP here: eight such connections, then four pages, through the PHPs there
         $capSrc = (string)file_get_contents("$app/tools/ws-server.php");
-        $capSrc = (string)preg_replace(['/^const MAX_CONNS = [^;]+;/m', '/^const HANDSHAKE_TIME = [^;]+;/m'], ['const MAX_CONNS = 4;', 'const HANDSHAKE_TIME = 2;'], $capSrc);
+        $capSrc = (string)preg_replace(['/^const MAX_CONNS = [^;]+;/m', '/\bWebSocket::HEAD_TIME\b/'], ['const MAX_CONNS = 4;', '2'], $capSrc);
         file_put_contents("$app/tools/ws-server-cap.php", $capSrc);
         file_put_contents("$app/config.php", '<?php return ["data_dir" => ' . var_export("$tmp/data", true) . ', "confirm_new_certificates" => false, "websocket_listen" => "127.0.0.1:'
             . $hPort . '", "trusted_proxies" => ["127.0.0.1"]];');
@@ -10130,7 +10133,7 @@ unset($fbBuf, $fbOut, $fbIn, $fbGot);
 // the WebSocket service: a text message past TEXT_MAX once its session started closes the connection (1009: before, one of
 // 4 MB of nested arrays took hundreds of megabytes to decode, past the service's memory_limit, and every session ended); a
 // wrong input token ends it (1008: before, it was checked again, the session's file read, for every message after it);
-// pages not past their request yet, PRE_MAX of the connections at most (one more: the oldest let go; before, a few addresses'
+// pages not past their request yet, WAITING of the connections at most (one more: the oldest let go; before, a few addresses'
 // idle ones could hold them all)
 [$tmP, $tmPipes, $tmPort] = $wsStart([], ['MAX_CONNS' => '4']);
 $tmSaid = [];
@@ -10161,30 +10164,32 @@ $tmSaid[] = $tw4s;
 fclose($tw4);
 fclose($tw1);
 // native clients not past their identifier (the older transport's OUT channels, each waiting PAIR_TIME for its IN): half of
-// the connections at most too, apart from the pages (before, only ten an address: those of many addresses held them all)
-$tmOut = static function () use ($tmPort): array {
+// the connections at most too, apart from the pages (before, only ten an address: those of many addresses held them all);
+// of one address (as the web server gives it), a quarter at most
+$tmOut = static function (string $ip) use ($tmPort): array {
     $s = stream_socket_client("tcp://127.0.0.1:$tmPort", $en, $es, 5);
     stream_set_timeout($s, 10);
-    fwrite($s, "RDG_OUT_DATA /remoteDesktopGateway/ HTTP/1.1\r\nHost: gw.test\r\nConnection: Keep-Alive\r\nUser-Agent: MS-RDGateway/1.0\r\nRDG-Auth-Scheme: PAA\r\n"
+    fwrite($s, "RDG_OUT_DATA /remoteDesktopGateway/ HTTP/1.1\r\nHost: gw.test\r\nConnection: Keep-Alive\r\nX-Forwarded-For: $ip\r\nUser-Agent: MS-RDGateway/1.0\r\nRDG-Auth-Scheme: PAA\r\n"
         . 'RDG-Connection-Id: {' . strtoupper(vsprintf('%s%s-%s-%s-%s-%s%s%s', str_split(bin2hex(random_bytes(16)), 4))) . "}\r\n\r\n");
     for ($head = ''; strlen($head) < 12 && ($d = fread($s, 12 - strlen($head))) !== false && $d !== '';) {
         $head .= $d;
     }
     return [$s, (int)substr($head, 9, 3)];
 };
-[$to1, $to1s] = $tmOut();
-[$to2, $to2s] = $tmOut();
-[$to3, $to3s] = $tmOut();
+[$to1, $to1s] = $tmOut('198.51.100.1');
+[$to2, $to2s] = $tmOut('198.51.100.2');
+[$to4, $to4s] = $tmOut('198.51.100.2');
+[$to3, $to3s] = $tmOut('198.51.100.3');
 [$tw5, $tw5s] = $wsOpen($tmPort);
-$tmSaid[] = [$to1s, $to2s, $to3s, $tmGone($to1), $tw5s];
-foreach ([$to1, $to2, $to3, $tw5] as $tmS) {
+$tmSaid[] = [$to1s, $to2s, $to4s, $to3s, $tmGone($to1), $tw5s];
+foreach ([$to1, $to2, $to3, $to4, $tw5] as $tmS) {
     fclose($tmS);
 }
 $wsEnd($tmP, $tmPipes);
 // (a session holding its browser's connection itself reads those messages itself, once it runs: here, refused before it
 // does, it says why; the same limits of its own are checked with MuDesk\WsDirect below)
-check('WebSocket service: a text message too large once its session started, closed with 1009; a wrong input token, with 1008; pages without their request: half of the connections at most, the oldest let go for one more; native clients without their identifier (the older transport\'s OUT channels): half too, apart from the pages',
-    $tmSaid, [...($wsDirect ? [[1, '{"error":"csrf"}'], [1, '{"error":"csrf"}']] : [[8, 1009], [8, 1008]]), [101, 101, 101, true], 101, [200, 200, 200, true, 101]]);
+check('WebSocket service: a text message too large once its session started, closed with 1009; a wrong input token, with 1008; pages without their request: half of the connections at most, the oldest let go for one more; native clients without their identifier (the older transport\'s OUT channels): half too, apart from the pages, and a quarter from one address',
+    $tmSaid, [...($wsDirect ? [[1, '{"error":"csrf"}'], [1, '{"error":"csrf"}']] : [[8, 1009], [8, 1008]]), [101, 101, 101, true], 101, [200, 200, 503, 200, true, 101]]);
 
 // the WebSocket service: the time for a page's session request (FIRST_TIME) counted from its answer, not from the accept
 // (a turn of its loop that started many sessions, each a process, could last seconds: a page accepted early but answered
@@ -10212,7 +10217,7 @@ check('WebSocket service: a page answered late still has FIRST_TIME for its sess
 
 // frames before the session's request: PRE_FRAMES at most (a megabyte of empty pings, sent by anyone before signing in,
 // held the loop for hundreds of milliseconds each time: now the connection is closed, and another one is answered at once);
-// an opening request larger than HANDSHAKE_MAX that came whole in one read: let go (before, only one still coming was)
+// an opening request larger than HEAD_MAX that came whole in one read: let go (before, only one still coming was)
 [$ffP, $ffPipes, $ffPort] = $wsStart();
 [$ff] = $wsOpen($ffPort);
 stream_set_blocking($ff, false);
@@ -10246,7 +10251,7 @@ fwrite($fh, "GET /public/ws HTTP/1.1\r\nHost: mudesk.test\r\nUpgrade: websocket\
 $fhGot = (string)fread($fh, 64);
 fclose($fh);
 $wsEnd($ffP, $ffPipes);
-check('WebSocket service: a megabyte of pings before the session\'s request: closed (1008), another page answered at once; an opening request past HANDSHAKE_MAX, whole: let go unanswered',
+check('WebSocket service: a megabyte of pings before the session\'s request: closed (1008), another page answered at once; an opening request past HEAD_MAX, whole: let go unanswered',
     [$ffSaid, $ff2Status, $ffT < 1, $fhGot], [[8, 1008], 101, true, '']);
 // ... and the frames of a message never ended (no FIN), which make no message to count: twice FIRST_MAX in all before the
 // session's request (before, without end for the 10 s it waits)
@@ -10746,7 +10751,7 @@ check('.rdp signing: the certificate given checked: PEM and a PKCS#12 file with 
      MuDesk\RdpSign::load($sgEc . "\n" . $sgEcK), MuDesk\RdpSign::load($sgExp . "\n" . $sgExpK), MuDesk\RdpSign::load('nada'), MuDesk\RdpSign::load($sgC)],
     [['Pruebas MuDesk', 'Pruebas MuDesk', true, 40], true, 'sign_cert_unreadable', 'sign_cert_key', 'sign_cert_kind', 'sign_cert_expired', 'sign_cert_unreadable', 'sign_cert_key']);
 // ... one whose end is no date (a real one's changed), without PHP's warning; and one of the year 9999, a certificate's way to
-// say that it has no end, taken (before, on Windows, refused as expired: 1970). Read as tools/check.php reads it
+// say that it has no end, taken (before, on Windows, refused as expired: 1970)
 [$sgFarC, $sgFarK] = $sgCert($sgKeyOpt, 20000);                    // (past 2049: its end with a year of four digits)
 $sgSaid = [];
 set_error_handler(static function (int $no, string $msg) use (&$sgSaid): bool {
@@ -10762,10 +10767,30 @@ foreach (['99991231235959Z', '20651310101010Z', 'XXXXXXXXXXXXXXZ', "2065\x000101
     $sgEnds[] = [is_array($sgR) ? gmdate('Y-m-d', $sgR['until']) : $sgR, strlen(MuDesk\Rdp\Gateway::bindings(openssl_x509_read($sgX)))];
 }
 restore_error_handler();
-$sgFn = static fn(string $f, string $from): string => (string)preg_replace('/\s+/', ' ', preg_match("/function $from\\(string \\\$t\\): \\?int\\s*(\\{.+?\\n *\\})/s", (string)file_get_contents(__DIR__ . $f), $m) ? $m[1] : $f);
-check('certificates: one of the year 9999 taken for signing, one whose end is no date refused, without PHP\'s warning (nor for a gateway\'s binding); the same reading as tools/check.php',
-    [$sgEnds, $sgSaid, $sgFn('/../src/Certificate.php', 'end') === $sgFn('/../tools/check.php', 'certificateEnd')],
-    [[['9999-12-31', 16], ['sign_cert_expired', 16], ['sign_cert_expired', 16], ['sign_cert_expired', 16]], [], true]);
+check('certificates: one of the year 9999 taken for signing, one whose end is no date refused, without PHP\'s warning (nor for a gateway\'s binding)',
+    [$sgEnds, $sgSaid], [[['9999-12-31', 16], ['sign_cert_expired', 16], ['sign_cert_expired', 16], ['sign_cert_expired', 16]], []]);
+// tools/check.php has a copy of Certificate::end() (it is used on its own, without src/): both read
+// every text the same, and as it is: two digits of the year or four, the change of century, the year 9999, what is no date
+$sgCopy = preg_match('/^function certificateEnd(\(string \$t\): \?int\s*\{.+?^\})/ms', (string)file_get_contents(__DIR__ . '/../tools/check.php'), $m)
+    ? eval("return static function {$m[1]};") : static fn(string $t): string => 'no copy found';
+$sgDates = ['261223120000Z' => '2026-12-23 12:00:00', '491231235959Z' => '2049-12-31 23:59:59', '500101000000Z' => '1950-01-01 00:00:00',
+    '991231235959Z' => '1999-12-31 23:59:59', '000101000000Z' => '2000-01-01 00:00:00', '20500101000000Z' => '2050-01-01 00:00:00',
+    '19491231235959Z' => '1949-12-31 23:59:59', '99991231235959Z' => '9999-12-31 23:59:59', '240229000000Z' => '2024-02-29 00:00:00'];
+$sgNone  = ['', 'Z', '230229000000Z', '21000229000000Z', '261301000000Z', '260001000000Z', '261200000000Z', '261232000000Z', '261231240000Z', '261231236000Z',
+    '261231235960Z', '20261301000000Z', '20261231240000Z', 'XXXXXXXXXXXXZ', 'XXXXXXXXXXXXXXZ', '2612231200000', '261223120000z', "261223120000Z\n", ' 261223120000Z',
+    '261223120000+0100', '2612231200Z', "2026\x001223120000Z", '-26122312000Z', '2026122312000Z', str_repeat('9', 100000) . 'Z'];
+mt_srand(20261223);
+$sgMany = [];
+for ($i = 0; $i < 20000; $i++) {                                       // (texts of the right length: about one in seventy is a date)
+    $sgMany[] = str_pad((string)mt_rand(0, 999999), 6, '0', STR_PAD_LEFT) . str_pad((string)mt_rand(0, 245959), $i % 2 ? 6 : 8, '0', STR_PAD_LEFT) . 'Z';
+}
+mt_srand();
+$sgSame = static fn(array $of): array => array_values(array_filter(array_map('strval', $of), static fn(string $t): bool => MuDesk\Certificate::end($t) !== $sgCopy($t)));
+$sgWas  = static fn(callable $f): array => array_map(static fn(string $t): ?string => ($e = $f($t)) === null ? null : gmdate('Y-m-d H:i:s', $e), array_map('strval', array_keys($sgDates)));
+check('certificates: when one ends, read the same by the application and by tools/check.php, which has a copy of its own: dates of two and four digits of the year, 9999, those that are none',
+    [$sgWas(MuDesk\Certificate::end(...)), $sgWas($sgCopy), array_filter(array_map(MuDesk\Certificate::end(...), $sgNone), 'is_int'), array_filter(array_map($sgCopy, $sgNone), 'is_int'),
+     $sgSame($sgMany), count(array_filter(array_map(MuDesk\Certificate::end(...), $sgMany), 'is_int')) > 100],
+    [array_values($sgDates), array_values($sgDates), [], [], [], true]);
 MuDesk\Settings::signingCertificate($sgLoaded);
 $sgStored = MuDesk\Store::read('settings')['rdg_sign'] ?? [];
 $sgSigned = MuDesk\RdpSign::withSettings($sgLines);
@@ -10791,11 +10816,11 @@ MuDesk\Settings::signingCertificate(null);
 // 431 (its answer kept while the client goes on sending), a folded one 400; none of the service's sockets held; started
 // again TLS_RETRY seconds after it ended, on another port when gateway_tls changes, gone when it goes, and with the service
 // however it ends; a certificate it cannot read said. On Linux (other loopback addresses than 127.0.0.1, /proc): more
-// connections not past their head than PRE_PER_IP from one address closed at once; one more than PRE_MAX from all, the
+// connections not past their head than PRE_PER_IP from one address closed at once; one more than WAITING of all, the
 // oldest of the address with the most let go for it (before 1.6.0 was released, the new one was closed: a dozen addresses'
 // silent ones kept everybody else out); at MAX_CONNS the next one waits, its CPU idle meanwhile, but a refused one that
 // its client does not close gives it its place, and so does the oldest of three of one address held past their head without
-// a tunnel (before, one address's could take every place); no TLS and no head within OPEN_TIME: closed; the older transport's sign-in,
+// a tunnel (before, one address's could take every place); no TLS and no head within HEAD_TIME: closed; the older transport's sign-in,
 // answered and its next request awaited, counted and closed the same (before, neither: one address could hold them all, for
 // ever without the service) (here 2, 3, 4 and 6 s)
 if (here(!$wsWin, 'not on Windows: the service starts it on Linux and macOS')) {
@@ -10859,8 +10884,8 @@ if (here(!$wsWin, 'not on Windows: the service starts it on Linux and macOS')) {
     };
     // (a copy of the front whose limits are reached at once)
     $tlsSrc = (string)file_get_contents("$app/tools/ws-tls.php");
-    file_put_contents("$app/tools/ws-tls.php", (string)preg_replace(['/^const OPEN_TIME = [^;]+;/m', '/RdGateway::PRE_PER_IP/', '/^const PRE_MAX = [^;]+;/m',
-        '/^const MAX_CONNS = [^;]+;/m'], ['const OPEN_TIME = 6;', '2', 'const PRE_MAX = 3;', 'const MAX_CONNS = 4;'], $tlsSrc, 1));
+    file_put_contents("$app/tools/ws-tls.php", (string)preg_replace(['/\bWebSocket::HEAD_TIME\b/', '/\bRdGateway::PRE_PER_IP\b/', '/\bWebSocket::WAITING\b/',
+        '/^const MAX_CONNS = [^;]+;/m'], ['6', '2', '0.75', 'const MAX_CONNS = 4;'], $tlsSrc));
     $tlsOf   = static fn(int $p, string $cert = ''): array => ['cert' => $cert !== '' ? $cert : "$tmp/gw-tls.crt", 'key' => "$tmp/gw-tls.key", 'listen' => "127.0.0.1:$p"];
     $tlsPort = $tlsFree();
     [$tsP, $tsPipes, $tsWs] = $wsStart([], ['TLS_RETRY' => 1], null, ['-d', 'memory_limit=-1'], ['gateway_tls' => $tlsOf($tlsPort)]);
@@ -10990,12 +11015,12 @@ if (here(!$wsWin, 'not on Windows: the service starts it on Linux and macOS')) {
         $lim['idle'] = $cpu($tlsFront) - $was < 30;
         $shut($b3);
         $lim['room'] = $tlsWait(static fn(): bool => $tlsUp($tlsPort), 3.0);
-        // 127.0.0.1's second connection, with no TLS yet: closed OPEN_TIME after it came
+        // 127.0.0.1's second connection, with no TLS yet: closed HEAD_TIME after it came
         $lim['open_time'] = $ended($a2, max(0.1, 9.0 - (microtime(true) - $t0))) && ($el = microtime(true) - $t0) > 5.5 && $el < 9.0;
         array_map($shut, [$rc->s, $b2, $a2]);
         usleep(300000);
         // two sign-ins answered (200) by the service, their next requests not sent: all that 127.0.0.1 may have; closed
-        // OPEN_TIME after (the service would HANDSHAKE_TIME after: 10 s)
+        // HEAD_TIME after (here 6 s; the service would after its own: 10 s)
         $in = [];
         for ($i = 0; $i < 2; $i++) {
             $in[] = $s = stream_socket_client("tls://127.0.0.1:$tlsPort", $en, $es, 5, STREAM_CLIENT_CONNECT, $tlsCtx());
@@ -11126,7 +11151,7 @@ if (here(!$wsWin, 'not on Windows: the service starts it on Linux and macOS')) {
     // the service's last bytes and its close, the client reading nothing yet; it sends 10 bytes: read and dropped, not taken
     // for its end (closed with bytes unread, the system resets the connection, and the client can lose what it was sent
     // last): the connection still open after them, all the service's bytes there. Then 300 KB more: closed at once
-    // (DRAIN_MAX), not CLOSE_TIME after. (Before, 900 KB the client read after its 10 bytes: a Linux system took them all
+    // (DROP_MAX), not CLOSE_TIME after. (Before, 900 KB the client read after its 10 bytes: a Linux system took them all
     // and kept them through the reset, and reading them took nearly CLOSE_TIME: neither check failed without its code)
     $cl = stream_socket_client("tls://127.0.0.1:$tlsPort", $en, $es, 5, STREAM_CLIENT_CONNECT, $tlsCtx());
     stream_set_timeout($cl, 5);
@@ -16525,11 +16550,11 @@ check('session with a hostile computer that copies over and over and ends the se
 // an upload's last piece that came cut short (the network gone, the web server handing over what it had): dropped, the file it
 // was to replace stays as it was (before, the cut one took its place). Here the server says 500 bytes more than it got
 file_put_contents("$tmp/cut.php", '<?php $_SERVER["CONTENT_LENGTH"] = (string)((int)($_SERVER["CONTENT_LENGTH"] ?? 0) + (int)($_GET["cut"] ?? 0)); '
-    . '$_SERVER["SCRIPT_NAME"] = "/files.php"; require ' . var_export("$app/public/files.php", true) . ';');
+    . '$_SERVER["SCRIPT_NAME"] = $f = isset($_GET["sid"]) ? "/rdp.php" : "/files.php"; require ' . var_export("$app/public", true) . ' . $f;');
 [$cuP, $cuPt] = webServer(["$tmp/cut.php"]);
-$cuUp = static function (string $body, int $cut) use ($cuPt, $wsid, $wcsrf): ?array {
+$cuUp = static function (string $body, int $cut, string $to = 'files.php?a=upload&p=informe.txt&o=0&last=1') use ($cuPt, $wsid, $wcsrf): ?array {
     $s = fsockopen('127.0.0.1', $cuPt, $en, $es, 30);
-    fwrite($s, "POST /files.php?a=upload&p=informe.txt&o=0&last=1&cut=$cut HTTP/1.0\r\nHost: 127.0.0.1\r\nUser-Agent: test\r\nCookie: MUDESKSID=$wsid\r\nX-CSRF: $wcsrf\r\n"
+    fwrite($s, "POST /$to&cut=$cut HTTP/1.0\r\nHost: 127.0.0.1\r\nUser-Agent: test\r\nCookie: MUDESKSID=$wsid\r\nX-CSRF: $wcsrf\r\n"
         . "Content-Type: application/octet-stream\r\nContent-Length: " . strlen($body) . "\r\n\r\n$body");
     $r = (string)stream_get_contents($s);
     fclose($s);
@@ -16537,6 +16562,41 @@ $cuUp = static function (string $body, int $cut) use ($cuPt, $wsid, $wcsrf): ?ar
 };
 $cuFile = MuDesk\Files::root($wu['id']) . '/informe.txt';
 $cuSeen = [isset($cuUp('primera', 0)['error']), $cuUp('segunda', 500)['error'] ?? null, (string)@file_get_contents($cuFile), isset($cuUp('tercera', 0)['error']), (string)@file_get_contents($cuFile)];
+// a clipboard file's piece cut the same: the pieces before it kept, and counted in the quota, the same piece then sent again;
+// cut its first piece, nothing kept nor counted
+$cuQ = MuDesk\Settings::get('files_quota_mb');
+MuDesk\Settings::save(['files_quota_mb' => 100]);
+$cuSess = MuDesk\Sessions::register($cuSid = bin2hex(random_bytes(16)), ['uid' => $wu['id'], 'token' => 't']);
+$cuClip = [];
+foreach ([[0, 1000, 0], [1000, 700, 500], [1000, 700, 0], [0, 300, 500]] as [$cuAt, $cuLen, $cuCut]) {
+    $cuLeft ??= MuDesk\Files::quotaLeft($wu['id']);
+    $cuGot = $cuUp(str_repeat('c', $cuLen), $cuCut, "rdp.php?a=clipfile&sid=$cuSid&n=0&o=$cuAt")['error'] ?? 'ok';
+    clearstatcache();
+    $cuClip[] = [$cuGot, (int)@filesize(MuDesk\Rdp\Cliprdr::tmpDir($cuSid) . '/0'), $cuLeft - MuDesk\Files::quotaLeft($wu['id'])];
+}
+$cuSess->close();
+// ... and one whose session ends while it waits for the user's other uploads, whole or only its registration gone: 404, and
+// nothing of it left, nor counted
+$cuLock = MuDesk\Store::lockFile(MuDesk\Config::dir('tmp/upload-' . $wu['id'] . '.lock'));
+$cuEnd  = [];
+foreach ([true, false] as $cuWhole) {
+    $cuSess = MuDesk\Sessions::register($cuSid = bin2hex(random_bytes(16)), ['uid' => $wu['id'], 'token' => 't']);
+    $cuDir  = MuDesk\Rdp\Cliprdr::tmpDir($cuSid);
+    flock($cuLock, LOCK_EX);
+    $cuReq = $wreq("rdp.php?a=clipfile&sid=$cuSid&n=0&o=0", str_repeat('e', 900));
+    for ($end = microtime(true) + 10; microtime(true) < $end && !is_dir($cuDir); usleep(20000)) {   // (past its first checks)
+        clearstatcache();
+    }
+    $cuEnd[] = is_dir($cuDir);
+    $cuWhole ? $cuSess->close() : unlink("$tmp/data/run/$cuSid.json");
+    flock($cuLock, LOCK_UN);
+    $cuGot = $wres($cuReq);
+    clearstatcache();
+    $cuEnd[] = [$cuGot, is_dir($cuDir), $cuLeft - MuDesk\Files::quotaLeft($wu['id'])];
+    $cuWhole || $cuSess->close();
+}
+fclose($cuLock);
+MuDesk\Settings::save(['files_quota_mb' => $cuQ]);
 proc_terminate($cuP);
 proc_close($cuP);
 MuDesk\Files::delete($wu['id'], $cuFile);
@@ -16612,6 +16672,10 @@ MuDesk\Files::delete($wu['id'], MuDesk\Files::root($wu['id']) . '/vaciado.bin');
 MuDesk\Settings::save(['files_quota_mb' => $cuQuota]);
 check('upload: a file emptied by a session as its next piece comes, the connection cut then: not made longer than what it counts', $cuSeen,
     [[['ok' => true, 'size' => 500000], 500000, 0], [['error' => 'offset'], 0, 0]]);
+check('clipboard files: a piece cut short dropped, those before it kept and counted in the quota, and sent again', $cuClip,
+    [['ok', 1000, 1000], ['offset', 1000, 1000], ['ok', 1700, 1700], ['offset', 0, 0]]);
+check('clipboard files: a session that ends while one of them waits: 404, nothing of it left, nor counted in the quota', $cuEnd,
+    [true, [[404, '{"error":"session"}'], false, 0], true, [[404, '{"error":"session"}'], false, 0]]);
 
 // the data kept, each case on data of its own (a power cut, a full disk, a clock put right, two requests at once)
 @mkdir("$tmp/st/data", 0700, true);

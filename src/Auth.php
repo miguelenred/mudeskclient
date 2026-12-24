@@ -54,7 +54,7 @@ final class Auth
      * A cookie of this application set ($expires: 0 for the browser's session, 1 to take it away): path '/', no Domain,
      * HttpOnly, Secure over HTTPS. Nothing when the headers have gone (a command-line run): before, a warning.
      */
-    private static function setCookie(string $name, string $value, int $expires, string $sameSite = 'Strict'): void
+    public static function setCookie(string $name, string $value, int $expires, string $sameSite = 'Strict'): void
     {
         if (!headers_sent()) {
             setcookie($name, $value, ['expires' => $expires, 'path' => '/', 'secure' => Http::isHttps(), 'httponly' => true, 'samesite' => $sameSite]);

@@ -149,46 +149,45 @@ if ($a === 'clipfile') { // chunked upload of clipboard files/images: ?sid=&n=<i
     } elseif (!is_file($path) || filesize($path) !== $off) {
         Http::fail('offset');
     }
-    $left = Files::quotaLeft($user['id']);
-    if ((int)($_SERVER['CONTENT_LENGTH'] ?? 0) > $left) {   // too big: refused before a byte is written
+    $drop = static function () use ($user, $path, $off): void {   // the file goes, and what its pieces before counted
         Files::charge($user['id'], -$off);
         @unlink($path);
-        Http::fail('quota');
-    }
-    $in   = fopen('php://input', 'rb');
-    $out  = @fopen($path, 'ab');
-    if ($out === false) {                     // (before, a TypeError: an error 500 with a warning in the log)
-        if (Sessions::info($sid) === null) {  // its folder gone with the session meanwhile: what its end did not see goes now
+    };
+    $ended = static function () use ($user, $sid, $dir, $clipBytes): void {   // the session ended meanwhile: what its end did not see goes now
+        if (Sessions::info($sid) === null) {
             Files::charge($user['id'], -$clipBytes($sid));
             Files::remove($dir);
             Http::fail('session', 404);
         }
-        Files::charge($user['id'], -$off);    // its folder cannot be written: what came of the file before goes
-        @unlink($path);
-        Http::fail('data_dir', 500);
-    }
-    $n    = (int)stream_copy_to_stream($in, $out, $left < PHP_INT_MAX ? $left + 1 : null);
-    fclose($out);
-    if ($n < (int)($_SERVER['CONTENT_LENGTH'] ?? 0)) {   // (the connection cut: none of this piece kept, as in files.php)
-        if ($off > 0 && ($h = @fopen($path, 'r+')) !== false) {
-            ftruncate($h, $off);
-            fclose($h);
-        } else {
-            Files::charge($user['id'], -$off);
-            @unlink($path);
-        }
-        Http::fail('offset');
-    }
-    if ($n > $left || !Files::charge($user['id'], $n)) {   // charged once written: a session may have taken the room meanwhile
-        Files::charge($user['id'], -$off);
-        @unlink($path);
+    };
+    $left = Files::quotaLeft($user['id']);
+    if ((int)($_SERVER['CONTENT_LENGTH'] ?? 0) > $left) {   // too big: refused before a byte is written
+        $drop();
         Http::fail('quota');
     }
-    if (Sessions::info($sid) === null) {      // the session ended meanwhile: what its end did not see goes now
-        Files::charge($user['id'], -$clipBytes($sid));
-        Files::remove($dir);
-        Http::fail('session', 404);
+    // the whole piece come before any of it is written: one cut by the network leaves those before it as they were, and can
+    // be sent again (as in files.php)
+    [$in, $n] = Http::upload($left);
+    if ($n > $left) {
+        $drop();
+        Http::fail('quota');
     }
+    if ($n < (int)($_SERVER['CONTENT_LENGTH'] ?? 0)) {
+        Http::fail('offset');
+    }
+    $out  = @fopen($path, 'ab');
+    if ($out === false) {                     // (before, a TypeError: an error 500 with a warning in the log)
+        $ended();                             // (its folder gone with the session)
+        $drop();                              // its folder cannot be written: what came of the file before goes
+        Http::fail('data_dir', 500);
+    }
+    $whole = stream_copy_to_stream($in, $out, $n) === $n;   // (not: the host's disk full)
+    fclose($out);
+    if (!$whole || !Files::charge($user['id'], $n)) {   // charged once written: a session may have taken the room meanwhile
+        $drop();
+        Http::fail('quota');
+    }
+    $ended();
     Http::json(['ok' => true]);
 }
 
@@ -395,7 +394,9 @@ $localDir = null;   // [name, read only]: a folder of this computer shared from 
 $cleaned = false;
 $bytesIn = $bytesOut = 0;                  // of the connections before this one (made again for guests)
 $recEnd  = null;                            // a recording made in the browser being stopped: how it ends, once its page sent the rest
-$cleanup = static function () use (&$cleaned, &$drive, &$clip, &$counted, &$rec, &$recEnd, $sess, $sid, $user, $clipBytes): void {
+// what the shared folder and the clipboard counted, and those of the connections before: see Rdp\Counted::carry
+$counts  = static function () use (&$drive, &$clip, &$counted): array { return ($drive?->counts() ?? []) + ($clip?->counts() ?? []) + ($counted ?? []); };
+$cleanup = static function () use (&$cleaned, &$drive, &$rec, &$recEnd, $counts, $sess, $sid, $user, $clipBytes): void {
     if (!$cleaned) {
         $cleaned = true;
         $rec?->close($recEnd ?? []);                           // what waits is written, its details completed
@@ -403,7 +404,7 @@ $cleanup = static function () use (&$cleaned, &$drive, &$clip, &$counted, &$rec,
         $drive?->removeLocal(false);                           // this computer's folder: its files still open audited
         $drive?->release();                                    // drive quota taken in advance and not used
         Files::charge($user['id'], -$clipBytes($sid));         // the clipboard files and print jobs go with the session
-        $sess->close(($drive?->counts() ?? []) + ($clip?->counts() ?? []) + ($counted ?? []));   // (what they counted: for the page's next session)
+        $sess->close($counts());                             // (for the page's next session)
         Files::remove(Cliprdr::tmpDir($sid));
     }
 };
@@ -657,7 +658,7 @@ $redirect = null;                             // a connection broker's redirecti
 // (what the shared folder and the clipboard of the session this one replaces counted, then those of its connections before:
 // see Rdp\Counted::carry)
 $counted = $sess->counted;
-$build = static function () use (&$client, &$dvc, &$rail, &$clip, &$snd, &$drive, &$size, &$redirect, &$localDir, &$watched, &$counted, &$sharing, $tr, $conn, $ip, $gw, $gwOpen, $login, $domain, $password, $perf, $app, $in, $emit, $sid, $user, $scale): void {
+$build = static function () use (&$client, &$dvc, &$rail, &$clip, &$snd, &$drive, &$size, &$redirect, &$localDir, &$watched, &$counted, &$sharing, $counts, $tr, $conn, $ip, $gw, $gwOpen, $login, $domain, $password, $perf, $app, $in, $emit, $sid, $user, $scale): void {
     [$w, $h, $mons] = $size;
     $has      = static fn(string $k): bool => in_array($k, $sharing, true);
     $devices  = $has('server_folder') || $has('local_folder') || $has('printer');
@@ -709,7 +710,7 @@ $build = static function () use (&$client, &$dvc, &$rail, &$clip, &$snd, &$drive
         }
     }
     // (which way the clipboard and the files may go: the administrator's, for each connection)
-    $counted = ($clip?->counts() ?? []) + ($drive?->counts() ?? []) + ($counted ?? []) ?: null;   // (the session's limits: see Rdp\Counted::carry)
+    $counted = $counts() ?: null;             // (the session's limits)
     $clip = $has('clipboard') ? new Cliprdr($client, $sid, $conn['name'], $conn['clip_dir'], $conn['files_dir']) : null;
     if ($clip) {
         $clip->carry($counted);
@@ -918,11 +919,13 @@ try {
             }
         }
     };
+    // whether a broker sent the client to another computer than the connection's (or than the one chosen of its group)
+    $sent = static function () use (&$redirect, $conn): bool { return $redirect !== null && strcasecmp($redirect[1], $conn['host']) !== 0; };
     // each computer's certificate checked against the one pinned for it, read again each time (a guest's join, a broker's
     // redirection back to a computer already seen)
-    $certify = static function (string $fp, string $sha1 = '') use ($conn, $user, $in, $audit, $sess, &$redirect, $pinFor, $certEnd, $ip, $gw, $poolMain): void {
+    $certify = static function (string $fp, string $sha1 = '') use ($conn, $user, $in, $audit, $sess, &$redirect, $sent, $pinFor, $certEnd, $ip, $gw, $poolMain): void {
         $sess->heartbeat();                   // mid-connection: the loop's first one comes 15 s after it
-        if ($poolMain !== null && ($redirect === null || strcasecmp($redirect[1], $conn['host']) === 0)) {   // (not one it sent the client to: below)
+        if ($poolMain !== null && !$sent()) {   // (not one it sent the client to: below)
             // another computer of its balancing group: the certificate an administrator fixed for it only, else its own,
             // pinned for the user apart from the connection's own computer's (as a broker's computers)
             $fixed = Connections::fixedCert((string)$conn['host'], (int)$conn['port'], $gw === null ? (string)$ip : '');
@@ -935,7 +938,7 @@ try {
             return;
         }
         $vouched = $redirect[0]['cert'] ?? null;   // the certificate the broker gave for the computer it sent the client to
-        if ($redirect !== null && strcasecmp($redirect[1], $conn['host']) !== 0) {
+        if ($sent()) {
             // another computer of the broker's: the certificate an administrator fixed for it only (before, the user was asked,
             // and could take another), else its own, pinned for the user
             $fixed = Connections::fixedCert((string)$redirect[1], (int)$conn['port'], $gw === null ? (string)$redirect[2] : '');
@@ -988,13 +991,13 @@ try {
     // when there is one). What was offered to it not being that, connected again with that only. Before, it had it all: who
     // was in between used the clipboard, the shared folders, the printer, the microphone and the camera
     $told   = null;                           // (the computer whose choice was audited last: once, not at each guest's join)
-    $verify = static function (string $fp, string $sha1 = '', bool $unsigned = false) use (&$client, &$redirect, &$sharing, &$ask, &$told, $certify, $certEnd, $shared, $chosen, $conn, $poolMain, $audit, $status): void {
+    $verify = static function (string $fp, string $sha1 = '', bool $unsigned = false) use (&$client, &$redirect, &$sharing, &$ask, &$told, $sent, $certify, $certEnd, $shared, $chosen, $conn, $poolMain, $audit, $status): void {
         // (what the gateway's policy forbids is not asked about)
         $of   = ['clipboard' => 'clipboard', 'server_folder' => 'drive', 'local_folder' => 'drive', 'printer' => 'printer', 'mic' => '', 'camera' => 'pnp'];
         $risk = $unsigned ? array_values(array_filter($shared, static fn(string $k): bool => !in_array($of[$k], $client->denied, true))) : [];
         $ask  = isset($chosen[$fp]) ? [] : $risk;
         $certify($fp, $sha1);
-        $at = $redirect !== null && strcasecmp($redirect[1], $conn['host']) !== 0 ? $redirect[1] : ($poolMain !== null ? (string)$conn['host'] : null);
+        $at = $sent() ? $redirect[1] : ($poolMain !== null ? (string)$conn['host'] : null);
         if ($ask !== []) {
             $certEnd('rdp_unsigned', $fp, $sha1, $at);
         }

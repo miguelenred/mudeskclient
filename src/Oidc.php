@@ -39,6 +39,12 @@ final class Oidc
         return $l !== '' ? $l : (string)parse_url((string)Settings::get('oidc_issuer'), PHP_URL_HOST);
     }
 
+    /** Whether user $u may link their account to one of the provider's: a local one, no administrator's, not linked yet, signed in with its password. */
+    public static function linkable(array $u): bool
+    {
+        return self::enabled() && ($u['source'] ?? null) === null && $u['role'] !== 'admin' && !isset($u['oidc']) && ($_SESSION['via'] ?? '') !== 'oidc';
+    }
+
     /** An https URL, or http to this computer (a provider for tests or on the same machine). */
     public static function validIssuer(string $url): bool
     {
@@ -322,9 +328,7 @@ final class Oidc
     private static function cookie(string $value, int $expires): void
     {
         $_COOKIE[Auth::cookie(self::COOKIE)] = $value;
-        if (!headers_sent()) {
-            setcookie(Auth::cookie(self::COOKIE), $value, ['expires' => $expires, 'path' => '/', 'secure' => Http::isHttps(), 'httponly' => true, 'samesite' => 'Lax']);
-        }
+        Auth::setCookie(Auth::cookie(self::COOKIE), $value, $expires, 'Lax');
     }
 
     private static function uint(string $bytes): string

@@ -107,6 +107,8 @@ const btn = (label, onclick, cls = '', ic = null, title = null) =>
 /** A certificate's fingerprint to compare by eye: upper case, in groups of four. */
 const fingerprint = (hex) => String(hex || '').toUpperCase().replace(/(.{4})(?=.)/g, '$1 ');
 const field = (label, input, hint = null) => h('label', { class: 'field' }, h('span', {}, label), input, hint && h('small', { class: 'muted' }, hint));
+/** $fn at each click, touch or key in $el, for a page to play sound (touch screens let it from pointerup / touchend, not pointerdown) */
+const onGesture = (el, fn, signal) => { for (const type of ['pointerdown', 'pointerup', 'touchend', 'keydown']) el.addEventListener(type, fn, { capture: true, signal }); };
 const check = (label, attrs) => h('label', { class: 'check' }, h('input', { type: 'checkbox', ...attrs }), label);
 /**
  * A redirection the user cannot turn on (Connections::max on the server): off in an administrator's connection, or in a user's
@@ -3494,11 +3496,10 @@ async function viewSession(id) {
       { clip: conn.clip_dir, files: conn.files_dir }) : null;   // (which way they may go: the administrator's)
     s.clipboard = clip;
     s.audio = opts.audio ? s.audio || new AudioPlayer(s.maySound) : null;
-    s.mic = opts.mic && has('mic') ? new MicCapture({ send: (data, max, frame, pcm) => s.sendMic(data, max, frame, pcm), onError: (k) => toast(t(k), true, 10000),
-      onLive: (on) => { capturing.mic = on; drawCapture(); } }) : null;
+    const says = (what) => ({ onError: (k) => toast(t(k), true, 10000), onLive: (on) => { capturing[what] = on; drawCapture(); } });
+    s.mic = opts.mic && has('mic') ? new MicCapture({ send: (data, max, frame, pcm) => s.sendMic(data, max, frame, pcm), ...says('mic') }) : null;
     // the camera with the microphone (one option): a program there that uses it turns it on (an empty picture: it could not)
-    s.cam = opts.mic && has('camera') ? new CamCapture({ send: (pic, no, key) => s.sendCam(pic, no, key), fail: (no) => s.sendCam(new Uint8Array(0), no), onError: (k) => toast(t(k), true, 10000),
-      onLive: (on) => { capturing.cam = on; drawCapture(); } }) : null;
+    s.cam = opts.mic && has('camera') ? new CamCapture({ send: (pic, no, key) => s.sendCam(pic, no, key), fail: (no) => s.sendCam(new Uint8Array(0), no), ...says('cam') }) : null;
     // a folder of this computer, with the shared folder's option (chosen in the Files panel)
     s.folder = opts.drive && has('local_folder') ? new LocalFolder({
       readOnly: conn.files_dir === 'to_remote',          // (files only to the remote computer: nothing written here)
@@ -3508,8 +3509,7 @@ async function viewSession(id) {
       onRefused: () => toast(t('local_folder_refused'), true, 10000),
     }) : null;
     if (s.audio || s.mic) {
-      const unlock = () => { s.audio?.unlock(); s.mic?.unlock(); s.recorder?.unlock(); };   // touch screens allow sound from pointerup / touchend, not pointerdown
-      for (const type of ['pointerdown', 'pointerup', 'touchend', 'keydown']) root.addEventListener(type, unlock, { capture: true, signal });
+      onGesture(root, () => { s.audio?.unlock(); s.mic?.unlock(); s.recorder?.unlock(); }, signal);
     }
     const muteBtn = s.audio && barBtn(s.audio.muted ? 'mute' : 'sound', t(s.audio.muted ? 'unmute' : 'mute'), (e) => {
       s.audio.setMuted(!s.audio.muted);
@@ -4108,7 +4108,7 @@ async function viewRecording(sid) {
   s.audio = info.sound ? new AudioPlayer(s.maySound) : null;
   if (s.audio) {
     s.audio.unlock();
-    for (const type of ['pointerdown', 'pointerup', 'touchend', 'keydown']) root.addEventListener(type, () => s.audio.unlock(), true);
+    onGesture(root, () => s.audio.unlock());
   }
   s.onReplayPos = (ms, done) => {
     const at = done ? Math.max(ms, total) : ms;            // (nothing is recorded while the screen stays still: at its end, all of it)

@@ -14,6 +14,14 @@ final class WebSocket
     public const TEXT = 1, BINARY = 2, CLOSE = 8, PING = 9, PONG = 10;
     /** The largest message taken: an input message as rdp.php?a=send takes it (4 MB) with its number. */
     public const MAX_MESSAGE = 4194304 + 4;
+    // the limits the service has in common with its own HTTPS port (tools/ws-tls.php) or with a session's process (WsDirect)
+    public const HEAD_MAX   = 8192;          // bytes of a request's head
+    public const HEAD_TIME  = 10;            // seconds for it (on the HTTPS port, its TLS handshake too)
+    public const WAITING    = 0.5;           // share of a process's connections that may be open without having said whose they are
+    public const TEXT_MAX   = 1024;          // bytes of a text message once the session is open (its input token)
+    public const STALL_TAKE = 65536;         // bytes a client that took nothing must take for its time to start again (a trickle does not)
+    public const CLOSE_TIME = 5;             // seconds a closing connection has to take its last bytes
+    public const DRAIN_MAX  = 16 << 20;      // bytes read and dropped from it meanwhile, at most
     /** In a session's process: true once the service told it to end (see endOnStop); rdp.php's end then says 'stopped'. */
     public static bool $stopped = false;
 

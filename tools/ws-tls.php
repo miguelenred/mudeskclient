@@ -27,15 +27,12 @@ if (PHP_SAPI !== 'cli') {
 ini_set('display_errors', 'stderr');
 require_once __DIR__ . '/../src/bootstrap.php';
 
-const HEAD_MAX = 8192;          // bytes of a request's head (the service's own limit: see ws-server.php HANDSHAKE_MAX)
-const OPEN_TIME = 10;           // seconds for the TLS handshake and the head together (the service's HANDSHAKE_TIME)
+// (a request's head, its time, a closing client's, and the share of these that may not be past their head yet, the rest of
+// the room being for tunnels: the service's own limits, see WebSocket)
 const MAX_CONNS = 240;          // connections at once (each two descriptors: select() sees 1024)
-const PRE_MAX = 120;            // of them not past their head yet: the rest of the room is for tunnels (one more: the oldest
-                                // of the address that has the most let go)
 const READ_MAX = 262144;        // bytes read from one side in one turn
 const HIGH = 1 << 20;           // bytes waiting for one side past which the other is not read
-const CLOSE_TIME = 5;           // seconds a closing client has to take its last bytes and close
-const DRAIN_MAX = 262144;       // bytes a closing client may still send, read and dropped (see 'closing')
+const DROP_MAX = 262144;        // bytes a closing client may still send, read and dropped (see 'closing')
 // the bytes all connections hold at once: 64 MB, less when its memory_limit leaves less (WebSocket::buffers). Past half of
 // it, a connection holding more than its share is not read until it gave some away, the others go on; at it, none is (as
 // the service: see ws-server.php BUFFERS). A client that takes nothing is the service's to let go (RDG_WRITE_STALL): it
@@ -122,9 +119,26 @@ function signIn(string $head): ?int
 }
 
 /**
+ * The head of the request that begins in $c['buf'], taken out of it: as the service is given it (its path the gateway's
+ * only, the client's forwarding headers dropped: see RdGateway::proxyHead); null: not whole yet, or refused
+ */
+function head(array &$c): ?string
+{
+    $end = strpos($c['buf'], "\r\n\r\n");
+    if ($end === false || $end > WebSocket::HEAD_MAX) {
+        strlen($c['buf']) > WebSocket::HEAD_MAX && refuse($c, '431 Request Header Fields Too Large');
+        return null;
+    }
+    [$head, $status] = RdGateway::proxyHead(substr($c['buf'], 0, $end), $c['ip']);
+    $c['buf']        = (string)substr($c['buf'], $end + 4);
+    $head === null && refuse($c, $status);
+    return $head;
+}
+
+/**
  * The client's bytes held in $c['buf'] to the service: a tunnel's as they are ($c['again'] null); after a sign-in, its
- * body's ($c['again'] bytes), then the next request's head passed on as the first was (its path the gateway's only, the
- * client's forwarding headers dropped). One sign-in a connection: a second one refused (the service closes it)
+ * body's ($c['again'] bytes), then the next request's head passed on as the first was (see head). One sign-in a connection:
+ * a second one refused (the service closes it)
  */
 function pass(array &$c): void
 {
@@ -140,16 +154,12 @@ function pass(array &$c): void
     if ($c['again'] > 0) {
         return;
     }
-    if (($end = strpos($c['buf'], "\r\n\r\n")) !== false && $end <= HEAD_MAX) {
-        [$head, $status] = RdGateway::proxyHead(substr($c['buf'], 0, $end), $c['ip']);
-        if ($head === null || signIn($head) !== null) {
-            refuse($c, $head === null ? $status : '400 Bad Request');
-            return;
-        }
-        $c['toB']  .= $head . substr($c['buf'], $end + 4);
+    $head = head($c);
+    if ($head !== null && signIn($head) !== null) {
+        refuse($c, '400 Bad Request');
+    } elseif ($head !== null) {
+        $c['toB'] .= $head . $c['buf'];
         [$c['buf'], $c['again']] = ['', null];
-    } elseif (strlen($c['buf']) > HEAD_MAX) {
-        refuse($c, '431 Request Header Fields Too Large');
     }
 }
 
@@ -247,7 +257,7 @@ while (!$stop || $conns !== []) {
             }
             // (too many of everybody's: not the new one refused. Before 1.6.0 was released, a dozen addresses' silent
             // connections kept everybody else out. Two of an address are one client's: see RdGateway::crowding)
-            $old = count($pre) >= PRE_MAX ? RdGateway::crowding($pre, 2) : (count($conns) >= MAX_CONNS ? $old : null);
+            $old = count($pre) >= MAX_CONNS * WebSocket::WAITING ? RdGateway::crowding($pre, 2) : (count($conns) >= MAX_CONNS ? $old : null);
             if ($old !== null) {
                 drop($conns[$old]);
                 unset($conns[$old], $pre[$old]);
@@ -273,20 +283,15 @@ while (!$stop || $conns !== []) {
             // (no more than HEAD_MAX + 1 bytes: past that, fread() would be given 0 bytes to read, an error that ends the
             // process)
             $d = '';
-            for ($i = 0; $i < 4 && strlen($c['buf']) <= HEAD_MAX && ($d = take($c['c'], HEAD_MAX + 1 - strlen($c['buf']))) !== false && $d !== ''; $i++) {
+            for ($i = 0; $i < 4 && strlen($c['buf']) <= WebSocket::HEAD_MAX && ($d = take($c['c'], WebSocket::HEAD_MAX + 1 - strlen($c['buf']))) !== false && $d !== ''; $i++) {
                 $c['buf'] .= $d;
             }
             if ($d === false) {
                 drop($c);
-            } elseif (($end = strpos($c['buf'], "\r\n\r\n")) !== false && $end <= HEAD_MAX) {
-                [$head, $status] = RdGateway::proxyHead(substr($c['buf'], 0, $end), $c['ip']);
-                if ($head === null) {
-                    refuse($c, $status);
-                } else {
-                    [$c['toB'], $c['buf'], $c['again']] = [$head, (string)substr($c['buf'], $end + 4), signIn($head)];
-                    $c['in'] = $c['again'] !== null;
-                    pass($c);                         // (what came with it: the tunnel's, or a sign-in's next request)
-                }
+            } elseif (($head = head($c)) !== null) {
+                [$c['toB'], $c['again']] = [$head, signIn($head)];
+                $c['in'] = $c['again'] !== null;
+                pass($c);                             // (what came with it: the tunnel's, or a sign-in's next request)
                 if ($c['st'] === 'head') {
                     $b = @stream_socket_client("tcp://$back", $en, $es, 0, STREAM_CLIENT_CONNECT | STREAM_CLIENT_ASYNC_CONNECT,
                         stream_context_create(['socket' => ['tcp_nodelay' => true]]));
@@ -298,18 +303,16 @@ while (!$stop || $conns !== []) {
                         [$c['b'], $c['st']] = [$b, 'connect'];
                     }
                 }
-            } elseif (strlen($c['buf']) > HEAD_MAX) {
-                refuse($c, '431 Request Header Fields Too Large');
             }
         }
-        if (!$c['past'] && $c['st'] !== 'closing' && $now - $c['since'] > OPEN_TIME) {
+        if (!$c['past'] && $c['st'] !== 'closing' && $now - $c['since'] > WebSocket::HEAD_TIME) {
             drop($c);
         }
         if ($c['st'] === 'connect' && isset($ws[get_resource_id($c['b'])])) {
             if (@stream_socket_get_name($c['b'], true) === false) {
                 refuse($c, '503 Service Unavailable');
             } else {
-                [$c['st'], $c['since']] = ['relay', $now];   // (a sign-in: OPEN_TIME more for its next request's head)
+                [$c['st'], $c['since']] = ['relay', $now];   // (a sign-in: HEAD_TIME more for its next request's head)
             }
         }
         if ($c['st'] === 'relay') {
@@ -353,7 +356,7 @@ while (!$stop || $conns !== []) {
             $n = @fwrite($c['b'], $c['toB']);
             $n === false ? drop($c) : $c['toB'] = (string)substr($c['toB'], $n);
         }
-        if ($c['st'] === 'flushB' && ($c['toB'] === '' || $c['b'] === null || $now - $c['closeAt'] > CLOSE_TIME)) {
+        if ($c['st'] === 'flushB' && ($c['toB'] === '' || $c['b'] === null || $now - $c['closeAt'] > WebSocket::CLOSE_TIME)) {
             drop($c);                                 // (the client ended: the service is told by the close)
         }
         if (($c['st'] === 'relay' || $c['st'] === 'closing') && $c['toC'] !== '' && is_resource($c['c'])) {
@@ -361,13 +364,13 @@ while (!$stop || $conns !== []) {
             $n === false ? drop($c) : $c['toC'] = (string)substr($c['toC'], $n);
         }
         // a closing connection: its last bytes sent, what the client still sends is read and dropped until it closes too
-        // (or CLOSE_TIME, or DRAIN_MAX bytes), as the service does. Closed with bytes unread, the system would reset the
+        // (or CLOSE_TIME, or DROP_MAX bytes), as the service does. Closed with bytes unread, the system would reset the
         // connection, and the client could lose what it was sent last: a refusal's answer, the tunnel's end
         if ($c['st'] === 'closing' && isset($rs[get_resource_id($c['c'])])) {
             $d = take($c['c'], 65536);
-            ($d === false || ($c['drained'] += strlen($d)) > DRAIN_MAX) && drop($c);
+            ($d === false || ($c['drained'] += strlen($d)) > DROP_MAX) && drop($c);
         }
-        if ($c['st'] === 'closing' && $now - $c['closeAt'] > CLOSE_TIME) {
+        if ($c['st'] === 'closing' && $now - $c['closeAt'] > WebSocket::CLOSE_TIME) {
             drop($c);
         }
         if ($c['st'] === 'gone') {

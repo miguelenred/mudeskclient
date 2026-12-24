@@ -22,12 +22,8 @@ final class WsDirect
 {
     /** Seconds the browser may take nothing before it is taken as gone (the service's WRITE_STALL); the tests make it short */
     public static int $writeStall = 90;
-    private const STALL_TAKE  = 65536;           // bytes it must take for that time to start again (a trickle does not)
-    private const TEXT_MAX    = 1024;            // bytes of a text message once the session is open (its input token)
     private const INPUT_HIGH  = 8 << 20;         // bytes of the browser's waiting for the session past which it is not read
     private const WRITE_MAX   = 1 << 20;         // bytes written at once
-    private const CLOSE_TIME  = 5;               // seconds the browser has to take the last bytes at the end
-    private const DRAIN_MAX   = 16 << 20;        // bytes read and dropped meanwhile, at most
 
     /** @var resource|null */
     private static mixed $sock = null;
@@ -99,9 +95,9 @@ final class WsDirect
         // (the browser's last bytes read and dropped until it closes too, CLOSE_TIME at most: closed with them unread, the
         // system would cut the connection and could lose the close just sent)
         @stream_socket_shutdown(self::$sock, STREAM_SHUT_WR);
-        $until   = hrtime(true) + self::CLOSE_TIME * 1000000000;
+        $until   = hrtime(true) + WebSocket::CLOSE_TIME * 1000000000;
         $drained = 0;
-        while (hrtime(true) < $until && $drained < self::DRAIN_MAX) {
+        while (hrtime(true) < $until && $drained < WebSocket::DRAIN_MAX) {
             $r = [self::$sock];
             $w = $e = null;
             if (@stream_select($r, $w, $e, 0, 200000) === false) {
@@ -150,7 +146,7 @@ final class WsDirect
             }
             if ($n > 0) {
                 $at += $n;
-                if (($took += $n) >= self::STALL_TAKE) {
+                if (($took += $n) >= WebSocket::STALL_TAKE) {
                     [$since, $took] = [hrtime(true), 0];
                 }
                 continue;
@@ -198,7 +194,7 @@ final class WsDirect
                     }
                 } elseif ($op === WebSocket::TEXT) {
                     // only its input token, once (the session's file read once); a wrong one, or a larger message, ends it
-                    if (strlen($data) > self::TEXT_MAX) {
+                    if (strlen($data) > WebSocket::TEXT_MAX) {
                         return self::refuse(1009);
                     }
                     $m = json_decode($data, true, 8);

@@ -10,7 +10,8 @@
 #     --version      the release to download (without it, the latest)
 #     --hostname     the name in the self-signed certificate (without it, this machine's name)
 #     --workers      Apache processes at once, from 10 to 20000 (without it, those this machine's memory is enough for, 256 at
-#                    least; see docs/HOSTING.md, Capacity). Given again at each update to keep it
+#                    least, and 1024 at most in a container without a memory limit; see docs/HOSTING.md, Capacity). Given
+#                    again at each update to keep it
 #     --older-transport  the gateway's older transport (clients before Windows 10): request bodies at any pace on the whole
 #                    site (see docs/WEBSOCKET.md); without it, at Debian's pace. Given again at each update to keep it
 set -euo pipefail
@@ -122,7 +123,7 @@ chown root:root "$TLS/key.pem"                # (readable by root alone: Apache 
 chmod 600 "$TLS/key.pem"
 
 # (a version from before 1.6.0 given with --from does not count them)
-[ ! -f "$FROM/docker/workers.sh" ] || WORKERS="$(MUDESK_WORKERS="$WORKERS" sh "$FROM/docker/workers.sh")"
+[ ! -f "$FROM/docker/workers.sh" ] || WORKERS="$(MUDESK_WORKERS="$WORKERS" sh "$FROM/docker/workers.sh" --machine)"
 WORKERS="${WORKERS:-256}"
 echo "MuDeskClient: setting up PHP and Apache ($WORKERS processes at once)"
 for d in /etc/php/*/apache2/conf.d; do

@@ -19178,11 +19178,12 @@ check('Apache: Docker\'s configuration takes no value but MUDESK_WORKERS; the We
     [array_values(array_unique($apM[1])), $apDocs], [is_file(__DIR__ . '/../docker/apache.conf') ? ['MUDESK_WORKERS'] : [], []]);
 // Apache's processes at once, by the memory (docker/workers.sh: the image and the installer for Debian and Ubuntu; before, 256
 // whatever there was): the lower of the container's limit and the computer's memory, 256 at least, 20000 at most; a limit that
-// says nothing (none, no number, too long) left out; a number given in MUDESK_WORKERS kept, one that is not good said
+// says nothing (none, no number, too long) left out; a number given in MUDESK_WORKERS kept, one that is not good said. In a
+// container without a limit, 1024 at most (7297 on a computer of 64 GB, its whole memory if they came to be used)
 $wkSh = proc_open(['sh', '-c', 'exit 7'], [1 => ['pipe', 'w'], 2 => ['pipe', 'w']], $wkPipes);
 if (here(is_file(__DIR__ . '/../docker/workers.sh') && $wkSh && proc_close($wkSh) === 7, 'no sh here, or this copy has no docker/', 'the count of Apache processes')) {
     $wkGb   = 1 << 30;
-    $wkRun  = static function (string $max, string $v1, string $kb, string $given = '') use ($tmp): string {
+    $wkRun  = static function (string $max, string $v1, string $kb, string $given = '', array $more = [], string $as = '') use ($tmp): string {   // ($more: other files there)
         $root = "$tmp/workers";
         MuDesk\Files::remove($root);
         mkdir("$root/sys/fs/cgroup/memory", 0700, true);
@@ -19190,17 +19191,36 @@ if (here(is_file(__DIR__ . '/../docker/workers.sh') && $wkSh && proc_close($wkSh
         $max === '' || file_put_contents("$root/sys/fs/cgroup/memory.max", "$max\n");
         $v1 === '' || file_put_contents("$root/sys/fs/cgroup/memory/memory.limit_in_bytes", "$v1\n");
         $kb === '' || file_put_contents("$root/proc/meminfo", "MemTotal:       $kb kB\nMemFree:          100 kB\n");
-        $p   = proc_open(['sh', __DIR__ . '/../docker/workers.sh', $root], [1 => ['pipe', 'w'], 2 => ['pipe', 'w']], $pipes, null, ['MUDESK_WORKERS' => $given] + getenv());
+        foreach ($more as $f => $text) {
+            is_dir(dirname("$root/$f")) || mkdir(dirname("$root/$f"), 0700, true);
+            file_put_contents("$root/$f", $text);
+        }
+        $p   = proc_open(['sh', __DIR__ . '/../docker/workers.sh', ...($as === '' ? [] : [$as]), $root], [1 => ['pipe', 'w'], 2 => ['pipe', 'w']], $pipes, null, ['MUDESK_WORKERS' => $given] + getenv());
         $out = trim((string)stream_get_contents($pipes[1])) . (trim((string)stream_get_contents($pipes[2])) === '' ? '' : ' said');
         return proc_close($p) === 0 ? $out : "$out failed";
     };
     $wk8 = (string)(8 * $wkGb / 1024);
     check('Apache processes at once by the memory: the container\'s limit (cgroup v2 and v1) or the computer\'s, 256 at least and 20000 at most; absurd limits left out; a number given kept',
         [$wkRun('max', '', $wk8), $wkRun((string)(4 * $wkGb), '', $wk8), $wkRun('', (string)(4 * $wkGb), $wk8), $wkRun('', '9223372036854771712', $wk8), $wkRun((string)(64 * $wkGb), '', $wk8),
-            $wkRun('max', '', '2097152'), $wkRun('100', '', $wk8), $wkRun('', '', ''), $wkRun('max', '', '999999999999999999'),
+            $wkRun('max', '', '2097152'), $wkRun('100', '', $wk8), $wkRun('', '', ''), $wkRun('max', '', '999999999999999999', as: '--machine'),
             $wkRun('0', '', $wk8), $wkRun(str_repeat('9', 40), '', $wk8), $wkRun('12abc; exit 9', '-5', $wk8), $wkRun('max', '', '$(exit 9)'),
             $wkRun('max', '', $wk8, '300'), $wkRun('max', '', $wk8, '10'), $wkRun('max', '', $wk8, '5'), $wkRun('max', '', $wk8, 'x'), $wkRun('max', '', $wk8, str_repeat('9', 30))],
         ['875', '416', '416', '875', '875', '256', '256', '256', '20000', '875', '875', '875', '256', '300', '10', '875 said', '875 said', '875 said']);
+    // (the installer's, --machine: a computer or a virtual machine; an LXC container, by its /run or its first process, with a
+    // limit, which only /proc/meminfo tells, less than /sys has; and one without)
+    $wk64   = (string)(64 * $wkGb / 1024);
+    $wkNode = static fn(int ...$kb): array => array_combine(array_map(static fn(int $i): string => "sys/devices/system/node/node$i/meminfo", array_keys($kb)),
+        array_map(static fn(int $i, int $n): string => "Node $i MemTotal:       $n kB\nNode $i MemFree:        100 kB\n", array_keys($kb), $kb));
+    [$wkLxc, $wkInit] = [['run/systemd/container' => "lxc\n"], ['proc/1/environ' => "PATH=/bin\0container=lxc\0"]];
+    [$wkAll, $wkHalf] = [$wkNode(64 << 20), $wkNode(64 << 20, 64 << 20)];
+    check('Apache processes at once: 1024 at most in a container without a limit; with one (its own, or the LXC container\'s in /proc/meminfo), a number given or no container, those of the memory',
+        [$wkRun('max', '', $wk64), $wkRun('max', '', $wk64, more: $wkAll), $wkRun((string)(64 * $wkGb), '', $wk64, more: $wkAll), $wkRun((string)(128 * $wkGb), '', $wk64, more: $wkAll), $wkRun('max', '', '4194304'),
+            $wkRun((string)(16 * $wkGb), '', $wk64), $wkRun('', (string)(16 * $wkGb), $wk64, more: $wkAll), $wkRun('max', '', $wk64, '3000'), $wkRun('max', '', $wk64, '5'),
+            $wkRun('max', '', $wk64, more: $wkAll, as: '--machine'), $wkRun('max', '', $wk64, more: ['proc/1/environ' => "PATH=/bin\0mycontainer=x\0"], as: '--machine'),
+            $wkRun('max', '', (string)(16 << 20), more: $wkLxc + $wkAll, as: '--machine'), $wkRun('max', '', $wk64, more: $wkInit + $wkHalf, as: '--machine'),
+            $wkRun('max', '', $wk64, more: $wkLxc + $wkAll, as: '--machine'), $wkRun('max', '', $wk64, more: $wkInit, as: '--machine'), $wkRun('max', '', $wk64, more: ['.dockerenv' => ''], as: '--machine'),
+            $wkRun('max', '', $wk64, more: $wkLxc + ['sys/devices/system/node/node0/meminfo' => "Node 0 MemTotal: \$(exit 9)99999999999 kB\n", 'sys/devices/system/node/node1/meminfo' => 'Node 1 MemTotal: ' . str_repeat('9', 40) . " kB\n"], as: '--machine')],
+        ['1024', '1024', '7297', '1024', '416', '1792', '1792', '3000', '1024 said', '7297', '7297', '1792', '7297', '1024', '1024', '1024', '1024']);
     MuDesk\Files::remove("$tmp/workers");
 }
 @unlink(MuDesk\Config::dir('hosts/x.json.0a1b2c3d.tmp'));

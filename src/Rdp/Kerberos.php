@@ -195,6 +195,13 @@ final class Kerberos
         return Der::tlv(0x60 | $n, $content);
     }
 
+    /** An AP-REQ (RFC 4120, 5.5.1): $ticket shown to who it is for, with its authenticator (already encrypted). */
+    private static function apReq(int $options, string $ticket, string $authenticator): string
+    {
+        return self::app(14, Der::seq(Der::ctx(0, Der::int(5)), Der::ctx(1, Der::int(14)), Der::ctx(2, self::bits($options)),
+            Der::ctx(3, $ticket), Der::ctx(4, $authenticator)));
+    }
+
     /** The context fields of an element that is [APPLICATION n] SEQUENCE {...} or SEQUENCE {...}. */
     private static function fieldsOf(string $element, ?int $app = null): array
     {
@@ -621,8 +628,7 @@ final class Kerberos
                 $nonce = random_int(1, 0x7FFFFFFF);
                 $body  = $this->body(0x40810000, null, self::principal(2, ...$parts), $nonce, $realm);
                 $cksum = Der::seq(Der::ctx(0, Der::int(KerberosCrypto::checksumType($etype))), Der::ctx(1, Der::octet(KerberosCrypto::checksumFor($etype, $key, 6, $body))));
-                $apReq = self::app(14, Der::seq(Der::ctx(0, Der::int(5)), Der::ctx(1, Der::int(14)), Der::ctx(2, self::bits(0)), Der::ctx(3, $ticket),
-                    Der::ctx(4, $this->authenticator($key, $etype, 7, $cksum, null, null))));
+                $apReq = self::apReq(0, $ticket, $this->authenticator($key, $etype, 7, $cksum, null, null));
                 $req   = self::app(12, Der::seq(Der::ctx(1, Der::int(5)), Der::ctx(2, Der::int(12)),
                     Der::ctx(3, Der::seq(Der::seq(Der::ctx(1, Der::int(1)), Der::ctx(2, Der::octet($apReq))))), Der::ctx(4, $body)));
                 $rep   = $this->kdcCall($req, $kdcs);
@@ -744,8 +750,7 @@ final class Kerberos
         // KERB_AP_OPTIONS_CBT }), which a gateway whose Extended Protection is "when supported" goes by
         $hint  = $bindings === '' ? '' : Der::seq(Der::seq(Der::ctx(0, Der::int(1)),
             Der::ctx(1, Der::octet(Der::seq(Der::seq(Der::ctx(0, Der::int(143)), Der::ctx(1, Der::octet(pack('V', 0x4000)))))))));
-        $apReq = self::app(14, Der::seq(Der::ctx(0, Der::int(5)), Der::ctx(1, Der::int(14)), Der::ctx(2, self::bits(0x20000000)),
-            Der::ctx(3, $ticket), Der::ctx(4, $this->authenticator($key, $etype, 11, $cksum, $this->subkey, $this->seq, $hint))));
+        $apReq = self::apReq(0x20000000, $ticket, $this->authenticator($key, $etype, 11, $cksum, $this->subkey, $this->seq, $hint));
         $gss = Der::tlv(0x60, Der::tlv(0x06, self::OID_KRB5) . "\x01\x00" . $apReq);
         $this->mechTypes = Der::seq(Der::tlv(0x06, self::OID_MS_KRB5), Der::tlv(0x06, self::OID_KRB5));
         return Der::tlv(0x60, Der::tlv(0x06, self::OID_SPNEGO) . Der::ctx(0, Der::seq(Der::ctx(0, $this->mechTypes), Der::ctx(2, Der::octet($gss)))));

@@ -815,13 +815,14 @@ final class Files
     /**
      * Runs $fn, which makes something of the user's smaller or takes it away and returns the bytes that gave back, under the
      * quota counter's lock: measured, done and given back in one go. Before, two sessions emptying one file at the same moment
-     * both gave its size back, and so round after round past the quota. $fn (told the bytes counted now) never comes back to
-     * the counter.
+     * both gave its size back, and so round after round past the quota. $fn (told the bytes counted now, and what level() asks
+     * for) never comes back to the counter.
      */
     public static function freed(string $uid, callable $fn): int
     {
-        return self::limit($uid) === 0 ? $fn(0) : self::counter($uid, static function (int &$used) use ($fn): int {
-            $n    = $fn($used);
+        $none = '';
+        return self::limit($uid) === 0 ? $fn(0, $none) : self::counter($uid, static function (int &$used, string &$kept) use ($fn): int {
+            $n    = $fn($used, $kept);
             $used = max(0, $used - $n);
             return $n;
         });
@@ -910,36 +911,66 @@ final class Files
     }
 
     /**
-     * Runs $fn(int &$used) under the lock of the user's quota counter: one for every way of writing to the folder (the drive
+     * Runs $fn(int &$used, string &$kept) under the lock of the user's quota counter: one for every way of writing to the folder (the drive
      * of each session, the file manager, clipboard files), so that together they stay within the quota. It holds the bytes
-     * used, and those sessions took in advance (see Rdpdr), after an "f" (each file at its cost()). Counted from the folder when
-     * missing, or without it: 1.5.0's, where files under 4 KB counted their bytes only (each one deleted would give back more).
+     * used, and those sessions took in advance (see Rdpdr), after an "f" (each file at its cost()), and then what keepLevel()
+     * keeps, if anything. Counted from the folder when missing, or without the "f": 1.5.0's, where files under 4 KB counted
+     * their bytes only (each one deleted would give back more).
      */
     private static function counter(string $uid, callable $fn): mixed
     {
         return self::alone($uid, static function ($h) use ($uid, $fn): mixed {
             rewind($h);
             $old  = (string)stream_get_contents($h);
-            $used = preg_match('/^f(\d+)$/D', $old, $m) ? (int)$m[1] : self::size(self::root($uid));
-            $out  = $fn($used);
-            if ("f$used" !== $old) {
+            $used = preg_match('/^f(\d+)( \d+ \d+)?$/D', $old, $m) ? (int)$m[1] : self::size(self::root($uid));
+            $kept = $m[2] ?? '';
+            $out  = $fn($used, $kept);
+            if ("f$used$kept" !== $old) {
                 rewind($h);
                 ftruncate($h, 0);
-                fwrite($h, "f$used");
+                fwrite($h, "f$used$kept");
             }
             return $out;
         });
     }
 
     /**
-     * What is counted, $used, before a file is made smaller, for backTo(): without the parts of uploads, and those. (Under the
-     * counter's lock.)
+     * What is counted, $used, before a file is made smaller, for backTo(), above the quota: without the parts of uploads, and
+     * those; or what another session of the user's keeps (keepLevel()), when that is more. Before, of two sessions saving over
+     * two files at the same moment the second one's file was lost: emptied once the first one's was too, it might only bring
+     * back what was counted in between. $kept: as freed() gives it. ([0, 0]: none. Under the counter's lock.)
      * @return array{int, int}
      */
-    public static function level(string $uid, int $used): array
+    public static function level(string $uid, int $used, string &$kept): array
     {
-        $parts = array_sum(self::halfSent($uid));
-        return [$used - $parts, $parts];
+        $parts = $used > self::quota() ? array_sum(self::halfSent($uid)) : null;
+        $level = $parts === null ? [0, 0] : [$used - $parts, $parts];
+        if ($kept !== '') {
+            $free = Store::hold(Config::dir("tmp/level-$uid.lock"), LOCK_EX | LOCK_NB, $busy);
+            if ($free === false && $busy) {
+                return max($level, array_map('intval', explode(' ', substr($kept, 1))));
+            }
+            $free && fclose($free);
+            $kept = '';                                  // (nobody's: those that kept it are gone)
+        }
+        return $level;
+    }
+
+    /**
+     * Keeps $level for the user's other sessions (level()) while the handle given back is open: written beside the bytes counted
+     * ($kept, as freed() gives it: nobody else's save looks at one more file), its lock is shared by those that keep one, and
+     * one cut off keeps none, as the system lets its lock go (so nothing is ever left reserved). $held: the handle this session
+     * has already. (Under the counter's lock; null: it could not be kept.)
+     *
+     * @param array{int, int} $level
+     * @param resource|null $held
+     * @return resource|null
+     */
+    public static function keepLevel(string $uid, array $level, string &$kept, $held)
+    {
+        $held ??= Store::hold(Config::dir("tmp/level-$uid.lock"), LOCK_SH | LOCK_NB) ?: null;
+        $kept   = $held ? " $level[0] $level[1]" : $kept;
+        return $held;
     }
 
     /**

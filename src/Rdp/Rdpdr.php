@@ -65,6 +65,8 @@ final class Rdpdr implements Channel
     private array $rooms = [];
     /** @var array{int, int} the most that was counted as one of those was made smaller, above the quota (Files::level()) */
     private array $level = [0, 0];
+    /** @var resource|null that level kept for the user's other sessions (Files::keepLevel()) */
+    private $levelLock = null;
     private int $device = self::DRIVE;
     private array $jobs = [];
     private int $jobNo = 0;
@@ -238,7 +240,8 @@ final class Rdpdr implements Channel
             $this->closed($h);
         }
         unset($h);
-        [$this->handles, $this->listed, $this->rooms, $this->level] = [[], 0, [], [0, 0]];
+        [$this->handles, $this->listed, $this->rooms] = [[], 0, []];
+        $this->settled();
     }
 
     /**
@@ -562,15 +565,26 @@ final class Rdpdr implements Channel
      */
     private function shrink(string $path, callable $fn): void
     {
-        Files::freed($this->uid, function (int $used) use ($path, $fn): int {
-            $level = $used > Files::quota() ? Files::level($this->uid, $used) : [0, 0];
+        Files::freed($this->uid, function (int $used, string &$kept) use ($path, $fn): int {
+            $level = Files::level($this->uid, $used, $kept);
             $n     = $fn();
             if ($n > 0) {
-                $this->level        = max($this->level, $level);
                 $this->rooms[$path] = ($this->rooms[$path] ?? 0) + $n;
+                if ($level > $this->level) {
+                    $this->level     = $level;
+                    $this->levelLock = Files::keepLevel($this->uid, $level, $kept, $this->levelLock);
+                }
             }
             return $n;
         });
+    }
+
+    /** No file open may take any room again: the level is kept no longer, for this session nor for the others. */
+    private function settled(): void
+    {
+        if ($this->rooms === []) {
+            [$this->level, $this->levelLock] = [[0, 0], null];
+        }
     }
 
     /** Quota for $bytes more of the file $path (< 0: not used after all): as charge(), and what it had before it was made smaller (shrink()). */
@@ -872,7 +886,7 @@ final class Rdpdr implements Channel
             unset($this->handles[$id]);
             if (isset($this->rooms[$h['path']]) && !in_array($h['path'], array_column($this->handles, 'path'), true)) {
                 unset($this->rooms[$h['path']]);
-                $this->rooms === [] && $this->level = [0, 0];
+                $this->settled();
             }
         }
         $this->reply($cid, self::OK, str_repeat("\0", 5));
@@ -1068,6 +1082,7 @@ final class Rdpdr implements Channel
                         $room = $this->rooms[$h['path']] ?? null;         // (what it may take again goes on with it)
                         unset($this->rooms[$h['path']], $this->rooms[$target]);   // (first: renamed to its own name, it is the same one)
                         $room !== null && $this->rooms[$target] = $room;
+                        $this->settled();
                         $this->handles[$id]['path'] = $target;
                     } else {
                         $status = self::ACCESS_DENIED;

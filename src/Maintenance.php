@@ -133,11 +133,11 @@ final class Maintenance
                 $out['web_sessions']++;
             }
         }
-        // the lock files of deleted users (their stores and their uploads), only when no request holds them
+        // the lock files of deleted users (their stores, their uploads and their sessions' level), only when nobody holds them
         $users = Users::all();
         $gone  = [];
-        foreach (glob(Config::dir('tmp/upload-*.lock')) ?: [] as $f) {
-            if (preg_match('/^upload-(.+)\.lock$/', basename($f), $m) && !isset($users[$m[1]])) {
+        foreach (glob(Config::dir('tmp/*-*.lock')) ?: [] as $f) {
+            if (preg_match('/^(?:upload|level)-(.+)\.lock$/', basename($f), $m) && !isset($users[$m[1]])) {
                 $gone[] = $f;
             }
         }

@@ -4743,6 +4743,52 @@ foreach (['nothing', 'part', 'lock'] as $k) {
     $fcLock === null || fclose($fcLock);
 }
 check('drive quota: a file saved over by someone above the quota not lost with a replacement half sent, nor while their uploads\' lock is held', $fcSeen, array_fill(0, 3, [0, 0xC000007F, 0]));
+// ... nor, of two files that two sessions save over at the same moment, the second one's (before 1.6.0 was released it might only
+// bring back what was counted once the first one's was emptied): also with less than the quota counted by then, or the first one
+// closed before; still no more than before, and nothing kept once both are closed, nor by a session cut off
+$fcSeen  = [];
+$fcLevel = static function (): array {                                        // what the next session to empty a file finds kept
+    MuDesk\Files::freed('costtest', static function (int $used, string &$kept) use (&$l): int {
+        $l = MuDesk\Files::level('costtest', 0, $kept);
+        return 0;
+    });
+    return $l;
+};
+foreach ([[300, 100000, false], [300, 100000, true], [0, 900000, false]] as [$i, $n, $fcShut]) {
+    $fcMade($i, $n);
+    file_put_contents(MuDesk\Files::root('costtest') . '/doc2', str_repeat('o', $n));
+    $q       = new Rdpdr($client, 'costtest', true, false, $dir);
+    $q2      = new Rdpdr($client, 'costtest', true, false, $dir);
+    $fcA     = $fcOpen($q, '\doc', 0x40000000, 5);
+    $fcB     = $fcOpen($q2, '\doc2', 0x40000000, 5);
+    $fcRow   = [$fcOn($q, $fcA, $fcWrite(0, $n)), $fcLevel()[0] - $i * 4096 - 2 * $n];
+    $fcShut && $st($q, $dirp($fcA, 47, 0x02, ''));
+    $fcRow[] = $fcOn($q2, $fcB, $fcWrite(0, $n));
+    $fcRow[] = $fcOn($q2, $fcB, $fcWrite($n, 1));
+    $q->closeAll();
+    $q2->closeAll();
+    $fcSeen[] = [...$fcRow, $fcOpen($q, '\b', 0x2, 2), $fcUsed()[0] - $fcUsed()[1], $fcUsed()[1] - $i * 4096 - 2 * $n, $fcLevel()];
+    $q->release();
+    $q2->release();
+}
+$fcMade(0, 900000);
+file_put_contents("$tmp/data/files/costtest.quota", 'f900000 9000000 0');      // (left by one cut off: nobody has its lock)
+$q        = new Rdpdr($client, 'costtest', true, false, $dir);
+$fcA      = $fcOpen($q, '\doc', 0x40000000, 5);
+$fcSeen[] = [$fcOn($q, $fcOpen($q, '\b', 0x2, 2), $fcWrite(0, 800000)), $fcOn($q, $fcA, $fcWrite(0, 900000)), $fcUsed()];
+$q->closeAll();
+$q->release();
+// (and kept no longer once the file emptied is replaced by another, still open as it is)
+$fcMade(300, 100000);
+file_put_contents(MuDesk\Files::root('costtest') . '/doc2', 'o');
+$q        = new Rdpdr($client, 'costtest', true, false, $dir);
+$fcA      = $fcOpen($q, '\doc', 0x40000000, 5);
+$fcSeen[] = [$fcLevel(), $fcOn($q, $fcOpen($q, '\doc2', 0x10000, 1), $fcTo('\doc', 1)), $fcLevel()];
+$q->closeAll();
+$q->release();
+MuDesk\Files::removeAll('costtest');
+check('drive quota: two files that two sessions of someone above the quota save over at the same moment both kept; no more room by it, and none left kept by a session cut off', $fcSeen,
+    [...array_fill(0, 3, [0, 0, 0, 0xC000007F, -1, 0, 0, [0, 0]]), [0, 0xC000007F, [804096, 804096]], [[301 * 4096 + 100000, 0], 0, [0, 0]]]);
 // the folder of a replacement half sent renamed: the part goes with it in one go, for whoever has the counter's lock. Before, it
 // was still there for a moment under the new name, counted and not known as a part: room for one file more past the quota, each time
 $fcMade(0, 10);
@@ -17064,6 +17110,7 @@ $left   = [
     $mk(MuDesk\Config::dir('run/' . $liveS . '.json.0a1b2c3d.tmp'), true), $mk(MuDesk\Config::dir('tmp/cnf9F2A.tmp'), true),
     $mk(MuDesk\Config::dir("run/$deadS.mode"), true), $mk(MuDesk\Config::dir("run/$deadS.q"), true), $mk(MuDesk\Config::dir("tmp/$deadS/clip.bin"), true),
     $mk(MuDesk\Config::dir('sessions/sess_viejo'), true), $mk(MuDesk\Config::dir('tmp/upload-noexiste.lock'), true),
+    $mk(MuDesk\Config::dir('tmp/level-noexiste.lock'), true),
     $mk(MuDesk\Config::dir('connections/noexiste.json.lock'), true), $mk(MuDesk\Sessions::tmpSock($deadS), true),
     $mk(sys_get_temp_dir() . "/mudesk-$deadS.sock", true),                       // named as before: nobody listens on it
     $mk(MuDesk\Config::dir('tmp/restore-0123456789abcdef.mudeskbackup'), true),  // a backup sent and never restored
@@ -17076,6 +17123,7 @@ $kept   = [
     $mk(MuDesk\Config::dir("files/$keepU/informe.0a1b2c3d.tmp"), true),                  // a user's own file
     $mk(MuDesk\Config::dir("run/$liveS.json"), false), $mk(MuDesk\Config::dir("run/$liveS.mode"), true),   // running
     $mk(MuDesk\Config::dir('sessions/sess_reciente'), false), $mk(MuDesk\Config::dir("tmp/upload-$keepU.lock"), true),
+    $mk(MuDesk\Config::dir("tmp/level-$keepU.lock"), true),
     // another installation's on this server (a long data folder too): its own business, never taken for this one's
     $mk(MuDesk\Sessions::sockDir() . '/mudesk-0123456789ab-' . $deadS . '.sock', true),
     // the data a restore set aside and could not put back, or one cut off half way: never removed by itself

@@ -502,12 +502,12 @@ $other = bin2hex(random_bytes(16));
 foreach ([$own => $uid, $other => 'someone-else'] as $sid => $owner) {
     file_put_contents("$data/run/$sid.json", json_encode(['uid' => $owner, 'user' => 'x', 'conn' => 'Srv', 'host' => '10.0.0.9', 'ip' => '10.5.0.1',
         'token' => 'secret-token', 'sid' => $sid, 'started' => date('c')]));
+    file_put_contents("$data/run/$sid.mode", 'file');           // (a session without it has ended: see Sessions::rewrite)
 }
 [, $j] = $s1->api('profile.activity');
 [$c1] = $s1->api('profile.session.kill', ['sid' => $other]);
 [$c2] = $s1->api('profile.session.kill', ['sid' => $own]);
-@unlink("$data/run/$own.json");
-@unlink("$data/run/$other.json");
+array_map('unlink', [...(glob("$data/run/$own.*") ?: []), ...(glob("$data/run/$other.*") ?: [])]);
 check('own activity: only the own remote sessions, without their token; one of another user is not ended',
     [array_column($j['sessions'] ?? [], 'sid'), isset($j['sessions'][0]['token']), $c1, $c2, $find(['event' => 'session_kill'])[0]['by'] ?? ''] === [[$own], false, 404, 200, 'owner'],
     "$c1 $c2 " . json_encode($j['sessions'] ?? null));

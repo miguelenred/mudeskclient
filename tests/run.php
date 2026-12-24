@@ -11552,10 +11552,12 @@ check('gateway\'s own port: the site\'s certificate in Apache\'s configuration, 
      ['/etc/letsencrypt/live/app.example.com/fullchain.pem', '/etc/letsencrypt/live/app.example.com/privkey.pem', []],
      ['/etc/mudesk-gateway/gateway.pem', '/etc/mudesk-gateway/gateway.pem', []]]);
 $scPems = static fn(array $of): array => array_combine(array_map(static fn(string $n): string => "/etc/mudesk-gateway/$n.pem", array_keys($of)), $of);
-check('gateway\'s own port: of several certificates of the site, the one of an authority trusted here (a self-signed one ends later, and may be anybody\'s), then the one that ends last; the site\'s last name first, else the ones before; a wildcard for one label only',
+check('gateway\'s own port: of several certificates of the site, the one of an authority trusted here (a self-signed one ends later, and may be anybody\'s), also for a name the site had before, then the site\'s last name, else the ones before, then the one that ends last; a wildcard for one label only',
     [$scFind($scPems(['late' => $scLate . $scP, 'own' => $scOwn . $scP, 'site' => $scSite . $scP]))[0], $scFind($scPems(['a' => $scSite . $scP, 'late' => $scLate . $scP, 'z' => $scSite . $scP]))[0],
      $scFind($scPems(['a' => $scOther . $scP, 'b' => $scSite . $scP]), ['192.0.2.9', 'app.example.com', 'other.example.com'])[0],
+     $scFind($scPems(['a' => $scOther . $scP, 'b' => $scSite . $scP]), ['other.example.com', 'app.example.com'])[0],
      $scFind($scPems(['a' => $scOther . $scP, 'b' => $scOwn . $scP]), ['other.example.com', 'app.example.com'])[0],
+     $scFind($scPems(['a' => $scOwn . $scP, 'b' => $scOther . $scP]), ['other.example.com', 'app.example.com'])[0],
      $scFind($scPems(['w' => $scWild . $scP]), ['any.example.com'])[0], $scFind($scPems(['w' => $scWild . $scP]), ['a.b.example.com'])[0],
      $scFind($scPems(['w' => $scWild . $scP]), ['example.com'])[0]],
     ['/etc/mudesk-gateway/own.pem', '/etc/mudesk-gateway/late.pem', '/etc/mudesk-gateway/b.pem', '/etc/mudesk-gateway/a.pem', '/etc/mudesk-gateway/w.pem', 'none', 'none']);
@@ -11608,10 +11610,11 @@ check('gateway\'s own port: the site\'s trusted certificate with a key that cann
     [$scFind($scTwo([])), $scFind($scTwo(['/srv/site.key' => $scEnc])), $scFind($scTwo([]), ['192.0.2.5', 'app.example.com']), $scFind($scTwo($scPems(['gateway' => $scOwn . $scP]))),
         $scFind($scTwo(['/srv/site.key' => $scP])), $scFind(['/srv/site.crt' => $scSite] + $scTwo([])),
         $scFind(['/srv/site.crt' => $scMade('DNS:other.example.com', 9, $scCa, $scCaK)] + $scTwo([])),
-        $scFind(['/home/b/b.pem' => $scMade('DNS:last.example.com', 9) . $scP] + $scTwo([]), ['last.example.com', 'app.example.com'])],
+        $scFind(['/home/b/b.pem' => ($scLast = $scMade('DNS:last.example.com', 9)) . $scP] + $scTwo([]), ['last.example.com', 'app.example.com']),
+        $scFind(['/home/b/b.pem' => $scLast . $scP] + $scTwo(['/srv/site.key' => $scP]), ['last.example.com', 'app.example.com'])],
     [['none', ['/srv/site.key']], ['none', ['/srv/site.key']], ['none', ['/srv/site.key']], ['/etc/mudesk-gateway/gateway.pem', '/etc/mudesk-gateway/gateway.pem', ['/srv/site.key']],
         ['/srv/site.crt', '/srv/site.key', []], ['/home/b/b.pem', '/home/b/b.pem', ['/srv/site.key']], ['/home/b/b.pem', '/home/b/b.pem', []],
-        ['/home/b/b.pem', '/home/b/b.pem', ['/srv/site.key']]]);
+        ['none', ['/srv/site.key']], ['/srv/site.crt', '/srv/site.key', []]]);
 if (here(!$wsWin && posix_geteuid() !== 0, 'not on Windows nor as root: a folder that this user cannot read')) {
     $scPut(['/etc/letsencrypt/live/app.example.com/fullchain.pem' => $scSite, '/usr/local/lsws/conf/httpd_config.conf' => '']);
     chmod("$scRoot/etc/letsencrypt/live", 0);

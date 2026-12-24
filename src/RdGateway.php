@@ -621,9 +621,9 @@ final class RdGateway
     }
 
     /**
-     * The site's names, whose certificate is looked for, the first one that has any: with gateway_tls's listening address
-     * only, the one of the address fixed for the .rdp files (address()), if there is one; else those noted. None for a page
-     * that is not LiteSpeed's without it.
+     * The site's names, whose certificate is looked for (SiteCertificate::find): with gateway_tls's listening address only,
+     * the one of the address fixed for the .rdp files (address()), if there is one; else those noted. None for a page that is
+     * not LiteSpeed's without it.
      */
     public static function siteNames(): array
     {

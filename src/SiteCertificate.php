@@ -29,9 +29,10 @@ final class SiteCertificate
 
     /**
      * The files of the site's certificate and of its key ([certificate, key]; null: none), and those named that could not be
-     * read (a key with a password neither), this site's first. Of the certificates for the first of $names (a site's names,
-     * or its address) that has any: one of an authority trusted here, else any; of these, the one that ends last. $root, where the server's folders are, and
-     * $trusted, the authorities' files instead of the system's: for the tests.
+     * read (a key with a password neither), this site's first. Of the certificates for $names (a site's names, or its
+     * address), those of an authority trusted here before any other; of these, the first name's, then the one that ends last.
+     * (Before, the name came first: a visit by a second name, with a self-signed one, took the port from the trusted one.)
+     * $root, where the server's folders are, and $trusted, the authorities' files instead of the system's: for the tests.
      *
      * @param string[] $names
      * @param string[] $trusted
@@ -50,7 +51,7 @@ final class SiteCertificate
         foreach (glob($root . self::LETS) ?: [] as $f) {
             $s['pairs'][] = [$f, [dirname($f) . '/privkey.pem']];
         }
-        [$best, $rank, $shutOut] = [null, [], null];          // ($shutOut: which name a trusted one is for, its key not read)
+        [$best, $rank, $shutOut] = [null, [], false];         // ($shutOut: a trusted one there, its key not read)
         $shut = array_fill_keys(array_filter([$root . self::OLS . '/conf', $root . dirname(self::LETS, 2)], static fn(string $d): bool => @is_dir($d) && !@is_readable($d)), 0);
         foreach ($s['pairs'] as [$cert, $keys]) {
             $pem = self::pem($cert, $shut);
@@ -59,8 +60,8 @@ final class SiteCertificate
             if ($of === []) {
                 continue;
             }
-            $is = [-array_key_first($of), (int)self::trusted((string)$pem, $cert, $trusted), $x['end'] ?? 0];
-            if ($best !== null && $is <= $rank && !$is[1]) {
+            $is = [(int)self::trusted((string)$pem, $cert, $trusted), -array_key_first($of), $x['end'] ?? 0];
+            if ($best !== null && $is <= $rank && !$is[0]) {   // (a trusted one: its key looked at all the same, to say it cannot be read)
                 continue;
             }
             [$mine, $closed] = [null, false];
@@ -75,12 +76,12 @@ final class SiteCertificate
                 }
             }
             if ($mine === null) {
-                $shutOut = $closed && $is[1] ? max($shutOut ?? $is[0], $is[0]) : $shutOut;
+                $shutOut = $shutOut || ($closed && $is[0] === 1);
             } elseif ($best === null || $is > $rank) {
                 [$best, $rank] = [[$cert, $mine], $is];
             }
         }
-        if ($shutOut !== null && $best !== null && !$rank[1] && $shutOut >= $rank[0]) {
+        if ($shutOut && $best !== null && !$rank[0]) {
             $best = null;
         }
         foreach ($shut as $f => $n) {

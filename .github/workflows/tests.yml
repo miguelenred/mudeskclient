@@ -239,6 +239,8 @@ jobs:
           grep "^'gateway_tls'" docs/WEBSOCKET.md | sed 's/^/<?php return [/; s/$/];/' | sudo tee /var/www/mudesk/config.php
           sudo chown root:www-data /var/www/mudesk/config.php
           sudo chmod 640 /var/www/mudesk/config.php
+          # (the port is open only while the gateway is on)
+          sudo -u www-data php -r 'require "/var/www/mudesk/src/bootstrap.php"; exit(is_array(MuDesk\Settings::save(["rdg_enabled" => true])) ? 0 : 1);'
           said() { for i in $(seq 1 30); do sudo journalctl -u mudesk-ws --since "$1" | grep -qF "$2" && return 0; sleep 1; done; return 1; }
           t=$(date '+%F %T'); sudo systemctl restart mudesk-ws
           said "$t" 'MuDeskClient gateway: cannot read /etc/mudesk-gateway/gateway.pem'

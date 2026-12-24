@@ -301,7 +301,7 @@ foreach (glob(Config::dir('run') . '/rdgpair-*') ?: [] as $f) {
 $workers = [];
 $up      = null;                                    // (Linux, in a worker) its pipe to the first process
 $upSaid  = -1;                                      // (in a worker) the count it last told the first
-// (Linux and macOS, the first process) the gateway's HTTPS port, config.php's gateway_tls: see tlsTurn
+// (Linux and macOS, the first process) the gateway's HTTPS port: see tlsTurn
 $tlsFront = ['proc' => null, 'in' => null, 'conf' => '', 'endAt' => null, 'at' => 0, 'fails' => 0];
 WINDOWS && \MuDesk\RdGateway::tls() !== null && !$shard
     && fwrite(STDERR, "MuDeskClient gateway: gateway_tls is for Linux and macOS (OpenLiteSpeed and LiteSpeed): on Windows the web server takes the gateway\n");
@@ -1202,19 +1202,24 @@ function startBare(array $cmd, array $spec, ?array &$pipes): mixed
 }
 
 /**
- * (Linux and macOS, the first process) The gateway over HTTPS on a port of its own, config.php's gateway_tls (see
- * tools/ws-tls.php: OpenLiteSpeed and LiteSpeed refuse the native clients' requests), looked at once a second: started
+ * (Linux and macOS, the first process) The gateway over HTTPS on a port of its own, config.php's gateway_tls or by itself
+ * with LiteSpeed (see RdGateway::tls: that web server refuses the native clients' requests), looked at once a second: started
  * with the service; started again after it ended (its reason in the service's log, as its own message says it), TLS_RETRY
  * seconds later, twice as long each time it ends again within a minute (5 minutes at most: a certificate it cannot read is
- * said that often, not every 10 s); stopped and started again when gateway_tls changes, stopped when it goes or the
- * service stops (killed 5 s after being told). It holds none of the service's sockets (startBare), and ends by itself when
+ * said that often, not every 10 s); stopped and started again when it changes, stopped when it goes, the gateway is turned
+ * off or the service stops (killed 5 s after being told). It holds none of the service's sockets (startBare), and ends by itself when
  * the service ends however it ends: its standard input is this process's pipe, closed then (a copy of the service closes
  * its own: forgetService).
  */
 function tlsTurn(int $now): void
 {
     global $tlsFront, $stopping;
-    $want = $stopping ? null : \MuDesk\RdGateway::tls();
+    try {
+        $want = $stopping ? null : \MuDesk\RdGateway::tls();
+        $want = $want !== null && gatewayOn() ? $want : null;
+    } catch (Throwable) {
+        return;                                       // (the settings cannot be read now: as it was)
+    }
     $conf = $want === null ? '' : (string)json_encode($want);
     $f    = &$tlsFront;
     if ($f['proc'] !== null) {

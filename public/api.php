@@ -58,7 +58,8 @@ function state(): never
         Auth::setupCode();
     }
     $u = Auth::user();
-    if (($u['role'] ?? '') === 'admin') {
+    if (($u['role'] ?? '') === 'admin' && Auth::whole($u)) {
+        RdGateway::noteSite();               // (this page's name, for the gateway's own port, where LiteSpeed serves it)
         RdGateway::learn();                  // (this page's address, one of the organisation's own for the .rdp files signed)
         ProxySecret::text('site');           // (the proxies' texts made, for whoever puts them in their rules)
         ProxySecret::text('service');
@@ -777,6 +778,7 @@ switch ($action) {
             if ($old['rdg_enabled'] && !$new['rdg_enabled']) {
                 RdGateway::revokeAll();                // (turned off: every file downloaded opens nothing more, every tunnel ends)
             }
+            RdGateway::noteSite();
             // the computer that checks Windows accounts: its certificate pinned when it is set or changed, or when asked again
             if ($new['ad_host'] === '' && $new['ad_cert'] !== '') {
                 Settings::pin('ad_cert', '');

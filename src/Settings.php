@@ -67,7 +67,7 @@ final class Settings
         $s['oidc_secret_set'] = $s['oidc_secret'] !== null;
         unset($s['oidc_secret']);
         $s['rdg_sign'] = is_array($s['rdg_sign']) ? array_intersect_key($s['rdg_sign'], array_flip(['subject', 'issuer', 'until', 'sha1'])) : null;
-        return $s;
+        return $s + ['rdg_port' => RdGateway::port()];         // (the gateway's own port, open or why not: said to administrators)
     }
 
     /**

@@ -447,8 +447,9 @@ final class RdGateway
      *    its port (Http::host). Whoever asks says it, so a file with it is signed only when it is one of the organisation's
      *    own (see known()): one asked for with another Host, signed, would send whoever opened it to that one's gateway.
      *    Before 1.6.0 there was none without public_url.
-     *  - with gateway_tls (see tls(): OpenLiteSpeed and LiteSpeed, which refuse these clients' requests), that name on
-     *    gateway_tls's port, where the WebSocket service itself takes them over HTTPS (gateway_url still before it).
+     *  - with the gateway on a port of its own (see tls(): OpenLiteSpeed and LiteSpeed, which refuse these clients'
+     *    requests), that name on that port, where the WebSocket service itself takes them over HTTPS (gateway_url still
+     *    before it); one that opens by itself, once the service has it open.
      * [that address, '', fixed by the administrator], or [null, why, false]: 'https' when it is not HTTPS (a Remote Desktop
      * client reaches a gateway over TLS only) or the page was not opened over it (see pageHttps), 'host' when there is none
      * or it is not one. A wrong gateway_url is no address, never public_url's or the page's in its place. $file false: the
@@ -459,6 +460,7 @@ final class RdGateway
     public static function address(bool $file = true): array
     {
         $tls  = self::tls();
+        $tls  = $tls !== null && $tls['cert'] === '' && (!self::direct() || (self::port()['state'] ?? '') !== 'on') ? null : $tls;
         $conf = Config::get('gateway_url') !== null ? 'gateway_url' : (Config::get('public_url') !== null ? 'public_url' : null);
         if ($conf !== null) {
             $pub = Config::publicUrl($conf);
@@ -553,18 +555,27 @@ final class RdGateway
     }
 
     /**
-     * config.php's gateway_tls: the WebSocket service takes the native clients itself, over HTTPS on a port of its own
-     * (tools/ws-tls.php), for web servers that refuse their requests (OpenLiteSpeed and LiteSpeed answer 400 to any method
-     * not in their own list, RDG_OUT_DATA among them, before any of their settings is looked at). ['cert' => the
-     * certificate's file (its chain after it), 'key' => its private key's (the certificate's own file when it holds both),
-     * 'listen' => the address and port, '0.0.0.0:8443' when not given, 'port' => that port]; null when not set, or not
-     * whole (no certificate, a listening address that is not one).
+     * The gateway over HTTPS on a port of its own: the WebSocket service takes the native clients itself (tools/ws-tls.php),
+     * for web servers that refuse their requests (OpenLiteSpeed and LiteSpeed answer 400 to any method not in their own list,
+     * RDG_OUT_DATA among them, before any of their settings is looked at). ['cert' => the certificate's file (its chain after
+     * it), 'key' => its private key's (the certificate's own file when it holds both), 'listen' => the address and port,
+     * '0.0.0.0:8443' when not given, 'port' => that port]; null: none.
+     *  - config.php's gateway_tls, when it is set: null when it is not whole (no certificate, a listening address that is not
+     *    one), or false, which turns it off;
+     *  - without it, by itself where LiteSpeed serves the page (siteNames()), 'cert' '' then: the service looks for the site's
+     *    (SiteCertificate). Never with public_url or gateway_url: the gateway already is at that address, behind another web
+     *    server.
+     * Open only while the gateway is on (tlsTurn, in tools/ws-server.php).
      *
      * @return ?array{cert: string, key: string, listen: string, port: int}
      */
     public static function tls(): ?array
     {
         $t = Config::get('gateway_tls');
+        if ($t === null) {
+            return Config::get('public_url') === null && Config::get('gateway_url') === null && self::siteNames() !== []
+                ? ['cert' => '', 'key' => '', 'listen' => '0.0.0.0:8443', 'port' => 8443] : null;
+        }
         [$cert, $key, $listen] = is_array($t) ? [$t['cert'] ?? '', $t['key'] ?? '', $t['listen'] ?? '0.0.0.0:8443'] : ['', '', ''];
         if (!is_string($cert) || $cert === '' || !is_string($key) || !is_string($listen)
             || !preg_match('/^(?:\d{1,3}(?:\.\d{1,3}){3}|\[[0-9A-Fa-f:.]{2,45}\]):([1-9]\d{0,4})$/D', $listen, $m) || (int)$m[1] > 65535) {
@@ -572,6 +583,81 @@ final class RdGateway
         }
         return ['cert' => $cert, 'key' => $key !== '' ? $key : $cert, 'listen' => $listen, 'port' => (int)$m[1]];
     }
+
+    /** How many names of the site are kept for its certificate: the last ones an administrator opened the page by */
+    private const SITE_NAMES = 5;
+
+    /**
+     * An administrator opened the page, or saved the settings (the caller knows it, signed in to the end: Auth::whole): the
+     * site's name, for the gateway's own port to open by itself (tls()), noted in data/run/gateway-site when LiteSpeed serves
+     * this page, straight to the browser over HTTPS (not behind a proxy: the gateway goes through that one), and the gateway
+     * is on; else the note goes, and the port with it. Only an administrator's word: anybody may ask for the page by any name.
+     * The names before it are kept behind: one with no certificate (the server's address, say) does not close the port of the
+     * one that has it.
+     */
+    public static function noteSite(): void
+    {
+        $was = self::siteNames();
+        if (!self::liteSpeed() || !Settings::get('rdg_enabled')) {
+            @unlink(Config::dir('run/gateway-site'));
+            return;
+        }
+        $hp = Http::isHttps() && self::direct() ? Http::hostPort(strtolower(Http::host())) : null;
+        if ($hp !== null && $hp[0] !== ($was[0] ?? null)) {
+            Exposure::put(Config::dir('run/gateway-site'), implode("\n", array_slice(array_unique([$hp[0], ...$was]), 0, self::SITE_NAMES)));
+        }
+    }
+
+    /** The names noteSite() noted, the last one first; none for a page that is not LiteSpeed's. */
+    public static function siteNames(): array
+    {
+        return PHP_SAPI === 'cli' || self::liteSpeed() ? array_filter(explode("\n", (string)@file_get_contents(Config::dir('run/gateway-site')))) : [];
+    }
+
+    /** Whether LiteSpeed (OpenLiteSpeed says the same) serves this page. */
+    private static function liteSpeed(): bool
+    {
+        return str_starts_with((string)($_SERVER['SERVER_SOFTWARE'] ?? ''), 'LiteSpeed');
+    }
+
+    /** Whether the page was asked for straight to its web server: no proxy before it says whose the request is. */
+    private static function direct(): bool
+    {
+        return empty($_SERVER['HTTP_X_FORWARDED_FOR']) && empty($_SERVER['HTTP_X_FORWARDED_PROTO']);
+    }
+
+    /**
+     * (tools/ws-tls.php) What it says of the gateway's own port, for port(): 'state' ('on': open; 'none': no certificate for
+     * the site; 'read': it or its key cannot be read; 'busy': the port is not free), 'port' and, open, its certificate's
+     * 'name' and 'until'. Null: closed.
+     */
+    public static function portSays(?array $said): void
+    {
+        static $last = null;
+        $f = Config::dir('run/gateway-port.json');
+        if ($said === null) {
+            @unlink($f);
+        } elseif ($said !== $last || !is_file($f) || !@touch($f)) {        // (the same: only when it was said, not written again)
+            Exposure::put($f, (string)json_encode($said, JSON_INVALID_UTF8_SUBSTITUTE));
+        }
+        $last = $said;
+    }
+
+    /**
+     * The gateway's own port as its process last said it (portSays()), for the administration and the .rdp files; null when it
+     * has none, the gateway is off, or it said nothing for longer than it takes to say it again (PORT_SAID while open; trying
+     * again, 5 minutes).
+     */
+    public static function port(): ?array
+    {
+        $f = Config::dir('run/gateway-port.json');
+        $j = self::tls() !== null && Settings::get('rdg_enabled') ? json_decode((string)@file_get_contents($f), true) : null;
+        clearstatcache(true, $f);
+        return is_array($j) && isset($j['state'], $j['port']) && time() - (int)@filemtime($f) < ($j['state'] === 'on' ? 4 * self::PORT_SAID : 900) ? $j : null;
+    }
+
+    /** Seconds from one time that its process says that the port is open to the next */
+    public const PORT_SAID = 30;
 
     /**
      * (tools/ws-tls.php) The head of a request for the gateway ($head: without its blank line) from $ip, as the WebSocket

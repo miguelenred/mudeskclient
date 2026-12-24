@@ -37,8 +37,30 @@ final class Certificate
      */
     public static function sites(array $x): array
     {
-        preg_match_all('/(?:^|, )DNS:([^,\s]+)/', (string)($x['extensions']['subjectAltName'] ?? ''), $m);
-        return array_values(array_filter(array_map('strtolower', $m[1]), static fn(string $n): bool => !str_contains($n, '*')));
+        return array_values(array_filter(self::alternative($x, 'DNS'), static fn(string $n): bool => !str_contains($n, '*')));
+    }
+
+    /**
+     * Whether a certificate ($x: what read() says) is for the site $name (a name, or an address as a browser writes it): one
+     * of its alternative names, a wildcard's ("*.example.com") for a single label; without any, its common name, as Remote
+     * Desktop clients take it.
+     */
+    public static function covers(array $x, string $name): bool
+    {
+        $name = strtolower(rtrim($name, '.'));
+        $ip   = Access::pton(trim($name, '[]'));
+        if ($ip !== false) {
+            return in_array($ip, array_map([Access::class, 'pton'], self::alternative($x, 'IP Address')), true);
+        }
+        $names = self::alternative($x, 'DNS') ?: array_map('strtolower', array_filter((array)($x['subject']['CN'] ?? []), 'is_string'));
+        return $name !== '' && (in_array($name, $names, true) || (($dot = strpos($name, '.')) > 0 && in_array('*' . substr($name, $dot), $names, true)));
+    }
+
+    /** The alternative names of a kind ('DNS', 'IP Address') a certificate has, in what read() says ($x), in lower case. */
+    private static function alternative(array $x, string $kind): array
+    {
+        preg_match_all('/(?:^|, )' . $kind . ':([^,\s]+)/', (string)($x['extensions']['subjectAltName'] ?? ''), $m);
+        return array_map('strtolower', $m[1]);
     }
 
     /**

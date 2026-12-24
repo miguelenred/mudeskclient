@@ -1,0 +1,206 @@
+<?php
+// MuDeskClient - https://miguelenred.es/mudeskclient - Apache License 2.0
+declare(strict_types=1);
+
+namespace MuDesk;
+
+/**
+ * The certificate of this site and its key, for the gateway's own HTTPS port (tools/ws-tls.php), found where the server has
+ * them: the copy docs/WEBSOCKET.md makes for the WebSocket service, the configuration LiteSpeed reads (OpenLiteSpeed's own;
+ * LiteSpeed Enterprise, with cPanel too, Apache's) and Let's Encrypt's folder. Everything read as the service's user: what
+ * that one cannot read, the key most often, is not found (find() says which files), and nothing a file holds is ever shown.
+ *
+ * One is taken only when it is for the site's name and its key is its own, whatever the configuration says: another site's
+ * certificate, or a key that is not its, is left out. One whose authority this server trusts goes before any other: Remote
+ * Desktop clients take no other without asking, and a self-signed one, which often ends later, may be anybody's.
+ */
+final class SiteCertificate
+{
+    private const COPY    = '/etc/mudesk-gateway/*.pem';
+    private const OLS     = '/usr/local/lsws';
+    private const APACHE  = ['/etc/apache2/apache2.conf', '/etc/apache2/conf/httpd.conf', '/etc/httpd/conf/httpd.conf', '/usr/local/apache/conf/httpd.conf'];
+    private const LETS    = '/etc/letsencrypt/live/*/fullchain.pem';
+    private const PEM_MAX = 1 << 20;             // bytes of a certificate's or a key's file
+    private const SET_MAX = 64 << 20;            // bytes of a configuration's file (read a line at a time)
+    private const FILES   = 20000;               // configuration files read at most
+    private const DEEP    = 10;                  // ... and how many inside one another
+
+    /**
+     * The files of the site's certificate and of its key ([certificate, key]; null: none), and those named that could not be
+     * read, this site's first. Of the certificates for the first of $names (a site's names, or its address) that has any: one
+     * of an authority trusted here, else any; of these, the one that ends last. $root, where the server's folders are, and
+     * $trusted, the authorities' files instead of the system's: for the tests.
+     *
+     * @param string[] $names
+     * @param string[] $trusted
+     * @return array{0: ?array{0: string, 1: string}, 1: string[]}
+     */
+    public static function find(array $names, string $root = '', array $trusted = []): array
+    {
+        $s = ['root' => $root, 'base' => '', 'vars' => [], 'files' => 0, 'in' => [], 'open' => [], 'pairs' => []];
+        foreach (glob($root . self::COPY) ?: [] as $f) {
+            $s['pairs'][] = [$f, [$f]];
+        }
+        self::settings(self::OLS . '/conf/httpd_config.conf', self::OLS, ['$SERVER_ROOT' => self::OLS], $s);
+        foreach (self::APACHE as $f) {
+            self::settings($f, dirname($f), [], $s);
+        }
+        foreach (glob($root . self::LETS) ?: [] as $f) {
+            $s['pairs'][] = [$f, [dirname($f) . '/privkey.pem']];
+        }
+        [$best, $rank] = [null, []];
+        $shut = array_fill_keys(array_filter([$root . self::OLS . '/conf', $root . dirname(self::LETS, 2)], static fn(string $d): bool => @is_dir($d) && !@is_readable($d)), 0);
+        foreach ($s['pairs'] as [$cert, $keys]) {
+            $pem = self::pem($cert, $shut);
+            $x   = $pem === null ? [] : Certificate::read($pem);
+            $of  = array_filter($names, static fn(string $n): bool => Certificate::covers($x, $n));
+            if ($of === []) {
+                continue;
+            }
+            $is = [-array_key_first($of), (int)(@openssl_x509_checkpurpose((string)$pem, X509_PURPOSE_SSL_SERVER, $trusted, $cert) === true), $x['end'] ?? 0];
+            if ($best !== null && $is <= $rank) {
+                continue;
+            }
+            foreach ($keys as $key) {
+                $own = $key === $cert ? $pem : self::pem($key, $shut);
+                if ($own !== null && @openssl_x509_check_private_key((string)$pem, $own)) {
+                    [$best, $rank] = [[$cert, $key], $is];
+                    break;
+                }
+                isset($shut[$key]) && $shut[$key] = 2;           // (this site's own key: the first one to say)
+            }
+        }
+        foreach ($shut as $f => $n) {
+            $shut[$f] = $n + (int)(str_replace($names, '', $f) !== $f);
+        }
+        arsort($shut);
+        return [$best, array_keys($shut)];
+    }
+
+    /** Whether $file is a file as such (or a link to one: Let's Encrypt's are; no device or pipe) of 1 to $max bytes. */
+    private static function plain(string $file, int $max): bool
+    {
+        return @is_file($file) && ($n = (int)@filesize($file)) > 0 && $n <= $max;
+    }
+
+    /** The text of a certificate's or key's file; null when it is none, or cannot be read (or is not there: then noted in $shut). */
+    private static function pem(string $file, array &$shut): ?string
+    {
+        clearstatcache(true, $file);
+        if (@file_exists($file) && !self::plain($file, self::PEM_MAX)) {
+            return null;                         // (no file of these)
+        }
+        $c = @file_get_contents($file, false, null, 0, self::PEM_MAX);
+        if ($c === false) {
+            $shut[$file] ??= 0;
+            return null;
+        }
+        return $c;
+    }
+
+    /** A web server's configuration, from its main file $file (its relative paths from $base): its certificates in $s['pairs']. */
+    private static function settings(string $file, string $base, array $vars, array &$s): void
+    {
+        [$s['base'], $s['vars'], $s['open']] = [$s['root'] . $base, $vars, [self::block()]];
+        self::scan($s['root'] . $file, $s, 0);
+        self::close($s, 0);
+    }
+
+    /** What a block of the configuration names: certificates, keys and, in an OpenLiteSpeed's virtual host, its own file. */
+    private static function block(?string $host = null): array
+    {
+        return ['cert' => [], 'key' => [], 'host' => $host, 'root' => '', 'file' => null];
+    }
+
+    /**
+     * Reads a file of a web server's configuration and those it includes. OpenLiteSpeed's ("certFile path" in a listener's or a
+     * virtual host's block { }) and Apache's ("SSLCertificateFile path" in a <VirtualHost>) alike: a directive and its value a
+     * line, the certificates and the keys of a same block going together. One that includes itself is not read again inside.
+     */
+    private static function scan(string $file, array &$s, int $deep): void
+    {
+        if ($deep > self::DEEP || isset($s['in'][$file]) || ++$s['files'] > self::FILES || !self::plain($file, self::SET_MAX) || ($h = @fopen($file, 'rb')) === false) {
+            return;
+        }
+        $s['in'][$file] = true;
+        $n = count($s['open']);
+        while (($line = fgets($h, 65536)) !== false) {
+            $line = trim($line);
+            if (preg_match('/<<<(\w+)$/D', $line, $m)) {       // (OpenLiteSpeed's text of several lines, to the one that is its mark)
+                while (($line = fgets($h, 65536)) !== false && trim($line) !== $m[1]) {
+                }
+            } elseif (preg_match('/^(?:<VirtualHost\b.*>|(\w+)(?:\s+([^\s{]+))?\s*\{)$/iD', $line, $m)) {
+                $s['open'][] = self::block(strcasecmp($m[1] ?? '', 'virtualhost') === 0 ? ($m[2] ?? '') : null);
+            } elseif ($line === '}' || strcasecmp($line, '</VirtualHost>') === 0) {
+                count($s['open']) > $n && self::close($s, $deep);
+            } elseif (preg_match('/^([a-z]\w*)\s+(.+)$/iD', $line, $m)) {
+                self::directive(strtolower($m[1]), trim($m[2], " \t\"'"), $s, $deep);
+            }
+        }
+        fclose($h);
+        while (count($s['open']) > $n) {
+            self::close($s, $deep);              // (one cut in the middle of a block)
+        }
+        unset($s['in'][$file]);
+    }
+
+    private static function directive(string $what, string $value, array &$s, int $deep): void
+    {
+        $in = &$s['open'][count($s['open']) - 1];
+        switch ($what) {
+            case 'certfile':
+            case 'sslcertificatefile':
+                $in['cert'][] = self::path($value, $s);
+                break;
+            case 'keyfile':
+            case 'sslcertificatekeyfile':
+                $in['key'][] = self::path($value, $s);
+                break;
+            case 'vhroot':
+                $in['root'] = strtr($value, $s['vars']);
+                break;
+            case 'configfile':
+                $in['file'] = $value;
+                break;
+            case 'serverroot':
+                $s['base'] = self::path($value, $s);
+                break;
+            case 'define':
+                $d = preg_split('/\s+/', $value, 2) ?: [];
+                isset($d[1]) && $s['vars']['${' . $d[0] . '}'] = trim($d[1], "\"'");
+                break;
+            case 'include':
+            case 'includeoptional':
+                $f = self::path($value, $s);
+                unset($in);
+                foreach (glob(is_dir($f) ? rtrim($f, '/') . '/*' : $f) ?: [] as $one) {
+                    self::scan($one, $s, $deep + 1);
+                }
+                break;
+        }
+    }
+
+    /** The last block opened ends: its certificates, each with its keys (none: the key in the certificate's own file). */
+    private static function close(array &$s, int $deep): void
+    {
+        $b = array_pop($s['open']);
+        foreach ($b['cert'] as $cert) {
+            $s['pairs'][] = [$cert, $b['key'] !== [] ? $b['key'] : [$cert]];
+        }
+        if ($b['host'] !== null && $b['file'] !== null) {       // (OpenLiteSpeed's virtual host: the rest in a file of its own)
+            $was       = $s['vars'];
+            $s['vars'] = ['$VH_NAME' => $b['host'], '$VH_ROOT' => rtrim($b['root'], '/')] + $was;
+            $s['open'][] = self::block();
+            self::scan(self::path($b['file'], $s), $s, $deep + 1);
+            self::close($s, $deep);
+            $s['vars'] = $was;
+        }
+    }
+
+    /** A path of the configuration: its variables put, and from the server's folder when it is not a whole one. */
+    private static function path(string $value, array $s): string
+    {
+        $p = strtr($value, $s['vars']);
+        return str_starts_with($p, '/') ? $s['root'] . $p : $s['base'] . '/' . $p;
+    }
+}

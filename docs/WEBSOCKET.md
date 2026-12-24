@@ -36,8 +36,8 @@ If you already know which web server you have, here is what it needs. It is the 
 | **XAMPP's Apache** on Windows | `INSTALL.cmd` does it by itself; by hand, `httpd.conf` | [Section 4](#4-windows-iis-or-xampp), [4.3 by hand](#43-xampp-pass-ws-on-to-the-service) | By hand, [in `httpd.conf`](#43-xampp-pass-ws-on-to-the-service) | XAMPP's Apache 2.4; the gateway, XAMPP 8.2.12 (Apache 2.4.58) |
 | **Nginx** | The site's HTTPS `server` block | [Nginx](#nginx) | [A second `location`](#the-gateway-for-remote-desktop-connection) in the same place | nginx 1.24 with PHP-FPM 8.3 |
 | **IIS** | `INSTALL.cmd` does it by itself; by hand, PowerShell | [Section 4](#4-windows-iis-or-xampp), [4.2 by hand](#42-iis-pass-ws-on-to-the-service) | By hand, [a rule on the site](#42-iis-pass-ws-on-to-the-service) | IIS 10 (Windows Server 2022) |
-| **OpenLiteSpeed** | Its WebAdmin console or `vhconf.conf` | [OpenLiteSpeed](#openlitespeed) | [The service itself, on a port of its own (`gateway_tls`)](#the-gateway-with-openlitespeed-or-litespeed-enterprise) | OpenLiteSpeed 1.9.5 |
-| **LiteSpeed Enterprise** | The Apache virtual host it reads | [LiteSpeed Enterprise](#litespeed-enterprise) | [The service itself, on a port of its own (`gateway_tls`)](#the-gateway-with-openlitespeed-or-litespeed-enterprise) | LiteSpeed Enterprise 6.3.8 |
+| **OpenLiteSpeed** | Its WebAdmin console or `vhconf.conf` | [OpenLiteSpeed](#openlitespeed) | [The service itself, on a port it opens (8443)](#the-gateway-with-openlitespeed-or-litespeed-enterprise) | OpenLiteSpeed 1.9.5 |
+| **LiteSpeed Enterprise** | The Apache virtual host it reads | [LiteSpeed Enterprise](#litespeed-enterprise) | [The service itself, on a port it opens (8443)](#the-gateway-with-openlitespeed-or-litespeed-enterprise) | LiteSpeed Enterprise 6.3.8 |
 
 *Tested*: a session in the browser through the service (every screen update over it, none over HTTP) and, through the gateway, Remote Desktop Connection of Windows Server 2022 (its WebSocket transport) and of Windows 8.1 (the older one, as Windows Server 2012 R2's) up to the remote computer's sign-in screen. The gateway is only needed if you turn it on ([RD-GATEWAY](RD-GATEWAY.md)), and its path is its own.
 
@@ -267,7 +267,7 @@ In Nginx, the same `location` block as above with `location = /remoteDesktopGate
 
 ##### The gateway with OpenLiteSpeed or LiteSpeed Enterprise
 
-OpenLiteSpeed and LiteSpeed Enterprise refuse with a 400 the methods Remote Desktop clients use (`RDG_OUT_DATA`, `RDG_IN_DATA`), before any of their settings is looked at. So the WebSocket service takes the gateway itself, over HTTPS on a port of its own (8443 here) with the site's certificate, and LiteSpeed keeps the page; no other web server is needed. The .rdp files then give the page's name with that port, by themselves:
+OpenLiteSpeed and LiteSpeed Enterprise refuse with a 400 the methods Remote Desktop clients use (`RDG_OUT_DATA`, `RDG_IN_DATA`), before any of their settings is looked at. So the WebSocket service (Linux) takes the gateway itself, over HTTPS on a port of its own, 8443, with the site's certificate, and LiteSpeed keeps the page; no other web server is needed. **The port opens by itself** once an administrator has opened the page by its `https://` address with the gateway turned on, and the .rdp files then give the page's name with that port. The service looks for the certificate of that name, and takes only one whose key is its own, in the copy these steps make, in OpenLiteSpeed's configuration, in Apache's (the one LiteSpeed Enterprise reads, also with cPanel) and in `/etc/letsencrypt/live`. *Administration → Settings* says under the gateway that the port is open and with which certificate, or why it cannot be. It does not open with another web server, nor behind a proxy, nor with `public_url` or `gateway_url` in `config.php` (the .rdp files give that address: a gateway behind another web server goes on as it was); it closes when the gateway is turned off, or with `'gateway_tls' => false` in `config.php`. What is left to do by hand is to let the service read the key (steps 1 to 4; none of them if *Settings* already says that the port is open) and to open the firewall (step 6):
 
 1. The service must read the site's certificate and its key, which only root can read. A copy of both in one file, which only root and the service read (not the site's PHP), made again at each renewal. As root, a group for it and a script certbot runs after each renewal (the executable files of that folder, once for each certificate it renews, with `RENEWED_LINEAGE` set to its folder: [its documentation](https://eff-certbot.readthedocs.io/en/stable/using.html#renewing-certificates)):
 
@@ -304,7 +304,7 @@ Group=mudesk-gateway
 SupplementaryGroups=nogroup
 ```
 
-5. In MuDeskClient's `config.php` (its key is in the same file):
+5. Only for another port or certificate, or with `public_url` set (its name is then the one the files give): in MuDeskClient's `config.php`, what it must use (here its key is in the same file):
 
 ```php
 'gateway_tls' => ['cert' => '/etc/mudesk-gateway/gateway.pem', 'listen' => '0.0.0.0:8443'],
@@ -317,7 +317,7 @@ sudo systemctl daemon-reload && sudo systemctl restart mudesk-ws
 journalctl -u mudesk-ws -n 5
 ```
 
-It must show `MuDeskClient gateway: HTTPS on 0.0.0.0:8443, to the WebSocket service at 127.0.0.1:8091`; if it says it cannot read the certificate, check steps 3 and 4. The port must be above 1023 (the service has no privileges to take a lower one) and not LiteSpeed's. The certificate is read again at each connection: a renewed one is used at once, with nothing restarted. With another tool than certbot, have it write the same file after each renewal. If you already put a small Nginx in front of the gateway with `gateway_url` (as MuDeskClient 1.5.0's guide said), it goes on working; `gateway_url`, when set, is the address the files give.
+With the gateway turned on, and the page opened by an administrator, it must show `MuDeskClient gateway: HTTPS on 0.0.0.0:8443, to the WebSocket service at 127.0.0.1:8091`; if it says that it finds no certificate, or cannot read it (it names the files), check steps 3 and 4: it tries again by itself, every 5 minutes at most. The port must be above 1023 (the service has no privileges to take a lower one) and not LiteSpeed's. The certificate is read again at each connection: a renewed one is used at once, with nothing restarted. With another tool than certbot, have it write the same file after each renewal. If you already put a small Nginx in front of the gateway with `gateway_url` (as MuDeskClient 1.5.0's guide said), it goes on working and no port opens; `gateway_url`, when set, is the address the files give.
 
 Tested with 1.6.0 on OpenLiteSpeed 1.9.5 and on LiteSpeed Enterprise 6.3.8 (with an Apache configuration, as cPanel gives it), each in WSL with PHP 8.3, the steps above as written and the service as `nobody` with that group (through `setpriv`; the CI runs them under systemd): LiteSpeed itself still answered 400 to `RDG_OUT_DATA`; the page gave the .rdp file with its own name on port 8443, unsigned; FreeRDP 3 went through that port up to the session on Windows Server 2022; and a certificate renewed with the script was served from the next connection, the service's process the same. Remote Desktop Connection of Windows Server 2022 and of Windows 8.1 through that port: in [RD-GATEWAY](RD-GATEWAY.md#a-self-signed-certificate).
 

@@ -263,7 +263,7 @@ final class Exposure
      * request that read it meanwhile found nothing known ('unknown': the application worked, exposed). Where it cannot be
      * replaced (Windows, read meanwhile), written in place, as before.
      */
-    private static function put(string $file, string $data): void
+    public static function put(string $file, string $data): void
     {
         $tmp = $file . '.' . bin2hex(random_bytes(4)) . '.tmp';
         if (@file_put_contents($tmp, $data) !== strlen($data) || !@rename($tmp, $file)) {

@@ -11441,6 +11441,169 @@ check('.rdp signing: a page opened at a name of the certificate itself signed; a
     [['rdp.example.com'], [true, true, false, false, false, false, false, false]]);
 MuDesk\Settings::signingCertificate(null);
 
+// the gateway's port that opens by itself (LiteSpeed, without gateway_tls): the site's certificate found in the server's own
+// configuration (SiteCertificate), under a folder of the test's. Each case, the files there, and what is found: the
+// certificate and its key, and the files said that could not be read
+$scKey  = static function (): array {
+    global $cnf;
+    $k = openssl_pkey_new(['private_key_type' => OPENSSL_KEYTYPE_EC, 'curve_name' => 'prime256v1', 'config' => $cnf]);
+    openssl_pkey_export($k, $p, null, ['config' => $cnf]);
+    return [$k, $p];
+};
+[[$scK, $scP], [$scK2, $scP2], [$scCaK]] = [$scKey(), $scKey(), $scKey()];
+$scMade = static function (string $san, int $days, mixed $ca = null, mixed $caKey = null, string $cn = 'x', string $more = '') use ($tmp, $scK, $scCaK): string {
+    file_put_contents("$tmp/sc.cnf", "[req]\ndistinguished_name=dn\n[dn]\n[x]\n$more" . ($san !== '' ? "\nsubjectAltName=$san\n" : "\n"));
+    $o = ['config' => "$tmp/sc.cnf", 'digest_alg' => 'sha256'] + ($san . $more !== '' ? ['x509_extensions' => 'x'] : []);
+    $k = $more !== '' ? $scCaK : $scK;
+    openssl_x509_export(openssl_csr_sign(openssl_csr_new(['commonName' => $cn], $k, $o), $ca, $caKey ?? $k, $days, $o, random_int(1, PHP_INT_MAX)), $c);
+    return $c;
+};
+$scCa   = $scMade('', 900, cn: 'CA', more: 'basicConstraints=critical,CA:TRUE');
+$scSite = $scMade('DNS:App.example.com', 30);                              // this site's, and others: later, another's, a wildcard's, its authority's
+[$scLate, $scOther, $scWild, $scOwn] = [$scMade('DNS:app.example.com', 400), $scMade('DNS:other.example.com', 800), $scMade('DNS:*.example.com', 60),
+    $scMade('DNS:app.example.com', 10, $scCa, $scCaK)];
+file_put_contents("$tmp/sc-ca.pem", $scCa);
+$scRoot  = "$tmp/srv";
+$scPut   = static function (array $files) use ($scRoot): void {            // $files (path => text) under $scRoot, and nothing else
+    if (is_dir($scRoot)) {
+        foreach (new RecursiveIteratorIterator(new RecursiveDirectoryIterator($scRoot, FilesystemIterator::SKIP_DOTS), RecursiveIteratorIterator::CHILD_FIRST) as $f) {
+            $f->isDir() && !$f->isLink() ? rmdir($f->getPathname()) : unlink($f->getPathname());
+        }
+    }
+    foreach ($files as $f => $text) {
+        is_dir(dirname($scRoot . $f)) || mkdir(dirname($scRoot . $f), 0700, true);
+        file_put_contents($scRoot . $f, $text);
+    }
+};
+$scFind  = static function (array $files, array $names = ['app.example.com'], array $trusted = []) use ($scRoot, $scPut, $tmp): array {
+    $scPut($files);
+    [$pair, $shut] = MuDesk\SiteCertificate::find($names, $scRoot, $trusted ?: ["$tmp/sc-ca.pem"]);
+    return [...array_map(static fn(string $f): string => str_replace([$scRoot, '\\'], ['', '/'], $f), $pair ?? ['none']), array_map(static fn(string $f): string => str_replace($scRoot, '', $f), $shut)];
+};
+$scOls   = static fn(string $vhosts, string $more = ''): array => ['/usr/local/lsws/conf/httpd_config.conf' => "serverName\nuser  nobody\nerrorlog logs/error.log {\n  logLevel  DEBUG\n}\n$vhosts\n$more"];
+$scVh    = "virtualhost App {\n  vhRoot  \$SERVER_ROOT/app/\n  configFile  \$VH_ROOT/conf/\$VH_NAME.conf\n  allowSymbolLink  1\n}\nvirtualHost Example{\n  vhRoot Example/\n  configFile conf/vhosts/Example/vhconf.conf\n}\nlistener Default {\n  address  *:443\n  secure  1\n  keyFile  /srv/other.key\n  certFile  /srv/other.crt\n  map  App *\n}";
+$scSsl   = static fn(string $cert, string $key): string => "docRoot  \$VH_ROOT/html\nrewrite {\n  enable 1\n  rules <<<END_rules\ncertFile  /srv/trap.pem\n  END_rules\n}\nvhssl  {\n  keyFile  $key\n  certFile  $cert\n  certChain 1\n}\n";
+$scVhost = '/usr/local/lsws/app/conf/App.conf';
+check('gateway\'s own port: the site\'s certificate in OpenLiteSpeed\'s configuration (the server\'s own listener, a virtual host\'s file with the server\'s variables, relative paths, an included file), another site\'s left out, the text of its rules never read as settings',
+    [$scFind($scOls($scVh) + [$scVhost => $scSsl('conf/site.crt', '/srv/site.key'), '/usr/local/lsws/conf/site.crt' => $scSite, '/srv/site.key' => $scP, '/srv/other.crt' => $scOther,
+        '/srv/other.key' => $scP, '/srv/trap.pem' => $scLate . $scP]),
+     $scFind($scOls(str_replace('other', 'site', $scVh)) + ['/srv/site.crt' => $scSite, '/srv/site.key' => $scP]),
+     $scFind($scOls('include conf/more') + ['/usr/local/lsws/conf/more/b.conf' => "include conf/httpd_config.conf\nvirtualhost Example {\n  configFile conf/vhosts/Example/vhconf.conf\n}\n",
+        '/usr/local/lsws/conf/vhosts/Example/vhconf.conf' => $scSsl('$SERVER_ROOT/conf/$VH_NAME.crt', 'conf/$VH_NAME.key'), '/usr/local/lsws/conf/Example.crt' => $scSite,
+        '/usr/local/lsws/conf/Example.key' => $scP]),
+     $scFind($scOls($scVh) + [$scVhost => $scSsl('/srv/other.crt', '/srv/other.key'), '/srv/other.crt' => $scOther, '/srv/other.key' => $scP])],
+    [['/usr/local/lsws/conf/site.crt', '/srv/site.key', []], ['/srv/site.crt', '/srv/site.key', []],
+     ['/usr/local/lsws/conf/Example.crt', '/usr/local/lsws/conf/Example.key', []], ['none', []]]);
+$scApache = "ServerRoot \"/etc/apache2\"\nDefine certs /srv/tls\n<IfModule ssl_module>\n  Include conf.d/*.conf\n  IncludeOptional none/*.conf\n</IfModule>\n";
+$scHost   = static fn(string $more): string => "<VirtualHost 192.0.2.1:443>\n  ServerName app.example.com\n  SSLEngine on\n  $more\n</VirtualHost>\n";
+check('gateway\'s own port: the site\'s certificate in Apache\'s configuration, which LiteSpeed Enterprise reads (cPanel\'s: the key in the certificate\'s own file; each virtual host\'s with its own key), in Let\'s Encrypt\'s folder and in the guide\'s own copy',
+    [$scFind(['/etc/apache2/conf/httpd.conf' => $scHost('SSLCertificateFile /var/ssl/other/combined') . $scHost("SSLCertificateFile /var/ssl/app/combined\n  SSLCertificateChainFile /x"),
+        '/var/ssl/other/combined' => $scP . $scOther, '/var/ssl/app/combined' => $scP . $scSite]),
+     $scFind(['/etc/apache2/apache2.conf' => $scApache, '/etc/apache2/conf.d/a.conf' => $scHost("SSLCertificateFile '/srv/other.crt'\n  SSLCertificateKeyFile /srv/other.key")
+        . $scHost("sslcertificatefile \${certs}/app.crt\n  SSLCertificateKeyFile \"\${certs}/app.key\""), '/srv/tls/app.crt' => $scSite, '/srv/tls/app.key' => $scP,
+        '/srv/other.crt' => $scSite, '/srv/other.key' => $scP2]),
+     $scFind(['/etc/letsencrypt/live/app.example.com/fullchain.pem' => $scSite, '/etc/letsencrypt/live/app.example.com/privkey.pem' => $scP,
+        '/etc/letsencrypt/live/other.example.com/fullchain.pem' => $scOther, '/etc/letsencrypt/live/other.example.com/privkey.pem' => $scP]),
+     $scFind(['/etc/mudesk-gateway/gateway.pem' => $scSite . $scP])],
+    [['/var/ssl/app/combined', '/var/ssl/app/combined', []], ['/srv/tls/app.crt', '/srv/tls/app.key', []],
+     ['/etc/letsencrypt/live/app.example.com/fullchain.pem', '/etc/letsencrypt/live/app.example.com/privkey.pem', []],
+     ['/etc/mudesk-gateway/gateway.pem', '/etc/mudesk-gateway/gateway.pem', []]]);
+$scPems = static fn(array $of): array => array_combine(array_map(static fn(string $n): string => "/etc/mudesk-gateway/$n.pem", array_keys($of)), $of);
+check('gateway\'s own port: of several certificates of the site, the one of an authority trusted here (a self-signed one ends later, and may be anybody\'s), then the one that ends last; the site\'s last name first, else the ones before; a wildcard for one label only',
+    [$scFind($scPems(['late' => $scLate . $scP, 'own' => $scOwn . $scP, 'site' => $scSite . $scP]))[0], $scFind($scPems(['a' => $scSite . $scP, 'late' => $scLate . $scP, 'z' => $scSite . $scP]))[0],
+     $scFind($scPems(['a' => $scOther . $scP, 'b' => $scSite . $scP]), ['192.0.2.9', 'app.example.com', 'other.example.com'])[0],
+     $scFind($scPems(['a' => $scOther . $scP, 'b' => $scOwn . $scP]), ['other.example.com', 'app.example.com'])[0],
+     $scFind($scPems(['w' => $scWild . $scP]), ['any.example.com'])[0], $scFind($scPems(['w' => $scWild . $scP]), ['a.b.example.com'])[0],
+     $scFind($scPems(['w' => $scWild . $scP]), ['example.com'])[0]],
+    ['/etc/mudesk-gateway/own.pem', '/etc/mudesk-gateway/late.pem', '/etc/mudesk-gateway/b.pem', '/etc/mudesk-gateway/a.pem', '/etc/mudesk-gateway/w.pem', 'none', 'none']);
+$scSan = MuDesk\Certificate::read($scMade('DNS:a.example.com,IP:192.0.2.9,IP:2001:db8:0:0:0:0:0:9', 5, cn: 'cn.example.com'));
+check('a certificate\'s sites: a name, an address (IPv6 however it is written), never its common name once it has others; without any, that one',
+    array_map(static fn(string $n): bool => MuDesk\Certificate::covers($scSan, $n), ['A.example.com.', '192.0.2.9', '[2001:db8::9]', 'cn.example.com', '192.0.2.90', 'evil.test', ''])
+        + [7 => MuDesk\Certificate::covers(MuDesk\Certificate::read($scMade('', 5, cn: 'CN.example.com')), 'cn.example.com')],
+    [true, true, true, false, false, false, false, true]);
+// attacked: a configuration that names what is not the site's: a path outside its folders, a key that is not its, a file that
+// is no certificate or too large, one that includes itself or never ends its block; (not on Windows) a link to a device, to a
+// folder, to itself. Nothing found, nothing of those files' text said, and no wait
+$scBad = [
+    'a key that is not its'  => $scOls($scVh) + [$scVhost => $scSsl('/srv/site.crt', '/srv/site.key'), '/srv/site.crt' => $scSite, '/srv/site.key' => $scP2],
+    'a path outside'         => $scOls($scVh) + [$scVhost => $scSsl('../../../srv/shadow', '../../../srv/shadow'), '/srv/shadow' => "root:secret-of-the-server:1\n"],
+    'a file too large'       => $scOls($scVh) + [$scVhost => $scSsl('/srv/site.crt', '/srv/site.crt'), '/srv/site.crt' => str_repeat("x\n", 600000) . $scSite . $scP],
+    'included by itself'     => ['/etc/apache2/apache2.conf' => str_repeat("Include /etc/apache2/apache2.conf\n", 9)],
+    'a block never closed'   => $scOls(str_repeat("virtualhost a {\n  certFile /srv/site.crt\n  configFile conf/httpd_config.conf\n", 3)),
+];
+$scT   = microtime(true);
+$scGot = array_map(static fn(array $files): array => $scFind($files), $scBad);
+if (!$wsWin) {
+    $scPut($scOls($scVh) + ['/srv/.keep' => '']);
+    foreach (['zero' => '/dev/zero', 'folder' => $scRoot, 'loop' => "$scRoot/srv/loop.crt"] as $n => $to) {
+        symlink($to, "$scRoot/srv/$n.crt");
+        mkdir("$scRoot/etc/letsencrypt/live/$n", 0700, true);
+        symlink($to, "$scRoot/etc/letsencrypt/live/$n/fullchain.pem");
+    }
+    symlink('/dev/zero', "$scRoot/srv/other.crt");
+    $scGot['links'] = MuDesk\SiteCertificate::find(['app.example.com'], $scRoot)[0];
+}
+check('gateway\'s own port, attacked: a configuration with a key that is not the certificate\'s, a path outside, a file too large, one that includes itself or never closes its block, a link to a device: nothing found, nothing of theirs said, in no time',
+    [$scGot, microtime(true) - $scT < 10],
+    [['a key that is not its' => ['none', ['/srv/other.crt']], 'a path outside' => ['none', ['/srv/other.crt']], 'a file too large' => ['none', ['/srv/other.crt']], 'included by itself' => ['none', []],
+      'a block never closed' => ['none', ['/srv/site.crt']]] + ($wsWin ? [] : ['links' => null]), true]);
+check('gateway\'s own port: the files that could not be read said, the key of the site\'s own certificate first, then those with its name in their path',
+    $scFind($scOls($scVh) + [$scVhost => $scSsl('/srv/site.crt', '/srv/site.key') . $scSsl('/srv/app.example.com.crt', '/srv/x.key'), '/srv/site.crt' => $scSite]),
+    ['none', ['/srv/site.key', '/srv/app.example.com.crt', '/srv/other.crt']]);
+if (here(!$wsWin && posix_geteuid() !== 0, 'not on Windows nor as root: a folder that this user cannot read')) {
+    $scPut(['/etc/letsencrypt/live/app.example.com/fullchain.pem' => $scSite, '/usr/local/lsws/conf/httpd_config.conf' => '']);
+    chmod("$scRoot/etc/letsencrypt/live", 0);
+    chmod("$scRoot/usr/local/lsws/conf", 0);
+    $scGot = MuDesk\SiteCertificate::find(['app.example.com'], $scRoot);
+    chmod("$scRoot/etc/letsencrypt/live", 0700);
+    chmod("$scRoot/usr/local/lsws/conf", 0700);
+    check('gateway\'s own port: the folders of certificates that the service cannot read said too', $scGot, [null, ["$scRoot/usr/local/lsws/conf", "$scRoot/etc/letsencrypt/live"]]);
+}
+
+// when that port opens: only what an administrator's visit says, over HTTPS straight to LiteSpeed, with the gateway on; never
+// with public_url, gateway_url or gateway_tls => false; the .rdp files have its address once its process says that it is open
+$scNote = "$tmp/data/run/gateway-site";
+$scSays = "$tmp/data/run/gateway-port.json";
+MuDesk\Settings::save(['rdg_enabled' => true]);
+$scAs   = static function (array $server, array $conf = [], bool $visit = true) use ($tmp, $scNote): array {   // [the names noted, tls()'s port, the .rdp files' address]
+    $s0      = $_SERVER;
+    $_SERVER = $server + ['HTTP_HOST' => 'App.example.com', 'HTTPS' => 'on', 'REMOTE_ADDR' => '203.0.113.5', 'SERVER_SOFTWARE' => 'LiteSpeed'] + $_SERVER;
+    file_put_contents("$tmp/pub.php", '<?php return ' . var_export(['data_dir' => "$tmp/data"] + $conf, true) . ';');
+    MuDesk\Config::load("$tmp/pub.php");
+    $visit && MuDesk\RdGateway::noteSite();
+    $out = [str_replace("\n", ' ', (string)@file_get_contents($scNote)), MuDesk\RdGateway::tls()['port'] ?? 0, MuDesk\RdGateway::address()[0]];
+    MuDesk\Config::load("$tmp/config.php");
+    $_SERVER = $s0;
+    return $out;
+};
+$scSeen = [$scAs([], visit: false), $scAs(['SERVER_SOFTWARE' => 'Apache/2.4']), $scAs(['HTTPS' => '']), $scAs(['HTTP_X_FORWARDED_FOR' => '198.51.100.7']),
+    $scAs(['HTTP_X_FORWARDED_PROTO' => 'https']), $scAs(['HTTP_HOST' => "a\nb"]), $scAs([])];
+MuDesk\RdGateway::portSays(['state' => 'none', 'port' => 8443]);
+$scSeen[] = $scAs([]);
+MuDesk\RdGateway::portSays(['state' => 'on', 'port' => 8443, 'name' => 'app.example.com', 'until' => 2000000000]);
+array_push($scSeen, $scAs([]), $scAs(['HTTP_HOST' => 'app.example.com:444']), $scAs(['HTTP_X_FORWARDED_FOR' => '198.51.100.7'], visit: false),
+    $scAs([], ['public_url' => 'https://gw.example.com']), $scAs([], ['gateway_url' => 'https://gw.example.com:9443']), $scAs([], ['gateway_tls' => false]),
+    $scAs([], ['gateway_tls' => ['cert' => '/c.pem', 'listen' => '0.0.0.0:9443']]));
+check('gateway\'s own port by itself: only after an administrator\'s visit over HTTPS straight to LiteSpeed (no other web server, no proxy); never with public_url, gateway_url or gateway_tls => false; its address in the .rdp files only once it is open',
+    $scSeen, [['', 0, 'app.example.com'], ['', 0, 'app.example.com'], ['', 0, null], ['', 0, 'app.example.com'], ['', 0, 'app.example.com'], ['', 0, null],
+        ['app.example.com', 8443, 'app.example.com'], ['app.example.com', 8443, 'app.example.com'], ['app.example.com', 8443, 'app.example.com:8443'],
+        ['app.example.com', 8443, 'app.example.com:8443'], ['app.example.com', 8443, 'app.example.com'], ['app.example.com', 0, 'gw.example.com'],
+        ['app.example.com', 0, 'gw.example.com:9443'], ['app.example.com', 0, 'app.example.com'], ['app.example.com', 9443, 'app.example.com:9443']]);
+$scSeen = [];
+foreach (['b', 'c', 'd', 'e', 'app', 'f'] as $n) {
+    $scSeen = $scAs(['HTTP_HOST' => "$n.example.com"])[0];
+}
+$scPort = MuDesk\Settings::view()['rdg_port'] ?? null;
+touch($scSays, time() - 4 * MuDesk\RdGateway::PORT_SAID - 5);
+$scOld  = MuDesk\Settings::view()['rdg_port'] ?? null;
+touch($scSays);
+MuDesk\Settings::save(['rdg_enabled' => false]);
+$scOff  = [MuDesk\Settings::view()['rdg_port'] ?? null, $scAs([])];
+MuDesk\RdGateway::portSays(null);
+check('gateway\'s own port by itself: five names of the site kept, the last one first; what its process says told to the administration, not once it no longer says it, nor with the gateway off (then the site\'s names go, and with them the port)',
+    [$scSeen, $scPort, $scOld, $scOff, is_file($scSays), is_file($scNote)],
+    ['f.example.com app.example.com e.example.com d.example.com c.example.com', ['state' => 'on', 'port' => 8443, 'name' => 'app.example.com', 'until' => 2000000000], null, [null, ['', 0, 'app.example.com']], false, false]);
+
 // The gateway over HTTPS on a port of its own (config.php's gateway_tls, for OpenLiteSpeed and LiteSpeed: they refuse the
 // native clients' requests), tools/ws-tls.php started by the WebSocket service (Linux and macOS): a whole tunnel through
 // it, 2 MB of the computer's read late by its client; the client's own X-Forwarded-For not believed (the address audited
@@ -11520,6 +11683,7 @@ if (here(!$wsWin, 'not on Windows: the service starts it on Linux and macOS')) {
         '/^const MAX_CONNS = [^;]+;/m'], ['6', '2', '0.75', 'const MAX_CONNS = 4;'], $tlsSrc));
     $tlsOf   = static fn(int $p, string $cert = ''): array => ['cert' => $cert !== '' ? $cert : "$tmp/gw-tls.crt", 'key' => "$tmp/gw-tls.key", 'listen' => "127.0.0.1:$p"];
     $tlsPort = $tlsFree();
+    MuDesk\Settings::save(['rdg_enabled' => true]);                                  // (off, the port is not open)
     [$tsP, $tsPipes, $tsWs] = $wsStart([], ['TLS_RETRY' => 1], null, ['-d', 'memory_limit=-1'], ['gateway_tls' => $tlsOf($tlsPort)]);
     stream_set_blocking($tsPipes[2], false);
     // config.php changed while the service runs (a file of its own: the service sees it as changed whatever its size)
@@ -11536,7 +11700,6 @@ if (here(!$wsWin, 'not on Windows: the service starts it on Linux and macOS')) {
     // a whole tunnel; 2 MB from the computer while its client reads nothing for a second, then all of it, in order (its
     // user and connection as they are now: tests above changed the user's password)
     $tlsFrom = time();
-    MuDesk\Settings::save(['rdg_enabled' => true]);
     $tlsM = MuDesk\Connections::saveManaged(['name' => 'Puesto TLS', 'host' => '127.0.0.1', 'port' => $gEPort, 'rdg' => true, 'clipboard' => false, 'drive' => false,
         'printer' => false], [$wu['id']]);
     $t = MuDesk\RdGateway::issue(MuDesk\Users::get($wu['id']), MuDesk\Connections::get($wu['id'], $tlsM['id']), 'wid-tls', '198.51.100.7');
@@ -12094,6 +12257,78 @@ if (here(!$wsWin, 'not on Windows: the service starts it on Linux and macOS')) {
     @unlink("$tmp/gw-tls.crt");
     @unlink("$tmp/gw-tls.key");
 }
+
+// The same port when it opens by itself (LiteSpeed, without gateway_tls): with another program on it, 'busy' said, and open
+// once it is free, with the certificate that OpenLiteSpeed's configuration names; the site's new name, its own certificate
+// for the next connection, in the same process; a name with none, the same one as before; closed when the gateway is turned
+// off, open when it is on again, closed with gateway_tls => false; without a certificate that it can read, never open, the
+// file said to the log once however many times it tries. (The port 8443 of every address, one of this computer's own here,
+// and the server's folders, a test's.)
+if (here(!$wsWin, 'not on Windows: the service starts it on Linux and macOS')) {
+    $scFree = $tlsFree();
+    $scBoot = (string)file_get_contents("$app/src/bootstrap.php");
+    mkdir("$app/src/own");
+    foreach (['RdGateway' => ['0.0.0.0:8443' => "127.0.0.1:$scFree", "'port' => 8443" => "'port' => $scFree", 'PORT_SAID = 30' => 'PORT_SAID = 1'],
+        'SiteCertificate' => ["string \$root = ''" => 'string $root = ' . var_export($scRoot, true)]] as $class => $with) {
+        file_put_contents("$app/src/own/$class.php", strtr((string)file_get_contents(__DIR__ . "/../src/$class.php"), $with));
+    }
+    file_put_contents("$app/src/bootstrap.php", str_replace("\nConfig::load(", "\nrequire __DIR__ . '/own/RdGateway.php';\nrequire __DIR__ . '/own/SiteCertificate.php';\nConfig::load(", $scBoot));
+    $scSite2  = $scMade('DNS:other.example.com', 90);
+    $scTree   = $scOls($scVh) + [$scVhost => $scSsl('/srv/site.crt', '/srv/site.key'), '/srv/site.crt' => $scSite, '/srv/site.key' => $scP, '/srv/other.crt' => $scSite2, '/srv/other.key' => $scP];
+    $scServed = static function () use ($scFree): string {                          // the certificate the port gives now ('': closed)
+        $s = @stream_socket_client("tls://127.0.0.1:$scFree", $en, $es, 2, STREAM_CLIENT_CONNECT,
+            stream_context_create(['ssl' => ['verify_peer' => false, 'verify_peer_name' => false, 'capture_peer_cert' => true]]));
+        $c = $s !== false ? (string)openssl_x509_fingerprint(stream_context_get_params($s)['options']['ssl']['peer_certificate'], 'sha256') : '';
+        $s !== false && fclose($s);
+        return $c;
+    };
+    $scGives  = static fn(string $pem): callable => static fn(): bool => $scServed() === ($pem === '' ? '' : openssl_x509_fingerprint($pem, 'sha256'));
+    $scState  = static fn(): array => (array)json_decode((string)@file_get_contents($scSays), true);
+    $scPut($scTree);
+    file_put_contents($scNote, 'app.example.com');
+    MuDesk\Settings::save(['rdg_enabled' => true]);
+    $taken = stream_socket_server("tcp://127.0.0.1:$scFree");
+    [$scProc, $scPipes, $scWs] = $wsStart([], ['TLS_RETRY' => 1], null, ['-d', 'memory_limit=-1'], ['gateway_tls' => null]);
+    stream_set_blocking($scPipes[2], false);
+    $scConf = static function (mixed $tls) use ($app, $tmp, $scWs): void {
+        file_put_contents("$app/config.php.new", '<?php return ' . var_export(['data_dir' => "$tmp/data", 'confirm_new_certificates' => false, 'websocket_listen' => "127.0.0.1:$scWs", 'gateway_tls' => $tls], true) . ';');
+        rename("$app/config.php.new", "$app/config.php");
+    };
+    $scRes = ['busy' => $tlsWait(static fn(): bool => $scState() === ['state' => 'busy', 'port' => $scFree], 10)];
+    fclose($taken);
+    $scRes['open'] = [$tlsWait($scGives($scSite), 15), $tlsWait(static fn(): bool => $scState() === ['state' => 'on', 'port' => $scFree, 'name' => 'app.example.com',
+        'until' => MuDesk\Certificate::read($scSite)['end']], 3)];
+    $scPid = $tlsPid();
+    file_put_contents($scNote, "other.example.com\napp.example.com");
+    $scRes['new_name'] = [$tlsWait($scGives($scSite2), 6), $tlsPid() === $scPid];
+    file_put_contents($scNote, "none.example.com\nother.example.com\napp.example.com");
+    sleep(3);
+    $scRes['no_certificate_of_it'] = [$scGives($scSite2)(), $tlsPid() === $scPid];
+    MuDesk\Settings::save(['rdg_enabled' => false]);
+    $scRes['turned_off'] = $tlsWait(static fn(): bool => $scServed() === '' && $tlsPid() === 0 && !is_file($scSays), 10);
+    MuDesk\Settings::save(['rdg_enabled' => true]);
+    $scRes['on_again'] = $tlsWait($scGives($scSite2), 10);
+    $scConf(false);
+    $scRes['false'] = $tlsWait(static fn(): bool => $scServed() === '' && $tlsPid() === 0, 10);
+    stream_get_contents($scPipes[2]);
+    unset($scTree['/srv/site.key'], $scTree['/srv/other.crt']);
+    $scPut($scTree);
+    $scConf(null);
+    $scRes['unread'] = $tlsWait(static fn(): bool => $scState() === ['state' => 'read', 'port' => $scFree], 10);
+    sleep(4);
+    $scRes['said_once'] = [$scServed(), substr_count((string)stream_get_contents($scPipes[2]), "MuDeskClient gateway: no certificate of none.example.com or other.example.com or app.example.com with its key found"
+        . " that the WebSocket service's user can read (docs/WEBSOCKET.md): cannot read $scRoot/srv/site.key, $scRoot/srv/other.crt\n")];
+    $wsEnd($scProc, $scPipes);
+    file_put_contents("$app/src/bootstrap.php", $scBoot);
+    array_map('unlink', glob("$app/src/own/*") ?: []);
+    rmdir("$app/src/own");
+    @unlink($scNote);
+    @unlink($scSays);
+    check('gateway\'s own port by itself: a busy one said, then open with the certificate of the web server\'s configuration; the site\'s new name with its own in the same process; closed with the gateway off or gateway_tls => false; no key it can read: never open, said once',
+        $scRes, ['busy' => true, 'open' => [true, true], 'new_name' => [true, true], 'no_certificate_of_it' => [true, true], 'turned_off' => true, 'on_again' => true, 'false' => true,
+            'unread' => true, 'said_once' => ['', 1]]);
+}
+$scPut([]);
 
 // Remote Desktop Gateway (MS-TSGU over WebSocket) against a gateway played by tests/fixtures/rdg_server.php: signed in with
 // NTLM and the channel binding of its certificate (computed there on its own), the tunnel and the channel to the computer
@@ -14533,6 +14768,71 @@ file_put_contents("$tmp/data/sessions/sess_$asid", 'uid|' . $ser($wa['id']) . 'u
     . ';seen|i:' . time() . ';csrf|' . $ser($acsrf) . 'bind|' . $ser(hash('sha256', 'test')) . 'wid|' . $ser(bin2hex(random_bytes(16))));
 $asAdmin = static fn(array $b): array => $areq([$asid, $acsrf], 'api.php', json_encode($b));
 $asUser  = static fn(array $b): array => $areq([$wsid, $wcsrf], 'api.php', json_encode($b));
+// the gateway's own port opens by itself (RdGateway::noteSite) for an administrator signed in to the end only. Attacked over
+// HTTP, LiteSpeed's page with the gateway on: a visitor, a user and an auditor who ask by any Host, an administrator with the
+// password only (the second factor not given; none added yet though everybody's is required; the password to be changed),
+// each for the page and for the settings; and an administrator's page over http://, behind a proxy, or of another web server.
+// None leaves a name, nor changes the one there. An administrator's own does, and the gateway turned off takes it away
+$nsNote = "$tmp/data/run/gateway-site";
+$nsKeep = (string)file_get_contents("$app/config.php");
+$nsPass = 'Web-half-' . bin2hex(random_bytes(6));
+$nsIn   = static function (string $as) use ($tmp, $ser): array {              // a browser's session with that in it: [its cookie, csrf]
+    [$sid, $csrf] = [bin2hex(random_bytes(16)), bin2hex(random_bytes(16))];
+    file_put_contents("$tmp/data/sessions/sess_$sid", $as . 'since|i:' . time() . ';seen|i:' . time() . ';csrf|' . $ser($csrf) . 'bind|' . $ser(hash('sha256', 'test')));
+    return [$sid, $csrf];
+};
+$nsUser = static fn(array $u): string => 'uid|' . $ser($u['id']) . 'username|' . $ser($u['username']) . 'sv|i:1;wid|' . $ser(bin2hex(random_bytes(16)));
+$nsAud  = MuDesk\Users::create('webauditor', $nsPass, 'auditor', false);
+$nsNew  = MuDesk\Users::create('webnewadmin', $nsPass, 'admin', true);
+$nsAsk  = static function (array $who, array $body = ['action' => 'state'], string $host = 'evil.example.com', string $as = 'LiteSpeed|on', string $more = '') use ($raw, $nsNote): array {   // [status, the name noted]
+    $json = json_encode($body);
+    $code = $raw("POST /api.php HTTP/1.0\r\nHost: $host\r\nUser-Agent: test\r\nX-Test: $as\r\n{$more}Content-Type: application/json\r\nCookie: "
+        . MuDesk\Auth::cookie(MuDesk\Auth::SESSION_COOKIE, str_ends_with($as, 'on')) . "={$who[0]}\r\nX-CSRF: {$who[1]}\r\nContent-Length: " . strlen($json) . "\r\n\r\n$json")[0];
+    clearstatcache();
+    return [$code, (string)@file_get_contents($nsNote)];
+};
+$nsSet  = ['action' => 'admin.settings', 'settings' => ['rdg_enabled' => true]];
+file_put_contents("$app/config.php", '<?php [$_SERVER["SERVER_SOFTWARE"], $_SERVER["HTTPS"]] = explode("|", $_SERVER["HTTP_X_TEST"] ?? "|"); return ' . var_export(['data_dir' => "$tmp/data"], true) . ';');
+$nsWas  = [MuDesk\Settings::get('rdg_enabled'), MuDesk\Settings::get('totp_required')];
+MuDesk\Settings::save(['rdg_enabled' => true]);
+$nsHalf = static fn(): array => [
+    'visitor'         => [bin2hex(random_bytes(16)), ''],
+    'user'            => $nsIn($nsUser($wu)),
+    'auditor'         => $nsIn($nsUser($nsAud)),
+    'password only'   => $nsIn('pending|' . serialize(['uid' => $wa['id'], 'sv' => 1, 'exp' => time() + 300])),
+    'to be changed'   => $nsIn($nsUser($nsNew)),
+];
+$nsSeen = [];
+foreach (['', 'app.example.com'] as $there) {                                 // (no name there; an administrator's own there)
+    @unlink($nsNote);
+    $there !== '' && file_put_contents($nsNote, $there);
+    foreach ($nsHalf() as $n => $who) {
+        $nsSeen["$there $n"] = [$nsAsk($who), $nsAsk($who, $nsSet)];
+    }
+    MuDesk\Settings::save(['totp_required' => true]);
+    $nsSeen["$there no factor"] = [$nsAsk($who = $nsIn($nsUser($wa))), $nsAsk($who, $nsSet)];
+    MuDesk\Settings::save(['totp_required' => false]);
+}
+$nsWant = [];
+foreach (['', 'app.example.com'] as $there) {
+    foreach (['visitor' => 403, 'user' => 403, 'auditor' => 403, 'password only' => 401, 'to be changed' => 403, 'no factor' => 403] as $n => $code) {
+        $nsWant["$there $n"] = [[200, $there], [$code, $there]];
+    }
+}
+@unlink($nsNote);
+$nsAdm  = $nsIn($nsUser($wa));
+$nsMine = [$nsAsk($nsAdm, as: 'LiteSpeed|'), $nsAsk($nsAdm, more: "X-Forwarded-For: 198.51.100.7\r\n"), $nsAsk($nsAdm, more: "X-Forwarded-Proto: https\r\n"),
+    $nsAsk($nsAdm, as: 'Apache/2.4|on'), $nsAsk($nsAdm, host: 'App.example.com'), $nsAsk($nsIn($nsUser($wu)), host: 'evil.example.com'),
+    $nsAsk($nsAdm, ['action' => 'admin.settings', 'settings' => ['rdg_enabled' => false]], 'app.example.com'), $nsAsk($nsAdm, host: 'app.example.com'),
+    $nsAsk($nsAdm, $nsSet, 'app.example.com')];
+@unlink($nsNote);
+file_put_contents("$app/config.php", $nsKeep);
+MuDesk\Settings::save(['rdg_enabled' => $nsWas[0], 'totp_required' => $nsWas[1]]);
+MuDesk\Users::delete($nsAud['id']);
+MuDesk\Users::delete($nsNew['id']);
+check('gateway\'s own port, attacked over HTTP: no visitor, user, auditor nor administrator without the second factor or with the password to be changed makes it open, by any Host, nor changes its name; an administrator\'s page does, not over http://, behind a proxy or of another web server',
+    [$nsSeen, $nsMine], [$nsWant, [[200, ''], [200, ''], [200, ''], [200, ''], [200, 'app.example.com'], [200, 'app.example.com'], [200, ''], [200, ''], [200, 'app.example.com']]]);
+
 // the diagnostic traces listed: one that cannot be opened (removed since the folder was read; here a folder with such a name)
 // left out (before, a warning and a TypeError: an error 500 for the whole list)
 @mkdir(MuDesk\Rdp\Trace::dir() . '/' . str_repeat('ab', 16) . '.log', 0700, true);

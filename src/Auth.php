@@ -341,12 +341,20 @@ final class Auth
         return self::$user['username'] ?? $_SESSION['username'] ?? null;
     }
 
+    /**
+     * Whether this session of $u may do what its role allows: no password change pending, nor a second factor asked for and
+     * not added yet (the provider's own second step counts for a session opened with OpenID Connect).
+     */
+    public static function whole(array $u): bool
+    {
+        return !$u['must_change'] && (!Settings::get('totp_required') || Users::hasSecondFactor($u) || ($_SESSION['via'] ?? '') === 'oidc');
+    }
+
     /** Requires a logged user; blocks everything but password change while a change is pending. */
     public static function require(bool $admin = false, bool $allowPending = false): array
     {
         $u = self::user() ?? Http::fail('auth', 401, self::$closed === null ? [] : ['reason' => self::$closed]);
-        // (the provider's own second step counts for a session opened with OpenID Connect)
-        if (!$allowPending && ($u['must_change'] || (Settings::get('totp_required') && !Users::hasSecondFactor($u) && ($_SESSION['via'] ?? '') !== 'oidc'))) {
+        if (!$allowPending && !self::whole($u)) {
             Http::fail('pending', 403);
         }
         if ($admin && $u['role'] !== 'admin') {

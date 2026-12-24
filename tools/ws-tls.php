@@ -5,13 +5,14 @@ declare(strict_types=1);
  * The gateway for Remote Desktop Connection over HTTPS on a port of its own, for web servers that refuse its requests:
  * OpenLiteSpeed and LiteSpeed answer 400 to any method not in their own list (RDG_OUT_DATA and RDG_IN_DATA among them)
  * before any of their settings is looked at, so the web server cannot pass them on. With config.php's gateway_tls the
- * WebSocket service (tools/ws-server.php, Linux and macOS) starts this itself, and again if it ends:
+ * WebSocket service (tools/ws-server.php, Linux and macOS) starts this itself, and again if it ends; without it, too, where LiteSpeed serves the
+ * page and the gateway is on (RdGateway::tls), with the site's certificate it finds (SiteCertificate):
  *   php tools/ws-tls.php
  * It takes TLS on gateway_tls's address (0.0.0.0:8443 when not given) with the site's certificate, reads each request's
  * head (the gateway's path only), and passes it to the WebSocket service as the web server in front of it would: the
  * client's own forwarding headers dropped (this is the first proxy: they are its word), X-Forwarded-For with the client's
- * address, X-Forwarded-Proto https and, once the service asks for it, X-MuDesk-Proxy. Then it relays the bytes both ways, and the
- * service does everything else as for any web server in front (RdGateway: the identifier, the tunnel, the audit). A
+ * address, X-Forwarded-Proto https and, once the service asks for it, X-MuDesk-Proxy. Then it relays the bytes both ways,
+ * and the service does everything else as for any web server in front (RdGateway: the identifier, the tunnel, the audit). A
  * connection carries one request, or two: the older transport's sign-in (answered by the service, which then reads the
  * same connection's next request), and the one after it, whose head is passed on the same way (before 1.6.0 was
  * released, it went as it came: its own X-Forwarded-For believed, any path of the service reached).
@@ -19,7 +20,7 @@ declare(strict_types=1);
  * it would send the client its end; the service copies itself for its sessions and tunnels). The certificate's files are
  * read at each connection: a renewed certificate is used from the next one on, with nothing restarted.
  */
-use MuDesk\{Config, Http, RdGateway, Sessions, WebSocket};
+use MuDesk\{Certificate, Config, Http, RdGateway, Sessions, SiteCertificate, WebSocket};
 
 if (PHP_SAPI !== 'cli') {
     exit;
@@ -39,15 +40,33 @@ const DROP_MAX = 262144;        // bytes a closing client may still send, read a
 define('BUFFERS', min(64 << 20, WebSocket::buffers((string)ini_get('memory_limit'), memory_get_usage())));
 define('OWN', WebSocket::own(BUFFERS, MAX_CONNS));
 
-$tls = RdGateway::tls();
+$tls   = RdGateway::tls();
+$found = $tls !== null && $tls['cert'] === '';      // (by itself, with LiteSpeed: the site's certificate looked for)
 if ($tls === null) {
     fwrite(STDERR, "MuDeskClient gateway: no gateway_tls in config.php (or not whole: 'cert', and 'listen' an address and port)\n");
     exit(1);
 }
+/**
+ * It cannot open the port: why, to the log and to the administration ($state: RdGateway::portSays), and it ends. By itself
+ * (without gateway_tls), said to the log once, not each time the service starts it again
+ */
+$cannot = static function (string $state, string $why) use ($tls, $found): never {
+    $found && (RdGateway::port()['state'] ?? '') === $state || fwrite(STDERR, "MuDeskClient gateway: $why\n");
+    RdGateway::portSays(['state' => $state, 'port' => $tls['port']]);
+    exit(1);
+};
+if ($found) {
+    $names = RdGateway::siteNames();
+    [$pair, $shut] = SiteCertificate::find($names);
+    if ($pair === null) {
+        $cannot($shut !== [] ? 'read' : 'none', 'no certificate of ' . implode(' or ', $names) . " with its key found that the WebSocket service's user can read (docs/WEBSOCKET.md)"
+            . ($shut !== [] ? ': cannot read ' . implode(', ', array_slice($shut, 0, 3)) : ''));
+    }
+    [$tls['cert'], $tls['key']] = $pair;
+}
 foreach (array_unique([$tls['cert'], $tls['key']]) as $f) {
     if (!is_file($f) || !is_readable($f)) {
-        fwrite(STDERR, "MuDeskClient gateway: cannot read $f (gateway_tls; the WebSocket service's user must be able to read it)\n");
-        exit(1);
+        $cannot('read', "cannot read $f (gateway_tls; the WebSocket service's user must be able to read it)");
     }
 }
 // the service on this computer: where it listens on every address, its loopback one (its X-Forwarded-For is believed only
@@ -65,11 +84,37 @@ $ctx = stream_context_create([
 ]);
 $srv = @stream_socket_server('tcp://' . $tls['listen'], $en, $es, STREAM_SERVER_BIND | STREAM_SERVER_LISTEN, $ctx);
 if ($srv === false) {
-    fwrite(STDERR, "MuDeskClient gateway: cannot listen on {$tls['listen']} ($es)\n");
-    exit(1);
+    $cannot('busy', "cannot listen on {$tls['listen']} ($es)");
 }
 stream_set_blocking($srv, false);
 fwrite(STDERR, "MuDeskClient gateway: HTTPS on {$tls['listen']}, to the WebSocket service at $back\n");
+
+/**
+ * Every PORT_SAID seconds: the port is open, and with which certificate, said to the administration (RdGateway::port). One
+ * found by itself is looked for again, for the next connections, when the site has a new name that it is not for, and, every
+ * hour at most, when it is no longer there or ended (one renewed in its place is read at each connection)
+ */
+$say = static function () use (&$tls, $found, $ctx): void {
+    static $looked = [0, null];
+    $read  = static fn(): array => Certificate::read((string)@file_get_contents($tls['cert'], false, null, 0, 1 << 20));
+    $x     = $read();
+    $names = $found ? RdGateway::siteNames() : [];
+    if ($names !== [] && (($looked[1] ?? $names) !== $names && !Certificate::covers($x, $names[0]) || ($x['end'] ?? 0) < time() && time() - $looked[0] > 3600)) {
+        $looked[0] = time();
+        [$pair] = SiteCertificate::find($names);
+        if ($pair !== null) {
+            [$tls['cert'], $tls['key']] = $pair;
+            stream_context_set_option($ctx, ['ssl' => ['local_cert' => $pair[0], 'local_pk' => $pair[1]]]);
+            $x = $read();
+        }
+    }
+    $looked[1] = $names;
+    $of = array_filter($names, static fn(string $n): bool => Certificate::covers($x, $n)) ?: [Certificate::name($x) ?: Certificate::sites($x)[0] ?? ''];
+    RdGateway::portSays(['state' => 'on', 'port' => $tls['port'], 'name' => reset($of), 'until' => $x['end'] ?? null]);
+};
+$say();
+$saidAt = microtime(true);
+register_shutdown_function(static fn() => RdGateway::portSays(null));
 
 $stop = false;
 if (function_exists('pcntl_async_signals')) {
@@ -216,6 +261,10 @@ function leaving(array $conns): ?int
 
 while (!$stop || $conns !== []) {
     $now  = microtime(true);
+    if ($now - $saidAt > RdGateway::PORT_SAID && !$stop) {
+        $say();
+        $saidAt = $now;
+    }
     // (full: its port not looked at, the next ones left waiting there; looked at and not taken, each turn would be one
     // without pause, the CPU at 100 % for as long as they waited)
     $r    = $stop || (count($conns) >= MAX_CONNS && leaving($conns) === null) ? [] : [$srv];

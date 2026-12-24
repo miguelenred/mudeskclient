@@ -305,13 +305,24 @@ function openWs(url, csrf, body) {
 // With HOLD bytes of the stream waiting to be read (the page held by a window of the browser's, or slower than its server) the
 // server is asked not to draw, as while no window of the session is seen: by the worker itself, since a page held says
 // nothing, out of order, and again with each HOLD_MORE more. Once all of it is read the page is told, and asks for the screen
-// as it is now. say: where a message goes, {url, token} (only the session's own page has it)
+// as it is now. say: where a message goes, {url, token} (only the session's own page has it); asked: over HTTP, all those
+// requests answered or failed
 const HOLD = 64 << 20, HOLD_MORE = 16 << 20;
-const hold = { next: HOLD, say: null };
+const hold = { next: HOLD, say: null, asked: null };
 function noDrawing() {
   const body = Uint8Array.of(255, 255, 255, 255, 3, 0);  // (Sessions::OUT_OF_BAND; the message: not seen)
   if (ws) send({ body });
-  else fetch(hold.say.url, { method: 'POST', body, cache: 'no-store', headers: { 'X-MuDesk-Token': hold.say.token } }).catch(() => {});
+  else hold.asked = Promise.all([hold.asked, fetch(hold.say.url, { method: 'POST', body, cache: 'no-store', headers: { 'X-MuDesk-Token': hold.say.token } }).catch(() => {})]);
+}
+/**
+ * All of it read: the page told, once the gateway has all it was asked here (through the service, in order as they are sent;
+ * 10 s for one never answered), unless that much waits again. Before, at once: a request that took longer than reading it
+ * all got there after the page's, and the screen stood still until its window was hidden and shown again.
+ */
+async function caughtUp() {
+  hold.next = HOLD;
+  await Promise.race([hold.asked, new Promise((r) => setTimeout(r, 10000))]);
+  if (hold.next === HOLD) postMessage({ t: 'caught' });
 }
 
 /** What came of the stream and waits to be read ({value, done} or {error}), as a stream reader; `held`: its bytes. */
@@ -331,7 +342,7 @@ function unread() {
       if (!chunks.length) return out(await new Promise((r) => { waiting = r; }));
       const x = chunks.shift();
       this.held -= x.value?.length ?? 0;
-      if (!this.held && hold.next > HOLD) { hold.next = HOLD; postMessage({ t: 'caught' }); }
+      if (!this.held && hold.next > HOLD) caughtUp();
       return out(x);
     },
     clear() { chunks.length = this.held = 0; hold.next = HOLD; },
@@ -412,7 +423,7 @@ onmessage = async ({ data }) => {
   }
   ctrl = new AbortController();
   Object.assign(watch, { ms: 0, data: Date.now(), ping: 0, armed: false, stalled: 0 });
-  Object.assign(hold, { next: HOLD, say: null });
+  Object.assign(hold, { next: HOLD, say: null, asked: null });
   rate ||= setInterval(() => postMessage({ t: 'bytes', n: received, at: Date.now() }), 1000);   // for the quality indicator
   let err = null, end, reason;
   try {

@@ -450,6 +450,17 @@ const patBlt = [0x01, 0x0f, ...i16(1), ...i16(2), ...i16(3), ...i16(4)];   // no
   await left5.wait(400);
   globalThis.onmessage({ data: { cmd: 'stop' } });
   const off = [await left5.wait(1000), left5.left(), left5.count(), left5.posted.filter((m) => m.type === 3).length];
+  // (with 64 MB kept, the worker asks the server not to draw, as over the WebSocket service: a request with the session's token)
+  const asks = [], tell = (url, o) => (asks.push([url, o.headers['X-MuDesk-Token'], [...o.body].join()].join('|')), Promise.reject(new Error('lost')));
+  const quiet = await flood('quiet', null, [...start, ...fills(5), ...Array(5).fill(frame(6, new Uint8Array(16 << 20)))]), stream = globalThis.fetch;
+  globalThis.fetch = (u, o) => (/a=send/.test(u) ? tell(u, o) : stream(u, o));
+  globalThis.onmessage({ data: { cmd: 'token', token: 'tk', url: 'https://gateway.test/rdp.php?a=send&sid=s1' } });
+  await quiet.wait(400);
+  const before = asks.length;
+  globalThis.onmessage({ data: { cmd: 'mark', at: Infinity } });
+  await quiet.wait(1000);
+  eq('stream worker: with 64 MB of the stream waiting over HTTP too, the server asked not to draw; all read, the page told', [before, ...new Set(asks), quiet.posted.filter((m) => m.t === 'caught').length],
+    [2, 'https://gateway.test/rdp.php?a=send&sid=s1|tk|255,255,255,255,3,0', 1]);
   // (more than that; back for a moment, still far behind, and held again; and another dialog once the page got to what it
   // had: read on again, 8 more, what they take to look at counted too)
   const lots = Array(20).fill(frame(6, new Uint8Array(16 << 20))), full = await flood('full', null, [...start, ...fills(5), ...lots, ...fills(6), ...lots]);

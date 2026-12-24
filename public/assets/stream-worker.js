@@ -302,6 +302,18 @@ function openWs(url, csrf, body) {
   });
 }
 
+// With HOLD bytes of the stream waiting to be read (the page held by a window of the browser's, or slower than its server) the
+// server is asked not to draw, as while no window of the session is seen: by the worker itself, since a page held says
+// nothing, out of order, and again with each HOLD_MORE more. Once all of it is read the page is told, and asks for the screen
+// as it is now. say: where a message goes, {url, token} (only the session's own page has it)
+const HOLD = 64 << 20, HOLD_MORE = 16 << 20;
+const hold = { next: HOLD, say: null };
+function noDrawing() {
+  const body = Uint8Array.of(255, 255, 255, 255, 3, 0);  // (Sessions::OUT_OF_BAND; the message: not seen)
+  if (ws) send({ body });
+  else fetch(hold.say.url, { method: 'POST', body, cache: 'no-store', headers: { 'X-MuDesk-Token': hold.say.token } }).catch(() => {});
+}
+
 /** What came of the stream and waits to be read ({value, done} or {error}), as a stream reader; `held`: its bytes. */
 function unread() {
   const chunks = [];
@@ -313,14 +325,16 @@ function unread() {
       if (waiting) { waiting(x); waiting = null; return; }
       this.held += x.value?.length ?? 0;
       chunks.push(x);
+      if (this.held >= hold.next && hold.say) { hold.next = this.held + HOLD_MORE; noDrawing(); }
     },
     async read() {
       if (!chunks.length) return out(await new Promise((r) => { waiting = r; }));
       const x = chunks.shift();
       this.held -= x.value?.length ?? 0;
+      if (!this.held && hold.next > HOLD) { hold.next = HOLD; postMessage({ t: 'caught' }); }
       return out(x);
     },
-    clear() { chunks.length = this.held = 0; },
+    clear() { chunks.length = this.held = 0; hold.next = HOLD; },
   };
 }
 
@@ -349,8 +363,9 @@ function wsReader(s) {
     if (r.held > MAX_FRAME) return;                      // (closing)
     r.got = true;
     give({ value: new Uint8Array(e.data), done: false });
-    // a WebSocket cannot be told to wait: more than MAX_FRAME not read yet (the page far behind, see FLOW_MAX), and it is
-    // closed, as a network cut (connected again, the screen as it is now). Before, it all stayed here, without end
+    // a WebSocket cannot be told to wait: more than MAX_FRAME not read yet (the page far behind, see FLOW_MAX, and a server
+    // that goes on, see HOLD), and it is closed, as a network cut (connected again, the screen as it is now). Before, it all
+    // stayed here, without end
     if (r.held > MAX_FRAME) {
       postMessage({ t: 'log', msg: 'stream: 128 MB waiting to be drawn' });
       r.clear();
@@ -385,7 +400,7 @@ onmessage = async ({ data }) => {
   if (data.cmd === 'stop') { ctrl?.abort(); ws?.close(); play.ack?.(); flow.wake?.(); for (const r of gfx.idlers.splice(0)) r(); clearInterval(diag); clearInterval(rate); clearInterval(watch.timer); return; }
   if (data.cmd === 'watch') { watch.ms = data.ms; watch.look = Date.now(); watch.timer ||= setInterval(look, 500); return; }
   if (data.cmd === 'send') { send(data); return; }       // (input, through the service)
-  if (data.cmd === 'token') { if (ws?.readyState === 1) ws.send(JSON.stringify({ token: data.token })); return; }
+  if (data.cmd === 'token') { hold.say = data; if (ws?.readyState === 1) ws.send(JSON.stringify({ token: data.token })); return; }
   if (data.cmd === 'diag') { gfx.stats = {}; diag ||= setInterval(diagTick, 10000); return; }
   if (data.cmd === 'size') { gfx.asked = Math.max(gfx.asked, +data.area || 0); return; }   // (the desktop the page asks for: see GfxPipeline#room)
   if (data.cmd) { playCmd(data); return; }
@@ -397,6 +412,7 @@ onmessage = async ({ data }) => {
   }
   ctrl = new AbortController();
   Object.assign(watch, { ms: 0, data: Date.now(), ping: 0, armed: false, stalled: 0 });
+  Object.assign(hold, { next: HOLD, say: null });
   rate ||= setInterval(() => postMessage({ t: 'bytes', n: received, at: Date.now() }), 1000);   // for the quality indicator
   let err = null, end, reason;
   try {

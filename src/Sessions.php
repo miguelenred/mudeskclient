@@ -773,7 +773,8 @@ final class Sessions
     /**
      * A message of the session's own browser, its input token checked before: 204 delivered, 410 the session is gone, 404
      * not one it may send (type 9 and those from 32 up are not the browser's; out of order, Sessions::OUT_OF_BAND, only its camera's
-     * pictures, its folder's answers and its recording's video, which no key waits behind). rdp.php?a=send.
+     * pictures, its folder's answers, its recording's video, which no key waits behind, and whether it is seen, which its
+     * worker says too). rdp.php?a=send.
      */
     public static function fromBrowser(string $sid, string $body): int
     {
@@ -787,7 +788,7 @@ final class Sessions
     public static function browserOk(string $body): bool
     {
         return strlen($body) >= 5 && ord($body[4]) !== 9 && ord($body[4]) < 0x20
-            && (unpack('V', $body)[1] < self::GUEST_INPUT || (unpack('V', $body)[1] === self::OUT_OF_BAND && in_array(ord($body[4]), [18, 20, 21, 22], true)));
+            && (unpack('V', $body)[1] < self::GUEST_INPUT || (unpack('V', $body)[1] === self::OUT_OF_BAND && in_array(ord($body[4]), [3, 18, 20, 21, 22], true)));
     }
 
     /**

@@ -350,6 +350,7 @@ export class RdpSession {
         this.viaWs = !!m.ws;                             // way, with no answer to time, so its latency is not known (null: not 0 ms)
         if (this.viaWs) this.counts.rtt = null;
       }
+      else if (m.t === 'caught') { if (this.inView) { this.#post([MSG.VISIBLE, 1]); this.refresh(); } }   // (all that waited unread there is read: see its HOLD)
       else if (m.t === 'laneOut') this.lane.out.shift()?.({ ok: m.ok, status: m.ok ? 200 : 503 });   // (as a request's answer)
       else if (m.t === 'end') {
         wk.terminate();
@@ -623,7 +624,8 @@ export class RdpSession {
       this.token = s.token;
       this.up = false;                                   // (its input goes from now on; its desktop, once connected)
       this.sid = this.pendingSid;
-      if (this.viaWs) this.worker?.postMessage({ cmd: 'token', token: s.token });   // (the service takes the input with it)
+      // (the service takes the input with it, and the worker asks with it for no more drawing, see its HOLD)
+      this.worker?.postMessage({ cmd: 'token', token: s.token, url: new URL(`rdp.php?a=send&sid=${this.sid}`, location.href).href });
       this.lost = null;                                  // (its place was given back: not asked for again)
     }
     // what the computer connected to gets of the connection: all (none said), or what the user ticked for it (rdp_unsigned)

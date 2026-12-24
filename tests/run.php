@@ -13665,14 +13665,15 @@ if (here($sockIn, $noSock)) {
     $pump(static fn($got) => count($got) >= 4);                                     // (the owner told of the 4 links revoked)
     $shCtl  = MuDesk\Sessions::share($shSid, 'control');                           // (for the tests after: links again)
     $shView2 = MuDesk\Sessions::share($shSid, 'view');
-    // the owner's out-of-order lane (Sessions::OUT_OF_BAND): its camera's pictures and its folder's answers only, each taken as
-    // it comes, with no sequence number (no key waits behind a picture); anything else on it, or on the guests' lane, refused
+    // the owner's out-of-order lane (Sessions::OUT_OF_BAND): its camera's pictures, its folder's answers, a recording's pieces and
+    // whether its page is seen (its worker says it when the page falls far behind) only, each taken as it comes, with no
+    // sequence number (no key waits behind a picture); anything else on it, or on the guests' lane, refused
     $laneSend = static fn(int $seq, string $payload): int => $wres($anon("rdp.php?a=send&sid=$shSid", pack('V', $seq) . $payload, "X-MuDesk-Token: owner-token\r\n"))[0];
     $lane = [$laneSend(0xFFFFFFFF, "\x12JPEG"), $laneSend(0xFFFFFFFF, "\x14\x03\x00\x00\x00"), $laneSend(0xFFFFFFFF, "\x15\x01"), $laneSend(0xFFFFFFFF, "\x16\x01\x00PIECE"),
-             $laneSend(0xFFFFFFFF, "\x06"), $laneSend(0xFFFFFFFF, "\x13\x00"), $laneSend(0xFFFFFFFE, $mouse), $laneSend(0xFFFFFFFE, "\x12JPEG"), $laneSend(0xFFFFFFFE, "\x16\x01\x00PIECE")];
-    $laneIn = $pump(static fn($got) => count($got) >= 4);
-    check('the browser\'s out-of-order lane: the camera\'s pictures, the folder\'s answers and a recording\'s pieces only, taken as they come; nothing else on it, nor on the guests\' lane',
-        [$lane, $laneIn], [[204, 204, 204, 204, 404, 404, 404, 404, 404], ["\x12JPEG", "\x14\x03\x00\x00\x00", "\x15\x01", "\x16\x01\x00PIECE"]]);
+             $laneSend(0xFFFFFFFF, "\x03\x00"), $laneSend(0xFFFFFFFF, "\x06"), $laneSend(0xFFFFFFFF, "\x13\x00"), $laneSend(0xFFFFFFFE, "\x03\x00"), $laneSend(0xFFFFFFFE, $mouse), $laneSend(0xFFFFFFFE, "\x12JPEG"), $laneSend(0xFFFFFFFE, "\x16\x01\x00PIECE")];
+    $laneIn = $pump(static fn($got) => count($got) >= 5);
+    check('the browser\'s out-of-order lane: the camera\'s pictures, the folder\'s answers, a recording\'s pieces and whether the page is seen only, taken as they come; nothing else on it, nor on the guests\' lane',
+        [$lane, $laneIn], [[204, 204, 204, 204, 204, 404, 404, 404, 404, 404, 404], ["\x12JPEG", "\x14\x03\x00\x00\x00", "\x15\x01", "\x16\x01\x00PIECE", "\x03\x00"]]);
     // a link for a while: refused past its time, which the session finds (to let its guests go); a guest given control that has
     // not used it for the administrator's minutes loses it: its link's mode is view from then on (its input refused), and its
     // guests are told in their stream (not those of another link); 0 minutes: never. The setting: 15 minutes as it comes

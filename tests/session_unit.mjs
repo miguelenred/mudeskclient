@@ -801,6 +801,36 @@ const leftHeld = (ev) => ev.filter((e) => e === 'mouse:9000').length > ev.filter
   await Promise.race([w6, new Promise((r) => setTimeout(r, 1000))]);
   held6.push(posted.at(-1).t, posted.at(-1).err, posted.at(-1).end);
   check('worker: what a WebSocket gives while the page is behind kept to 128 MB, then closed as a network cut', drawnThen > 0 && JSON.stringify(held6) === '[8,"stream: 128 MB waiting to be drawn","end",null,null]', JSON.stringify({ drawnThen, held6 }));
+  // ... and with 64 MB the worker itself asks the server not to draw (the page may be held by a dialog), out of order, again
+  // with each 16 MB more (a server that goes on: closed at 128 MB all the same); the input goes on meanwhile. All of it read,
+  // the page is told, and what waits is counted anew. A page without the session's token (a guest's) asks nothing: above
+  const hold7 = async (pieces, more) => {
+    posted.length = 0;
+    const w7 = wsStart();
+    await tick(); await tick();
+    const s7 = sockets.at(-1), n7 = s7.sent.length, out = () => s7.sent.slice(n7).map((m) => (typeof m === 'string' ? m : [...m].join()));
+    globalThis.onmessage({ data: { cmd: 'token', token: 'tk', url: 'https://gateway.test/rdp.php?a=send&sid=s1' } });
+    s7.onmessage({ data: size6.buffer.slice() });
+    for (let i = 0; i < 200; i++) s7.onmessage({ data: tile.slice().buffer });
+    await tick();
+    const chunk7 = new Uint8Array(16 << 20);             // (a keep-alive of 16 MB: nothing to draw)
+    chunk7[0] = 6; new DataView(chunk7.buffer).setUint32(1, chunk7.length - 5, true);
+    const said = [];
+    for (let i = 0; i < pieces && s7.readyState !== 3; i++) { s7.onmessage({ data: chunk7.slice().buffer }); said.push(out().length); }
+    globalThis.onmessage({ data: { cmd: 'send', body: Uint8Array.of(0, 0, 0, 0, 1, 7) } });
+    said.push(out().at(-1), [...new Set(out().slice(1, -1))].join('|'), posted.some((m) => m.t === 'caught'), s7.readyState);
+    globalThis.onmessage({ data: { cmd: 'mark', at: Infinity } });
+    await new Promise((r) => setTimeout(r, 200));
+    said.push(posted.filter((m) => m.t === 'caught').length);
+    if (more) { for (let i = 0; i < 6; i++) s7.onmessage({ data: chunk7.slice().buffer }); await new Promise((r) => setTimeout(r, 200)); said.push(posted.filter((m) => m.t === 'caught').length); }
+    globalThis.onmessage({ data: { cmd: 'stop' } });
+    await Promise.race([w7, new Promise((r) => setTimeout(r, 1000))]);
+    return said;
+  };
+  const few7 = await hold7(3), many7 = await hold7(6, true), deaf7 = await hold7(12);   // (the first piece already with the reader; the 1 of each: the token)
+  check('worker: with 64 MB unread the server asked not to draw, again with each 16 MB more, the input going on; all read, the page told',
+    JSON.stringify([few7, many7]) === JSON.stringify([[1, 1, 1, '0,0,0,0,1,7', '', false, 1, 0], [1, 1, 1, 1, 2, 3, '0,0,0,0,1,7', '255,255,255,255,3,0', false, 1, 1, 2]])
+      && deaf7.slice(0, 10).join() === '1,1,1,1,2,3,4,5,6,7' && deaf7.slice(-2).join() === '3,0', JSON.stringify({ few7, many7, deaf7 }));
   delete globalThis.WebSocket;
   check('worker: through the WebSocket service the request first, the frames as over HTTP (also cut across messages), the token and the input on it, the end as over HTTP; refused before the frames: said; a service that does not open: HTTP at once; one closed before its first frame: HTTP that time; stopped while it opens: nothing goes on',
     JSON.stringify(viaWs) === JSON.stringify(['wss://gateway.test/ws', '{"csrf":"k","body":{"c":"c1","sid":"s1"}}', '{"token":"tk"}', '0,0,0,0,1,0', 'transport,frame,end', 3, null, undefined])
@@ -1449,6 +1479,16 @@ const leftHeld = (ev) => ev.filter((e) => e === 'mouse:9000').length > ev.filter
   const refreshed = sent.slice(from).some((r) => r.payload[0] === 6);
   check('visibility: connected while hidden, the server told so; seen again, told again with a picture asked', JSON.stringify(vis) === '[0,1]' && refreshed,
     JSON.stringify({ vis, refreshed }));
+  // the worker read all that waited there, for which it had asked for no more drawing: asked for again, with the screen as it
+  // is; nothing while no window is seen (told so already)
+  const caught = async () => { const f = sent.length; s.worker.onmessage({ data: { t: 'caught' } }); await tick(); return sent.slice(f).map((r) => r.payload.slice(0, 2).join(':')).join(); };
+  const seenNow = await caught();
+  document.hidden = true;
+  docL.visibilitychange?.forEach((g) => g());
+  await tick();
+  const hiddenNow = await caught();
+  document.hidden = false;
+  check('visibility: the worker caught up with what waited: drawing asked for again while the page is seen', seenNow.startsWith('3:1,6') && hiddenNow === '', JSON.stringify({ seenNow, hiddenNow }));
   s.stop();
 }
 {

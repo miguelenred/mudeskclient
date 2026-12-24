@@ -65,7 +65,6 @@ $bindings = md5(str_repeat("\0", 16) . pack('V', strlen($app)) . $app, true);
 $srv = stream_socket_server('tcp://127.0.0.1:0', $en, $es, STREAM_SERVER_BIND | STREAM_SERVER_LISTEN,
     stream_context_create(['ssl' => ['local_cert' => $pem, 'verify_peer' => false]]));
 echo substr((string)strrchr((string)stream_socket_get_name($srv, false), ':'), 1), "\n";
-$upper = new ReflectionMethod(Ntlm::class, 'upper');
 
 $httpRequest = static function ($c): ?array {                // [request line, headers]
     $buf = '';
@@ -112,7 +111,7 @@ $token = static function (array $h, string $scheme): string {
  * The sign-in on connection $c, from its first request: Kerberos (one round) or NTLM (two). Returns [the last request, the
  * user, the final answer's extra headers], or null (refused: said, and answered 401).
  */
-$signIn = static function ($c, array $req, string $hostHeader) use ($httpRequest, $send, $token, $user, $domain, $password, $bindings, $upper): ?array {
+$signIn = static function ($c, array $req, string $hostHeader) use ($httpRequest, $send, $token, $user, $domain, $password, $bindings): ?array {
     $neg = $token($req[1], 'Negotiate');
     if ($neg !== '' && !str_contains($neg, "NTLMSSP\0")) {         // Kerberos in SPNEGO
         try {
@@ -167,7 +166,7 @@ $signIn = static function ($c, array $req, string $hostHeader) use ($httpRequest
     $field = static fn(int $off): string => strlen($auth) >= $off + 8 ? substr($auth, unpack('V', $auth, $off + 4)[1], unpack('v', $auth, $off)[1]) : '';
     $nt    = $field(20);
     $who   = Text::fromUtf16($field(36));
-    $ntowf = hash_hmac('md5', $upper->invoke(null, Text::toUtf16($who)) . $field(28), hash('md4', Text::toUtf16($password), true), true);   // (its domain as the client gave it)
+    $ntowf = hash_hmac('md5', Text::toUtf16(Text::upper($who)) . $field(28), hash('md4', Text::toUtf16($password), true), true);   // (its domain as the client gave it)
     if (strlen($nt) < 48 || !hash_equals(hash_hmac('md5', $challenge . substr($nt, 16), $ntowf, true), substr($nt, 0, 16))
         || (strcasecmp($who, $user) !== 0 && strcasecmp($who, 'consent') !== 0)) {
         echo "auth bad\n";

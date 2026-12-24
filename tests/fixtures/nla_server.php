@@ -71,7 +71,6 @@ $readDer = static function ($c) use ($tls10): string {
     return $h . $body;
 };
 $tsRequest = static fn(string ...$fields): string => Der::seq(Der::ctx(0, Der::int($v3 ? 3 : 6)), ...$fields);
-$upper     = new ReflectionMethod(Ntlm::class, 'upper');
 
 for ($last = time(); time() - $last < 60;) {                   // (on Windows an accept can fail on a connection reset meanwhile: the next one is waited for)
     if (($c = @stream_socket_accept($srv, 5)) === false) {
@@ -168,7 +167,7 @@ for ($last = time(); time() - $last < 60;) {                   // (on Windows an
     $auth  = Der::value(Der::fields(Der::value(Der::value($f[1])))[0]);
     $field = static fn(int $off): string => substr($auth, unpack('V', $auth, $off + 4)[1], unpack('v', $auth, $off)[1]);
     $nt    = $field(20);
-    $ntowf = hash_hmac('md5', $upper->invoke(null, Text::toUtf16($user)) . Text::toUtf16($domain), hash('md4', Text::toUtf16($password), true), true);
+    $ntowf = hash_hmac('md5', Text::toUtf16(Text::upper($user)) . Text::toUtf16($domain), hash('md4', Text::toUtf16($password), true), true);
     $proof = substr($nt, 0, 16);
     if (!hash_equals(hash_hmac('md5', $challenge . substr($nt, 16), $ntowf, true), $proof)
         || strcasecmp(Text::fromUtf16($field(36)), $user) !== 0) {

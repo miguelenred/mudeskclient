@@ -55,7 +55,6 @@ $bindings = md5(str_repeat("\0", 16) . pack('V', strlen($app)) . $app, true);
 $srv = stream_socket_server('tcp://127.0.0.1:0', $en, $es, STREAM_SERVER_BIND | STREAM_SERVER_LISTEN,
     stream_context_create(['ssl' => ['local_cert' => $pem, 'verify_peer' => false]]));
 echo substr((string)strrchr((string)stream_socket_get_name($srv, false), ':'), 1), "\n";
-$upper = new ReflectionMethod(Ntlm::class, 'upper');
 
 // ------------------------------------------------------------------ NTLM, the server's side
 $challengeMsg = static function () use ($domain): array {
@@ -67,11 +66,11 @@ $challengeMsg = static function () use ($domain): array {
         . pack('vvV', strlen($info), strlen($info), 56 + strlen($target)) . "\x0a\x00\x63\x45\x00\x00\x00\x0f" . $target . $info, $ch];
 };
 // an AUTHENTICATE checked: [user, exported session key, how its channel binding is, target name] or null
-$verify = static function (string $auth, string $ch) use ($user, $password, $upper, $bindings): ?array {
+$verify = static function (string $auth, string $ch) use ($user, $password, $bindings): ?array {
     $field = static fn(int $off): string => strlen($auth) >= $off + 8 ? substr($auth, unpack('V', $auth, $off + 4)[1], unpack('v', $auth, $off)[1]) : '';
     $nt    = $field(20);
     $who   = Text::fromUtf16($field(36));
-    $ntowf = hash_hmac('md5', $upper->invoke(null, Text::toUtf16($who)) . $field(28), hash('md4', Text::toUtf16($password), true), true);
+    $ntowf = hash_hmac('md5', Text::toUtf16(Text::upper($who)) . $field(28), hash('md4', Text::toUtf16($password), true), true);
     if (strlen($nt) < 48 || !hash_equals(hash_hmac('md5', $ch . substr($nt, 16), $ntowf, true), substr($nt, 0, 16)) || strcasecmp($who, $user) !== 0) {
         return null;
     }

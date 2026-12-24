@@ -144,16 +144,21 @@ final class WindowsLogin
      */
     public static function down(): ?string
     {
+        $d = self::noted(self::DOWN);
+        return ($d['n'] ?? 0) >= 2 && in_array($d['why'] ?? null, ['unreachable', 'timeout'], true) ? $d['why'] : null;
+    }
+
+    /** What noteDown() left of the domain's computer the settings name now, $seconds ago at most; [] when nothing. */
+    private static function noted(int $seconds): array
+    {
         $d = json_decode((string)@file_get_contents(Config::dir('run/ad-down')), true);
-        return is_array($d) && ($d['to'] ?? null) === self::to() && is_int($d['at'] ?? null) && abs(time() - $d['at']) < self::DOWN && ($d['n'] ?? 0) >= 2
-            && in_array($d['why'] ?? null, ['unreachable', 'timeout'], true) ? $d['why'] : null;
+        return is_array($d) && ($d['to'] ?? null) === self::to() && is_int($d['at'] ?? null) && abs(time() - $d['at']) < $seconds ? $d : [];
     }
 
     public static function noteDown(string $why): void
     {
         is_dir(Config::dir('run')) || @mkdir(Config::dir('run'), 0700, true);
-        $d = json_decode((string)@file_get_contents(Config::dir('run/ad-down')), true);
-        $n = is_array($d) && ($d['to'] ?? null) === self::to() && is_int($d['at'] ?? null) && abs(time() - $d['at']) < 300 ? (int)($d['n'] ?? 0) : 0;
+        $n = (int)(self::noted(300)['n'] ?? 0);
         @file_put_contents(Config::dir('run/ad-down'), json_encode(['to' => self::to(), 'at' => time(), 'why' => $why, 'n' => min(2, $n + 1)]), LOCK_EX);
     }
 

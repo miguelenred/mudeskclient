@@ -2356,6 +2356,16 @@ $hoGot = eval(<<<'HO'
 check('session whose browser is slow: told to end, it ends at once; its account and its connection looked at every 15 s, not each second', $hoGot,
     [[null, 1], [null, 1], [null, 1], [null, 1], ['signed_out', 2], ['signed_out', 3], ['signed_out', 3], ['killed', 3]]);
 unset($hoSrc, $hoEnd, $hoOver, $hoGot);
+// a session with no shared folder nor printer: their code, over 300 KB without OPcache, not loaded (before, by every session,
+// for the client's name: a constant of it): rdp.php names the class only to make one, the client's and a gateway's own do not
+$ldP = proc_open([PHP_BINARY, '-r', 'require $argv[1]; $n = MuDesk\Rdp\Client::NAME; class_exists(MuDesk\Rdp\Gateway::class);
+    echo json_encode([$n, class_exists("MuDesk\\\\Rdp\\\\Rdpdr", false)]);', __DIR__ . '/../src/bootstrap.php'], [1 => ['pipe', 'w']], $ldPipes);
+$ldGot = stream_get_contents($ldPipes[1]);
+proc_close($ldP);
+check('session with no shared folder nor printer: the code of them is not loaded',
+    [json_decode($ldGot, true) ?? $ldGot, preg_match_all('/\bRdpdr::/', php_strip_whitespace(__DIR__ . '/../public/rdp.php')),
+        preg_match_all('/\bnew Rdpdr\(/', php_strip_whitespace(__DIR__ . '/../public/rdp.php'))], [['MuDesk', false], 0, 1]);
+unset($ldP, $ldPipes, $ldGot);
 // the service's opening: the request as the web server would give it to rdp.php. Through the proxy on this machine
 // (127.0.0.1, or [::1]: its address read whole, it was cut to "::1]"), the client's address is the last X-Forwarded-For
 // hop and the scheme X-Forwarded-Proto's; from elsewhere both headers are the client's own word: its own address and plain

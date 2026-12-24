@@ -99,12 +99,6 @@ final class Rdpdr implements Channel
     /** Each request to the browser numbered (in this process: also across the connections made again); its answer must say it */
     private static int $localNo = 0;
 
-    /**
-     * Windows shows the shared folder as "<drive name> on <client name>" ("en" in Spanish, its own word): "Carpeta compartida
-     * en MuDesk" (before: "MuDesk en MUDESK"). The client name is also Windows' CLIENTNAME and is said with the printer.
-     */
-    public const CLIENT_NAME = 'MuDesk';
-
     /** Access that changes a file or folder (MS-SMB2 2.2.13.1): write, append, extended attributes, attributes, delete,
      *  security, owner, all, generic write; refused to a folder read only for the remote computer (see way()) */
     private const CHANGE_ACCESS = 0x2 | 0x4 | 0x10 | 0x100 | 0x10000 | 0x40000 | 0x80000 | 0x10000000 | 0x40000000;
@@ -170,7 +164,7 @@ final class Rdpdr implements Channel
                 $clientId = $r->u32();
                 $clientId = $this->minor < 0x000C ? random_int(1, 0x7FFF) : $clientId;
                 $this->send(0x4343, pack('vvV', 1, $this->minor, $clientId));
-                $name = Text::toUtf16(self::CLIENT_NAME) . "\0\0";
+                $name = Text::toUtf16(Client::NAME) . "\0\0";
                 $this->send(0x434E, pack('VVV', 1, 0, strlen($name)) . $name);
                 break;
             case 0x5350: // server capabilities

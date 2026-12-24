@@ -707,7 +707,7 @@ $consent  = static function (string $text) use ($status, $sess, $audit, &$held, 
 };
 // the gateway opened for the computer the client connects to (also one a broker sent it to)
 $gwOpen = $gw === null ? null : static function (string $target, int $port) use ($gw, $ip, $gwLogin, $gwDomain, $gwPassword, $pinFor, $consent): Gateway {
-    return new Gateway($gw[0], $ip, $gw[1], $gwLogin, $gwDomain, $gwPassword, $target, $port, Rdpdr::CLIENT_NAME,
+    return new Gateway($gw[0], $ip, $gw[1], $gwLogin, $gwDomain, $gwPassword, $target, $port, Client::NAME,
         static fn(string $fp, string $sha1 = '') => $pinFor($gw[0], $fp, null, true, $sha1), $consent);
 };
 $redirect = null;                             // a connection broker's redirection being followed: [info, host, ip, the others, TLS scope]
@@ -738,7 +738,7 @@ $build = static function () use (&$client, &$dvc, &$rail, &$clip, &$snd, &$drive
         'width' => max(200, min($mons ? 32766 : 8192, $w & ~1)), 'height' => max(200, min($mons ? 32766 : 8192, $h)),
         'monitors' => $mons, 'scale' => $mons ? 100 : $scale,
         'bpp' => $conn['bpp'], 'kbd' => $conn['kbd'], 'audio' => $conn['audio'], 'mic' => $has('mic'), 'orders' => (bool)Config::get('drawing_orders'), 'gfx' => $conn['gfx'], 'compression' => $zip, 'perf' => $perf, 'security' => $conn['security'],
-        'tzBias' => max(-840, min(840, Http::int($in['tz'] ?? 0))), 'clientName' => Rdpdr::CLIENT_NAME, 'channels' => $channels, 'app' => $app,
+        'tzBias' => max(-840, min(840, Http::int($in['tz'] ?? 0))), 'clientName' => Client::NAME, 'channels' => $channels, 'app' => $app,
         'vm' => $conn['vm'] !== '' ? $conn['vm'] . ($conn['vm_enhanced'] ? ';EnhancedMode=1' : '') : '', 'console' => !empty($conn['console']),
         // how TLS went with a computer behind a gateway: remembered for that gateway only (see Client::connect)
         'tlsScope' => $gw !== null ? '@gw:' . strtolower($gw[0]) . ':' . $gw[1] : '',

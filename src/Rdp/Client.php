@@ -12,6 +12,13 @@ use MuDesk\{Certificate, Secret, Text};
  */
 final class Client
 {
+    /**
+     * Windows shows the shared folder as "<drive name> on <client name>" ("en" in Spanish, its own word): "Carpeta compartida
+     * en MuDesk" (before: "MuDesk en MUDESK"). The client name is also Windows' CLIENTNAME and is said with the printer. Here,
+     * not in Rdpdr, whose code (over 300 KB in each process, without OPcache) every session loaded only for this.
+     */
+    public const NAME = 'MuDesk';
+
     // frames sent to the browser
     public const F_UPDATE = 1; // u8 fast-path update code + data
     public const F_RESIZE = 2; // u16 width, u16 height, u8 bpp

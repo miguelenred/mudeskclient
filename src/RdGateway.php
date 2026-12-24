@@ -1072,7 +1072,7 @@ final class RdGateway
         $tconn = Connections::get($user['id'], $rec['c']) ?? ['host' => $rec['h'], 'port' => $rec['p']];   // (its computer: counted with the browser's)
         $sess  = Sessions::register($sid, ['uid' => $user['id'], 'user' => $user['username'], 'conn' => $rec['name'], 'cid' => $rec['c'], 'host' => $rec['h'], 'ip' => $ip,
             'target' => Connections::targetKey($tconn),
-            'wid' => $rec['w'], 'via' => 'rdg', 'token' => hash('sha256', random_bytes(16)), 'mem_limit' => (string)ini_get('memory_limit')],
+            'wid' => $rec['w'], 'via' => 'rdg', 'from' => (string)($ctx['from'] ?? ''), 'token' => hash('sha256', random_bytes(16)), 'mem_limit' => (string)ini_get('memory_limit')],
             $limit, Settings::get('max_sessions_total'), null, Connections::targetLimit($tconn));
         if (!$sess instanceof Sessions) {
             $release($rec['first']);                   // (a limit reached: its first use did not happen)

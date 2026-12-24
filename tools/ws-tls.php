@@ -19,7 +19,7 @@ declare(strict_types=1);
  * it would send the client its end; the service copies itself for its sessions and tunnels). The certificate's files are
  * read at each connection: a renewed certificate is used from the next one on, with nothing restarted.
  */
-use MuDesk\{Config, Http, RdGateway, WebSocket};
+use MuDesk\{Config, Http, RdGateway, Sessions, WebSocket};
 
 if (PHP_SAPI !== 'cli') {
     exit;
@@ -182,26 +182,36 @@ function closing(array &$c): void
     $c['b'] = null;
 }
 
+/** The connections whose tunnels run, by their address on this side (Sessions::tunnelsFrom), looked up once a second at most */
+function tunnels(): array
+{
+    static $at = 0.0, $run = [];
+    if (abs(microtime(true) - $at) >= 1) {
+        [$at, $run] = [microtime(true), Sessions::tunnelsFrom()];
+    }
+    return $run;
+}
+
 /**
- * The connection whose place a new one takes when full; null: none. The oldest that only waits for its client to close it
- * (what it was sent last went), or whose service ended CLOSE_TIME ago with its client still taking the rest; else, of those
- * that may be no tunnel ('doubt'), the oldest of the address that has the most clients, two or more (three connections: one
- * client of the older transport has two); else so of those that never had all taken for WRITE_STALL ('behind': their
- * tunnels may have ended, which is not seen until the client takes what comes before). Past their head they are the service's
- * to count, each of its processes on its own: before 1.6.0 was released, one address's, held there without an identifier,
- * or with its tunnels ended and what they were sent taken little by little, could take every place here, and nobody else
- * came in
+ * The connection whose place a new one takes when full; null: none. The oldest whose tunnel ended: it only waits for its
+ * client to close it (what it was sent last went), its client still takes the rest CLOSE_TIME later, or that end is not seen
+ * here, the client not having had all taken for WRITE_STALL ('behind'), and no tunnel runs from it (one that runs never
+ * leaves, however slowly its client takes what it is sent); else, of those that may be no tunnel ('doubt'), the oldest of the
+ * address that has the most clients, two or more (three connections: one client of the older transport has two). Past their
+ * head they are the service's to count, each of its processes on its own: before 1.6.0 was released, one address's, held
+ * there without an identifier, or with its tunnels ended and what they were sent taken little by little, could take every
+ * place here, and nobody else came in
  */
 function leaving(array $conns): ?int
 {
     $now = microtime(true);
     foreach ($conns as $k => $c) {
-        if ($c['st'] === 'closing' && ($c['toC'] === '' || $now - $c['endAt'] > WebSocket::CLOSE_TIME)) {
+        if ($c['st'] === 'closing' ? $c['toC'] === '' || $now - $c['endAt'] > WebSocket::CLOSE_TIME
+            : $now - $c['behind'] > RdGateway::WRITE_STALL && !isset(tunnels()[$c['from']])) {
             return $k;
         }
     }
-    $of = static fn(callable $which): ?int => RdGateway::crowding(array_map(static fn(array $o): string => $o['ip'], array_filter($conns, $which)), 2, 2);
-    return $of(static fn(array $o): bool => $o['doubt'] > $now) ?? $of(static fn(array $o): bool => $now - $o['behind'] > RdGateway::WRITE_STALL);
+    return RdGateway::crowding(array_map(static fn(array $o): string => $o['ip'], array_filter($conns, static fn(array $o): bool => $o['doubt'] > $now)), 2, 2);
 }
 
 while (!$stop || $conns !== []) {
@@ -270,7 +280,7 @@ while (!$stop || $conns !== []) {
             $pre[get_resource_id($s)] = $ip;
             stream_set_blocking($s, false);
             stream_set_read_buffer($s, 0);
-            $conns[get_resource_id($s)] = ['c' => $s, 'b' => null, 'st' => 'shake', 'ip' => $ip, 'since' => $now, 'past' => false, 'buf' => '',
+            $conns[get_resource_id($s)] = ['c' => $s, 'b' => null, 'from' => '', 'st' => 'shake', 'ip' => $ip, 'since' => $now, 'past' => false, 'buf' => '',
                 'toB' => '', 'toC' => '', 'endAt' => 0.0, 'tookAt' => 0.0, 'took' => 0, 'behind' => INF, 'drained' => 0, 'again' => null, 'in' => false, 'doubt' => INF, 'told' => 0];
         }
     }
@@ -319,6 +329,7 @@ while (!$stop || $conns !== []) {
                 refuse($c, '503 Service Unavailable');
             } else {
                 [$c['st'], $c['since']] = ['relay', $now];   // (a sign-in: HEAD_TIME more for its next request's head)
+                $c['from'] = (string)stream_socket_get_name($c['b'], false);
             }
         }
         if ($c['st'] === 'relay') {

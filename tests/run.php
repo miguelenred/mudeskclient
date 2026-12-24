@@ -9406,6 +9406,8 @@ $gRun = static function (array $php = []) use ($wsStart, $wsEnd, $wsSend, $gOpen
     $peer = stream_socket_accept($gEcho, 10);
     $a = $gRead($c);
     $res['channel'] = [$a[0][0] ?? null, $gHr($a[0] ?? [])];
+    // (registered by the connection it came on, by which the gateway's own HTTPS port tells its live ones; not said to anybody)
+    $res['from'] = [array_keys(MuDesk\Sessions::tunnelsFrom()) === [stream_socket_get_name($c->s, false)], array_column(MuDesk\Sessions::active(), 'from')];
     $twin = $gOpen($port, $t['token']);
     $res['twin'] = array_map($gHr, $gRead($twin, 2));
     fclose($twin->s);
@@ -9524,7 +9526,7 @@ $gRun = static function (array $php = []) use ($wsStart, $wsEnd, $wsSend, $gOpen
     sort($res['audit']);
     return $res;
 };
-$gWant = ['open' => [101, [2, 5], ['00000000', '00000000']], 'auth' => [7, 0x0A], 'channel' => [9, '00000000'], 'twin' => ['00000000', '800759F8'],
+$gWant = ['open' => [101, [2, 5], ['00000000', '00000000']], 'auth' => [7, 0x0A], 'channel' => [9, '00000000'], 'from' => [true, []], 'twin' => ['00000000', '800759F8'],
     'computer' => 'hello world', 'client' => [10, 'from the computer'], 'close' => [0x11], 'last' => 'bye',
     'next' => array_map(static fn($i) => ['00000000', "c$i", "p$i", 0x11], range(2, 8)), 'ended' => true, 'after' => [true, '', true], 'rejoin' => ['00000000', '00000000'],
     'killed' => [0x10, '000004D4'], 'revoked' => true, 'signed_out' => [0x10, true], 'apart' => [[2], [5], ['00000000']], 'unknown' => ['00000000', '800759F8'], 'other' => [9, '800759DA'],
@@ -9755,19 +9757,22 @@ $leOn->close();
 check('WebSocket service: whose place and memory others take when they need them, the ended ones\' only', $leGot,
     [['closed'], ['closed', 'elsewhere'], ['closed', 'closing', 'elsewhere', 'replaced']]);
 // ... and at the gateway's own HTTPS port, full: one closed waiting for its client to close too, or still taking the rest
-// CLOSE_TIME after its service ended; then one that may be no tunnel, then one that never had all taken for WRITE_STALL,
-// both of the address that has the most clients (two at least); nobody else
+// CLOSE_TIME after its service ended, or one that never had all taken for WRITE_STALL and whose tunnel no more runs; then one
+// that may be no tunnel, of the address that has the most clients (two at least); nobody else, and no tunnel that runs
+// (before 1.6.0 was released, slow ones left, of the address that had the most: anybody could cut an office's transfers)
 preg_match('/^function leaving\(.*?^\}/ms', (string)file_get_contents("$app/tools/ws-tls.php"), $lvS);
-eval('namespace LeavingTest; use MuDesk\{RdGateway, WebSocket}; ' . $lvS[0]);
-$lvC = static fn(string $ip, array $as = []): array => $as + ['ip' => $ip, 'st' => 'relay', 'toC' => 'x', 'endAt' => 0.0, 'behind' => INF, 'doubt' => 0.0];
+eval('namespace LeavingTest; use MuDesk\{RdGateway, WebSocket}; function tunnels(): array { return ["live" => true]; } ' . $lvS[0]);
+$lvC = static fn(string $ip, array $as = []): array => $as + ['ip' => $ip, 'from' => 'live', 'st' => 'relay', 'toC' => 'x', 'endAt' => 0.0, 'behind' => INF, 'doubt' => 0.0];
 $lvT = microtime(true);
-$lvL = [$lvC('203.0.113.1'), $lvC('203.0.113.2', ['behind' => $lvT - 60]), $lvC('203.0.113.3', ['behind' => $lvT - 50]),
-    $lvC('203.0.113.3', ['behind' => $lvT - 60]), $lvC('203.0.113.3', ['behind' => $lvT - 60]), $lvC('203.0.113.1', ['behind' => $lvT - 20]), $lvC('203.0.113.1')];
+$lvL = [$lvC('203.0.113.1'), $lvC('203.0.113.2', ['behind' => $lvT - 60]), $lvC('203.0.113.3', ['behind' => $lvT - 50]), $lvC('203.0.113.3', ['behind' => $lvT - 60]),
+    $lvC('203.0.113.3', ['behind' => $lvT - 60]), $lvC('203.0.113.1', ['behind' => $lvT - 20, 'from' => 'ended']), $lvC('203.0.113.1', ['from' => 'ended'])];
+$lvD = $lvC('203.0.113.5', ['doubt' => $lvT + 9]);
+$lvE = $lvC('203.0.113.4', ['behind' => $lvT - 60, 'from' => 'ended']);
 check('gateway over HTTPS of its own, full: whose place a new one takes', array_map('LeavingTest\leaving', [
-    $lvL, array_slice($lvL, 0, 4), $lvL + [7 => $lvC('203.0.113.4', ['st' => 'closing', 'endAt' => $lvT - 3])], $lvL + [7 => $lvC('203.0.113.4', ['st' => 'closing', 'endAt' => $lvT - 6])],
-    $lvL + [7 => $lvC('203.0.113.4', ['st' => 'closing', 'toC' => '', 'endAt' => $lvT])],
-    $lvL + [7 => $lvC('203.0.113.5', ['doubt' => $lvT + 9]), 8 => $lvC('203.0.113.5', ['doubt' => $lvT + 9]), 9 => $lvC('203.0.113.5', ['doubt' => $lvT + 9])]]),
-    [2, null, 2, 7, 7, 7]);
+    $lvL, $lvL + [7 => $lvE], $lvL + [7 => $lvC('203.0.113.4', ['st' => 'closing', 'endAt' => $lvT - 3])], $lvL + [7 => $lvC('203.0.113.4', ['st' => 'closing', 'endAt' => $lvT - 6])],
+    $lvL + [7 => $lvC('203.0.113.4', ['st' => 'closing', 'toC' => '', 'endAt' => $lvT])], $lvL + [7 => $lvD, 8 => $lvD], $lvL + [7 => $lvD, 8 => $lvD, 9 => $lvD],
+    $lvL + [7 => $lvD, 8 => $lvD, 9 => $lvD, 10 => $lvE]]),
+    [null, 7, null, 7, 7, null, 7, 10]);
 // ... and a tunnel refused for what its identifier is for (here its client's network not allowed): its process marks the
 // identifier, and the service asks that itself before it starts another process for its next tries: refused the same, with
 // no process (the mark as the first one left it); once allowed, its tunnel opens and the mark goes. Before (1.5.0), a process
@@ -11772,6 +11777,58 @@ if (here(!$wsWin, 'not on Windows: the service starts it on Linux and macOS')) {
     fclose($fb);
     fclose($fpp[0]);
     proc_close($fp);
+    // full (four places here), its clients taking without a stop less than they are sent: two whose tunnels run, as the
+    // service registers them, and two whose tunnels ended, which is not seen here. Two new clients take the places of these;
+    // the next one waits, and the first two go on. Before 1.6.0 was released, the slowest to have all of it left, running or
+    // not: anybody opening connections cut a live transfer with each
+    file_put_contents("$app/tools/ws-tls.php", str_replace(['const MAX_CONNS = 240;', 'RdGateway::WRITE_STALL'], ['const MAX_CONNS = 4;', '3'], $tlsSrc));
+    $fp = proc_open([PHP_BINARY, "$app/tools/ws-tls.php", '--parent'], [0 => ['pipe', 'r'], 1 => ['file', $nul, 'w'], 2 => ['file', "$tmp/ws-tls.log", 'a']], $fpp);
+    $fb = stream_socket_server("tcp://127.0.0.1:$fbPort");
+    $tlsWait(static fn(): bool => $tlsUp($tlsPort), 10);
+    [$slow, $runs, $in, $new] = [[], [], [], []];
+    $feed = static function (float $for) use (&$slow, $fill): void {
+        for ($end = microtime(true) + $for; microtime(true) < $end; usleep(5000)) {
+            foreach ($slow as [$h, $hb]) {
+                @fwrite($hb, $fill);
+                @fread($h, 16384);
+            }
+        }
+    };
+    $enter = static function (float $wait) use ($feed, $fb, $tlsPort, $tlsCtx): array {   // one more client, the others taking meanwhile: [it, its service's side]
+        $h = stream_socket_client("tcp://127.0.0.1:$tlsPort", $en, $es, 5, STREAM_CLIENT_CONNECT, $tlsCtx());
+        stream_set_blocking($h, false);
+        for ($end = microtime(true) + $wait; ($ok = @stream_socket_enable_crypto($h, true, STREAM_CRYPTO_METHOD_TLS_CLIENT)) === 0 && microtime(true) < $end;) {
+            $feed(0.02);
+        }
+        $ok === true && fwrite($h, "RDG_OUT_DATA /remoteDesktopGateway/ HTTP/1.1\r\nHost: gw.test\r\n\r\n");
+        for ($hb = false; $ok === true && $hb === false && microtime(true) < $end;) {
+            $feed(0.02);
+            $hb = @stream_socket_accept($fb, 0);
+        }
+        return [$h, $hb];
+    };
+    for ($i = 0; $i < 4; $i++) {
+        [$h, $hb] = $enter(5.0);
+        if ($hb !== false) {
+            $fbRead($hb, strlen($fbHead), 3.0);
+            stream_set_blocking($hb, false);
+            stream_set_write_buffer($hb, 0);
+            $slow[] = [$h, $hb];
+            $i < 2 && file_put_contents($runs[] = "$tmp/data/run/" . bin2hex(random_bytes(16)) . '.json', json_encode(['uid' => 'x', 'via' => 'rdg', 'from' => stream_socket_get_name($hb, true)]));
+        }
+    }
+    $feed(8.0);                                                                      // (what the systems between them hold filled, then WRITE_STALL)
+    foreach ([5.0, 5.0, 1.5] as $wait) {
+        $new[] = $enter($wait);
+        $in[]  = end($new)[1] !== false;
+    }
+    $feed(0.5);
+    $fr['full'] = [$in, array_map(static fn(array $o): bool => @fread($o[1], 1) === '' && !feof($o[1]), $slow)];   // (its side there: the client's still holds what came before)
+    array_map('unlink', $runs);
+    fclose($fpp[0]);
+    proc_close($fp);
+    fclose($fb);
+    unset($slow, $new, $h, $hb);
     file_put_contents("$app/tools/ws-tls.php", $tlsSrc);
     file_put_contents("$app/config.php", $tlsKeep);
     check('gateway over HTTPS of its own, before a server that plays the service: the head as the service takes it and the bytes of its record past 8 KB at once; 3 MB read late; each side\'s last bytes and close; a closing client\'s bytes dropped up to DRAIN_MAX; after the older transport\'s sign-in, its next request\'s head passed on as the first\'s (another path 404, a second sign-in 400); each tunnel read up to its share, its own part when the others take all there is; one whose client takes nothing let go; what refused ones sent let go; 503 without the service; it ends with its parent',
@@ -11779,7 +11836,7 @@ if (here(!$wsWin, 'not on Windows: the service starts it on Linux and macOS')) {
             'drain_max' => [true, true], 'office' => [40], 'gone' => $frGone, 'sign_in' => [true, $sOk, true, true, [$fbNo('404 Not Found'), ''], [$fbNo('400 Bad Request'), '']],
             'shares' => [10, 'ping', 'pong'], 'filled' => [12, 'ping', true],
             'refused_held' => $tlsLinux ? 'ping' : 'no other loopback addresses here', 'no_service' => 'HTTP/1.1 503',
-            'ended' => true, 'slow' => true, 'stalled' => [true, true, true]], (string)@file_get_contents("$tmp/ws-tls.log"));
+            'ended' => true, 'slow' => true, 'stalled' => [true, true, true], 'full' => [[true, true, false], [true, true, false, false]]], (string)@file_get_contents("$tmp/ws-tls.log"));
     @unlink("$tmp/ws-tls.log");
     // websocket_listen not on this computer: the front does not start (the service would believe no address it passed)
     $tlsKeep = (string)file_get_contents("$app/config.php");
@@ -16932,7 +16989,7 @@ $hsRun = static function (string $mode, ?callable $then, string $page = 'rdp.php
     $sid  = bin2hex(random_bytes(16));
     $body = json_encode(['c' => $conn['id'], 'sid' => $sid, 'w' => 800, 'h' => 600, 'trust' => openssl_x509_fingerprint((string)file_get_contents($hsPem), 'sha256')]);
     $s    = fsockopen('127.0.0.1', $wport, $en, $es, 5);
-    fwrite($s, "POST /rdp.php?a=stream HTTP/1.0\r\nHost: 127.0.0.1\r\nUser-Agent: test\r\nCookie: MUDESKSID=$wsid\r\nX-CSRF: $wcsrf\r\n"
+    fwrite($s, "POST /$page?a=stream HTTP/1.0\r\nHost: 127.0.0.1\r\nUser-Agent: test\r\nCookie: MUDESKSID=$wsid\r\nX-CSRF: $wcsrf\r\n"
         . "Content-Type: application/json\r\nContent-Length: " . strlen($body) . "\r\n\r\n$body");
     stream_set_blocking($s, false);
     [$buf, $on] = ['', null];
@@ -16963,6 +17020,19 @@ $hsHold = $hsRun('hold', static function (string $sid): bool {
 MuDesk\Files::delete($wu['id'], MuDesk\Files::root($wu['id']) . '/hostile.bin');
 check('session with a hostile computer that takes the answers of the shared folder slowly: it ends within 30 s of being ended',
     [$hsHold[0], $hsHold[1]], [true, true], json_encode($hsHold));
+// one whose process dies of a fatal error (here its memory run out once connected, in a copy of rdp.php): its end audited
+// all the same, said as that, with how many lines were left out, and nothing of it stays registered
+$hourLeft(60);
+$hsDead = str_replace('        $due = $client->sendInput();', '        $sess->counted = new Counted("", [], ["clip_hour" => intdiv(time(), 3600), "clip_lines" => 2000, "clip_cut" => 1]);'
+    . ' $sess->counted->audit("clip", "clip_late", ["sid" => $sid], []); $full = str_repeat("x", 1 << 40);' . "\n"
+    . '        $due = $client->sendInput();', (string)file_get_contents("$app/public/rdp.php"), $hsDeadN);
+file_put_contents("$app/public/rdp-fatal.php", $hsDead);
+$hsDead = $hsRun('hold', null, 'rdp-fatal.php');
+unlink("$app/public/rdp-fatal.php");
+check('session whose process dies of a fatal error: its end audited as that, with the lines left out, and nothing of it left',
+    [$hsDeadN, $hsDead[0], array_map(static fn(array $r): array => [$r['reason'], $r['ok'], $r['clip_missed'] ?? null],
+        MuDesk\Audit::search(['event' => 'rdp_end', 'q' => $hsDead[3]], 0, 5)['rows']), MuDesk\Sessions::info($hsDead[3])],
+    [1, true, [['fatal', false, 1]], null], json_encode($hsDead));
 $hsQuota = MuDesk\Settings::get('files_quota_mb');
 MuDesk\Settings::save(['files_quota_mb' => 100]);
 for ($end = microtime(true) + 10; microtime(true) < $end && MuDesk\Sessions::active($wu['id']) !== []; usleep(50000)) {
@@ -16990,7 +17060,7 @@ $hcRun  = static function (array $more) use ($hcConn, $hsPem, $wport, $wsid, $wc
     $sid  = bin2hex(random_bytes(16));
     $body = json_encode(['c' => $hcConn['id'], 'sid' => $sid, 'w' => 800, 'h' => 600, 'trust' => openssl_x509_fingerprint((string)file_get_contents($hsPem), 'sha256')] + $more);
     $s    = fsockopen('127.0.0.1', $wport, $en, $es, 5);
-    fwrite($s, "POST /$page?a=stream HTTP/1.0\r\nHost: 127.0.0.1\r\nUser-Agent: test\r\nCookie: MUDESKSID=$wsid\r\nX-CSRF: $wcsrf\r\n"
+    fwrite($s, "POST /rdp.php?a=stream HTTP/1.0\r\nHost: 127.0.0.1\r\nUser-Agent: test\r\nCookie: MUDESKSID=$wsid\r\nX-CSRF: $wcsrf\r\n"
         . "Content-Type: application/json\r\nContent-Length: " . strlen($body) . "\r\n\r\n$body");
     stream_set_timeout($s, 60);
     $buf = (string)stream_get_contents($s);                                     // (until its session ends: the server ends it)
@@ -17020,19 +17090,6 @@ check('session with a hostile computer that copies over and over and ends the se
 $slRun = static function (bool $takes, bool $again = false) use ($hsPem, $nul, $tmp, $wu, $wcsrf, $wsStart, $wsEnd, $wsOpen, $wsSend): array {
     $srv  = proc_open([PHP_BINARY, __DIR__ . '/fixtures/hostile_server.php', 'draw', $hsPem, '90'], [1 => ['pipe', 'w'], 2 => ['file', $nul, 'w']], $pipes);
     $conn = MuDesk\Connections::save($wu['id'], ['host' => '127.0.0.1', 'port' => (int)trim((string)fgets($pipes[1])), 'security' => 'tls', 'user' => 'ana',
-// one whose process dies of a fatal error (here its memory run out once connected, in a copy of rdp.php): its end audited
-// all the same, said as that, with how many lines were left out, and nothing of it stays registered
-$hourLeft(60);
-$hsDead = str_replace('        $due = $client->sendInput();', '        $sess->counted = new Counted("", [], ["clip_hour" => intdiv(time(), 3600), "clip_lines" => 2000, "clip_cut" => 1]);'
-    . ' $sess->counted->audit("clip", "clip_late", ["sid" => $sid], []); $full = str_repeat("x", 1 << 40);' . "\n"
-    . '        $due = $client->sendInput();', (string)file_get_contents("$app/public/rdp.php"), $hsDeadN);
-file_put_contents("$app/public/rdp-fatal.php", $hsDead);
-$hsDead = $hsRun('hold', null, 'rdp-fatal.php');
-unlink("$app/public/rdp-fatal.php");
-check('session whose process dies of a fatal error: its end audited as that, with the lines left out, and nothing of it left',
-    [$hsDeadN, $hsDead[0], array_map(static fn(array $r): array => [$r['reason'], $r['ok'], $r['clip_missed'] ?? null],
-        MuDesk\Audit::search(['event' => 'rdp_end', 'q' => $hsDead[3]], 0, 5)['rows']), MuDesk\Sessions::info($hsDead[3])],
-    [1, true, [['fatal', false, 1]], null], json_encode($hsDead));
         'clipboard' => false, 'drive' => false, 'printer' => false, 'audio' => false], null);
     [$p, $pp, $port] = $wsStart([], ['> WebSocket::CLOSE_TIME' => '> 0']);
     [$s, $st] = $wsOpen($port);

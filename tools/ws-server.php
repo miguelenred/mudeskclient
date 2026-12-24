@@ -707,7 +707,8 @@ function startGateway(array &$c): void
     global $forking, $codeAt, $backPort;
     $c['sid'] = bin2hex(random_bytes(16));           // (its registration's: see leaveEnded)
     $ctx = ['ip' => (string)($c['server']['REMOTE_ADDR'] ?? ''), 'agent' => (string)($c['server']['HTTP_USER_AGENT'] ?? ''),
-            'shook' => !empty($c['shook']), 'sid' => $c['sid']];   // (its handshake answered already: see gatewayOpening)
+            'shook' => !empty($c['shook']),            // (its handshake answered already: see gatewayOpening)
+            'sid' => $c['sid'], 'from' => $c['peer']];   // (what connected to this service: see Sessions::tunnelsFrom)
     $mem = WebSocket::sessionMemory((string)ini_get('memory_limit'));
     [$c['toProc'], $c['rbuf'], $c['mode']] = [$c['rbuf'], '', $c['kind'] === 'rdg-out' ? 'rdg-http' : 'rdg'];
     if ($forking && codePrint() === $codeAt) {

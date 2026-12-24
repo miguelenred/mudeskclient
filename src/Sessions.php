@@ -293,9 +293,19 @@ final class Sessions
     {
         return array_map(static function (array $s): array {
             $s['shared'] = count((array)($s['shares'] ?? []));   // how many links, never their hashes
-            unset($s['token'], $s['wid'], $s['shares'], $s['end']);
+            unset($s['token'], $s['wid'], $s['shares'], $s['end'], $s['from']);
             return $s;
         }, self::running($uid));
+    }
+
+    /**
+     * The native clients' tunnels that run, each by the connection the WebSocket service was given it on (that one's address
+     * and port, as the service sees them): how the gateway's own HTTPS port tells its live ones (tools/ws-tls.php).
+     * @return array<string, true>
+     */
+    public static function tunnelsFrom(): array
+    {
+        return array_fill_keys(array_column(self::running(), 'from'), true);
     }
 
     /** The running sessions as registered (their token and web session too); stale ones removed. */

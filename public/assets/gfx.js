@@ -17,6 +17,12 @@ export const desktopFits = (w, h) => w <= SIDE_MAX && h <= SIDE_MAX && w * h <= 
 /** Bytes of the page's out-of-order lane that wait in the WebSocket's socket without being waited for: the worker lets them go at once. */
 export const LANE_ROOM = 1 << 16;
 
+/**
+ * Whether the gateway records what the server draws, by a state of its that says `recording`: with record_video, it is made
+ * in the page; the state of a connection made again does not say who records (the same as before it, `was`).
+ */
+export const gatewayRecords = (s, was) => (s.recording && !s.record_by ? was : !!s.recording && !s.record_video);
+
 /** Bytes a piece of sound of n counts as: decoded and played, 50 us whatever its size and 17 to 39 ns more a byte. */
 export const soundCost = (n) => 2048 + n;
 

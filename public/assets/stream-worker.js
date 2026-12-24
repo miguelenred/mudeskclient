@@ -2,12 +2,13 @@
 // Web Worker: reads the session stream and decodes bitmaps off the main thread, so input stays responsive.
 'use strict';
 
-import { AREA_MAX, bitmapUpdate, LANE_ROOM, paletteUpdate, soundCost } from './gfx.js';
+import { AREA_MAX, bitmapUpdate, gatewayRecords, LANE_ROOM, paletteUpdate, soundCost } from './gfx.js';
 import { OrderParser } from './orders.js';
 import { GfxPipeline, OP_PX } from './rdpgfx.js';
 import { CompressedStream } from './bulk.js';
 
 const MAX_FRAME = 1 << 27;                               // 128 MB: twice the largest channel message
+const u32 = (b, p) => (b[p] | (b[p + 1] << 8) | (b[p + 2] << 16) | (b[p + 3] << 24)) >>> 0;   // (little-endian, unsigned)
 const palette = new Uint32Array(256);
 let orders = new OrderParser();
 let ctrl = null, bpp = 16, diag = 0, received = 0, rate = 0;
@@ -262,11 +263,11 @@ async function read(reader) {
       // unsigned (a length read as -5 never moved on: the worker spun for ever) and within the largest frame the gateway
       // sends (a channel message of 64 MB at most): anything else is a broken stream, never a reason to grow the buffer
       const q = p + hs - 5;                              // (the type and the length)
-      const n = (buf[q + 1] | (buf[q + 2] << 8) | (buf[q + 3] << 16) | (buf[q + 4] << 24)) >>> 0;
+      const n = u32(buf, q + 1);
       if (n > MAX_FRAME) throw new Error('stream: frame length ' + n);
       if (len - p < hs + n) break;
       if (play.on && buf[q] !== 0) {                     // (the gateway's "end" has no time of its own)
-        last = (buf[p] | (buf[p + 1] << 8) | (buf[p + 2] << 16) | (buf[p + 3] << 24)) >>> 0;
+        last = u32(buf, p);
         await pace(last);
         play.cur = last;
         if (![3, 6, 7, 13, 32].includes(buf[q])) Object.assign(play, { dirty: true, drawn: last });   // (not the state, a ping or sound)
@@ -274,7 +275,7 @@ async function read(reader) {
       if (play.on && buf[q] === 0 && n === 3 && buf[q + 5] === 101) play.whole = true;   // "end": all of it was read
       if (behind()) await room(reader);
       // (stopped: of what is left, only the session's state, why it ended among it. Before, all that was kept while a dialog
-      // held the page was decoded and given to it at once, up to 128 MB as they came)
+      // held the page was decoded and given to it at once, all of it as it came)
       if (!ctrl.signal.aborted || buf[q] === 3) frame(buf[q], buf.slice(q + 5, q + 5 + n));
       p += hs + n;
     }
@@ -305,12 +306,20 @@ function openWs(url, csrf, body) {
 // With HOLD bytes of the stream waiting to be read (the page held by a window of the browser's, or slower than its server) the
 // server is asked not to draw, as while no window of the session is seen: by the worker itself, since a page held says
 // nothing, out of order, and again with each HOLD_MORE more. Once all of it is read the page is told, and asks for the screen
-// as it is now. say: where a message goes, {url, token} (only the session's own page has it); asked: over HTTP, all those
-// requests answered or failed
-const HOLD = 64 << 20, HOLD_MORE = 16 << 20;
-const hold = { next: HOLD, say: null, asked: null };
+// as it is now. While the gateway records the session, whose recording would stand still, or a guest watches, for whom the
+// server draws all the same, with HOLD_FAR. HOLD_ROOM past either, for what comes until it stops, no more is taken (see
+// wsReader and httpReader). say: where a message goes, {url, token} (only the session's own page has it); quiet: asked, and
+// not all read since; asked: over HTTP, all those requests answered or failed
+const HOLD = 64 << 20, HOLD_FAR = 512 << 20, HOLD_MORE = 16 << 20, HOLD_ROOM = 64 << 20;
+const hold = { next: 0, cut: 0, recorded: false, watched: false, quiet: false, say: null, asked: null };
+/** Where the server is asked and where no more is taken, with `held` waiting: past the limit already, asked now, not cut. */
+function limits(held = 0) {
+  hold.next = Math.max(hold.recorded || hold.watched ? HOLD_FAR : HOLD, held);
+  hold.cut = Math.min(hold.next, HOLD_FAR) + HOLD_ROOM;
+}
 function noDrawing() {
   const body = Uint8Array.of(255, 255, 255, 255, 3, 0);  // (Sessions::OUT_OF_BAND; the message: not seen)
+  hold.quiet = true;
   if (ws) send({ body });
   else hold.asked = Promise.all([hold.asked, fetch(hold.say.url, { method: 'POST', body, cache: 'no-store', headers: { 'X-MuDesk-Token': hold.say.token } }).catch(() => {})]);
 }
@@ -320,36 +329,77 @@ function noDrawing() {
  * all got there after the page's, and the screen stood still until its window was hidden and shown again.
  */
 async function caughtUp() {
-  hold.next = HOLD;
+  hold.quiet = false;
   await Promise.race([hold.asked, new Promise((r) => setTimeout(r, 10000))]);
-  if (hold.next === HOLD) postMessage({ t: 'caught' });
+  if (!hold.quiet) postMessage({ t: 'caught' });
 }
 
-/** What came of the stream and waits to be read ({value, done} or {error}), as a stream reader; `held`: its bytes. */
-function unread() {
-  const chunks = [];
-  let waiting = null;
-  const out = (x) => { if (x.error) throw x.error; return x; };
-  return {
-    held: 0,
-    give(x) {
-      if (waiting) { waiting(x); waiting = null; return; }
-      this.held += x.value?.length ?? 0;
-      chunks.push(x);
-      if (this.held >= hold.next && hold.say) { hold.next = this.held + HOLD_MORE; noDrawing(); }
-    },
-    async read() {
-      if (!chunks.length) return out(await new Promise((r) => { waiting = r; }));
-      const x = chunks.shift();
-      this.held -= x.value?.length ?? 0;
-      if (!this.held && hold.next > HOLD) caughtUp();
-      return out(x);
-    },
-    clear() { chunks.length = this.held = 0; hold.next = HOLD; },
+/** Reads the frames in the stream's bytes as they come, in whatever pieces, and gives each state of the gateway's (3) to say(). */
+function states(say) {
+  const head = new Uint8Array(5), utf8 = new TextDecoder();
+  let n = 0, left = 0, text = null;                      // of the frame under way: its head's bytes, those left of the rest
+  return (b) => {
+    for (let p = 0; p < b.length;) {
+      if (n < 5) {
+        head[n++] = b[p++];
+        if (n < 5) continue;
+        left = u32(head, 1);
+        text = head[0] === 3 ? '' : null;
+      }
+      const k = Math.min(left, b.length - p);
+      if (text !== null) text += utf8.decode(b.subarray(p, p + k), { stream: true });
+      p += k;
+      left -= k;
+      if (left) return;
+      n = 0;
+      if (text !== null) { try { say(JSON.parse(text)); } catch { /* (the page says it, once it gets there) */ } }
+    }
   };
 }
 
-/** The answer's stream, read when read() asks, and on by itself while ahead(true), until MAX_FRAME waits. */
+/**
+ * What came of the stream and waits to be read ({value, done} or {error}), as a stream reader; `held`: what it takes, its
+ * bytes and what each piece takes besides (measured: before, a server's pieces of 20 bytes took 25 times what was counted).
+ * What the gateway says of the session is looked at as it comes, not once what waits before it is read: the limits are
+ * those of the moment.
+ */
+const PIECE = 512;
+function unread() {
+  let chunks = [], at = 0, waiting = null;               // (from `at` on: shift() moved all the others, 0.6 ms each with 200,000)
+  const out = (x) => { if (x.error) throw x.error; return x; };
+  const cost = (x) => (x.value ? x.value.length + PIECE : 0);
+  const state = states((s) => {
+    const { recorded, watched } = hold;
+    if ('recording' in s) hold.recorded = gatewayRecords(s, recorded);
+    if ('viewers' in s || 'watch' in s) hold.watched = !!(s.viewers || s.watch);   // (the owner's page; a guest's own)
+    if (recorded !== hold.recorded || watched !== hold.watched) limits(r.held);
+  });
+  const r = {
+    held: 0,
+    give(x) {
+      if (!waiting) { r.held += cost(x); chunks.push(x); }
+      if (x.value && !play.on) state(x.value);
+      if (waiting) { waiting(x); waiting = null; return; }
+      if (r.held >= hold.next && hold.say) { hold.next = r.held + HOLD_MORE; noDrawing(); }
+    },
+    async read() {
+      if (at === chunks.length) return out(await new Promise((go) => { waiting = go; }));
+      const x = chunks[at];
+      chunks[at++] = null;
+      if (at * 2 >= chunks.length) { chunks = chunks.slice(at); at = 0; }
+      r.held -= cost(x);
+      if (!r.held) {
+        limits();
+        if (hold.quiet) caughtUp();
+      }
+      return out(x);
+    },
+    clear() { chunks.length = at = r.held = 0; hold.quiet = false; limits(); },
+  };
+  return r;
+}
+
+/** The answer's stream, read when read() asks, and on by itself while ahead(true), until hold.cut waits. */
 function httpReader(body) {
   const r = unread();
   let on = false, asked = null, going = null;
@@ -358,7 +408,7 @@ function httpReader(body) {
     read() { if (!r.held) next(); return r.read(); },
     ahead(yes) {
       on = yes;
-      if (on) going ??= (async () => { while (on && r.held <= MAX_FRAME && !(await next()).done); })().then(() => { going = null; });
+      if (on) going ??= (async () => { while (on && r.held <= hold.cut && !(await next()).done); })().then(() => { going = null; });
     },
   };
 }
@@ -371,14 +421,13 @@ function wsReader(s) {
   const r = Object.assign(unread(), { refusal: null, got: false }), give = (x) => r.give(x);
   s.onmessage = (e) => {
     if (typeof e.data === 'string') { try { r.refusal = JSON.parse(e.data); } catch { r.refusal = {}; } give({ done: true }); return; }
-    if (r.held > MAX_FRAME) return;                      // (closing)
     r.got = true;
     give({ value: new Uint8Array(e.data), done: false });
-    // a WebSocket cannot be told to wait: more than MAX_FRAME not read yet (the page far behind, see FLOW_MAX, and a server
+    // a WebSocket cannot be told to wait: more than hold.cut not read yet (the page far behind, see FLOW_MAX, and a server
     // that goes on, see HOLD), and it is closed, as a network cut (connected again, the screen as it is now). Before, it all
     // stayed here, without end
-    if (r.held > MAX_FRAME) {
-      postMessage({ t: 'log', msg: 'stream: 128 MB waiting to be drawn' });
+    if (r.held > hold.cut) {
+      postMessage({ t: 'log', msg: `stream: ${hold.cut >> 20} MB waiting to be drawn` });
       r.clear();
       s.close();
       give({ done: true });
@@ -423,7 +472,8 @@ onmessage = async ({ data }) => {
   }
   ctrl = new AbortController();
   Object.assign(watch, { ms: 0, data: Date.now(), ping: 0, armed: false, stalled: 0 });
-  Object.assign(hold, { next: HOLD, say: null, asked: null });
+  Object.assign(hold, { recorded: false, watched: false, quiet: false, say: null, asked: null });
+  limits();
   rate ||= setInterval(() => postMessage({ t: 'bytes', n: received, at: Date.now() }), 1000);   // for the quality indicator
   let err = null, end, reason;
   try {

@@ -2,7 +2,7 @@
 // RDP session in the browser: receives frames from rdp.php, draws them on a canvas and sends input back.
 'use strict';
 
-import { boundsOf, desktopFits, grow, isTextCursor, LANE_ROOM, newCanvas, noBox, pngOf, pointerDecode } from './gfx.js';
+import { boundsOf, desktopFits, gatewayRecords, grow, isTextCursor, LANE_ROOM, newCanvas, noBox, pngOf, pointerDecode } from './gfx.js';
 import { SCANCODES, ev, typedText } from './keymap.js';
 import { GfxSurfaces } from './gfxsurfaces.js';
 import { bitmapImage, drawBitmap, drawPattern, drawRop, drawText, glyphPath } from './orders.js';
@@ -669,7 +669,7 @@ export class RdpSession {
         this.recorder = new PageRecorder({ session: this, gen: s.record_video, send: (m) => this.#sendRec(m), sound: !!(this.audio || this.mic) });
         this.recorder.start();
       }
-      this.gwRecords = !!s.recording && !this.recorder && !this.guest;
+      this.gwRecords = gatewayRecords(s, this.gwRecords) && !this.guest;
     }
     if ('touch' in s) {                                // multitouch ready (or suspended, or gone): the fingers go as touch
       this.touchOn = !!s.touch && navigator.maxTouchPoints > 0 && !this.replay && !(this.guest && this.guest.mode !== 'control');

@@ -468,6 +468,16 @@ const patBlt = [0x01, 0x0f, ...i16(1), ...i16(2), ...i16(3), ...i16(4)];   // no
   await new Promise((r) => setTimeout(r, 50));
   eq('stream worker: with 64 MB of the stream waiting over HTTP too, the server asked not to draw; all read, the page told, once the last of those requests is over', [before, ...new Set(asks), ...early, caught()],
     [2, 'https://gateway.test/rdp.php?a=send&sid=s1|tk|255,255,255,255,3,0', 0, 0, 1]);
+  // (while the gateway records the session, 512 MB before it is asked, and read on up to 576; before, its recording stood still)
+  const policy = await flood('policy', null, [...start, frame(3, [...Buffer.from('{"recording":true,"record_by":"policy"}')]), ...fills(5), ...Array(40).fill(frame(6, new Uint8Array(16 << 20)))]), stream2 = globalThis.fetch;
+  const asked = [];
+  globalThis.fetch = (u, o) => (/a=send/.test(u) ? (asked.push(policy.left()), Promise.resolve({ ok: true })) : stream2(u, o));
+  globalThis.onmessage({ data: { cmd: 'token', token: 'tk', url: 'https://gateway.test/rdp.php?a=send&sid=s1' } });
+  for (let i = 0; i < 100 && policy.left() !== 4; i++) await policy.wait(100);
+  const recorded = [await policy.wait(300), policy.left(), asked.join()];
+  globalThis.onmessage({ data: { cmd: 'stop' } });
+  await policy.wait(1000);
+  eq('stream worker: with the gateway recording, the server asked not to draw with 512 MB waiting over HTTP too, and 576 kept at most', recorded, ['waiting', 4, '8,7,6,5,4']);
   // (more than that; back for a moment, still far behind, and held again; and another dialog once the page got to what it
   // had: read on again, 8 more, what they take to look at counted too)
   const lots = Array(20).fill(frame(6, new Uint8Array(16 << 20))), full = await flood('full', null, [...start, ...fills(5), ...lots, ...fills(6), ...lots]);

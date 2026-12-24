@@ -811,9 +811,6 @@ const leftHeld = (ev) => ev.filter((e) => e === 'mouse:9000').length > ev.filter
     await tick(); await tick();
     const s7 = sockets.at(-1), n7 = s7.sent.length, out = () => s7.sent.slice(n7).map((m) => (typeof m === 'string' ? m : [...m].join()));
     globalThis.onmessage({ data: { cmd: 'token', token: 'tk', url: 'https://gateway.test/rdp.php?a=send&sid=s1' } });
-    s7.onmessage({ data: size6.buffer.slice() });
-    for (let i = 0; i < 200; i++) s7.onmessage({ data: tile.slice().buffer });
-    await tick();
     const chunk7 = new Uint8Array(16 << 20);             // (a keep-alive of 16 MB: nothing to draw)
     chunk7[0] = 6; new DataView(chunk7.buffer).setUint32(1, chunk7.length - 5, true);
     const said = [];
@@ -831,7 +828,52 @@ const leftHeld = (ev) => ev.filter((e) => e === 'mouse:9000').length > ev.filter
   const few7 = await hold7(3), many7 = await hold7(6, true), deaf7 = await hold7(12);   // (the first piece already with the reader; the 1 of each: the token)
   check('worker: with 64 MB unread the server asked not to draw, again with each 16 MB more, the input going on; all read, the page told',
     JSON.stringify([few7, many7]) === JSON.stringify([[1, 1, 1, '0,0,0,0,1,7', '', false, 1, 0], [1, 1, 1, 1, 2, 3, '0,0,0,0,1,7', '255,255,255,255,3,0', false, 1, 1, 2]])
-      && deaf7.slice(0, 10).join() === '1,1,1,1,2,3,4,5,6,7' && deaf7.slice(-2).join() === '3,0', JSON.stringify({ few7, many7, deaf7 }));
+      && deaf7.slice(0, 9).join() === '1,1,1,1,2,3,4,5,6' && deaf7.slice(-2).join() === '3,0', JSON.stringify({ few7, many7, deaf7 }));
+  // ... while the gateway records the session, or a guest watches, with 512 MB, and closed past 576 (before, its recording stood
+  // still with 64, and with a guest it was closed at 128): by what the gateway says as it comes, however it is cut in
+  // messages, not once what waits before it is read; one made in the page does not count (nor once connected again), nor what the server writes in a
+  // picture; a guest who leaves with more than 64 MB waiting: asked at once, not closed, and never past 576 whoever comes and
+  // goes. Pieces of 20 bytes count by what they take. (The same 16 MB given again and again: none of it is really held)
+  const far8 = async (...steps) => {
+    posted.length = 0;
+    const w8 = wsStart();
+    await tick(); await tick();
+    const s8 = sockets.at(-1), asked = () => s8.sent.filter((m) => typeof m !== 'string' && m[4] === 3 && m[5] === 0).length, said = [];
+    globalThis.onmessage({ data: { cmd: 'token', token: 'tk', url: 'https://gateway.test/rdp.php?a=send&sid=s1' } });
+    s8.onmessage({ data: size6.buffer.slice() });        // (the reader has this one; what comes after it, all at once, waits)
+    const of = (type, d) => { const f = new Uint8Array(5 + d.length); f[0] = type; new DataView(f.buffer).setUint32(1, d.length, true); f.set(d, 5); return f; };
+    const mb16 = of(6, new Uint8Array((16 << 20) - 5));
+    for (const x of steps) {                             // [type, text, cut in two at]: a frame; n: that many pieces of 16 MB; [n, 20]: of 20 bytes
+      const a0 = asked(), [most, piece] = typeof x === 'number' ? [x, mb16] : [x[0], of(6, new Uint8Array(15))];
+      if (typeof x[1] === 'string') {
+        const [type, text, cut = 0] = x, f = of(type, new TextEncoder().encode(text));
+        for (const part of cut ? [f.slice(0, cut), f.slice(cut)] : [f]) s8.onmessage({ data: part.buffer });
+        if (asked() > a0) said.push('asked');
+        continue;
+      }
+      let n = 0, first = 0;                              // pieces given until closed; the one the server was first asked at
+      while (n < most && s8.readyState !== 3) { s8.onmessage({ data: piece.buffer }); n++; first ||= asked() > a0 ? n : 0; }
+      said.push([n, first]);
+    }
+    said.push(s8.readyState === 3 ? posted.filter((m) => m.t === 'log').map((m) => parseInt(m.msg.slice(8), 10)).join() : 'open');
+    globalThis.onmessage({ data: { cmd: 'stop' } });
+    await Promise.race([w8, new Promise((r) => setTimeout(r, 1000))]);
+    return said;
+  };
+  const policy = [3, '{"recording":true,"record_by":"policy"}'], come = [3, '{"viewers":1,"area":[]}'], gone = [3, '{"viewers":0}'];
+  const inPage = [3, '{"recording":true,"record_by":"owner","record_video":1}'], again = [3, '{"connected":true,"recording":true}'];
+  const far = {
+    none: await far8(99), recorded: await far8(policy, again, 99), page: await far8(inPage, again, 99),
+    ended: await far8(policy, [3, '{"recording":false,"record_error":"record_failed"}'], 99), guest: await far8(come, 99),
+    comes: await far8(6, [...come, 3], 99), cut: await far8(6, [...come, 9], 99), leaves: await far8(come, 20, gone, 99),
+    forged: await far8([1, '\0\0\0' + String.fromCharCode(3, 12, 0, 0, 0) + '{"viewers":1}'], [8, '{"viewers":1}'], 99),
+    small: await far8([150000, 20]), turns: await far8(come, 30, ...Array(20).fill([gone, 1, come, 1]).flat()),
+  };
+  const far0 = { none: [[8, 4], '128'], recorded: [[36, 32], '576'], page: [[8, 4], '128'], ended: [[8, 4], '128'], guest: [[36, 32], '576'],
+    comes: [[6, 4], [30, 26], '576'], cut: [[6, 4], [30, 26], '576'], leaves: [[20, 0], 'asked', [4, 1], '384'], forged: [[8, 4], '128'],
+    small: [[150000, 126145], 'open'] };
+  check('worker: recorded by the gateway, or with a guest watching: the server asked not to draw with 512 MB, closed past 576; what the gateway says taken as it comes',
+    Object.entries(far0).every(([k, v]) => JSON.stringify(far[k]) === JSON.stringify(v)) && far.turns.at(-1) === '576' && far.turns.slice(0, -1).reduce((n, x) => n + (x[0] | 0), 0) === 36, JSON.stringify(far));
   delete globalThis.WebSocket;
   check('worker: through the WebSocket service the request first, the frames as over HTTP (also cut across messages), the token and the input on it, the end as over HTTP; refused before the frames: said; a service that does not open: HTTP at once; one closed before its first frame: HTTP that time; stopped while it opens: nothing goes on',
     JSON.stringify(viaWs) === JSON.stringify(['wss://gateway.test/ws', '{"csrf":"k","body":{"c":"c1","sid":"s1"}}', '{"token":"tk"}', '0,0,0,0,1,0', 'transport,frame,end', 3, null, undefined])

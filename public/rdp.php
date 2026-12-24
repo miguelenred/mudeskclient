@@ -408,7 +408,7 @@ $cleanup = static function () use (&$cleaned, &$drive, &$rec, &$recEnd, $sess, $
     }
 };
 // a fatal error (memory, time limit) skips finally: the session files, clipboard files and print jobs stayed on disk
-register_shutdown_function(static function () use (&$cleaned, $cleanup, $audit, $started): void {
+register_shutdown_function(static function () use (&$cleaned, $cleanup, $audit, $started, $sess): void {
     if (!$cleaned) {
         ini_set('memory_limit', (string)(memory_get_usage() + (16 << 20)));   // the memory of the failed request is still held
         try {

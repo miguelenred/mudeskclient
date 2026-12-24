@@ -16925,7 +16925,7 @@ $hsCrt = openssl_csr_sign(openssl_csr_new(['CN' => 'hostile.test'], $hsKey, ['co
 openssl_x509_export($hsCrt, $hsC);
 openssl_pkey_export($hsKey, $hsK, null, ['config' => $cnf]);
 file_put_contents($hsPem, $hsC . $hsK);
-$hsRun = static function (string $mode, ?callable $then) use ($hsPem, $nul, $wu, $wport, $wsid, $wcsrf): array {   // [what the page was told, what $then gave, the server's lines]
+$hsRun = static function (string $mode, ?callable $then, string $page = 'rdp.php') use ($hsPem, $nul, $wu, $wport, $wsid, $wcsrf): array {   // [what the page was told, what $then gave, the server's lines]
     $srv  = proc_open([PHP_BINARY, __DIR__ . '/fixtures/hostile_server.php', $mode, $hsPem, '90'], [1 => ['pipe', 'w'], 2 => ['file', $nul, 'w']], $pipes);
     $conn = MuDesk\Connections::save($wu['id'], ['host' => '127.0.0.1', 'port' => (int)trim((string)fgets($pipes[1])), 'security' => 'tls', 'user' => 'ana',
         'clipboard' => false, 'drive' => true, 'printer' => false, 'audio' => false], null);
@@ -16990,7 +16990,7 @@ $hcRun  = static function (array $more) use ($hcConn, $hsPem, $wport, $wsid, $wc
     $sid  = bin2hex(random_bytes(16));
     $body = json_encode(['c' => $hcConn['id'], 'sid' => $sid, 'w' => 800, 'h' => 600, 'trust' => openssl_x509_fingerprint((string)file_get_contents($hsPem), 'sha256')] + $more);
     $s    = fsockopen('127.0.0.1', $wport, $en, $es, 5);
-    fwrite($s, "POST /rdp.php?a=stream HTTP/1.0\r\nHost: 127.0.0.1\r\nUser-Agent: test\r\nCookie: MUDESKSID=$wsid\r\nX-CSRF: $wcsrf\r\n"
+    fwrite($s, "POST /$page?a=stream HTTP/1.0\r\nHost: 127.0.0.1\r\nUser-Agent: test\r\nCookie: MUDESKSID=$wsid\r\nX-CSRF: $wcsrf\r\n"
         . "Content-Type: application/json\r\nContent-Length: " . strlen($body) . "\r\n\r\n$body");
     stream_set_timeout($s, 60);
     $buf = (string)stream_get_contents($s);                                     // (until its session ends: the server ends it)
@@ -17020,6 +17020,19 @@ check('session with a hostile computer that copies over and over and ends the se
 $slRun = static function (bool $takes, bool $again = false) use ($hsPem, $nul, $tmp, $wu, $wcsrf, $wsStart, $wsEnd, $wsOpen, $wsSend): array {
     $srv  = proc_open([PHP_BINARY, __DIR__ . '/fixtures/hostile_server.php', 'draw', $hsPem, '90'], [1 => ['pipe', 'w'], 2 => ['file', $nul, 'w']], $pipes);
     $conn = MuDesk\Connections::save($wu['id'], ['host' => '127.0.0.1', 'port' => (int)trim((string)fgets($pipes[1])), 'security' => 'tls', 'user' => 'ana',
+// one whose process dies of a fatal error (here its memory run out once connected, in a copy of rdp.php): its end audited
+// all the same, said as that, with how many lines were left out, and nothing of it stays registered
+$hourLeft(60);
+$hsDead = str_replace('        $due = $client->sendInput();', '        $sess->counted = new Counted("", [], ["clip_hour" => intdiv(time(), 3600), "clip_lines" => 2000, "clip_cut" => 1]);'
+    . ' $sess->counted->audit("clip", "clip_late", ["sid" => $sid], []); $full = str_repeat("x", 1 << 40);' . "\n"
+    . '        $due = $client->sendInput();', (string)file_get_contents("$app/public/rdp.php"), $hsDeadN);
+file_put_contents("$app/public/rdp-fatal.php", $hsDead);
+$hsDead = $hsRun('hold', null, 'rdp-fatal.php');
+unlink("$app/public/rdp-fatal.php");
+check('session whose process dies of a fatal error: its end audited as that, with the lines left out, and nothing of it left',
+    [$hsDeadN, $hsDead[0], array_map(static fn(array $r): array => [$r['reason'], $r['ok'], $r['clip_missed'] ?? null],
+        MuDesk\Audit::search(['event' => 'rdp_end', 'q' => $hsDead[3]], 0, 5)['rows']), MuDesk\Sessions::info($hsDead[3])],
+    [1, true, [['fatal', false, 1]], null], json_encode($hsDead));
         'clipboard' => false, 'drive' => false, 'printer' => false, 'audio' => false], null);
     [$p, $pp, $port] = $wsStart([], ['> WebSocket::CLOSE_TIME' => '> 0']);
     [$s, $st] = $wsOpen($port);

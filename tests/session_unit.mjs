@@ -57,7 +57,7 @@ class El {
   addEventListener(t, f) { (this.l[t] ||= []).push(f); }
   fire(t, e = {}) { e.target ??= this; e.preventDefault ??= () => { e.prevented = true; }; (this.l[t] || []).forEach((f) => f(e)); return e; }
   getBoundingClientRect() { return { left: 0, top: 0, width: this.width, height: this.height }; }
-  getContext() { return this.ctx ||= new Proxy({ calls: [] }, { get: (o, k) => (k in o ? o[k] : (...a) => o.calls.push([k, ...a])) }); }
+  getContext() { return this.ctx ||= new Proxy({ calls: [], canvas: this }, { get: (o, k) => (k in o ? o[k] : (...a) => o.calls.push([k, ...a])) }); }
   focus() { this.focused = true; }
   blur() { if (this.focused) { this.focused = false; this.fire('blur'); } }
   setPointerCapture() {}
@@ -92,10 +92,10 @@ class Pixels {
     for (let j = 0; j < h; j++) d.set(this.px.subarray((y + j) * this.width + x, (y + j) * this.width + x + w), j * w);
     return { width: w, height: h, data: new Uint8ClampedArray(d.buffer) };
   }
-  putImageData(img, x, y) {
+  putImageData(img, x, y, dx = 0, dy = 0, dw = img.w ?? img.width, dh = img.h ?? img.height) {
     this.calls.push('putImageData');
-    const d = new Uint32Array(img.data.buffer);
-    for (let j = 0; j < img.height; j++) this.px.set(d.subarray(j * img.width, (j + 1) * img.width), (y + j) * this.width + x);
+    const d = new Uint32Array(img.data.buffer), w = img.w ?? img.width;
+    for (let j = dy; j < dy + dh; j++) this.px.set(d.subarray(j * w + dx, j * w + dx + dw), (y + j) * this.width + x + dx);
   }
   drawImage(b, sx, sy, w, h, x, y) {
     this.calls.push('drawImage');
@@ -412,8 +412,9 @@ const leftHeld = (ev) => ev.filter((e) => e === 'mouse:9000').length > ev.filter
   s.sctx = ctx;
   wk.onmessage({ data: { t: 'op', cmd: { op: 'cache', id: 1, idx: 5, w: 2, h: 2, px: new Uint32Array(4).fill(0xff0000ff) } } });
   wk.onmessage({ data: { t: 'op', cmd: { op: 'mem', id: 1, idx: 5, x: 10, y: 10, w: 2, h: 2, sx: 0, sy: 0, rop: 0xcc } } });
-  const draw = ctx.calls.find(([k]) => k === 'drawImage');
-  check('orders: a cached bitmap is stored and MemBlt draws it', !ctx.calls.some(([k]) => k === 'fillRect') && draw && draw[2] === 0 && draw[6] === 10,
+  wk.onmessage({ data: { t: 'op', cmd: { op: 'mem', id: 1, idx: 5, x: 10, y: 10, w: 2, h: 2, sx: 0, sy: 0, rop: 0xcc } } });
+  const put = ctx.calls.find(([k]) => k === 'putImageData'), draw = ctx.calls.find(([k]) => k === 'drawImage');   // (the first time, and the next ones)
+  check('orders: a cached bitmap is stored and MemBlt draws it', !ctx.calls.some(([k]) => k === 'fillRect') && put?.slice(2).join() === '10,10,0,0,2,2' && draw && draw[2] === 0 && draw[6] === 10,
     JSON.stringify(ctx.calls.map(([k]) => k)));
 }
 { // other ROPs than the plain copy go pixel by pixel within the bounds: MemBlt SRCAND, PatBlt PATINVERT with a pattern
@@ -2427,8 +2428,8 @@ const cutWatch = (s) => {
   check('the console\'s lines and the new pointers of a second within limits, said once', lines.join() === '51,1' && made === 1250, JSON.stringify({ lines, made }));
 }
 {
-  // cached bitmaps kept as they came, made into a canvas when first drawn: 1,000 cached, none drawn, made none (before,
-  // each at once: 65,535 canvases an update); drawn, each made once. Glyphs made into paths at once, 8 million bits a
+  // cached bitmaps kept as they came, made into a canvas when drawn again: 1,000 cached, none drawn, made none (before,
+  // each at once: 65,535 canvases an update); drawn three times, made once. Glyphs made into paths at once, 8 million bits a
   // second at most: one 2 KB glyph's cell defined again 1,000 times made 488 (before, all: 65 million rectangles of paths
   // an update), the rest left out, said once, its cell emptied (its text draws without it)
   const { s, wk } = await session();
@@ -2444,7 +2445,7 @@ const cutWatch = (s) => {
   wk.onmessage({ data: { t: 'ops', cmds } });
   const idle = [paths, canvases];
   const text = (key) => ({ op: 'text', color: 0, glyphs: [key, 0, 0, key, 8, 0], x: 0, y: 0, w: 16, h: 8 }), mem = { op: 'mem', id: 1, idx: 3, x: 0, y: 0, w: 2, h: 2, sx: 0, sy: 0, rop: 0xcc };
-  wk.onmessage({ data: { t: 'ops', cmds: [text(5), mem, text(5), mem] } });
+  wk.onmessage({ data: { t: 'ops', cmds: [text(5), mem, text(5), mem, mem] } });
   const fills = () => s.sctx.calls.filter(([k]) => k === 'fill').length;
   const drawn = [paths, canvases, fills(), s.sctx.calls.filter(([k]) => k === 'drawImage').length];
   paths = 0;
@@ -2456,27 +2457,65 @@ const cutWatch = (s) => {
   document.createElement = ce;
   console.warn = warn0;
   s.stop();
-  check('drawing orders: cached bitmaps made when first drawn, once; glyphs 8 million bits a second at most',
+  check('drawing orders: a cached bitmap\'s canvas made when it is drawn again, once; glyphs 8 million bits a second at most',
     JSON.stringify([idle, drawn, big]) === '[[1,0],[1,1,4,2],[488,1,0]]', JSON.stringify({ idle, drawn, big }));
 }
 {
-  // cached bitmaps made into canvases, 4,096 a second at most: 5,000 different ones drawn in one update made 4,096, the
-  // rest left out and said once (before, each its canvas at once, as many as a server sent)
+  // no legitimate drawing left out: a whole picture of four 4K screens in bitmaps of 64 x 64 (8,100), all new, all drawn, and no
+  // canvas made (before, 4,096 a second at most, the rest not drawn: two 1440p screens with a console each already sent 5,676);
+  // 3,000 drawn three times each: all of them, the canvases with half of the second's work at most. A hostile server's: 65,535
+  // of 1 x 1 in an update, three times each, end with their second of work, said once; 200 of 1024 x 1024 drawn a pixel at a
+  // time, whose canvases take 60 ms each, 7 made at most
+  const run = async (n, side, times, size = side) => {
+    const { s, wk } = await session();
+    s.sctx = Object.assign(new El(), { width: 7680, height: 4320 }).getContext();
+    const ce = document.createElement, warn0 = console.warn, warned = [];
+    let canvases = 0;
+    document.createElement = (t) => { canvases++; return ce(t); };
+    console.warn = (m) => warned.push(String(m));
+    const px = new Uint32Array(side * side), cmds = [];
+    for (let i = 0; i < n; i++) cmds.push({ op: 'cache', id: i >> 12, idx: i & 4095, w: side, h: side, px });
+    for (let k = 0; k < times; k++) for (let i = 0; i < n; i++) cmds.push({ op: 'mem', id: i >> 12, idx: i & 4095, x: i % 120 * 64, y: (i / 120 | 0) % 67 * 64, w: size, h: size, sx: 0, sy: 0, rop: 0xcc });
+    wk.onmessage({ data: { t: 'ops', cmds } });
+    const drawn = s.sctx.calls.filter(([k]) => k === 'drawImage' || k === 'putImageData').length;
+    document.createElement = ce;
+    console.warn = warn0;
+    s.stop();
+    return [drawn, canvases, warned.filter((m) => /past 150 desktops/.test(m)).length];
+  };
+  const whole = await run(8100, 64, 1), often = await run(3000, 32, 3), tiny = await run(65535, 1, 3), wide = await run(200, 1024, 3, 1);
+  check('drawing orders: every new cached bitmap drawn, however many, and drawn again; a hostile server\'s within their second of work, said once',
+    whole.join() === '8100,0,0' && often[0] === 9000 && often[1] > 0 && often[1] <= 2000 && often[2] === 0
+      && tiny[0] <= 100000 && tiny[1] <= 2000 && tiny[2] === 1 && wide[0] === 600 && wide[1] === 7, JSON.stringify({ whole, often, tiny, wide }));
+}
+{
+  // a cached bitmap gives the same pixels as it came (the first time) and from its canvas (from the second on), from a point of
+  // it, within the bounds, the screen and itself; another ROP too, on what there is
   const { s, wk } = await session();
-  s.sctx = new El().getContext();
-  const ce = document.createElement, warn0 = console.warn, warned = [];
-  let canvases = 0;
-  document.createElement = (t) => { canvases++; return ce(t); };
-  console.warn = (m) => warned.push(String(m));
-  const cmds = [];
-  for (let i = 0; i < 5000; i++) cmds.push({ op: 'cache', id: i >> 12, idx: i & 4095, w: 1, h: 1, px: new Uint32Array(1) }, { op: 'mem', id: i >> 12, idx: i & 4095, x: 0, y: 0, w: 1, h: 1, sx: 0, sy: 0, rop: 0xcc });
-  wk.onmessage({ data: { t: 'ops', cmds } });
-  const drawn = s.sctx.calls.filter(([k]) => k === 'drawImage').length;
+  const ce = document.createElement, B = [8, 6], W = 20, H = 16, op = (cmd) => wk.onmessage({ data: { t: 'op', cmd } });
+  document.createElement = () => ({ getContext() { return this.p ||= new Pixels(this.width, this.height, 0); }, get px() { return this.p.px; } });
+  const px = Uint32Array.from({ length: B[0] * B[1] }, (_, i) => (0xff000000 | (i + 1) * 0x010305) >>> 0), bad = [];
+  let made = 0;
+  for (const [x, y, w, h, sx, sy, clip, rop] of [[3, 2, 8, 6, 0, 0, null, 0xcc], [3, 2, 4, 3, 2, 1, null, 0xcc], [3, 2, 8, 6, 0, 0, { l: 5, t: 3, r: 8, b: 5 }, 0xcc],
+    [2, 9, 6, 5, 1, 1, { l: 0, t: 0, r: 4, b: 30 }, 0xcc], [16, 12, 8, 6, 0, 0, null, 0xcc], [1, 1, 12, 12, 2, 2, null, 0xcc], [-3, -2, 8, 6, 0, 0, null, 0xcc],
+    [4, 4, 8, 6, 0, 0, { l: 6, t: 5, r: 9, b: 7 }, 0x66], [4, 4, 5, 4, 2, 1, null, 0x88]]) {
+    op({ op: 'cache', id: 1, idx: 5, w: B[0], h: B[1], px });
+    const back = 0xff336699, c = clip || { l: 0, t: 0, r: W, b: H }, mix = (a, b) => ((rop === 0xcc ? a : rop === 0x66 ? a ^ b : a & b) | 0xff000000) >>> 0;
+    const want = Array.from({ length: W * H }, (_, i) => {
+      const X = i % W, Y = i / W | 0, u = X - x + sx, v = Y - y + sy;
+      return X >= x && X < x + w && Y >= y && Y < y + h && X >= c.l && X <= c.r && Y >= c.t && Y <= c.b && u >= 0 && v >= 0 && u < B[0] && v < B[1] ? mix(px[v * B[0] + u], back) : back;
+    }).join();
+    // (the double's drawImage does not clip: from the canvas only what needs no clip)
+    for (const again of !clip && x >= 0 && x + w <= W && w <= B[0] || rop !== 0xcc ? [0, 1, 2] : [0]) {
+      s.sctx = new Pixels(W, H, back);
+      op({ op: 'mem', id: 1, idx: 5, x, y, w, h, sx, sy, rop, ...(clip ? { clip } : {}) });
+      if (s.sctx.px.join() !== want) bad.push([x, y, w, h, sx, sy, rop, again].join());
+      if (s.sctx.calls.includes('drawImage')) made++;
+    }
+  }
   document.createElement = ce;
-  console.warn = warn0;
   s.stop();
-  check('drawing orders: 4,096 cached bitmaps made a second at most, the rest left out, said once',
-    canvases === 4096 && drawn === 4096 && warned.filter((m) => /past 150 desktops/.test(m)).length === 1, JSON.stringify({ canvases, drawn, warned }));
+  check('drawing orders: a cached bitmap drawn as it came and from its canvas, the same pixels', bad.length === 0 && made === 4, JSON.stringify({ bad, made }));
 }
 
 {

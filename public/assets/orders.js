@@ -102,19 +102,43 @@ export function rop3(o, dst, src, x0, y0, w, h) {
   }
 }
 
-/**
- * Main thread: a 'mem' (with its cached bitmap b, a canvas) or 'pattern' operation of another ROP than the plain copy, pixel
- * by pixel on its rectangle clipped to the bounds, the canvas and the bitmap (putImageData ignores the canvas clip).
- */
-export function drawRop(ctx, o, b) {
+// A cached bitmap is drawn from what its 'cache' order brought ({op, w, h, px}) or from a canvas made of it (see RdpSession#bitmap)
+const asCame = (b) => b.op === 'cache';
+/** A cached bitmap as it came, as an ImageData. */
+export const bitmapImage = (b) => new ImageData(new Uint8ClampedArray(b.px.buffer, b.px.byteOffset, b.px.byteLength), b.w, b.h);
+
+/** The rectangle of a 'mem' or 'pattern' operation within its bounds, the canvas and its bitmap (putImageData ignores the canvas clip). */
+function within(ctx, o, b) {
   let x0 = Math.max(o.x, 0), y0 = Math.max(o.y, 0), x1 = Math.min(o.x + o.w, ctx.canvas.width), y1 = Math.min(o.y + o.h, ctx.canvas.height);
   if (o.clip) { x0 = Math.max(x0, o.clip.l); y0 = Math.max(y0, o.clip.t); x1 = Math.min(x1, o.clip.r + 1); y1 = Math.min(y1, o.clip.b + 1); }
-  if (b) { x0 = Math.max(x0, o.x - o.sx); y0 = Math.max(y0, o.y - o.sy); x1 = Math.min(x1, o.x - o.sx + b.width); y1 = Math.min(y1, o.y - o.sy + b.height); }
-  const w = x1 - x0, h = y1 - y0;
+  if (b) {
+    const [bw, bh] = asCame(b) ? [b.w, b.h] : [b.width, b.height];
+    x0 = Math.max(x0, o.x - o.sx); y0 = Math.max(y0, o.y - o.sy); x1 = Math.min(x1, o.x - o.sx + bw); y1 = Math.min(y1, o.y - o.sy + bh);
+  }
+  return [x0, y0, x1 - x0, y1 - y0];
+}
+
+/** Main thread: the plain copy of a 'mem' operation from its cached bitmap b, its canvas or as it came. */
+export function drawBitmap(ctx, o, b) {
+  if (!asCame(b)) { ctx.drawImage(b, o.sx, o.sy, o.w, o.h, o.x, o.y, o.w, o.h); return; }
+  const [x, y, w, h] = within(ctx, o, b), dx = o.x - o.sx, dy = o.y - o.sy;
+  if (w > 0 && h > 0) ctx.putImageData(bitmapImage(b), dx, dy, x - dx, y - dy, w, h);
+}
+
+/** The pixels of a rectangle of a cached bitmap, 0xAABBGGRR words. */
+function pixelsOf(b, x, y, w, h) {
+  if (!asCame(b)) return new Uint32Array(b.getContext('2d').getImageData(x, y, w, h).data.buffer);
+  const px = new Uint32Array(w * h);
+  for (let i = 0, at = y * b.w + x; i < h; i++, at += b.w) px.set(b.px.subarray(at, at + w), i * w);
+  return px;
+}
+
+/** Main thread: a 'mem' (with its cached bitmap b) or 'pattern' operation of another ROP than the plain copy, pixel by pixel. */
+export function drawRop(ctx, o, b) {
+  const [x0, y0, w, h] = within(ctx, o, b);
   if (w <= 0 || h <= 0) return;
   const img = ctx.getImageData(x0, y0, w, h);
-  const src = b && new Uint32Array(b.getContext('2d').getImageData(x0 - o.x + o.sx, y0 - o.y + o.sy, w, h).data.buffer);
-  rop3(o, new Uint32Array(img.data.buffer), src, x0, y0, w, h);
+  rop3(o, new Uint32Array(img.data.buffer), b && pixelsOf(b, x0 - o.x + o.sx, y0 - o.y + o.sy, w, h), x0, y0, w, h);
   ctx.putImageData(img, x0, y0);
 }
 

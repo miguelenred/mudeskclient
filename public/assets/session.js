@@ -5,7 +5,7 @@
 import { boundsOf, desktopFits, grow, isTextCursor, LANE_ROOM, newCanvas, noBox, pngOf, pointerDecode } from './gfx.js';
 import { SCANCODES, ev, typedText } from './keymap.js';
 import { GfxSurfaces } from './gfxsurfaces.js';
-import { drawPattern, drawRop, drawText, glyphPath } from './orders.js';
+import { bitmapImage, drawBitmap, drawPattern, drawRop, drawText, glyphPath } from './orders.js';
 import { PageRecorder, REC, REC_FAILED, REC_LAST } from './pagerec.js';
 
 const FATAL = new Set(['app_not_opened', 'auth_failed', 'password_expired', 'account_locked', 'account_disabled', 'account_restricted',
@@ -95,18 +95,20 @@ const GUEST_MSG = new Set([MSG.INPUT, MSG.TEXT, MSG.PASTE, MSG.TOUCH]);   // wha
 const SC = { minimize: 0xF020, maximize: 0xF030, restore: 0xF120, close: 0xF060 };   // RemoteApp window commands (SC_*)
 const DIAG_MAX = 300;                                    // browser notes per session in diagnostic mode
 // what the server's data may make this page do in a second, at most (RdpSession#may). In desktops: px, the pixels drawn; rop,
-// those of pixel-by-pixel ROPs (a whole getImageData and putImageData each). built: cached bitmaps made into canvases; bits:
-// of the glyphs made into paths (every cell offered, filled whole, is about 2 million); runs: of pixels, of the text's
-// glyphs, and 10 more each (a letter has some 11 in the fonts of consoles and windows: 950,000 letters, or 14 whole 4K
-// screens of a console); work: microseconds, by WORK; sound: bytes decoded, by soundCost (a session's, 1 million at
-// most as it sounds), and taped, those of a recording made in the page; logs: lines
-const MOST = { px: 150, rop: 20, built: 4096, bits: 8e6, runs: 2e7, work: 1e6, sound: 8e6, taped: 8e6, logs: 50 };
+// those of pixel-by-pixel ROPs (a whole getImageData and putImageData each). bits: of the glyphs made into paths (every
+// cell offered, filled whole, is about 2 million); runs: of pixels, of the text's glyphs, and 10 more each (a letter has
+// some 11 in the fonts of consoles and windows: 950,000 letters, or 14 whole 4K screens of a console); work: microseconds,
+// by WORK; sound: bytes decoded, by soundCost (a session's, 1 million at most as it sounds), and taped, those of a
+// recording made in the page; logs: lines
+const MOST = { px: 150, rop: 20, bits: 8e6, runs: 2e7, work: 1e6, sound: 8e6, taped: 8e6, logs: 50 };
 const NOT_DRAWN = new Set(['sound', 'taped', 'logs']);   // (of those, nothing is missing in the picture)
-const LEFT = { px: 'drawing: orders past 150 desktops, 4,096 new bitmaps or their 1 s of work', rop: 'drawing: ROP operations past 20 desktops',
+const LEFT = { px: 'drawing: orders past 150 desktops or their 1 s of work', rop: 'drawing: ROP operations past 20 desktops',
   bits: 'drawing: glyphs past 8 million bits', runs: 'drawing: text past 20 million runs', sound: 'sound past 8 million bytes', taped: 'sound past 8 million bytes', logs: 'messages past 50' };
 // what each order takes whatever its size, in microseconds, measured on a slow computer (2 cores, both busy): orders of one
 // pixel, or of none, went uncounted (65,535 pattern brushes of 1 x 1 in an update of 65 KB: 9 s of the page)
-const WORK = { fill: 4, invert: 4, copy: 12, mem: 10, pattern: 15, text: 5, rect: 5, window: 15, desktop: 15, pointer: 800 };
+// made: a cached bitmap's canvas, and 1 more for each MADE_PX of its pixels (1 x 1 to 64 x 64: 150 to 250; 1024 x 1024: 62,000)
+const WORK = { fill: 4, invert: 4, copy: 12, mem: 10, made: 250, pattern: 15, text: 5, rect: 5, window: 15, desktop: 15, pointer: 800 };
+const MADE_PX = 16;
 const RAIL_RECTS = 1024;                                 // visible parts of a RemoteApp's windows, one by one, at most (then each window's whole)
 const REC_BACKLOG = 256 << 20;                           // bytes of a recording made in the page waiting to go, at most (measured at 1080p: 118 minutes of a still screen, 19 of text that moves, 12 of a video)
 const CAM_QUEUE = 30;                                    // the camera's H.264 pictures waiting to go at most (about a second)
@@ -303,7 +305,7 @@ export class RdpSession {
     // autoShift, cmd: a new connection's computer has no key held, so a Shift still held is pressed there again by the next
     // key's own state, see #syncShift: kept, Shift+Arrow went as Arrow)
     Object.assign(this, { sid: null, token: null, viaWs: false, seq: 0, inflight: 0, gen: (this.gen || 0) + 1, outbox: [], events: [], move: null, ack: null, ackOwed: false,
-      locks: -1, inView: true, disp: false, ended: null, again: 0, down: new Set(), autoShift: false, cmd: null, bcache: new Map(), braw: new Map(), gcache: new Map(),
+      locks: -1, inView: true, disp: false, ended: null, again: 0, down: new Set(), autoShift: false, cmd: null, bcache: new Map(), gcache: new Map(),
       lane: newLane(), lateSize: null });
     if (this.rail) {                                     // the server sends its windows again
       clearTimeout(this.rail.closing);
@@ -604,7 +606,7 @@ export class RdpSession {
       case 17: this.folder?.onRequest(d); break;
       case 14:                                           // connected again for a guest: everything is drawn anew
         this.#newGfx();
-        Object.assign(this, { bcache: new Map(), braw: new Map(), gcache: new Map(), ack: null });
+        Object.assign(this, { bcache: new Map(), gcache: new Map(), ack: null });
         this.cam?.stop();                                // (the camera and its pictures of before: asked for again if still used)
         this.folder?.reset();                            // (the folder announced again by the gateway: its files opened anew)
         this.#laneDrop();                                // (answers to the connection before: no longer waited for)
@@ -934,10 +936,10 @@ export class RdpSession {
   }
 
   #order(o) {
-    if (o.op === 'cache') { const key = o.id * 65536 + o.idx; this.braw.set(key, o); this.bcache.delete(key); return; }
-    // a glyph made into its path within a budget (#glyph), a cached bitmap kept as it came (braw) and made into a canvas
-    // when first drawn (#bitmap). Before, both made at once, unbudgeted: one cell defined again and again with a 2 KB glyph
-    // made 65 million rectangles of paths an update, 65,535 bitmaps as many canvases, none of them ever drawn
+    // a glyph made into its path within a budget (#glyph), a cached bitmap kept as it came (#bitmap). Before, a path and a
+    // canvas made at once, unbudgeted: one cell defined again and again with a 2 KB glyph made 65 million rectangles of paths
+    // an update, 65,535 bitmaps as many canvases, none of them ever drawn
+    if (o.op === 'cache') { const key = o.id * 65536 + o.idx; if (o.w && o.h) this.bcache.set(key, o); else this.bcache.delete(key); return; }
     if (o.op === 'glyph') { this.#glyph(o); return; }
     if (!this.#may('work', WORK[o.op] ?? WORK.fill)) return;
     if (o.op === 'window' || o.op === 'desktop') { this.#railOrder(o); return; }
@@ -949,8 +951,8 @@ export class RdpSession {
     try {
     if (o.op === 'copy') this.#selfCopy(o.sx, o.sy, o.w, o.h, o.x, o.y);
     else if (o.op === 'mem') {
-      const b = this.#bitmap(o.id * 65536 + o.idx);
-      if (b && o.rop === 0xcc) c.drawImage(b, o.sx, o.sy, o.w, o.h, o.x, o.y, o.w, o.h);
+      const b = this.#bitmap(o.id * 65536 + o.idx, o.rop === 0xcc);
+      if (b && o.rop === 0xcc) drawBitmap(c, o, b);
       else if (b && this.#may('rop', this.#area(o))) drawRop(c, o, b);    // SRCAND, SRCPAINT, SRCINVERT...: pixel by pixel
     }
     else if (o.op === 'pattern') { if (o.rop === 0xf0) drawPattern(c, o); else if (this.#may('rop', this.#area(o))) drawRop(c, o); }
@@ -1186,7 +1188,7 @@ export class RdpSession {
   #second(ms) {
     const b = this.spent, at = this.replay ? ms : performance.now();
     if (at === undefined || (at >= b.at && at - b.at < 1000)) return;   // (before: played again from an earlier point)
-    Object.assign(b, { at, over: false, px: 0, rop: 0, built: 0, bits: 0, runs: 0, work: 0, sound: 0, taped: 0, logs: 0, most: { ...MOST, px: 0, rop: 0 } });
+    Object.assign(b, { at, over: false, px: 0, rop: 0, bits: 0, runs: 0, work: 0, sound: 0, taped: 0, logs: 0, most: { ...MOST, px: 0, rop: 0 } });
     this.#desk();
     if (this.lateSize) this.#resize(...this.lateSize);
   }
@@ -1236,17 +1238,22 @@ export class RdpSession {
     else this.gcache.delete(o.key);
   }
 
-  /** Cached bitmap key's canvas for MemBlt, made from the bitmap as it came (braw) at its first use. */
-  #bitmap(key) {
-    const b = this.bcache.get(key);
-    if (b) return b;
-    const raw = this.braw.get(key);
-    if (!raw) return undefined;
-    if (!this.#may('built')) return undefined;
-    const c = newCanvas(raw.w, raw.h);
-    c.getContext('2d').putImageData(new ImageData(new Uint8ClampedArray(raw.px.buffer, raw.px.byteOffset, raw.px.byteLength), raw.w, raw.h), 0, 0);
+  /**
+   * Cached bitmap key for a MemBlt (plain: its copy): as it came the first time, drawn straight from its pixels (most are
+   * drawn once, and a canvas takes 20 times as long to make as they to draw), then as a canvas, made with half of the second's
+   * work at most: past it, as it came again, so none is ever left out for it. Before, a canvas for each, 4,096 a second at
+   * most, and the rest not drawn: two 1440p screens with a console each reached 5,676, and a whole picture of two 4K ones is
+   * 4,050 of 64 x 64.
+   */
+  #bitmap(key, plain) {
+    const b = this.bcache.get(key), s = this.spent;
+    if (!plain || b?.op !== 'cache') return b;
+    const cost = WORK.made + b.w * b.h / MADE_PX;
+    if (!b.drawn || s.work + cost > s.most.work / 2) { b.drawn = true; return b; }
+    s.work += cost;
+    const c = newCanvas(b.w, b.h);
+    c.getContext('2d').putImageData(bitmapImage(b), 0, 0);
     this.bcache.set(key, c);
-    this.braw.delete(key);
     return c;
   }
 

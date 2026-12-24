@@ -266,9 +266,96 @@ final class Http
      */
     public static int $serviceBuffers = 0;
 
-    /** Whether the browser left: the web server says so, or, for the WebSocket service, its standard input closed. */
+    /**
+     * (A session, set by rdp.php) Why it ends without its page asking, or null: asked while its browser does not take what is
+     * written to it (see held()), told whether it took any of it since the last time: its registration touched then. Null
+     * again once its end was carried out.
+     */
+    public static ?\Closure $over = null;
+    /** Why the session ended while it waited for its browser. */
+    public static ?string $ended = null;
+    private static int $heldAt = 0;                  // when $over was last asked
+    private static array $heldSaw = [];              // ... in which write, and the bytes of it taken then
+    private static string $rest = '';                // what was not written when it ended: first with the next
+
+    /**
+     * While the browser does not take what is written to it, in a write that began at $since (hrtime), $at bytes of it taken:
+     * $over asked once it waited a second, and each second then. False once the session ended: the write is left, what it has
+     * not taken kept, the session's end is carried out at once (its computer let go, audited, its registration removed) and
+     * then what was kept goes to the browser, before why it ended, for as long as it takes it. Before, a session held in the
+     * write looked at nothing: a minute later it was taken for dead, counted in no limit and its files removed, a slow
+     * network's too, and no end (an administrator's, a sign-out's) was carried out for as long as its browser took a little
+     * now and then.
+     */
+    public static function held(int $since, int $at): bool
+    {
+        $now = hrtime(true);
+        if (self::$over !== null && self::$ended === null && $now - max($since, self::$heldAt) >= 1000000000) {
+            $took          = self::$heldSaw !== [$since, $at];
+            self::$heldAt  = $now;
+            self::$heldSaw = [$since, $at];
+            try {
+                self::$ended = (self::$over)($took);
+            } catch (\Throwable $e) {                // (called from an output buffer, which nothing may be thrown out of)
+                error_log('MuDeskClient: ' . $e);
+                self::$ended = 'internal';
+            }
+        }
+        return !self::ending();
+    }
+
+    /** Whether the session ended while it waited for its browser and its end is still to be carried out: nothing is written now. */
+    public static function ending(): bool
+    {
+        return self::$over !== null && self::$ended !== null;
+    }
+
+    /**
+     * $b of a session to its browser, through $to (its connection, or the WebSocket service's) as it takes it, after what was
+     * kept. Its end come meanwhile, what is left is kept: no failure. False, and nothing kept: $to is gone, or $still, asked
+     * too while it waits, given the bytes taken so far, gives up.
+     *
+     * @param resource                 $to
+     * @param \Closure(int): bool|null $still
+     */
+    public static function write(mixed $to, string $b, ?\Closure $still = null): bool
+    {
+        self::$rest .= $b;
+        $since       = hrtime(true);
+        if (self::ending() || WebSocket::write($to, self::$rest, static fn(int $at): bool => ($still === null || $still($at)) && self::held($since, $at)) || self::ending()) {
+            return true;
+        }
+        self::$rest = '';
+        return false;
+    }
+
+    /**
+     * A session's frames to its browser. Through the WebSocket service at once, as one message (write() there); over HTTP,
+     * where PHP itself waits, in pieces, held() looked at between them.
+     */
+    public static function send(string $b): void
+    {
+        if (self::$serviceIn !== null) {
+            echo $b;
+            return;
+        }
+        self::$rest .= $b;
+        $since       = hrtime(true);
+        for ($at = 0, $len = strlen(self::$rest); $at < $len && self::held($since, $at); $at += 65536) {
+            echo $len <= 65536 ? self::$rest : substr(self::$rest, $at, 65536);
+        }
+        self::$rest = $at < $len ? substr(self::$rest, $at) : '';
+    }
+
+    /**
+     * Whether the browser left: the web server says so, or, for the WebSocket service, its standard input closed; or the
+     * session ended while it waited for it (ending()).
+     */
     public static function aborted(): bool
     {
+        if (self::ending()) {
+            return true;
+        }
         if (self::$serviceIn === null) {
             return connection_aborted() !== 0;
         }

@@ -350,7 +350,7 @@ $emit    = static function (int $type, string $payload) use (&$out, &$outV, &$wa
 };
 $flush   = static function () use (&$out, &$outV, &$watched, $sess): bool {
     if ($out !== '') {
-        echo $out;
+        Http::send($out);
         $out = '';
     }
     flush();
@@ -358,7 +358,7 @@ $flush   = static function () use (&$out, &$outV, &$watched, $sess): bool {
         $sess->toViewers($outV);
         $outV = '';
     }
-    return !Http::aborted();                  // (the browser left: the web server says so, or the WebSocket service)
+    return !Http::aborted();                  // (the browser left, or the session ended while it waited for it: Http::$ended)
 };
 $status = static function (array $s) use ($emit, $flush): void {
     $emit(Client::F_STATUS, json_encode($s));
@@ -406,6 +406,7 @@ $cleanup = static function () use (&$cleaned, &$drive, &$rec, &$recEnd, $counts,
         Files::charge($user['id'], -$clipBytes($sid));         // the clipboard files and print jobs go with the session
         $sess->close($counts());                             // (for the page's next session)
         Files::remove(Cliprdr::tmpDir($sid));
+        Http::$over = null;                                   // (its end carried out: what its browser had not taken goes to it)
     }
 };
 // a fatal error (memory, time limit) skips finally: the session files, clipboard files and print jobs stayed on disk
@@ -600,6 +601,29 @@ $accepted = [];
 // why a message 5 (the user closed it) or 9 (ended: by an administrator, a sign-out, the same browser's next connection) ends it
 $endOf    = static fn(string $m): string => ord($m[0] ?? "\0") === 5 ? 'user'
     : (in_array(substr($m, 1), ['signed_out', 'replaced'], true) ? substr($m, 1) : 'killed');
+// why the session ends without its page asking, or null: looked at every 15 s, and each second while its browser does not
+// take what is written to it (Http::held; $took: whether it took any of it since the last look. One that takes nothing gives
+// its place back after a minute, as one that left without a word)
+Http::$over = $over = static function (bool $took = true) use ($sess, $user, $conn, $started, $endsAt, $endOf): ?string {
+    if (!$sess->heartbeat($took)) {           // its file removed as stale (the worker was held over a minute): ended, the
+        return 'stale';                       // page connects again (no input reached it any more)
+    }
+    if ($sess->ending() !== null) {
+        return $endOf($sess->ending());
+    }
+    // the account removed or disabled (also if the message that ends it was lost): the session ends. Not a new password:
+    // every change ends the remote sessions that must end (Sessions::killUser), while an own change keeps those of the web
+    // session that made it; comparing the session version here ended those too.
+    $u = Users::get($user['id']);
+    // (and the web session's 12 hours: before, only a request of its browser ended it, and one that asked nothing more kept
+    // the session open)
+    if ($u === null || !$u['enabled'] || time() >= $endsAt) {
+        return 'signed_out';
+    }
+    // an administrator's connection deleted, or no longer given to this user: its session ends (as its tunnels of native
+    // clients do; before, it went on for hours). Never for one only changed
+    return Connections::isManaged((string)$conn['id']) && Connections::get($user['id'], (string)$conn['id'], $started) === null ? 'killed' : null;
+};
 // the session's messages while it connects (Transport::$waiting): its end at once, the others kept for the main loop (8 MB
 // of them at most; past that they wait where they are). Before, read only once connected: an administrator's end, a
 // disabled account's, waited through a wake-on-LAN (two minutes) and the sign-in, the password still sent to Windows.
@@ -767,7 +791,7 @@ Transport::$waiting = static function () use ($emit, $flush, $sess, $keep): void
     $sess->heartbeat();
     $emit(6, '');
     if (!$flush()) {
-        throw new ProtocolException('Browser closed during the connection', 'browser_closed');
+        throw new ProtocolException('Browser closed during the connection', Http::$ended ?? 'browser_closed');
     }
     $keep();                                  // (an end asked for meanwhile: now, not once connected)
 };
@@ -1130,7 +1154,7 @@ try {
             break;
         }
         if (!$flush()) {                         // the frames go out first: the history catches up after the input
-            $reason = 'browser_closed';
+            $reason = Http::$ended ?? 'browser_closed';
             break;
         }
         $pointer = null;
@@ -1341,8 +1365,8 @@ try {
             $lastPing = microtime(true);
         }
         if ($now - $lastBeat >= 15) {
-            if (!$sess->heartbeat()) {           // its file removed as stale (the worker was held over a minute): ended,
-                $reason = 'stale';                // the page connects again (no input reached it any more)
+            if (($why = $over()) !== null) {
+                $reason = $why;
                 break;
             }
             $lastBeat = $now;
@@ -1369,29 +1393,13 @@ try {
                 Sessions::report($sid, ['mem' => memory_get_usage(), 'mem_peak' => memory_get_peak_usage()]);
                 $lastMem = $now;
             }
-            // the account removed or disabled (also if the message that ends it was lost): the session ends. Not a new
-            // password: every change ends the remote sessions that must end (Sessions::killUser), while an own change keeps
-            // those of the web session that made it; comparing the session version here ended those too.
-            $u = Users::get($user['id']);
-            // (and the web session's 12 hours: before, only a request of its browser ended it, and one that asked nothing more
-            // kept the session open)
-            if ($u === null || !$u['enabled'] || $now >= $endsAt) {
-                $reason = 'signed_out';
-                break;
-            }
-            // an administrator's connection deleted, or no longer given to this user: its session ends (as its tunnels of
-            // native clients do; before, it went on for hours). Never for one only changed
-            if (Connections::isManaged((string)$conn['id']) && Connections::get($user['id'], (string)$conn['id'], $started) === null) {
-                $reason = 'killed';
-                break;
-            }
         }
         if ($idle > 0 && $now - $lastIn > $idle) {
             $reason = 'idle';
             break;
         }
         if (!$flush()) {
-            $reason = 'browser_closed';
+            $reason = Http::$ended ?? 'browser_closed';
             break;
         }
     }

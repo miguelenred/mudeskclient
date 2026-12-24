@@ -20,8 +20,9 @@ final class WebSocket
     public const WAITING    = 0.5;           // share of a process's connections that may be open without having said whose they are
     public const TEXT_MAX   = 1024;          // bytes of a text message once the session is open (its input token)
     public const STALL_TAKE = 65536;         // bytes a client that took nothing must take for its time to start again (a trickle does not)
-    public const CLOSE_TIME = 5;             // seconds a closing connection has to take its last bytes
+    public const CLOSE_TIME = 5;             // seconds a closing connection has to close its side, once its last bytes went
     public const DRAIN_MAX  = 16 << 20;      // bytes read and dropped from it meanwhile, at most
+    private const WRITE_MAX = 1 << 20;       // bytes written at once
     /** In a session's process: true once the service told it to end (see endOnStop); rdp.php's end then says 'stopped'. */
     public static bool $stopped = false;
 
@@ -202,6 +203,49 @@ final class WebSocket
         $l = trim($limit);
         $n = (int)$l * match (strtoupper(substr($l, -1))) { 'G' => 1 << 30, 'M' => 1 << 20, 'K' => 1 << 10, default => 1 };
         return $n <= 0 ? 1 << 30 : max(8 << 20, intdiv($n - $used - (16 << 20), 3));
+    }
+
+    /**
+     * $b written to $to, a connection or a pipe that does not wait, as it takes it (what a session sends its browser, a tunnel
+     * its client). Each time it takes nothing it is waited for, a second at most, then $waiting is asked, given the bytes it
+     * took so far: false gives up, and $b is left with those it did not take ('' once it took them all). False too once $to
+     * is gone; nothing more may go to it then (a frame may be cut).
+     *
+     * @param resource            $to
+     * @param \Closure(int): bool $waiting
+     */
+    public static function write(mixed $to, string &$b, \Closure $waiting): bool
+    {
+        for ($at = 0, $len = strlen($b); $at < $len; $at += $n) {
+            $n = @fwrite($to, $at === 0 && $len <= self::WRITE_MAX ? $b : substr($b, $at, self::WRITE_MAX));
+            if ($n === false || ($n === 0 && feof($to))) {
+                return false;
+            }
+            if ($n === 0) {
+                $r = $e = null;
+                $w = [$to];
+                @stream_select($r, $w, $e, 1) === false && usleep(50000);
+                if (!$waiting($at)) {
+                    $b = substr($b, $at);
+                    return false;
+                }
+            }
+        }
+        $b = '';
+        return true;
+    }
+
+    /**
+     * A client took $n bytes more of what waits for it ($all: all of them): its time ($since, when it began; $took, what it
+     * took since) begins again at STALL_TAKE bytes, or with nothing left. Any byte did before, and a client that took one now
+     * and then held its connection, and the session or tunnel behind it, for ever.
+     */
+    public static function took(int $n, bool $all, float $now, ?float &$since, int &$took): void
+    {
+        $took += $n;
+        if ($all || $took >= self::STALL_TAKE) {
+            [$since, $took] = [$now, 0];
+        }
     }
 
     /**

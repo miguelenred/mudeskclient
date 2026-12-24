@@ -541,14 +541,14 @@ final class Sessions
     }
 
     /**
-     * The session is still registered (touched as alive); false once its file is gone (removed as stale: not made again). An
-     * end written in it (see kill) is read by the next read(), as its message.
+     * The session is still registered (touched as alive, unless $touch says no); false once its file is gone (removed as
+     * stale: not made again). An end written in it (see kill) is read by the next read(), as its message.
      */
-    public function heartbeat(): bool
+    public function heartbeat(bool $touch = true): bool
     {
         $f = self::file($this->sid, 'json');
         clearstatcache(true, $f);
-        if (!is_file($f) || !@touch($f)) {
+        if (!is_file($f) || ($touch && !@touch($f))) {
             return false;
         }
         $why = self::info($this->sid)['end'] ?? null;

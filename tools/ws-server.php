@@ -56,8 +56,7 @@ const BACKS_MAX = 64;                // (Windows) connections back from sessions
 const BACK_SAY = 1.0;                // (Windows) seconds one has to say its token
 const READ_MAX = 1 << 20;            // bytes read or written at once
 const WRITE_STALL = 90;              // seconds a browser may take nothing of what waits for it before it is taken as gone
-const RDG_WRITE_STALL = 40;          // and a native client through the gateway (less than a session's registration lives:
-                                     // its tunnel, held writing to it meanwhile, never reads as gone while it is there)
+                                     // (a native client of the gateway: RdGateway::WRITE_STALL)
 const FRAMES_TURN = 256;             // frames of one connection read each turn of the loop (the rest at the next ones)
 const CHUNKS_TURN = 1000;            // (the gateway's older transport) chunks of one client's read each turn of the loop
 const PRE_FRAMES = 32;               // frames a page may send before its session's request (it sends that first)
@@ -1412,13 +1411,12 @@ function waitsBack(array $c): bool
     return WIN_DIRECT && $c['proc'] === 'spawned' && $c['pipes'] === null && $c['kind'] === null;
 }
 
-/** Frames that end the connection: nothing more is sent after them, and it is left once they went (or CLOSE_TIME passed). */
+/** Frames that end the connection: nothing more is sent after them, and it is left once they went (CLOSE_TIME later, unless it closes first) or when it does not take them (WRITE_STALL). */
 function closeWith(array &$c, string $frames): void
 {
     if (!$c['closing']) {
-        $c['out']      .= $c['kind'] === 'rdg-out' ? "0\r\n\r\n" : $frames;   // (the older transport: no frames, the end of its chunks)
-        $c['closing']   = true;
-        $c['closingAt'] = time();
+        $c['out']    .= $c['kind'] === 'rdg-out' ? "0\r\n\r\n" : $frames;   // (the older transport: no frames, the end of its chunks)
+        $c['closing'] = true;
         // (what it sent is not read any more: before, kept until it left)
         [$c['buf'], $c['frag'], $c['ibuf'], $c['rbuf']] = ['', null, '', ''];
     }
@@ -1642,7 +1640,7 @@ for (;;) {
             }
             unset($waiting);                                // (no copy of what they said left for a forked session: see forgetService)
             $conns[get_resource_id($s)] = ['sock' => $s, 'peer' => (string)$peer, 'buf' => '', 'up' => false, 'frag' => null, 'since' => $now,
-                'out' => '', 'outAt' => 0, 'proved' => !$shard, 'closing' => false, 'closingAt' => null, 'server' => [], 'proc' => null, 'pid' => null, 'pipes' => null,
+                'out' => '', 'outAt' => 0, 'proved' => !$shard, 'closing' => false, 'shutAt' => 0, 'server' => [], 'proc' => null, 'pid' => null, 'pipes' => null,
                 'mode' => null, 'text' => '', 'sid' => '', 'token' => '', 'verified' => false, 'left' => null, 'req' => '', 'back' => '', 'asked' => 0,
                 'shut' => false, 'drained' => 0, 'kind' => null, 'rbuf' => '', 'toProc' => '', 'toAt' => 0, 'pong' => null, 'stall' => null, 'took' => 0, 'pre' => 0, 'preBytes' => 0,
                 'cid' => '', 'in' => null, 'paired' => false, 'ibuf' => '', 'ichunked' => false, 'ileft' => 0, 'ichunk' => -1, 'iend' => false, 'imore' => false,
@@ -1985,33 +1983,29 @@ for (;;) {
             if ($left > 0 && !sendFrom($c['sock'], $c['out'], $c['outAt'])) {
                 leave($c);
             } elseif ($left > 0 && ($took = $left - (strlen($c['out']) - $c['outAt'])) > 0) {
-                // (it takes what it is sent: STALL_TAKE bytes since the last time, or all that waited. Before, any byte
-                // did, and a client that took one now and then held its connection, and the session or tunnel behind it,
-                // for ever)
-                $c['took'] += $took;
-                if ($c['took'] >= WebSocket::STALL_TAKE || $c['out'] === '') {
-                    [$c['stall'], $c['took']] = [$now, 0];
-                }
+                WebSocket::took($took, $c['out'] === '', $now, $c['stall'], $c['took']);
             }
         }
         // a browser that takes nothing for WRITE_STALL seconds while frames wait for it: gone (a computer that went to sleep,
         // a network that dropped without a word), as a web server ends a response nobody reads. Before, it held what waited
         // for it, up to 8 MB, until the system gave up on the connection: hours
-        if ($c['sock'] !== null && !$c['closing']) {
+        if ($c['sock'] !== null) {
             if ($c['out'] === '') {
                 [$c['stall'], $c['took']] = [null, 0];
-            } elseif (($c['stall'] ??= $now) < $now - ($c['kind'] === 'rdg' || $c['kind'] === 'rdg-out' ? RDG_WRITE_STALL : WRITE_STALL)) {
+            } elseif (($c['stall'] ??= $now) < $now - ($c['kind'] === 'rdg' || $c['kind'] === 'rdg-out' ? \MuDesk\RdGateway::WRITE_STALL : WRITE_STALL)) {
                 leave($c);
             }
         }
         // a closing connection: once its last frames went, only its sending side is closed, and what the browser still sends
         // is read and dropped until it closes too (or CLOSE_TIME, or DRAIN_MAX bytes). Before, it was closed at once with
-        // that unread: the system then resets the connection, and the browser could lose the close frame it had been sent
+        // that unread: the system then resets the connection, and the browser could lose the close frame it had been sent.
+        // Until they went, WRITE_STALL as for any other: before, CLOSE_TIME in all, and a slow network's browser, cut with
+        // up to 2 MB left, was not told why its session ended
         if ($c['sock'] !== null && $c['closing'] && $c['out'] === '' && !$c['shut']) {
             @stream_socket_shutdown($c['sock'], STREAM_SHUT_WR);
-            $c['shut'] = true;
+            [$c['shut'], $c['shutAt']] = [true, $now];
         }
-        if ($c['sock'] !== null && $c['closing'] && ($now - (int)$c['closingAt'] > WebSocket::CLOSE_TIME || $c['drained'] > WebSocket::DRAIN_MAX)) {
+        if ($c['sock'] !== null && (($c['shut'] && $now - $c['shutAt'] > WebSocket::CLOSE_TIME) || $c['drained'] > WebSocket::DRAIN_MAX)) {
             leave($c);
         }
         // a session holding its browser itself (see startSession, backFor): whether the browser left, looked at each second

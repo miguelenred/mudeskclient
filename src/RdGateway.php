@@ -74,6 +74,9 @@ final class RdGateway
     // 8.1's client behind IIS sent its IN 21 to 36 seconds after its OUT, whose answer the web server held some 10 seconds.
     // Before, PRE_TIME from the OUT's answer: the OUT was closed first, and that client never connected
     public const PAIR_TIME = 60;
+    public const WRITE_STALL = 40;                   // seconds a client may take nothing of what waits for it before it is taken as gone
+                                                     // (less than a session's registration lives: its tunnel, held writing to
+                                                     // it meanwhile, never reads as gone while it is there)
     // native clients' connections of one address (an IPv6 one: its /64) not told yet whose they are, at once: in the WebSocket
     // service (the older transport's sign-ins apart) and in the gateway's own HTTPS port (all of them). Room for an office's
     // that open at the same moment, two each with the older transport. Before, 10: twenty at once, and most were refused
@@ -972,25 +975,19 @@ final class RdGateway
         $to !== null && stream_set_blocking($to, false);
         // (while its client does not take it, $over is looked at. Before, held in the write: with a slow client its
         // registration went stale in a minute, not counted nor listed any more, and no end nor revocation reached it)
-        $out  = static function (string $b) use (&$to, &$sent, &$over): void {
+        $waiting = static function () use (&$over): bool {
+            if ($over !== null && ($why = $over()) !== null) {
+                self::$stop = $why;
+            }
+            return self::$stop === '';
+        };
+        $out  = static function (string $b) use (&$to, &$sent, $waiting): void {
             if ($to === null) {
                 echo $b;
                 flush();
             }
-            for ($at = 0, $len = $to ? strlen($b) : 0; $at < $len; $at += $n) {
-                $n = @fwrite($to, $at === 0 ? $b : substr($b, $at));
-                if ($n === 0 && !feof($to)) {
-                    $r = $e = null;
-                    $w = [$to];
-                    @stream_select($r, $w, $e, 1) === false && usleep(50000);
-                    if ($over !== null && ($why = $over()) !== null) {
-                        self::$stop = $why;
-                    }
-                }
-                if (!$n && (self::$stop !== '' || $n === false || feof($to))) {
-                    $to = false;                       // (it ends, or the service is gone: nothing after a packet cut)
-                    break;
-                }
+            if ($to && !WebSocket::write($to, $b, $waiting)) {
+                $to = false;                           // (it ends, or the service is gone: nothing after a packet cut)
             }
             $sent > 0 && $sent = microtime(true);
         };

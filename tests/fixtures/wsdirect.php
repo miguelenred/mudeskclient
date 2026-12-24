@@ -98,12 +98,34 @@ switch ($argv[1] ?? '') {
         break;
     case 'stall':                                    // a browser that takes nothing for $writeStall seconds: gone, and said so
         ini_set('memory_limit', '1G');               // (its 64 MB made, then written at once: past PHP's default 128 MB)
-        WsDirect::$writeStall = 1;
+        WsDirect::$writeStall = 3;                   // ($over told so meanwhile: something taken at first, then nothing)
+        $took        = [];
+        Http::$over  = static function (bool $some) use (&$took): ?string {
+            $took[] = $some;
+            return null;
+        };
         WsDirect::take($sock, '', '', 'sid');
         $t = microtime(true);
         echo "\0" . str_repeat('z', 64 << 20);       // (more than the connection's buffers take)
-        $res = [microtime(true) - $t >= 0.9 && microtime(true) - $t < 30, Http::serviceRead(), Http::$serviceEnded];   // (Windows takes in several megabytes first)
+        $res = [microtime(true) - $t >= 2.9 && microtime(true) - $t < 30, Http::serviceRead(), Http::$serviceEnded, [$took[0] ?? null, end($took)]];   // (Windows takes in several megabytes first)
         ob_end_flush();
+        break;
+    case 'ended':                                    // the session ended while the browser (another process) takes nothing: the write
+        ini_set('memory_limit', '1G');               // left at once; its end carried out, what it had not taken goes to it, then why
+        $kid = proc_open([PHP_BINARY, '-r', '$s = stream_socket_client($argv[1]); fgets(STDIN); $h = hash_init("sha256");
+            while (($d = (string)fread($s, 65536)) !== "") { hash_update($h, $d); } echo hash_final($h);', stream_socket_get_name($srv, false)],
+            [['pipe', 'r'], ['pipe', 'w'], ['file', PHP_OS_FAMILY === 'Windows' ? 'NUL' : '/dev/null', 'w']], $pipes);
+        WsDirect::take(stream_socket_accept($srv), '', '', 'sid');
+        Http::$over = static fn(): ?string => 'killed';
+        $big = "\0" . random_bytes(24 << 20);        // (more than the connection's buffers take)
+        $t   = microtime(true);
+        echo $big;
+        $res = [microtime(true) - $t < 30, Http::$ended, Http::aborted(), Http::serviceRead()];
+        Http::$over = null;
+        fwrite($pipes[0], "\n");
+        echo 'why';
+        ob_end_flush();
+        $res[] = stream_get_contents($pipes[1]) === hash('sha256', "\x82\x7F" . pack('J', strlen($big)) . $big . "\x82\x03why\x88\x02\x03\xE8");
         break;
     case 'gone':                                     // the browser left: said so; what is written then neither waits nor warns
         WsDirect::take($sock, '', '', 'sid');

@@ -2127,14 +2127,24 @@ check('WebSocket frames: a client\'s close answered with its code if it may send
         pack('n', 1005), pack('n', 1006), pack('n', 1015), pack('n', 999), pack('n', 2000), pack('n', 5000), pack('n', 1000) . "\xff\xfe"]),
     ['8800', '880203e8', '880203e9', '88020fa0', '880203f5', '880203ea', '880203ea', '880203ea', '880203ea', '880203ea', '880203ea', '880203ea', '880203ef']);
 unset($wsRead, $wsHello, $wsTo, $wsFrag, $wsToGot);
+// the time a client has to take what waits for it (the service, a session with its browser's connection, the gateway's own
+// HTTPS port): it begins again with 64 KB taken since, or all of it, never with a byte now and then
+[$tkSince, $tkTook, $tkGot] = [10.0, 0, []];
+foreach ([[1, false, 20], [65534, false, 30], [1, false, 40], [5, false, 50], [1, true, 60]] as [$tkN, $tkAll, $tkNow]) {
+    MuDesk\WebSocket::took($tkN, $tkAll, $tkNow, $tkSince, $tkTook);
+    $tkGot[] = [$tkSince, $tkTook];
+}
+check('WebSocket, a client that takes slowly what waits for it: its time begins again with 64 KB taken, or all of it, not with a byte now and then',
+    $tkGot, [[10.0, 1], [10.0, 65535], [40.0, 0], [40.0, 5], [60.0, 0]]);
+unset($tkSince, $tkTook, $tkGot, $tkN, $tkAll, $tkNow);
 // a session holding its browser's connection itself (MuDesk\WsDirect; each case in a PHP of its own, its state static:
 // tests/fixtures/wsdirect.php): its frames out as binary messages, a refusal before them as one text message, then the
 // close; the browser's input taken only after its token, a wrong token closed with 1008, a larger text message with 1009,
 // what a browser never sends with 1002; a ping answered; its close answered, nothing written after it; what the service
-// had not sent yet first, the frames it had read taken; a browser that takes nothing let go after WRITE_STALL, one that
-// left seen (and writing to it neither waits nor warns)
+// had not sent yet first, the frames it had read taken; a browser that takes nothing let go after WRITE_STALL, the write to it
+// left at once when its session ends; one that left seen (and writing to it neither waits nor warns)
 $wsdGot = [];
-foreach (['frames', 'refusal', 'input', 'token', 'ping', 'close', 'bigtext', 'unmasked', 'pending', 'stall', 'gone'] as $wsdCase) {
+foreach (['frames', 'refusal', 'input', 'token', 'ping', 'close', 'bigtext', 'unmasked', 'pending', 'stall', 'ended', 'gone'] as $wsdCase) {
     $wsdP = proc_open([PHP_BINARY, __DIR__ . '/fixtures/wsdirect.php', $wsdCase], [1 => ['file', PHP_OS_FAMILY === 'Windows' ? 'NUL' : '/dev/null', 'w'], 2 => ['pipe', 'w']], $wsdPipes);
     $wsdGot[$wsdCase] = json_decode((string)stream_get_contents($wsdPipes[2]), true) ?? $wsdCase;
     fclose($wsdPipes[2]);
@@ -2143,8 +2153,42 @@ foreach (['frames', 'refusal', 'input', 'token', 'ping', 'close', 'bigtext', 'un
 check('WebSocket, a session holding its browser\'s connection itself: its frames and refusal, the browser\'s input after its token only, its limits and close, what the service left it, a browser that takes nothing or left', $wsdGot, [
     'frames' => [2, true, 2, 70000, [8, 1000], 1], 'refusal' => [[1, '{"error":"csrf"}'], [8, 1000]], 'input' => [true, 0], 'token' => [false, true, [8, 1008]],
     'ping' => [true, [10, 'hi']], 'close' => [false, true, [8, 1001], null], 'bigtext' => [false, [8, 1009]], 'unmasked' => [false, [8, 1002]],
-    'pending' => ['HTTP-tail', true, [10, 'p1']], 'stall' => [true, false, true], 'gone' => [false, true]]);
+    'pending' => ['HTTP-tail', true, [10, 'p1']], 'stall' => [true, false, true, [true, false]], 'ended' => [true, 'killed', true, true, true], 'gone' => [false, true]]);
 unset($wsdGot, $wsdCase, $wsdP, $wsdPipes);
+// over HTTP, where PHP itself waits for the browser (here one that takes 64 KB in 0.3 s): a long answer in pieces, whether the
+// session ended looked at once it waited a second and each second then; ended (here the third time), the write is left, what it
+// had not taken kept, for the session to end at once, and once it did all of it goes to the browser, in order, before what tells
+// it why, however long it takes. One taken at once: whole, nothing looked at. Before, one write, held in it
+$hhP = proc_open([PHP_BINARY, '-r', <<<'HH'
+    require $argv[1];
+    [$asked, $sizes, $slow, $all] = [0, [], 0, ''];
+    MuDesk\Http::$over = static function () use (&$asked): ?string {
+        return ++$asked > 2 ? 'killed' : null;
+    };
+    ob_start(static function (string $d) use (&$sizes, &$slow, &$all): string {
+        $d === '' || $sizes[] = strlen($d);
+        $d === '' || usleep($slow);
+        $all .= $d;
+        return '';
+    }, 1);
+    MuDesk\Http::send(str_repeat('x', 60000));
+    MuDesk\Http::send(str_repeat('x', 65536 + 10));
+    $first = [$sizes, $asked, MuDesk\Http::aborted()];
+    [$sizes, $slow, $all] = [[], 300000, ''];
+    $sent = random_bytes(40 * 65536);
+    MuDesk\Http::send($sent);
+    $n    = count($sizes);
+    MuDesk\Http::send('more');
+    $left = [$n > 2 && $n < 40, count($sizes) === $n, $asked, MuDesk\Http::$ended, MuDesk\Http::aborted()];
+    MuDesk\Http::$over = null;
+    MuDesk\Http::send('why');
+    fwrite(STDERR, json_encode([$first, $left, $all === $sent . 'morewhy', $asked, MuDesk\Http::aborted()]));
+    HH, __DIR__ . '/../src/bootstrap.php'], [1 => ['file', PHP_OS_FAMILY === 'Windows' ? 'NUL' : '/dev/null', 'w'], 2 => ['pipe', 'w']], $hhPipes);
+$hhGot = (string)stream_get_contents($hhPipes[2]);
+proc_close($hhP);
+check('session over HTTP whose browser takes its frames slowly: sent in pieces, its end looked at between them and carried out at once, then all the rest and why it ended',
+    json_decode($hhGot, true) ?? $hhGot, [[[60000, 65536, 10], 0, false], [true, true, 3, 'killed', true], true, 3, false]);
+unset($hhP, $hhPipes, $hhGot);
 // the service's opening: the request as the web server would give it to rdp.php. Through the proxy on this machine
 // (127.0.0.1, or [::1]: its address read whole, it was cut to "::1]"), the client's address is the last X-Forwarded-For
 // hop and the scheme X-Forwarded-Proto's; from elsewhere both headers are the client's own word: its own address and plain
@@ -16572,6 +16616,69 @@ $hcLines = static fn(string $sid): array => MuDesk\Audit::search(['event' => 'cl
 check('session with a hostile computer that copies over and over and ends the session: its 2,000 clipboard lines counted on in the session its page opens again',
     [$hcA['total'], $hcB['total'], $hcB['rows'][0]['note'] ?? null, $hc1[1] !== '', $hcSaid], [1100, 880, 'later clipboard events not logged', true, ['activated', 'copied', 'activated', 'copied']],
     json_encode([$hc1, $hc2]));
+// through the WebSocket service, a computer that draws without end and a browser that takes a little of it now and then: its
+// session, waiting to write, stays registered, one's that takes nothing does not (it gives its place back in a minute); an
+// administrator ends either at once (audited as that, the browser taking nothing then); one that then takes what waited gets
+// all of it and is told so, a slow one too (700 KB/s; the time a closing one has, a second here: before, cut by it with 2 MB left).
+// Before, held in the write: its registration not touched, a minute later it counted in no limit and its files were removed, a slow
+// network's session too, and no end reached it for as long as its browser took a little now and then
+$slRun = static function (bool $takes) use ($hsPem, $nul, $tmp, $wu, $wcsrf, $wsStart, $wsEnd, $wsOpen, $wsSend): array {
+    $srv  = proc_open([PHP_BINARY, __DIR__ . '/fixtures/hostile_server.php', 'draw', $hsPem, '90'], [1 => ['pipe', 'w'], 2 => ['file', $nul, 'w']], $pipes);
+    $conn = MuDesk\Connections::save($wu['id'], ['host' => '127.0.0.1', 'port' => (int)trim((string)fgets($pipes[1])), 'security' => 'tls', 'user' => 'ana',
+        'clipboard' => false, 'drive' => false, 'printer' => false, 'audio' => false], null);
+    [$p, $pp, $port] = $wsStart([], ['> WebSocket::CLOSE_TIME' => '> 0']);
+    [$s, $st] = $wsOpen($port);
+    $sid = bin2hex(random_bytes(16));
+    $wsSend($s, 1, json_encode(['csrf' => $wcsrf, 'body' => ['c' => $conn['id'], 'sid' => $sid, 'w' => 800, 'h' => 600,
+        'trust' => openssl_x509_fingerprint((string)file_get_contents($hsPem), 'sha256')]]));
+    $said = [trim((string)fgets($pipes[1])), trim((string)fgets($pipes[1]))];      // (activated, then full: nothing goes on)
+    $reg  = "$tmp/data/run/$sid.json";
+    $raw  = '';
+    $kept = !$takes;
+    for ($end = microtime(true) + 40; $kept !== $takes && microtime(true) < $end;) {   // (more than once: full said early on a busy computer)
+        @touch($reg, $was = time() - 40);
+        for ($t = microtime(true), $kept = false; !$kept && microtime(true) - $t < ($takes ? 20 : 4); usleep(100000)) {
+            $raw .= $takes ? (string)fread($s, 65536) : '';
+            clearstatcache();
+            $kept = (int)@filemtime($reg) > $was;
+        }
+    }
+    @touch($reg);
+    $t    = microtime(true);
+    $done = MuDesk\Sessions::kill($sid);
+    $told = null;
+    while (MuDesk\Sessions::info($sid) !== null && microtime(true) - $t < 30) {
+        usleep(100000);
+    }
+    $gone = MuDesk\Sessions::info($sid) === null;
+    $row  = MuDesk\Audit::search(['event' => 'rdp_end', 'q' => $sid], 0, 1)['rows'][0] ?? [];
+    if ($takes) {
+        stream_set_timeout($s, 20);
+        for ($due = microtime(true); ($d = fread($s, 65536)) !== false && $d !== '';) {
+            $raw .= $d;
+            $due += strlen($d) / (700 << 10);
+            ($wait = $due - microtime(true)) > 0 && usleep((int)($wait * 1e6));
+        }
+        for ([$i, $got] = [0, []]; $i + 2 <= strlen($raw); $i += $head + $n) {      // (its frames, one after another: none cut)
+            $n    = ord($raw[$i + 1]);
+            $head = $n === 126 ? 4 : ($n === 127 ? 10 : 2);
+            $n    = $n === 126 ? unpack('n', $raw, $i + 2)[1] : ($n === 127 ? unpack('J', $raw, $i + 2)[1] : $n);
+            $got[] = [ord($raw[$i]) & 15, substr($raw, $i + $head + max(0, $n - 200), min($n, 200))];   // (its end)
+        }
+        [$why, $close] = array_slice($got, -2) + [[0, ''], [0, '']];
+        // (all its computer sent, the picture as it came, but for the little the session had not read through)
+        $told = [$i === strlen($raw) && $i > ($row['in'] ?? INF) - (256 << 10), str_contains($why[1], '"end":"killed"'), $close[0]];
+    }
+    fclose($s);
+    proc_terminate($srv);
+    proc_close($srv);
+    usleep(300000);
+    $wsEnd($p, $pp);
+    MuDesk\Connections::delete($wu['id'], $conn['id']);
+    return [$st, $said, $kept, $done, $told, $gone, $row['reason'] ?? null];
+};
+check('session through the WebSocket service whose browser takes little or nothing of what its computer draws: kept registered while it takes some, ended at once by an administrator, audited as that; all that waited for it, then why, if it takes it',
+    [$slRun(false), $slRun(true)], [[101, ['activated', 'full'], false, true, null, true, 'killed'], [101, ['activated', 'full'], true, true, [true, true, 8], true, 'killed']]);
 
 // an upload's last piece that came cut short (the network gone, the web server handing over what it had): dropped, the file it
 // was to replace stays as it was (before, the cut one took its place). Here the server says 500 bytes more than it got

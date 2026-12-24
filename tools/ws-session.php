@@ -164,26 +164,18 @@ if ($direct !== null) {
     require __DIR__ . '/../public/rdp.php';
     exit(0);
 }
-if ($mode === '--back' && $rdg === null) {
+if ($rdg === null) {
     // the frames to the service through an output buffer of a byte (each echo goes at once), which rdp.php leaves in place;
-    // the service reading slowly makes the session wait, as a pipe would
-    ob_start(static function (string $out) use ($sock): string {
-        while ($out !== '' && is_resource($sock)) {
-            $n = @fwrite($sock, $out);
-            if ($n === false || ($n === 0 && feof($sock))) {
-                break;                                // (the service is gone: the session sees its input end)
-            }
-            if ($n === 0) {
-                $r = $e = null;
-                $w = [$sock];
-                @stream_select($r, $w, $e, 1);
-                continue;
-            }
-            $out = (string)substr($out, $n);
-        }
+    // the service reading slowly makes the session wait, its end looked at meanwhile (MuDesk\Http::write)
+    $to = $mode === '--back' ? $sock : STDOUT;
+    stream_set_blocking($to, false);
+    ob_start(static function (string $out) use ($to): string {
+        static $gone = false;                         // (the service: the session sees its input end)
+        $gone = $gone || !is_resource($to) || !MuDesk\Http::write($to, $out);
         return '';
     }, 1);
     MuDesk\Http::$serviceBuffers = ob_get_level();
+    unset($to);
 }
 if ($rdg !== null) {
     stream_set_blocking($sock, false);

@@ -23,7 +23,6 @@ final class WsDirect
     /** Seconds the browser may take nothing before it is taken as gone (the service's WRITE_STALL); the tests make it short */
     public static int $writeStall = 90;
     private const INPUT_HIGH  = 8 << 20;         // bytes of the browser's waiting for the session past which it is not read
-    private const WRITE_MAX   = 1 << 20;         // bytes written at once
 
     /** @var resource|null */
     private static mixed $sock = null;
@@ -117,49 +116,25 @@ final class WsDirect
 
     /**
      * $b written to the browser, waiting for it to take it (the session waits, as on a pipe); false once it is gone or has
-     * taken nothing (STALL_TAKE bytes) for WRITE_STALL seconds.
+     * taken nothing (STALL_TAKE bytes) for WRITE_STALL seconds. Its session ended meanwhile: the rest kept (Http::write).
      */
     private static function send(string $b): bool
     {
-        $len   = strlen($b);
-        $at    = 0;
-        $since = hrtime(true);
-        $took  = 0;
-        self::$writing = true;
+        if (self::$gone || !is_resource(self::$sock)) {
+            return false;
+        }
+        [$since, $took, $seen] = [hrtime(true) / 1e9, 0, 0];
+        self::$writing         = true;
         try {
-            return self::sendLoop($b, $len, $at, $since, $took);
+            self::$gone = !Http::write(self::$sock, $b, static function (int $at) use (&$since, &$took, &$seen): bool {
+                WebSocket::took($at - $seen, false, $now = hrtime(true) / 1e9, $since, $took);
+                $seen = $at;
+                return $now - $since <= self::$writeStall;
+            });
         } finally {
             self::$writing = false;
         }
-    }
-
-    private static function sendLoop(string $b, int $len, int $at, int $since, int $took): bool
-    {
-        while ($at < $len) {
-            if (self::$gone || !is_resource(self::$sock)) {
-                return false;
-            }
-            $n = @fwrite(self::$sock, $at === 0 && $len <= self::WRITE_MAX ? $b : substr($b, $at, self::WRITE_MAX));
-            if ($n === false) {
-                self::$gone = true;
-                return false;
-            }
-            if ($n > 0) {
-                $at += $n;
-                if (($took += $n) >= WebSocket::STALL_TAKE) {
-                    [$since, $took] = [hrtime(true), 0];
-                }
-                continue;
-            }
-            if (hrtime(true) - $since > self::$writeStall * 1000000000) {
-                self::$gone = true;
-                return false;
-            }
-            $r = $e = null;
-            $w = [self::$sock];
-            @stream_select($r, $w, $e, 1);
-        }
-        return true;
+        return !self::$gone;
     }
 
     /**

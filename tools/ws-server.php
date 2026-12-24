@@ -1043,44 +1043,57 @@ function relayTurn(array &$c, array $rs, array $ws): void
  * many they were ('count'): a line for each user and address, and one for each reason with the identifiers of nobody, and
  * all that went past the 30 ('from', 'users': the first 20). The files are written from the service's loop, which every
  * connection through it waits on: a flood gets there some 60 times a minute, or 90 with 30 users in it, whatever its size.
- * Without $why (each second, and as it ends): what is due; $end null, in a copy of the service: forgotten, its original says
- * them (before 1.6.0 was released, both did). Before, one line an address a minute, the rest not said, and one user's hid
- * another's of the same office; in 1.5.0 a process for each try.
+ * Without $why (each second, and as it ends): what is due, and what a restore putting a backup in place kept back (looked at
+ * then only, not at each refusal); $end null, in a copy of the service: forgotten, its original says them (before 1.6.0 was
+ * released, both did). Before, one line an address a minute, the rest not said, and one user's hid another's of the same
+ * office; in 1.5.0 a process for each try.
  */
 function gatewayDenied(string $ip = '', string $why = '', ?array $rec = null, string $agent = '', ?bool $end = false): void
 {
-    static $said = [], $rest = [], $minute = 0, $left = [30, 30];
+    static $said = [], $rest = [], $minute = 0, $left = [30, 30], $held = false;
     if ($end === null) {
-        [$said, $rest, $left] = [[], [], [30, 30]];
+        [$said, $rest, $left, $held] = [[], [], [30, 30], false];
         return;
     }
-    $log = static function (string $ip, string $agent, string $why, array $more, ?string $user): void {
+    $log = static function (string $ip, string $agent, string $why, array $more, ?string $user): bool {   // (false: kept back by a restore)
         $keep = $_SERVER;
         [$_SERVER['REMOTE_ADDR'], $_SERVER['HTTP_X_FORWARDED_FOR'], $_SERVER['HTTP_USER_AGENT']] = [$ip, '', $agent];
         try {
             // as a request does (Http::guard): not written while a restore puts a backup in place, and with the key there is now.
             // Before, those of the second after a restore were signed with the key it had replaced (see freshFiles), and the
             // restored audit never passed its check again: anybody could cause it, sending identifiers while one ran
-            if (\MuDesk\Backup::enter(false)) {
-                \MuDesk\Crypto::forgetAppKey();
-                \MuDesk\RdGateway::denied($why, $more, $user);
+            if (!\MuDesk\Backup::enter(false)) {
+                return false;
             }
+            \MuDesk\Crypto::forgetAppKey();
+            \MuDesk\RdGateway::denied($why, $more, $user);
         } catch (Throwable) {
             // (the audit could not be written: the refusal stands)
         } finally {
             \MuDesk\Backup::leave();
             $_SERVER = $keep;
         }
+        return true;
     };
     $now = intdiv(time(), 60);
-    if ($now !== $minute || $end) {
-        foreach ($said as [$i, $a, $w, $conn, $user, $n]) {
-            $n > 0 && $log($i, $a, $w, $conn + ['count' => $n], $user);
+    if ($end || ($held ? $why === '' : $now !== $minute)) {
+        foreach ($said as $k => [$i, $a, $w, $conn, $user, $n]) {
+            if ($n > 0 && !$log($i, $a, $w, $conn + ['count' => $n], $user)) {
+                break;
+            }
+            unset($said[$k]);
         }
-        foreach ($rest as $w => $of) {
-            $log('', '', (string)$w, array_filter($of), null);
+        foreach ($said === [] ? $rest : [] as $w => $of) {
+            if (!$log('', '', (string)$w, array_filter($of), null)) {
+                break;
+            }
+            unset($rest[$w]);
         }
-        [$minute, $said, $rest, $left] = [$now, [], [], [30, 30]];
+        // (a restore: the minute goes on until it is done, those refused meanwhile counted. Before 1.6.0 was released, all lost)
+        $held = $said !== [] || $rest !== [];
+        if (!$held) {
+            [$minute, $left] = [$now, [30, 30]];
+        }
     }
     if ($why === '') {
         return;
@@ -1092,7 +1105,9 @@ function gatewayDenied(string $ip = '', string $why = '', ?array $rec = null, st
         $said[$key][5]++;
     } elseif (!isset($said[$key]) && $left[(int)($user !== null)]-- > 0) {
         $said[$key] = [$ip, $agent, $why, $rec !== null ? ['conn' => $rec['name']] : [], $user, 0];
-        $log(...array_slice($said[$key], 0, 5));
+        if (!$log(...array_slice($said[$key], 0, 5))) {
+            [$said[$key][5], $held] = [1, true];
+        }
     } else {
         $rest[$why] ??= ['count' => 0, 'from' => [], 'users' => []];
         $rest[$why]['count']++;

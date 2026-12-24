@@ -9847,6 +9847,17 @@ $gnTry('203.0.113.87', 'luis', 3);
 \GatewayDeniedTest\forgetService();
 \GatewayDeniedTest\gatewayDenied(end: true);
 $gnSeen[] = array_column($gnRows(), 'count');
+// (a restore that lasts over a minute: nothing said, nothing lost, whatever comes meanwhile; said at the next look after it)
+file_put_contents(MuDesk\Config::dir('run/restoring'), (string)time());
+$gnTry('203.0.113.87', 'ana', 3);
+$gnNow += 60;
+$gnTry('203.0.113.87', 'luis', 1);
+$gnTry('203.0.113.88', null, 2);
+\GatewayDeniedTest\gatewayDenied();
+$gnHeld = $gnRows();
+unlink(MuDesk\Config::dir('run/restoring'));
+\GatewayDeniedTest\gatewayDenied();
+$gnSeen[] = [$gnHeld, array_map(static fn(array $r): array => [$r['ip'], $r['user'], $r['count'] ?? null], $gnRows())];
 MuDesk\Store::update('auditlimit', static function (array &$a) use ($gdAl): void { $a = $gdAl; });
 $gnAna  = ['ip' => '203.0.113.87', 'user' => 'ana', 'reason' => 'client_not_allowed', 'conn' => 'PC', 'ua' => 'MS-RDGateway/1.0'];
 check('gateway through the WebSocket service: its refusals of each user and address said with how many and the client\'s program, a line a minute, whoever else is refused there', $gnSeen,
@@ -9854,7 +9865,7 @@ check('gateway through the WebSocket service: its refusals of each user and addr
      [['ip' => '203.0.113.87', 'user' => 'ana', 'reason' => 'client_not_allowed', 'conn' => 'PC', 'count' => 2, 'ua' => 'MS-RDGateway/1.0'],
       ['ip' => '203.0.113.87', 'user' => 'luis', 'reason' => 'client_not_allowed', 'conn' => 'PC', 'count' => 1, 'ua' => 'MS-RDGateway/1.0'],
       ['ip' => '0.0.0.0', 'user' => null, 'reason' => 'identifier_unknown', 'count' => 2, 'from' => ['203.0.113.87' => 2], 'ua' => '']],
-     [33, 31, [1, 25], 20], [], []]);
+     [33, 31, [1, 25], 20], [], [], [[], [['203.0.113.87', 'ana', 3], ['203.0.113.87', 'luis', 1], ['203.0.113.88', null, 1], ['0.0.0.0', null, 1]]]]);
 // the connections let go when others need their place or their memory: those of a session or tunnel that ended CLOSE_TIME ago
 // (its process, or its registration: ended by someone, replaced by another), of all addresses or one's; never one that goes on
 preg_match('/^function leaveEnded\(.*?^\}/ms', (string)file_get_contents("$app/tools/ws-server.php"), $leS);
@@ -10859,7 +10870,8 @@ if (here(PHP_OS_FAMILY === 'Windows', 'only on Windows')) {
     check('WebSocket service on Windows: the places of its sessions\' connections back all taken by silent ones: a session starts as ever', $bkGot, [1, 100, 'csrf']);
 }
 // ... and while the restore moves things (its flag, the requests' lock held alone) no native client's refusal is audited, nor
-// a tunnel opened; right after, refusals go into the restored audit with its key. Before, those of that second were signed
+// a tunnel opened; right after, refusals go into the restored audit with its key, and so do those of meanwhile (before 1.6.0
+// was released, these were lost). Before, those of that second were signed
 // with the key replaced: the restored audit never passed its check again
 $rkDir = MuDesk\Config::dir('audit');
 MuDesk\Crypto::appKey();                                                   // (its key there before the service starts)
@@ -10893,17 +10905,23 @@ unlink(MuDesk\Config::dir('run/restoring'));
 flock($rkGate, LOCK_UN);
 fclose($rkGate);
 $rkSeen[] = $rkAsk(str_repeat('F', 43), '203.0.113.89');
-$wsEnd($rkP, $rkPipes);
+$rkRows   = static fn(): array => array_column(array_map(static fn(array $r): array => [$r['ip'], $r['count'] ?? null], MuDesk\Audit::search(['event' => 'rdg_denied'], 0, 9)['rows']), 1, 0);
 MuDesk\Crypto::forgetAppKey();
+for ($rkEnd = microtime(true) + 5; microtime(true) < $rkEnd && count($rkRows()) < 4; usleep(200000)) {
+}
+$rkKept   = $rkRows();
+$wsEnd($rkP, $rkPipes);
+ksort($rkKept);
+$rkSeen[] = $rkKept;
 $rkSeen[] = array_intersect_key(MuDesk\Audit::verify(), ['ok' => 1, 'lines' => 1]);
 rename("$rkFile.kept", $rkFile);
 rename($rkDir, "$rkDir.restored");
 rename("$rkDir.kept", $rkDir);
 MuDesk\Files::remove("$rkDir.restored");
 MuDesk\Crypto::forgetAppKey();
-check('gateway through the WebSocket service: nothing audited nor opened while a backup is put in place, its refusals right after signed with the restored key',
+check('gateway through the WebSocket service: nothing audited nor opened while a backup is put in place, its refusals right after, those of meanwhile too, signed with the restored key',
     $rkSeen, [['00000000', '800759F8'], ['00000000', '800759D8'], ['00000000', '800759F8'], ['.', '..'], [['00000000', '800759F8'], ['00000000', '800759F8'], true, ['.', '..']],
-        ['00000000', '800759F8'], ['ok' => true, 'lines' => 1]]);
+        ['00000000', '800759F8'], ['203.0.113.87' => 1, '203.0.113.89' => null, '203.0.113.90' => 1, '203.0.113.91' => 1], ['ok' => true, 'lines' => 4]]);
 
 // (Linux) less memory available than MEM_RESERVE (here more than any computer has): new connections busy (503), their pages
 // over HTTP, as the Windows service does (before, sessions were started until the kernel ended processes to make room)

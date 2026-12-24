@@ -91,27 +91,41 @@ final class CredSsp
         $t->send(self::request(self::VERSION, $ntlm->negotiate()));
 
         $f       = self::response($t->recvDer());
-        $version = min(self::VERSION, Der::toInt($f[0] ?? throw new ProtocolException('NLA: missing version', 'protocol')));
+        $version = self::version($f);
         self::refuseUnpatched($version);
-        $auth    = $ntlm->authenticate(self::token($f));
-        $nonce   = $version >= 5 ? random_bytes(32) : null;
-        $binding = $nonce === null ? $pubKey : hash('sha256', "CredSSP Client-To-Server Binding Hash\0" . $nonce . $pubKey, true);
-        $t->send(self::request($version, $auth, null, $ntlm->seal($binding), $nonce));
-
-        $f      = self::response($t->recvDer());
-        $server = isset($f[3]) ? $ntlm->unseal(Der::value($f[3])) : null;
-        $expect = $nonce === null
-            ? chr((ord($pubKey[0]) + 1) & 0xff) . substr($pubKey, 1)
-            : hash('sha256', "CredSSP Server-To-Client Binding Hash\0" . $nonce . $pubKey, true);
-        if ($server === null || !hash_equals($expect, $server)) {
-            throw new ProtocolException('NLA: server key binding mismatch', 'mitm');
-        }
+        self::bindKey($t, $version, $ntlm->authenticate(self::token($f)), $pubKey, $ntlm->seal(...), $ntlm->unseal(...));
         if (!$delegate) {
             return $ntlm->serverVersion;
         }
 
         $t->send(self::request($version, null, self::sealedCreds($ntlm->domain, $user, $password, $ntlm->seal(...))));
         return $ntlm->serverVersion;
+    }
+
+    /** The version both sides speak, as the server's first answer says. */
+    private static function version(array $f): int
+    {
+        return min(self::VERSION, Der::toInt($f[0] ?? throw new ProtocolException('NLA: missing version', 'protocol')));
+    }
+
+    /**
+     * The TLS certificate's public key bound to the sign-in (MS-CSSP 3.1.5): sent sealed by $seal with the sign-in's last
+     * token, and the server's own proof of it, opened by $unseal, checked. Another one in between has other keys: 'mitm'.
+     */
+    private static function bindKey(Transport $t, int $version, ?string $token, string $pubKey, callable $seal, callable $unseal): void
+    {
+        $nonce   = $version >= 5 ? random_bytes(32) : null;
+        $binding = $nonce === null ? $pubKey : hash('sha256', "CredSSP Client-To-Server Binding Hash\0" . $nonce . $pubKey, true);
+        $t->send(self::request($version, $token, null, $seal($binding), $nonce));
+
+        $f      = self::response($t->recvDer());
+        $server = isset($f[3]) ? $unseal(Der::value($f[3])) : null;
+        $expect = $nonce === null
+            ? chr((ord($pubKey[0]) + 1) & 0xff) . substr($pubKey, 1)
+            : hash('sha256', "CredSSP Server-To-Client Binding Hash\0" . $nonce . $pubKey, true);
+        if ($server === null || !hash_equals($expect, $server)) {
+            throw new ProtocolException('NLA: server key binding mismatch', 'mitm');
+        }
     }
 
     /**
@@ -157,7 +171,7 @@ final class CredSsp
             try {
                 $t->send(self::request(self::VERSION, $krb->initToken('', Kerberos::SEQUENCED)));   // (its answer checked in order)
                 $f       = self::response($t->recvDer());
-                $version = min(self::VERSION, Der::toInt($f[0] ?? throw new ProtocolException('NLA: missing version', 'protocol')));
+                $version = self::version($f);
                 $mic     = $krb->accept(self::token($f));
                 if (!$krb->established()) {
                     throw new ProtocolException('NLA: no AP-REP from the server', 'kerberos');
@@ -170,18 +184,7 @@ final class CredSsp
                     ? new ProtocolException('NLA: Kerberos refused by the server (' . $e->getMessage() . ')', 'kerberos') : $e;
             }
             self::refuseUnpatched($version);
-            $nonce   = $version >= 5 ? random_bytes(32) : null;
-            $binding = $nonce === null ? $pubKey : hash('sha256', "CredSSP Client-To-Server Binding Hash\0" . $nonce . $pubKey, true);
-            $t->send(self::request($version, $mic, null, $krb->wrap($binding), $nonce));
-
-            $f      = self::response($t->recvDer());
-            $server = isset($f[3]) ? $krb->unwrap(Der::value($f[3])) : null;
-            $expect = $nonce === null
-                ? chr((ord($pubKey[0]) + 1) & 0xff) . substr($pubKey, 1)
-                : hash('sha256', "CredSSP Server-To-Client Binding Hash\0" . $nonce . $pubKey, true);
-            if ($server === null || !hash_equals($expect, $server)) {
-                throw new ProtocolException('NLA: server key binding mismatch', 'mitm');
-            }
+            self::bindKey($t, $version, $mic, $pubKey, $krb->wrap(...), $krb->unwrap(...));
             if (!$delegate) {
                 return;
             }

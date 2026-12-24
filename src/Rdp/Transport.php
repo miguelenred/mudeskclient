@@ -467,13 +467,19 @@ final class Transport
     /** Blocking read of one PDU (connection phase). */
     public function recvPdu(float $timeout = self::WAIT): string
     {
+        return $this->take($this->first($timeout));
+    }
+
+    /** Waits up to $timeout for a whole PDU at the start of the buffer: its length. */
+    private function first(float $timeout): int
+    {
         $this->fill(4, $timeout);
         $n = $this->pduSize();
         if ($n < 4) {
             throw new ProtocolException('Invalid PDU length', 'protocol');
         }
         $this->fill($n, $timeout);
-        return $this->take($n);
+        return $n;
     }
 
     /**
@@ -482,12 +488,7 @@ final class Transport
      */
     public function recvPdus(float $timeout = self::WAIT): array
     {
-        $this->fill(4, $timeout);
-        $n = $this->pduSize();
-        if ($n < 4) {
-            throw new ProtocolException('Invalid PDU length', 'protocol');
-        }
-        $this->fill($n, $timeout);
+        $this->first($timeout);
         return $this->pdus();
     }
 

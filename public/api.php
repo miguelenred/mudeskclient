@@ -97,6 +97,27 @@ function state(): never
     ]);
 }
 
+/** The first run's actions: only while there is no user, and with the setup code (a wrong one counts as a failed sign-in). */
+function firstRun(string $code): void
+{
+    if (Users::all() !== []) {
+        Http::fail('forbidden', 403);
+    }
+    if (!Auth::setupAllowed($code)) {
+        Http::fail('setup_code', 403);
+    }
+}
+
+/** The registration of user $u's own running session $sid; another's, or none, is not found. */
+function ownSession(string $sid, array $u): array
+{
+    $info = Sessions::info($sid);
+    if (($info['uid'] ?? null) !== $u['id']) {
+        Http::fail('not_found', 404);
+    }
+    return $info;
+}
+
 /**
  * Adding a passkey or an authenticator app asks for the current password again: whoever borrows an open session must
  * not add a sign-in of his own. Not while a password change is pending. The next steps check reauthed().
@@ -145,12 +166,7 @@ switch ($action) {
         Http::json(['left' => Auth::left()]);
 
     case 'setup':
-        if (Users::all() !== []) {
-            Http::fail('forbidden', 403);
-        }
-        if (!Auth::setupAllowed($str('setup_code'))) {
-            Http::fail('setup_code', 403);
-        }
+        firstRun($str('setup_code'));
         if (!Users::validName($str('username')) || !Users::validPassword($raw('password'), $str('username'))) {
             Http::fail('weak_password');
         }
@@ -166,12 +182,7 @@ switch ($action) {
     case 'setup.wait':
     case 'setup.stream':
     case 'setup.rdp':
-        if (Users::all() !== []) {
-            Http::fail('forbidden', 403);
-        }
-        if (!Auth::setupAllowed($str('setup_code'))) {
-            Http::fail('setup_code', 403);
-        }
+        firstRun($str('setup_code'));
         match ($action) {
             'setup.check'  => Http::json(['checks' => Setup::checks()]),
             'setup.wait'   => Setup::wait(),
@@ -303,19 +314,13 @@ switch ($action) {
 
     case 'profile.session.kill':
         $u    = Auth::require(false, true);
-        $info = Sessions::info($str('sid'));
-        if (($info['uid'] ?? null) !== $u['id']) {
-            Http::fail('not_found', 404);
-        }
+        $info = ownSession($str('sid'), $u);
         endSession($str('sid'), $info, ['by' => 'owner']);
 
     case 'session.record':         // the user's running session recorded from now on (on), or no longer: administrators, and
         $u    = Auth::require();       // users when the settings allow it (record_users)
         $sid  = $str('sid');
-        $info = Sessions::info($sid);
-        if (($info['uid'] ?? null) !== $u['id']) {
-            Http::fail('not_found', 404);
-        }
+        $info = ownSession($sid, $u);
         $admin = $u['role'] === 'admin';
         if (!Auth::recordsOwn($u)) {
             Http::fail('forbidden', 403);
@@ -334,10 +339,7 @@ switch ($action) {
     case 'session.unshare':        // a link revoked (id): its guests stop seeing the session at once
         $u    = Auth::require();
         $sid  = $str('sid');
-        $info = Sessions::info($sid);
-        if (($info['uid'] ?? null) !== $u['id']) {
-            Http::fail('not_found', 404);
-        }
+        $info = ownSession($sid, $u);
         $list = static fn(array $i): array => array_values(array_map(static fn($id, $x) => ['id' => (string)$id, 'mode' => $x['mode'], 'created' => $x['created'],
             'expires' => empty($x['expires']) ? null : date('c', (int)$x['expires'])],
             array_keys((array)($i['shares'] ?? [])), (array)($i['shares'] ?? [])));

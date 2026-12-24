@@ -12,7 +12,7 @@ declare(strict_types=1);
  */
 
 use MuDesk\{Access, Audit, Auth, Config, Connections, Files, Http, Recording, Secret, Sessions, Settings, Store, Users, WakeOnLan, WebSocket};
-use MuDesk\Rdp\{Bulk, Client, Cliprdr, Drdynvc, Gateway, ProtocolException, Rail, Rdpdr, Rdpsnd, Redirection, Trace, Transport};
+use MuDesk\Rdp\{Bulk, Client, Cliprdr, Counted, Drdynvc, Gateway, ProtocolException, Rail, Rdpdr, Rdpsnd, Redirection, Trace, Transport};
 
 require_once __DIR__ . '/../src/bootstrap.php';   // PHP's messages to the log only: a warning printed into the binary stream broke it
                                                    // (once: tools/ws-session.php loads it first for the WebSocket service)
@@ -315,7 +315,7 @@ $sess  = !Sessions::validSid($sid) || Sessions::info($sid) !== null || $conn ===
 // the session cut off before ended without saying so (its process gone): said in the audit now (one still running says it)
 if ($sess instanceof Sessions && $sess->replaced !== null && !$sess->replaced['running']) {
     Audit::log('rdp_end', ['conn' => (string)($sess->replaced['conn'] ?? ''), 'host' => (string)($sess->replaced['host'] ?? ''), 'reason' => 'lost',
-        'sid' => (string)($sess->replaced['sid'] ?? '')], null, false);
+        'sid' => (string)($sess->replaced['sid'] ?? '')] + $sess->replaced['missed'], null, false);
 }
 if ($sess === 'busy' || $sess === 'register_failed') {   // (the limit of all users reached; its registration not written)
     Audit::log('rdp_denied', ['conn' => $conn['name'], 'reason' => $sess] + ($sess === 'busy' ? ['limit' => $total] : []) + $occasional, null, false);
@@ -394,9 +394,7 @@ $localDir = null;   // [name, read only]: a folder of this computer shared from 
 $cleaned = false;
 $bytesIn = $bytesOut = 0;                  // of the connections before this one (made again for guests)
 $recEnd  = null;                            // a recording made in the browser being stopped: how it ends, once its page sent the rest
-// what the shared folder and the clipboard counted, and those of the connections before: see Rdp\Counted::carry
-$counts  = static function () use (&$drive, &$clip, &$counted): array { return ($drive?->counts() ?? []) + ($clip?->counts() ?? []) + ($counted ?? []); };
-$cleanup = static function () use (&$cleaned, &$drive, &$rec, &$recEnd, $counts, $sess, $sid, $user, $clipBytes): void {
+$cleanup = static function () use (&$cleaned, &$drive, &$rec, &$recEnd, $sess, $sid, $user, $clipBytes): void {
     if (!$cleaned) {
         $cleaned = true;
         $rec?->close($recEnd ?? []);                           // what waits is written, its details completed
@@ -404,7 +402,7 @@ $cleanup = static function () use (&$cleaned, &$drive, &$rec, &$recEnd, $counts,
         $drive?->removeLocal(false);                           // this computer's folder: its files still open audited
         $drive?->release();                                    // drive quota taken in advance and not used
         Files::charge($user['id'], -$clipBytes($sid));         // the clipboard files and print jobs go with the session
-        $sess->close($counts());                             // (for the page's next session)
+        $sess->close();
         Files::remove(Cliprdr::tmpDir($sid));
         Http::$over = null;                                   // (its end carried out: what its browser had not taken goes to it)
     }
@@ -415,7 +413,8 @@ register_shutdown_function(static function () use (&$cleaned, $cleanup, $audit, 
         ini_set('memory_limit', (string)(memory_get_usage() + (16 << 20)));   // the memory of the failed request is still held
         try {
             // (stopped by the WebSocket service: see WebSocket::endOnStop)
-            Audit::log('rdp_end', $audit + ['reason' => WebSocket::$stopped ? 'stopped' : 'fatal', 'seconds' => time() - $started], null, false);   // (still registered: see the end)
+            Audit::log('rdp_end', $audit + ['reason' => WebSocket::$stopped ? 'stopped' : 'fatal', 'seconds' => time() - $started]
+                + Counted::missed($sess->counted->counts()), null, false);   // (still registered: see the end)
         } finally {
             $cleanup();
         }
@@ -687,10 +686,7 @@ $gwOpen = $gw === null ? null : static function (string $target, int $port) use 
         static fn(string $fp, string $sha1 = '') => $pinFor($gw[0], $fp, null, true, $sha1), $consent);
 };
 $redirect = null;                             // a connection broker's redirection being followed: [info, host, ip, the others, TLS scope]
-// (what the shared folder and the clipboard of the session this one replaces counted, then those of its connections before:
-// see Rdp\Counted::carry)
-$counted = $sess->counted;
-$build = static function () use (&$client, &$dvc, &$rail, &$clip, &$snd, &$drive, &$size, &$redirect, &$localDir, &$watched, &$counted, &$sharing, $counts, $tr, $conn, $ip, $gw, $gwOpen, $login, $domain, $password, $perf, $app, $in, $emit, $sid, $user, $scale): void {
+$build = static function () use (&$client, &$dvc, &$rail, &$clip, &$snd, &$drive, &$size, &$redirect, &$localDir, &$watched, &$sharing, $sess, $tr, $conn, $ip, $gw, $gwOpen, $login, $domain, $password, $perf, $app, $in, $emit, $sid, $user, $scale): void {
     [$w, $h, $mons] = $size;
     $has      = static fn(string $k): bool => in_array($k, $sharing, true);
     $devices  = $has('server_folder') || $has('local_folder') || $has('printer');
@@ -742,10 +738,8 @@ $build = static function () use (&$client, &$dvc, &$rail, &$clip, &$snd, &$drive
         }
     }
     // (which way the clipboard and the files may go: the administrator's, for each connection)
-    $counted = $counts() ?: null;             // (the session's limits)
-    $clip = $has('clipboard') ? new Cliprdr($client, $sid, $conn['name'], $conn['clip_dir'], $conn['files_dir']) : null;
+    $clip = $has('clipboard') ? new Cliprdr($client, $sid, $conn['name'], $conn['clip_dir'], $conn['files_dir'], $sess->counted) : null;
     if ($clip) {
-        $clip->carry($counted);
         $client->addChannel($clip);
         // pastes text through the remote clipboard (see Client::pasteText), where this computer's may go there; else typed
         // character by character (before, through the clipboard all the same: the phone keyboard's text, a guest's)
@@ -753,9 +747,8 @@ $build = static function () use (&$client, &$dvc, &$rail, &$clip, &$snd, &$drive
     }
     $drive = !$devices ? null : new Rdpdr($client, $user['id'], $has('server_folder'), $has('printer'), Cliprdr::tmpDir($sid), $sid, $conn['name'],
         ($in['lang'] ?? '') === 'en' ? 'Shared folder' : 'Carpeta compartida',   // in the language of the page
-        $conn['files_dir'], $has('local_folder'));   // (read only, or write only, for the remote computer)
+        $conn['files_dir'], $has('local_folder'), $sess->counted);   // (read only, or write only, for the remote computer)
     if ($drive) {
-        $drive->carry($counted);
         $client->addChannel($drive);
         $localDir !== null && $drive->addLocal(...$localDir);   // (this computer's folder, shared before a connection made again)
     }
@@ -1434,8 +1427,11 @@ try {
     // its end written while it is still registered: a restore waits until no session is (Backup::restore). Written after,
     // the line went into the data the restore had just put in place
     try {
+        $drive?->closeAll();                      // (as $cleanup does: before, for their lines left out to be said here too)
+        $drive?->removeLocal(false);
         Audit::log('rdp_end', $audit + ['reason' => $reason, 'errorInfo' => $client->errorInfo, 'seconds' => time() - $started,
-                               'in' => $bytesIn + (isset($client->t) ? $client->t->bytesIn : 0), 'out' => $bytesOut + (isset($client->t) ? $client->t->bytesOut : 0)],
+                               'in' => $bytesIn + (isset($client->t) ? $client->t->bytesIn : 0), 'out' => $bytesOut + (isset($client->t) ? $client->t->bytesOut : 0)]
+                               + Counted::missed($sess->counted->counts()),
                    null, in_array($reason, ['user', 'browser_closed', 'disconnected', 'idle', 'closed', 'replaced'], true));
     } finally {
         $cleanup();

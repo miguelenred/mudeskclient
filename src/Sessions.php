@@ -41,13 +41,8 @@ final class Sessions
     private static bool $registering = false;
     /** The session this one took the place of (see register()'s $replaces): its registration, and whether it still ran. */
     public ?array $replaced = null;
-    /**
-     * What the session this one takes the place of counted against its channels' limits (COUNTS): its registration, or what
-     * it left when it ended (see close()); null: none (see Rdp\Counted::carry).
-     */
-    public ?array $counted = null;
-    /** What a session's channels count against their limits, carried to the session that takes its place (see report, close) */
-    private const COUNTS = ['drive_made' => 0, 'drive_lines' => 0, 'clip_lines' => 0];
+    /** What its channels count against their limits, from what the session it takes the place of counted. */
+    public Rdp\Counted $counted;
 
     public const MAX_VIEWERS = 5;              // guests at once on one session
     public const MAX_SHARES  = 10;             // links of one session at once
@@ -493,17 +488,15 @@ final class Sessions
             if (!self::claim($sid) || !self::put($sid, $info + ['sid' => $sid, 'started' => date('c')])) {
                 return 'register_failed';
             }
-            if ($old !== '' && !$there) {
-                // one that ended (its server ended it, say: the page connects again by itself all the same) and took its
-                // registration with it: what it left (see close), once
-                $left = json_decode((string)@file_get_contents(self::file($old, 'carry')), true);
-                if ($same($left)) {
-                    $counted = array_intersect_key($left, self::COUNTS);
-                    @unlink(self::file($old, 'carry'));
-                }
+            // what the one replaced counted, once: also one that ended (its server ended it, say: the page connects again by
+            // itself all the same) and took its registration with it
+            $left = $old !== '' ? Rdp\Counted::left(self::file($old, 'carry')) : null;
+            if ($same($left)) {
+                $counted = $left;
+                @unlink(self::file($old, 'carry'));
             }
             if ($there) {
-                [$replaced, $counted] = [$o + ['running' => $running], array_intersect_key($o, self::COUNTS)];
+                $replaced = $o + ['running' => $running, 'missed' => Rdp\Counted::missed($counted ?? [])];
                 if ($running) {
                     // its process ends (told above) and gives back its own files and their quota: only unregistered here.
                     // Before, given back here as well, without a lock it respects: twice when both counted them first
@@ -531,7 +524,8 @@ final class Sessions
             fclose($lock);
         }
         $s    = new self($sid);
-        [$s->replaced, $s->counted] = [$replaced, $counted];
+        $s->replaced = $replaced;
+        $s->counted  = new Rdp\Counted(self::file($sid, 'carry'), array_intersect_key($info, ['uid' => 0, 'wid' => 0, 'token' => 0]), $counted);
         $path = self::sockPath($sid);
         @unlink($path);
         // its socket, mode file (on Windows the secret of its TCP port) and queue: this account's only
@@ -948,12 +942,11 @@ final class Sessions
 
     /**
      * What session $sid's process says of itself for the administration's status: the memory it takes now and at most ('mem',
-     * 'mem_peak', once a minute) and how many guests watch it ('viewers', when it changes); and what its shared folder counted
-     * against its limits, its clipboard too (COUNTS: see Rdp\Counted). Other keys are left out.
+     * 'mem_peak', once a minute) and how many guests watch it ('viewers', when it changes). Other keys are left out.
      */
     public static function report(string $sid, array $what): bool
     {
-        $what = array_map('intval', array_intersect_key($what, ['mem' => 0, 'mem_peak' => 0, 'viewers' => 0] + self::COUNTS));
+        $what = array_map('intval', array_intersect_key($what, ['mem' => 0, 'mem_peak' => 0, 'viewers' => 0]));
         return $what !== [] && self::rewrite($sid, static function (array &$i) use ($what): void {
             $i = array_replace($i, $what);
         });
@@ -1169,15 +1162,8 @@ final class Sessions
         return false;
     }
 
-    /**
-     * The session's end. When its channels counted something against their limits ($counts, COUNTS), its registration, which
-     * holds no fewer (each reports them ahead: see Rdp\Counted::keep), is left for the session its page opens in its place
-     * (renamed run/<sid>.carry, taken by register(); else removed after an hour, see Maintenance); one that cannot be renamed,
-     * written anew. Before (1.5.0), only a session cut off left them, in its registration; one its server ended took them
-     * away, the page connected again by itself counting from 0, and a server that ended it again and again had lines without
-     * end.
-     */
-    public function close(array $counts = []): void
+    /** The session's end: what its channels counted is left for the session its page opens in its place (see Rdp\Counted). */
+    public function close(): void
     {
         $this->dropViewers();
         foreach ($this->conns as $c) {
@@ -1186,13 +1172,7 @@ final class Sessions
         if ($this->server !== null) {
             @fclose($this->server);
         }
-        $counts = array_filter(array_map('intval', array_intersect_key($counts, self::COUNTS)));
-        if ($counts !== []) {
-            @unlink(self::file($this->sid, 'mode'));          // (first, as cleanup does: a rewrite meanwhile makes nothing again)
-            if (!@rename(self::file($this->sid, 'json'), self::file($this->sid, 'carry')) && ($i = self::info($this->sid)) !== null) {
-                self::put($this->sid, array_intersect_key($i, ['uid' => 0, 'wid' => 0, 'token' => 0]) + $counts, 'carry');
-            }
-        }
+        $this->counted->close();
         self::cleanup($this->sid);
     }
 }

@@ -23,7 +23,6 @@ use MuDesk\{Audit, Config, Files, Text};
  */
 final class Cliprdr implements Channel
 {
-    use Counted;                                     // (its lines against the session's 2,000: see audit)
 
     private const FMT_TEXT = 13;
     private const FMT_DIB = 8;
@@ -72,7 +71,8 @@ final class Cliprdr implements Channel
     private bool $filesOut = true;
 
     /** $clipDir, $filesDir: which way the clipboard and its files may go (Connections::DIRECTIONS, or 'none' for files). */
-    public function __construct(private Client $c, private string $sid, private string $conn = '', string $clipDir = 'both', string $filesDir = 'both')
+    public function __construct(private Client $c, private string $sid, private string $conn = '', string $clipDir = 'both', string $filesDir = 'both',
+                                private Counted $counted = new Counted())
     {
         $this->in       = $clipDir === 'both' || $clipDir === 'to_remote';     // (anything else: not that way)
         $this->out      = $clipDir === 'both' || $clipDir === 'from_remote';
@@ -86,23 +86,12 @@ final class Cliprdr implements Channel
         return $this->in;
     }
 
-    private array $count = ['clip_lines' => 0];     // its audit lines (see Counted)
-    private const AHEAD_MAX = ['clip_lines' => 1999]; // (the 2,000th, which says so, kept as it is: written once)
     private float $requestedAt = 0.0;
 
-    /**
-     * Clipboard audit: type and size, never the contents; at most 2,000 lines a session (a server copying in a loop), counted
-     * for the session, across its connections and the sessions that take its place (see Counted). Before (1.5.0), counted
-     * again from 0 at each connection: a server that ended it again and again, the page connecting again by itself, had
-     * lines without end (75 MB each time).
-     */
+    /** Clipboard audit: type and size, never the contents; so many lines an hour (a server copying in a loop: see Counted). */
     private function audit(string $event, array $d): void
     {
-        if (++$this->count['clip_lines'] > 2000) {
-            return;
-        }
-        $this->keep($this->count['clip_lines'] === 2000);
-        Audit::log($event, ['sid' => $this->sid, 'conn' => $this->conn] + $d + ($this->count['clip_lines'] === 2000 ? ['note' => 'later clipboard events not logged'] : []), null, true);
+        $this->counted->audit('clip', $event, ['sid' => $this->sid, 'conn' => $this->conn], $d);
     }
 
     /**

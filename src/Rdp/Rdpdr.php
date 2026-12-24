@@ -16,7 +16,6 @@ use MuDesk\{Audit, Files, Settings, Text};
  */
 final class Rdpdr implements Channel
 {
-    use Counted;                                  // (its entries made and audit lines against the session's limits)
 
     private const OK = 0;
     private const NO_MORE_FILES = 0x80000006;
@@ -52,10 +51,7 @@ final class Rdpdr implements Channel
     private ?array $usage = null;
     private array $handles = [];
     private int $nextId = 1;
-    /** @var array{drive_made: int, drive_lines: int} files and folders created by this session, and its audit lines (see Counted) */
-    private array $count = ['drive_made' => 0, 'drive_lines' => 0];
-    private const MAX_HANDLES = 1024, MAX_STREAMS = 64, MAX_CREATED = 20000, MAX_AUDIT = 2000;
-    private const AHEAD_MAX = ['drive_made' => self::MAX_CREATED, 'drive_lines' => self::MAX_AUDIT];   // (the line past it says so)
+    private const MAX_HANDLES = 1024, MAX_STREAMS = 64, MAX_CREATED = 20000;
     private const TOO_MANY_FILES = 0xC000011F;    // STATUS_TOO_MANY_OPENED_FILES
     /** @var array<int, true> the devices the server took (Device Reply with STATUS_SUCCESS), by DeviceId */
     private array $accepted = [];
@@ -121,7 +117,7 @@ final class Rdpdr implements Channel
      */
     public function __construct(private Client $c, private string $uid, private bool $drive, private bool $printer, private string $printDir,
                                 private string $sid = '', private string $conn = '', private string $driveName = 'Carpeta compartida',
-                                private string $filesDir = 'both', private ?bool $folder = null)
+                                private string $filesDir = 'both', private ?bool $folder = null, private Counted $counted = new Counted())
     {
         $this->folder  ??= $drive;
         $this->driveName = trim((string)preg_replace('/[^\x20-\x7E]+/', '', $driveName)) ?: 'MuDesk';
@@ -651,20 +647,12 @@ final class Rdpdr implements Channel
     }
 
     /**
-     * Drive/printer audit: path inside the user's drive, never file contents. At most MAX_AUDIT lines a session (then one
-     * that says so), its texts cut (Audit::shorten): a server looping file operations filled the log under its lock.
+     * Drive/printer audit: path inside the user's drive, never file contents. So many lines an hour (see Counted), its texts
+     * cut (Audit::shorten): a server looping file operations filled the log under its lock.
      */
     private function audit(string $event, array $d, bool $ok = true): void
     {
-        if (++$this->count['drive_lines'] > self::MAX_AUDIT) {
-            if ($this->count['drive_lines'] === self::MAX_AUDIT + 1) {
-                $this->keep(true);
-                Audit::log('drive_audit_cut', ['sid' => $this->sid, 'conn' => $this->conn, 'lines' => self::MAX_AUDIT], null, false);
-            }
-            return;
-        }
-        $this->keep();
-        Audit::log($event, ['sid' => $this->sid, 'conn' => $this->conn] + Audit::shorten($d), null, $ok);
+        $this->counted->audit('drive', $event, ['sid' => $this->sid, 'conn' => $this->conn], Audit::shorten($d), $ok);
     }
 
     /**
@@ -750,11 +738,7 @@ final class Rdpdr implements Channel
             return;
         }
         $info = 1;
-        if (!$exists) {
-            ++$this->count['drive_made'];
-            $this->keep();
-        }
-        if (!$exists && $this->count['drive_made'] > self::MAX_CREATED) {   // (with no quota, or a big one: not millions of them)
+        if (!$exists && $this->counted->made(1) > self::MAX_CREATED) {   // (with no quota, or a big one: not millions of them)
             $this->reply($cid, self::ACCESS_DENIED, $fail);
             return;
         }
@@ -880,7 +864,7 @@ final class Rdpdr implements Channel
                 $dir = is_dir($h['path']);
                 $ok  = Files::drop($this->uid, $h['path']);
                 // (one this session made: no longer counted in MAX_CREATED; before, a session's temporary files used it up)
-                $ok && $h['made'] && $this->count['drive_made'] = max(0, $this->count['drive_made'] - 1);
+                $ok && $h['made'] && $this->counted->made(-1);
                 $this->audit($dir ? 'drive_rmdir' : 'drive_delete', ['path' => $this->rel($h['path'])], $ok);
             } else {
                 $this->closed($h);

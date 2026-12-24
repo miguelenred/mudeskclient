@@ -31,9 +31,9 @@ final class Audit
 
     /**
      * $ok: outcome of the event (null when it is not a success/failure kind of event). In $data, a \Traversable is a list of
-     * texts (a copy's file names) of which the line keeps the first that fit in it.
+     * texts (a copy's file names) of which the line keeps the first that fit in it. Returns the bytes written.
      */
-    public static function log(string $event, array $data = [], ?string $user = null, ?bool $ok = null): void
+    public static function log(string $event, array $data = [], ?string $user = null, ?bool $ok = null): int
     {
         $sid  = session_id();
         $user = $user ?? Auth::username();
@@ -58,7 +58,7 @@ final class Audit
         $dir  = Config::dir('audit');
         $lock = Store::hold($dir . '/.lock');
         if ($lock === false) {
-            return;
+            return 0;
         }
         // its files this account's only (umask): before, a day's file was made with the server's umask (0644), readable by
         // the other accounts of a shared server
@@ -98,7 +98,7 @@ final class Audit
             }
             if (!$wrote) {
                 error_log("MuDeskClient: an audit line could not be written ($event)");
-                return;
+                return 0;
             }
             // MAC: a shortened log can not name a new last line. The line before the first one kept goes on as it was: none
             // when the chain starts here, one that can no longer be trusted ('-': never a line's) from a .last altered
@@ -111,6 +111,7 @@ final class Audit
         if (random_int(1, 500) === 1) {
             self::purge();
         }
+        return strlen($line);
     }
 
     /**

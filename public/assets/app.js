@@ -143,6 +143,8 @@ function toast(msg, err = false, ms = 0) {
   setTimeout(() => el.remove(), ms || (err ? 6000 : 3000));
   return el;
 }
+/** A list (box) with the button that loads it again above. */
+const withRefresh = (load, box) => h('div', {}, h('div', { class: 'toolbar' }, h('span', { class: 'spacer' }), btn('', load, 'small', 'refresh')), box);
 /** Error line of a form, announced when it changes. */
 const errBox = () => h('div', { class: 'error', role: 'alert' });
 /** Saves a Blob as a download and frees it afterwards. */
@@ -229,16 +231,18 @@ function probeWs(again = false) {
   if (again) WS.tried = null;                            // (the administrator's indicator, clicked: tried anew)
   if (WS.tried) return WS.tried;
   if (!S?.ws || typeof WebSocket !== 'function') return Promise.resolve(false);
-  WS.tried = new Promise((resolve) => {
-    let s = null, done = false;
-    const end = (ok) => { if (done) return; done = true; WS.ok = ok; try { s?.close(); } catch { /* (closed) */ } resolve(ok); };
-    try { s = new WebSocket(new URL(S.ws, location.href).href.replace(/^http/, 'ws')); } catch { end(false); return; }
-    s.onopen = () => end(true);
-    s.onerror = s.onclose = () => end(false);
-    setTimeout(() => end(false), 2000);
-  });
+  WS.tried = wsOpens(() => new URL(S.ws, location.href).href.replace(/^http/, 'ws'), 2000, (ok) => { WS.ok = ok; });
   return WS.tried;
 }
+/** Whether a WebSocket opens at url() within ms, then closed; told says it first, before what waits for the promise. */
+const wsOpens = (url, ms, told = null) => new Promise((resolve) => {
+  let s = null, done = false;
+  const end = (ok) => { if (done) return; done = true; told?.(ok); try { s?.close(); } catch { /* (closed) */ } resolve(ok); };
+  try { s = new WebSocket(url()); } catch { end(false); return; }
+  s.onopen = () => end(true);
+  s.onerror = s.onclose = () => end(false);
+  setTimeout(() => end(false), ms);
+});
 
 /**
  * Administrators: whether this browser's sessions go through the WebSocket service, at the top of every page, with why not
@@ -278,14 +282,7 @@ function probeRdg() {
   // file is offered all the same (as without WebSocket). Before, the policy refused the check and the page said the path
   // did not reach the service
   if (S.rdg_at.startsWith('[') && S.rdg_at !== location.host) return Promise.resolve(true);
-  RDG.tried = new Promise((resolve) => {
-    let s = null, done = false;
-    const end = (ok) => { if (done) return; done = true; try { s?.close(); } catch { /* (closed) */ } resolve(ok); };
-    try { s = new WebSocket(`wss://${S.rdg_at}/remoteDesktopGateway/`); } catch { end(false); return; }
-    s.onopen = () => end(true);
-    s.onerror = s.onclose = () => end(false);
-    setTimeout(() => end(false), 3000);
-  });
+  RDG.tried = wsOpens(() => `wss://${S.rdg_at}/remoteDesktopGateway/`, 3000);
   return RDG.tried;
 }
 
@@ -315,7 +312,7 @@ function rdgActions(c) {
     }
     attempt(async () => {
       const r = await api('conns.rdg', { id: c.id });
-      saveBlob(new Blob([encodeRdp(r.lines.join('\r\n') + '\r\n')], { type: 'application/x-rdp' }), (c.name || c.host).replace(/[\\/:*?"<>|]+/g, '_') + '.rdp');
+      saveRdp(c, r.lines.join('\r\n') + '\r\n');
       toast(t('rdg_saved', new Date(r.until * 1000).toLocaleString(getLang(), { dateStyle: 'short', timeStyle: 'short' })), false, 8000);
     });
   });
@@ -811,7 +808,7 @@ function viewConns() {
       h('h3', {}, g || t('ungrouped')),
       h('div', { class: 'grid' }, items.map((c) => h('div', { class: 'card conn' },
         h('div', { class: 'name' }, icon('monitor'), c.name, c.managed && h('span', { class: 'badge', title: t('managed_hint') }, icon('lock'), t('managed_badge'))),
-        h('div', { class: 'muted small mono' }, (c.user ? (c.domain ? c.domain + '\\' : '') + c.user + ' @ ' : '') + c.host + (c.port !== 3389 ? ':' + c.port : '')),
+        h('div', { class: 'muted small mono' }, addressText(c)),
         c.app && h('div', { class: 'small app-line', title: t('remote_app') }, h('span', { class: 'badge' }, 'RemoteApp'), ' ', h('span', { class: 'mono' }, appName(c.app))),
         c.record && h('div', { class: 'small' }, h('span', { class: 'badge rec', title: t('rec_notice') }, t('rec_conn'))),
         inUseLine(data.in_use?.[c.id]),
@@ -895,8 +892,12 @@ async function importRdp(files, edit, save) {
   }
   if (ok) toast(ok === 1 ? t('rdp_imported_one') : t('rdp_imported', ok));   // (one in its own words: before, "1 connections")
 }
+/** Saves a connection's .rdp file (text), under the connection's name. */
+const saveRdp = (c, text) => saveBlob(new Blob([encodeRdp(text)], { type: 'application/x-rdp' }), (c.name || c.host).replace(/[\\/:*?"<>|]+/g, '_') + '.rdp');
 /** The connection as a .rdp file for Remote Desktop Connection (without its password: Windows keeps that its own way). */
-const exportRdp = (c) => saveBlob(new Blob([encodeRdp(toRdp(c))], { type: 'application/x-rdp' }), (c.name || c.host).replace(/[\\/:*?"<>|]+/g, '_') + '.rdp');
+const exportRdp = (c) => saveRdp(c, toRdp(c));
+/** A connection's address as the lists show it: DOMAIN\user @ computer:port, without what it does not have (or port 3389). */
+const addressText = (c) => (c.user ? (c.domain ? c.domain + '\\' : '') + c.user + ' @ ' : '') + c.host + (c.port !== 3389 ? ':' + c.port : '');
 
 const KB_NAMES = {
   0x040A: 'Español', 0x0409: 'English (US)', 0x0809: 'English (UK)', 0x041D: 'Svenska', 0x040C: 'Français', 0x0407: 'Deutsch',
@@ -2450,7 +2451,6 @@ function adminConns() {
   const load = () => attempt(async () => { data = await api('admin.conns'); draw(); });
   const who = (ids) => (ids.includes('*') ? t('all_users') : ids.map((id) => (id.startsWith('g:') ? (data.groups || []).find((g) => 'g:' + g.id === id)?.name
     && t('group_of', data.groups.find((g) => 'g:' + g.id === id).name) : data.users.find((u) => u.id === id)?.username)).filter(Boolean).join(', ') || t('nobody'));
-  const target = (c) => (c.user ? (c.domain ? c.domain + '\\' : '') + c.user + ' @ ' : '') + c.host + (c.port !== 3389 ? ':' + c.port : '');
   const managed = (c, notes) => editConn(c, data.keyboards, { notes, admin: { users: data.users, groups: data.groups || [], assigned: c?.users ?? ['*'] },
     save: (conn, users) => api('admin.conn.save', { conn, users }) }).then((ok) => ok && load());
   const own = (u, c) => editConn(c, data.keyboards, { owner: u.username, save: (conn, f) => api('admin.user.conn.save', { uid: u.id, conn, forget: f.forget, forget_gw: f.forget_gw }) })
@@ -2462,14 +2462,14 @@ function adminConns() {
     fill(box,
       h('section', { class: 'card' }, h('h3', {}, t('managed_conns')), h('p', { class: 'small muted' }, t('managed_conns_hint')),
         data.managed.length ? table([t('conn_name'), t('host'), t('conn_users'), ''], data.managed.map((c) => h('tr', {},
-          h('td', {}, c.name), h('td', { class: 'mono small' }, target(c)), h('td', { class: 'small' }, who(c.users)),
+          h('td', {}, c.name), h('td', { class: 'mono small' }, addressText(c)), h('td', { class: 'small' }, who(c.users)),
           actions(btn('', () => exportRdp(c), 'small', 'download', t('export_rdp')), btn('', () => managed(c), 'small', 'edit', t('edit')),
             btn('', () => confirmDialog(t('confirm_delete_managed', c.name)).then((ok) => ok && attempt(async () => { await api('admin.conn.delete', { id: c.id }); load(); })),
               'small danger', 'trash', t('delete'))))))
           : h('p', { class: 'muted small' }, t('no_managed'))),
       h('section', { class: 'card', style: 'margin-top:1rem' }, h('h3', {}, t('users_conns')), h('p', { class: 'small muted' }, t('users_conns_hint')),
         mine.length ? table([t('username'), t('conn_name'), t('host'), ''], mine.map(([u, c]) => h('tr', {},
-          h('td', {}, u.username), h('td', {}, c.name), h('td', { class: 'mono small' }, target(c)),
+          h('td', {}, u.username), h('td', {}, c.name), h('td', { class: 'mono small' }, addressText(c)),
           actions(btn('', () => own(u, c), 'small', 'edit', t('edit')),
             btn('', () => confirmDialog(t('confirm_delete_of', c.name, u.username)).then((ok) => ok && attempt(async () => { await api('admin.user.conn.delete', { uid: u.id, id: c.id }); load(); })),
               'small danger', 'trash', t('delete'))))))
@@ -2725,7 +2725,7 @@ function adminSessions() {
           btn(t('terminate'), () => attempt(async () => { await api('admin.sessions.kill', { sid: s.sid }); setTimeout(load, 1500); }), 'small danger')]))))) : h('p', { class: 'muted' }, t('no_sessions')));
   });
   load();
-  return h('div', {}, h('div', { class: 'toolbar' }, h('span', { class: 'spacer' }), btn('', load, 'small', 'refresh')), box);
+  return withRefresh(load, box);
 }
 
 function adminAudit() {
@@ -2851,7 +2851,7 @@ function adminRecordings() {
           }), 'small danger', 'trash', t('delete'))))))) : h('p', { class: 'muted' }, t('recs_none')));
   });
   load();
-  return h('div', {}, h('div', { class: 'toolbar' }, h('span', { class: 'spacer' }), btn('', load, 'small', 'refresh')), box);
+  return withRefresh(load, box);
 }
 
 function adminTraces() {
@@ -2870,7 +2870,7 @@ function adminTraces() {
           btn('', () => attempt(async () => { await api('admin.trace', { sid: x.sid, delete: 1 }); load(); }), 'small danger', 'trash', t('delete'))))))) : h('p', { class: 'muted' }, t('no_traces')));
   });
   load();
-  return h('div', {}, h('div', { class: 'toolbar' }, h('span', { class: 'spacer' }), btn('', load, 'small', 'refresh')), box);
+  return withRefresh(load, box);
 }
 
 // ------------------------------------------------------------------ remote session

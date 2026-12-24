@@ -145,6 +145,17 @@ final class Sessions
     }
 
     /**
+     * The lock under which registrations are counted and written, until the handle given is closed; false when it cannot be
+     * taken (its permissions changed, too many files open). Before, that was an error 500, or a session that ended.
+     *
+     * @return resource|false
+     */
+    private static function registry()
+    {
+        return Store::hold(Config::dir('run/register.lock'));
+    }
+
+    /**
      * Whether session $sid is registered (touched as alive if $touch): what its end is decided by. On Windows one written anew
      * by another process (see put()) cannot be opened for an instant: looked at again under the registry's lock, which that
      * process has. Before, taken for gone, and its session ended as stale.
@@ -162,13 +173,9 @@ final class Sessions
         if ($there()) {
             return true;
         }
-        $lock = Store::lockFile(Config::dir('run/register.lock'));
-        $lock && flock($lock, LOCK_EX);              // (it cannot be opened: what is seen without it)
-        $ok = $there();
-        if ($lock) {
-            flock($lock, LOCK_UN);
-            fclose($lock);
-        }
+        $lock = self::registry();                    // (it cannot be taken: what is seen without it)
+        $ok   = $there();
+        $lock && fclose($lock);
         return $ok;
     }
 
@@ -344,8 +351,7 @@ final class Sessions
      */
     private static function bury(string $sid): void
     {
-        $lock = self::$registering ? null : Store::lockFile(Config::dir('run/register.lock'));   // (register() holds it already)
-        $lock && flock($lock, LOCK_EX);
+        $lock = self::$registering ? null : self::registry();   // (register() holds it already)
         try {
             $f = self::file($sid, 'json');
             clearstatcache(true, $f);
@@ -406,8 +412,10 @@ final class Sessions
      */
     public static function retarget(string $sid, string $host, string $target, int $perTarget = 0): string
     {
-        $lock = Store::lockFile(Config::dir('run/register.lock'));
-        flock($lock, LOCK_EX);
+        $lock = self::registry();
+        if ($lock === false) {
+            return 'register_failed';
+        }
         self::$registering = true;            // (running() takes no lock of its own meanwhile: this one is held)
         try {
             if ($perTarget > 0 && count(array_filter(self::running(), static fn(array $s): bool => ($s['sid'] ?? '') !== $sid
@@ -466,8 +474,10 @@ final class Sessions
         // not: there, running while its registration was touched by the loop's heartbeat (every 15 s) lately
         $running = $o !== null && self::send($old, pack('V', 0xFFFFFFFF) . "\x09replaced", 0.03)
             && (@file_get_contents(self::file($old, 'mode')) !== 'file' || self::touchedWithin($old, 20));
-        $lock = Store::lockFile(Config::dir('run/register.lock'));
-        flock($lock, LOCK_EX);
+        $lock = self::registry();
+        if ($lock === false) {
+            return 'register_failed';
+        }
         self::$registering = true;
         $replaced = $counted = null;
         try {
@@ -1066,8 +1076,10 @@ final class Sessions
     /** Changes the file of a running session under the registry's lock: false when it has ended or could not be written. */
     private static function rewrite(string $sid, callable $fn): bool
     {
-        $lock = Store::lockFile(Config::dir('run/register.lock'));
-        flock($lock, LOCK_EX);
+        $lock = self::registry();
+        if ($lock === false) {
+            return false;
+        }
         try {
             $info = self::info($sid);
             if ($info === null || !is_file(self::file($sid, 'mode'))) {   // (ended meanwhile: its file is not made again)

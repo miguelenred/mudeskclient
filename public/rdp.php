@@ -11,7 +11,7 @@ declare(strict_types=1);
  *  POST ?a=replay JSON {sid}   -> a session's recording, for an administrator or an auditor, or for its user one they started (see Recording)
  */
 
-use MuDesk\{Access, Audit, Auth, Config, Connections, Files, Http, Recording, Secret, Sessions, Settings, Store, Users, WakeOnLan, WebSocket};
+use MuDesk\{Access, Audit, Auth, Config, Connections, Files, Http, Recording, Secret, Sessions, Settings, Users, WakeOnLan, WebSocket};
 use MuDesk\Rdp\{Bulk, Client, Cliprdr, Counted, Drdynvc, Gateway, ProtocolException, Rail, Rdpdr, Rdpsnd, Redirection, Trace, Transport};
 
 require_once __DIR__ . '/../src/bootstrap.php';   // PHP's messages to the log only: a warning printed into the binary stream broke it
@@ -139,8 +139,7 @@ if ($a === 'clipfile') { // chunked upload of clipboard files/images: ?sid=&n=<i
     $path = $dir . '/' . $name;
     // one at a time with the user's uploads: copied at once, each wrote up to the room left (then given back), and two
     // with the same file wrote into it together
-    $lock = Store::lockFile(Config::dir('tmp/upload-' . $user['id'] . '.lock'));
-    flock($lock, LOCK_EX);
+    $lock = Files::uploads($user['id']);
     if ($off === 0) {
         if (is_file($path)) {                 // copied again: the old file gives its quota back
             Files::charge($user['id'], -(int)filesize($path));
@@ -185,7 +184,7 @@ if ($a === 'clipfile') { // chunked upload of clipboard files/images: ?sid=&n=<i
     fclose($out);
     if (!$whole || !Files::charge($user['id'], $n)) {   // charged once written: a session may have taken the room meanwhile
         $drop();
-        Http::fail('quota');
+        Http::fail($whole ? 'quota' : 'offset');
     }
     $ended();
     Http::json(['ok' => true]);

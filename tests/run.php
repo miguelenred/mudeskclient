@@ -1879,18 +1879,23 @@ $hbR[] = $hbA->heartbeat(false);
 unlink("$tmp/data/run/$hbS.json");
 $hbR[] = $hbA->heartbeat();
 // ... and gone all the same when that lock cannot be opened (its permissions changed, too many files open; here a folder in
-// its place). Before 1.6.0 was released, a TypeError in the session's process, or in the WebSocket service's
+// its place). Before 1.6.0 was released, a TypeError in the session's process, or in the WebSocket service's; and in 1.5.0
+// at each start (an error 500), move to another computer and link: refused, saying so
 unlink("$tmp/data/run/register.lock");
 mkdir("$tmp/data/run/register.lock");
-try {
-    $hbR[] = @$hbA->heartbeat();
-} catch (TypeError $e) {
-    $hbR[] = $e->getMessage();
+foreach ([$hbA->heartbeat(...), static fn(): mixed => MuDesk\Sessions::register(bin2hex(random_bytes(16)), ['uid' => 'u-beat', 'user' => 'q', 'token' => 't']),
+    static fn(): string => MuDesk\Sessions::retarget($hbS, '127.0.0.1', '127.0.0.1:3389'), static fn(): bool => MuDesk\Sessions::controlEnd($hbS, "g")] as $hbDo) {
+    try {
+        $hbR[] = @$hbDo();
+    } catch (TypeError $e) {
+        $hbR[] = $e->getMessage();
+    }
 }
 rmdir("$tmp/data/run/register.lock");
 $hbA->close();
-check('sessions: one whose registration is being written anew by another process at its heartbeat is alive; gone, it is not, nor with that lock impossible to open', $hbR, ['away', true, true, false, false]);
-unset($hbS, $hbA, $hbP, $hbPipes, $hbR);
+check('sessions: one whose registration is being written anew by another process at its heartbeat is alive; gone, it is not, nor with that lock impossible to open, when none is started or changed', $hbR,
+    ['away', true, true, false, false, 'register_failed', 'register_failed', false]);
+unset($hbDo, $hbS, $hbA, $hbP, $hbPipes, $hbR);
 // a session id that is a path: nothing written or removed out of the folder of the sessions
 file_put_contents("$tmp/data/decoy.json", '{}');
 file_put_contents("$tmp/data/decoy.mode", 'file');

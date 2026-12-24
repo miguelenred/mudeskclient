@@ -34,11 +34,17 @@ final class Groups
         $ext = self::ext($u, $at);
         $out = [];
         foreach ($all ?? self::all() as $id => $g) {
-            if (in_array((string)($u['id'] ?? ''), (array)($g['members'] ?? []), true) || ($ext !== [] && array_intersect($ext, (array)($g['oidc'] ?? [])) !== [])) {
+            if (self::has($g, (string)($u['id'] ?? ''), $ext)) {
                 $out[] = (string)$id;
             }
         }
         return $out;
+    }
+
+    /** Whether user $uid, of the provider groups $ext, is in group $g: one of its members, or of a provider group it lists. */
+    private static function has(array $g, string $uid, array $ext): bool
+    {
+        return in_array($uid, (array)($g['members'] ?? []), true) || ($ext !== [] && array_intersect($ext, (array)($g['oidc'] ?? [])) !== []);
     }
 
     /** The same by the user's id (none for one that does not exist). */
@@ -53,8 +59,7 @@ final class Groups
     {
         $out = [];
         foreach ($users as $u) {
-            $ext = self::ext($u);
-            if (in_array((string)$u['id'], (array)($g['members'] ?? []), true) || ($ext !== [] && array_intersect($ext, (array)($g['oidc'] ?? [])) !== [])) {
+            if (self::has($g, (string)$u['id'], self::ext($u))) {
                 $out[] = (string)$u['id'];
             }
         }

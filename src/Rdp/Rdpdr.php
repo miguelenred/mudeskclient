@@ -61,12 +61,10 @@ final class Rdpdr implements Channel
     private array $accepted = [];
     private int $minor = 0x000C;             // the protocol's minor version in use: ours (1.12), or the server's when older
     private int $quota;                  // bytes this session took in advance and may still write (PHP_INT_MAX: no quota)
-    /**
-     * Each file open made smaller: what it gave back, which it may take again until it is closed, and up to what the quota
-     * counted then (see shrink()).
-     * @var array<string, array{int, int}> path => [bytes, counted]
-     */
+    /** @var array<string, int> each file open made smaller => the bytes that gave back, which it may take again until closed (shrink()) */
     private array $rooms = [];
+    /** @var array{int, int} the most that was counted as one of those was made smaller, above the quota (Files::level()) */
+    private array $level = [0, 0];
     private int $device = self::DRIVE;
     private array $jobs = [];
     private int $jobNo = 0;
@@ -147,11 +145,12 @@ final class Rdpdr implements Channel
 
     public function onData(string $data): void
     {
-        $r = new Reader($data);
-        if ($r->u16() !== 0x4472) {
+        if (!str_starts_with($data, "\x72\x44")) {
             return;
         }
-        $id = $r->u16();
+        $r      = new Reader($data);
+        $r->pos = 2;
+        $id     = $r->u16();
         if ($id !== 0x4952) {
             $this->c->trace?->log('rdpdr', ['msg' => [0x496E => 'serverAnnounce', 0x5350 => 'serverCapabilities', 0x4343 => 'clientIdConfirm',
                 0x554C => 'userLoggedOn', 0x6472 => 'deviceReply'][$id] ?? sprintf('0x%04x', $id), 'data' => Trace::hex(substr($data, 4), 64)]);
@@ -239,8 +238,7 @@ final class Rdpdr implements Channel
             $this->closed($h);
         }
         unset($h);
-        [$this->handles, $this->listed] = [[], 0];
-        $this->rooms = [];
+        [$this->handles, $this->listed, $this->rooms, $this->level] = [[], 0, [], [0, 0]];
     }
 
     /**
@@ -499,7 +497,7 @@ final class Rdpdr implements Channel
         if ($status !== self::OK && $status !== self::NO_MORE_FILES) {
             $this->c->trace?->count(sprintf('rdpdr:status:0x%08x', $status), 0);
         }
-        $this->send(0x4943, pack('VVV', $this->device, $completion, $status) . $data);
+        $this->c->sendChannel('rdpdr', pack('vvVVV', 0x4472, 0x4943, $this->device, $completion, $status) . $data);   // (send()'s, at once)
     }
 
     /** Server path ("\dir\file") -> local path, or null if invalid. */
@@ -556,12 +554,6 @@ final class Rdpdr implements Channel
         return true;
     }
 
-    /** $fn, which measures a file, charges and changes it, with no other session doing so meanwhile (Files::alone; no quota: as it is). */
-    private function alone(callable $fn): mixed
-    {
-        return $this->quota === PHP_INT_MAX ? $fn() : Files::alone($this->uid, $fn);
-    }
-
     /**
      * A file open made smaller by $fn (which returns by how many bytes of the quota) under the counter's lock: their room goes
      * back at once. Until it is closed, the file can take them again up to what the quota counted then, also above it: a program
@@ -571,10 +563,11 @@ final class Rdpdr implements Channel
     private function shrink(string $path, callable $fn): void
     {
         Files::freed($this->uid, function (int $used) use ($path, $fn): int {
-            $n = $fn();
+            $level = $used > Files::quota() ? Files::level($this->uid, $used) : [0, 0];
+            $n     = $fn();
             if ($n > 0) {
-                $top                = max(0, Files::backTo($this->uid, $used), ...array_column($this->rooms, 1));
-                $this->rooms[$path] = [($this->rooms[$path][0] ?? 0) + $n, $top];
+                $this->level        = max($this->level, $level);
+                $this->rooms[$path] = ($this->rooms[$path] ?? 0) + $n;
             }
             return $n;
         });
@@ -583,14 +576,11 @@ final class Rdpdr implements Channel
     /** Quota for $bytes more of the file $path (< 0: not used after all): as charge(), and what it had before it was made smaller (shrink()). */
     private function grow(string $path, int $bytes): bool
     {
-        if (!isset($this->rooms[$path])) {
-            return $bytes === 0 || $this->charge($bytes);
-        }
-        [$room, $top] = $this->rooms[$path];
-        if (!$this->charge($bytes, $bytes <= $room ? $top : 0)) {
+        $room = $this->rooms[$path] ?? 0;
+        if (!$this->charge($bytes) && ($bytes > $room || $this->level[0] === 0 || !$this->charge($bytes, Files::backTo($this->uid, $this->level)))) {
             return false;
         }
-        $this->rooms[$path][0] = max(0, $room - $bytes);
+        isset($this->rooms[$path]) && $this->rooms[$path] = max(0, $room - $bytes);
         return true;
     }
 
@@ -755,7 +745,7 @@ final class Rdpdr implements Channel
             // a folder counts Files::ENTRY against the quota, as in the file manager, and so does a file from the start (see
             // Files::cost; before, none: folders, then empty files, without end), and is made only if it is still not there: two
             // sessions making one file at once both counted it
-            $ok = $this->alone(function () use ($p, $wantDir): ?bool {        // (null: no room for it)
+            $ok = Files::alone($this->uid, function () use ($p, $wantDir): ?bool {   // (null: no room for it)
                 if (!$this->charge(Files::ENTRY)) {
                     return null;
                 }
@@ -828,7 +818,6 @@ final class Rdpdr implements Channel
             $h['write'] = $h['write'] || $write;
             // (never made again here: a file gone meanwhile was, uncounted, past MAX_CREATED)
             $h['fh']    = @fopen($h['path'], $h['write'] ? 'r+b' : 'rb') ?: null;
-            $h['links'] = $h['fh'] ? (int)(fstat($h['fh'])['nlink'] ?? 0) : 0;       // (its names on the disk: see shut())
         }
         return $h['fh'];
     }
@@ -836,8 +825,8 @@ final class Rdpdr implements Channel
     /**
      * Closes a handle's stream. A file deleted while open (emptied, its room given back: Files::emptied) goes with the last
      * stream on it: what was written to it since gives its room back then. Before, it stayed counted against the user's quota
-     * until the file manager counted the folder again. (Told by its names on the disk, one when it was opened and none now: a
-     * file system that says none of every file never has one emptied here.)
+     * until the file manager counted the folder again. (Told by its names on the disk, none now: with a file system that says so
+     * of every file, the quota counter's too, never emptied here.)
      */
     private function shut(array &$h): void
     {
@@ -846,12 +835,12 @@ final class Rdpdr implements Channel
             return;
         }
         $s = fstat($fh);
-        if ($h['links'] > 0 && ($s['nlink'] ?? 1) === 0 && $s['size'] > 0
+        if (($s['nlink'] ?? 1) === 0 && $s['size'] > 0
             && array_filter($this->handles, static fn($o) => $o['fh'] && $o['fh'] !== $fh && fstat($o['fh'])['ino'] === $s['ino']) === []) {
-            Files::freed($this->uid, static function () use ($fh): int {
+            Files::alone($this->uid, fn($counter) => $counter && fstat($counter)['nlink'] > 0 && Files::freed($this->uid, static function () use ($fh): int {
                 $was = (int)fstat($fh)['size'];
                 return ftruncate($fh, 0) ? Files::cost($was) - Files::cost(0) : 0;
-            });
+            }));
         }
         fclose($fh);
     }
@@ -883,6 +872,7 @@ final class Rdpdr implements Channel
             unset($this->handles[$id]);
             if (isset($this->rooms[$h['path']]) && !in_array($h['path'], array_column($this->handles, 'path'), true)) {
                 unset($this->rooms[$h['path']]);
+                $this->rooms === [] && $this->level = [0, 0];
             }
         }
         $this->reply($cid, self::OK, str_repeat("\0", 5));
@@ -918,13 +908,12 @@ final class Rdpdr implements Channel
 
     private function write(Reader $r, int $id, int $cid): void
     {
-        ['n' => $len, 'at' => $off] = unpack('Vn/Pat', $r->bytes(12));
+        ['n' => $len, 'at' => $off] = unpack('Vn/Pat', $r->bytes(32));   // (20 of padding)
         if ($off < 0) {                                     // 2^63 or more: fseek() would fail and fwrite() append, uncharged
             $this->reply($cid, self::INVALID_PARAMETER, pack('VC', 0, 0));
             return;
         }
-        $r->skip(20);
-        $data = $r->bytes(min($len, $r->left()));
+        $data = substr($r->data, $r->pos, $len);
         $fh   = !empty($this->handles[$id]['write']) ? $this->handles[$id]['fh'] : null;   // (open already, most times)
         $fh ??= isset($this->handles[$id]) ? $this->fh($this->handles[$id], true) : null;
         if ($fh === null) {
@@ -937,7 +926,7 @@ final class Rdpdr implements Channel
         }
         // false: its end past 2^63 (no integer: the session ended with a TypeError), or a position the system refuses (Linux,
         // past the largest file it holds: fwrite() then wrote where the file was, after charging the quota); null: no room for it
-        $n = $off > PHP_INT_MAX - strlen($data) ? false : $this->alone(function () use ($fh, $id, $off, $data): int|false|null {
+        $n = $off > PHP_INT_MAX - strlen($data) ? false : Files::alone($this->uid, function () use ($fh, $id, $off, $data): int|false|null {
             $was = fseek($fh, 0, SEEK_END) === 0 ? (int)ftell($fh) : 0;   // (its size: half the time of fstat(), what the lock takes)
             if ($off !== $was && fseek($fh, $off) !== 0) {              // (at its end already)
                 return false;
@@ -1025,7 +1014,7 @@ final class Rdpdr implements Channel
                     $status = $size < 0 ? self::DISK_FULL : ($class === 20 ? self::UNSUCCESSFUL : self::OK);
                     break;
                 }
-                $status = $this->alone(function () use ($fh, $size, $class, $h): int {
+                $status = Files::alone($this->uid, function () use ($fh, $size, $class, $h): int {
                     $cut = null;                           // made smaller (an allocation does no more): whether it was
                     $cur = 0;
                     $this->shrink($h['path'], static function () use ($fh, $size, &$cut, &$cur): int {

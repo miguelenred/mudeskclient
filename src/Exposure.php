@@ -57,13 +57,20 @@ final class Exposure
      */
     public static function state(): array
     {
-        $none = ['state' => 'unknown', 'at' => 0, 'by' => 'server', 'token' => '', 'where' => [], 'seen' => 0];
+        $none = ['state' => 'unknown', 'at' => 0, 'by' => 'server', 'token' => '', 'where' => [], 'seen' => 0, 'last' => []];
         $s    = json_decode((string)@file_get_contents(Config::dir('run/exposure.json')), true);
         if (!is_array($s) || !in_array($s['state'] ?? '', ['ok', 'exposed', 'unknown'], true)) {
             return $none;
         }
         $w = (array)($s['where'] ?? []);                       // (1.5.0 kept one place, or none)
-        return ['where' => isset($w['SERVER_ADDR']) ? [$w] : array_values(array_filter($w, 'is_array'))] + $s + $none;
+        return ['where' => isset($w['SERVER_ADDR']) ? [$w] : array_values(array_filter($w, 'is_array')), 'last' => (array)($s['last'] ?? [])] + $s + $none;
+    }
+
+    /** Where $place is among those $kept, however long it has not answered; their number when it is not. */
+    private static function at(array $kept, array $place): int
+    {
+        for ($i = 0; $i < count($kept) && ['gone' => 0] + $kept[$i] !== ['gone' => 0] + $place; $i++);
+        return $i;
     }
 
     /**
@@ -72,10 +79,7 @@ final class Exposure
      */
     private static function keep(array $kept, array $place, string $state): array
     {
-        $i = 0;
-        while ($i < count($kept) && ['gone' => 0] + $kept[$i] !== ['gone' => 0] + $place) {
-            $i++;
-        }
+        $i = self::at($kept, $place);
         if ($state === 'unknown') {
             if (isset($kept[$i])) {
                 $gone     = (int)($kept[$i]['gone'] ?? 0) ?: time();
@@ -170,16 +174,18 @@ final class Exposure
                 $code = $was['token'];
             }
             // here, and at one of the places kept: protected only when the one where it was found readable (the first) says so too,
-            // else one of the others in its turn (all of them at once: 2 s each that did not answer, for who came then). Before,
-            // one place alone was kept while it answered: a neighbour's kept first, or this one's lost by an answer that failed
-            // once, and it was never asked at its own again with the other's name
-            [$here, $own] = [self::target($srv), self::ownPath($srv)];
+            // else one of the others in its turn, the next to the last one asked so (all of them at once: 2 s each that did not
+            // answer, for who came then). Before, one place alone was kept while it answered: a neighbour's kept first, or this
+            // one's lost by an answer that failed once, and it was never asked at its own again with the other's name
+            [$here, $own, $last] = [self::target($srv), self::ownPath($srv), $was['last']];
             $state = self::look($here, $own, $code);
             $where = self::keep($was['where'], $here, $state);
-            $kept  = array_filter($was['where'], static fn(array $w): bool => ['gone' => 0] + $w !== ['gone' => 0] + $here);
+            $kept  = $was['where'];
+            unset($kept[self::at($kept, $here)]);
             if ($state !== 'exposed' && $kept !== []) {
                 $found = $was['state'] === 'exposed' && isset($kept[0]);
-                $w     = $found ? $kept[0] : array_values($kept)[intdiv((int)$was['at'], self::AGAIN_OK) % count($kept)];
+                $next  = array_filter($kept, static fn(int $i): bool => $i > self::at($was['where'], $last), ARRAY_FILTER_USE_KEY);
+                $w     = $found ? $kept[0] : ($last = reset($next) ?: reset($kept));
                 $there = self::look($w, $own, $code, $found ? null : self::SOON);
                 $where = self::keep($where, $w, $there);
                 $state = $there === 'exposed' || ($there === 'unknown' && $found) ? $there : $state;
@@ -187,7 +193,7 @@ final class Exposure
             if ($state === 'unknown' && $was['state'] === 'exposed' && $was['by'] === 'server' && time() - $seenAt < self::AGAIN_OK) {
                 return self::save('exposed', 'server', $was['where'], $seenAt, $was['token']);
             }
-            return self::save($state, 'server', $where, time(), $was['token']);
+            return self::save($state, 'server', $where, time(), $was['token'], $last);
         } finally {
             flock($lock, LOCK_UN);
             fclose($lock);
@@ -231,17 +237,19 @@ final class Exposure
     /**
      * Keeps what was found and writes the file again with a new code (the old one no longer proves anything); $seen: when
      * the server found it readable. With $token, only while the code is still that one, the one what was found is about: else
-     * another request has said something since, and that stands. $where: the places, as state() has them. What is known now.
+     * another request has said something since, and that stands. $where: the places, as state() has them; $last: the one of
+     * them asked last in its turn (probe()), as it was unless given. What is known now.
      */
-    public static function save(string $state, string $by, array $where = [], int $seen = 0, ?string $token = null): array
+    public static function save(string $state, string $by, array $where = [], int $seen = 0, ?string $token = null, ?array $last = null): array
     {
         $lock = @Store::hold(Config::dir('run/exposure-save.lock'));   // (held for these writes alone; exposure.lock, for a whole look)
         try {
-            if ($token !== null && ($now = self::state())['token'] !== $token) {
+            $now = self::state();
+            if ($token !== null && $now['token'] !== $token) {
                 return $now;
             }
             $s = ['state' => $state, 'at' => time(), 'by' => $by, 'token' => bin2hex(random_bytes(16)), 'where' => $where,
-                  'seen' => $state === 'exposed' ? $seen : 0];
+                  'seen' => $state === 'exposed' ? $seen : 0, 'last' => $last ?? $now['last']];
             self::put(Config::dir('web-check.txt'), Config::WEB_CHECK . "\n" . $s['token'] . "\n");
             self::put(Config::dir('run/exposure.json'), (string)json_encode($s));
             return $s;
@@ -288,8 +296,10 @@ final class Exposure
     /**
      * Asks the server the request came to ($srv: SERVER_ADDR, SERVER_PORT, HTTPS, HTTP_HOST) for $path: true when it gives
      * the file with $expect (the check file's first line, unless said), false when it answers anything else, null when it
-     * could not be asked ($wait seconds at most to connect, and to answer). Each part of the path is sent encoded: before, a
-     * folder with a space ("/Mu Desk/") made a request a strict server refused (400), taken for "protected".
+     * could not be asked ($wait seconds at most in all: to connect, TLS's handshake and the answer). Each part of the path is
+     * sent encoded: before, a folder with a space ("/Mu Desk/") made a request a strict server refused (400), taken for
+     * "protected". Before, each of the three had $wait, and over TLS there was no end to it on Linux: feof() asked before
+     * anything was read waits as long as the server likes once something that is no answer has come (the tickets of TLS 1.3).
      */
     public static function fetch(array $srv, string $path, string $expect = Config::WEB_CHECK, float $wait = self::WAIT): ?bool
     {
@@ -301,17 +311,29 @@ final class Exposure
         $name = (string)preg_replace('~:\d+$~', '', trim($host, '[]'));
         $ctx  = stream_context_create(['ssl' => ['verify_peer' => false, 'verify_peer_name' => false, 'allow_self_signed' => true, 'SNI_enabled' => true,
             'peer_name' => $name, 'security_level' => 1]]);   // (this site's own certificate: a key of 1024 bits or more)
-        $s = @stream_socket_client(($tls ? 'tls://' : 'tcp://') . (str_contains($addr, ':') ? "[$addr]" : $addr) . ':' . ((int)($srv['SERVER_PORT'] ?? 0) ?: ($tls ? 443 : 80)),
+        $end = microtime(true) + $wait;
+        $s   = @stream_socket_client('tcp://' . (str_contains($addr, ':') ? "[$addr]" : $addr) . ':' . ((int)($srv['SERVER_PORT'] ?? 0) ?: ($tls ? 443 : 80)),
             $en, $es, $wait, STREAM_CLIENT_CONNECT, $ctx);
         if ($s === false) {
             return null;
         }
-        stream_set_timeout($s, (int)$wait, (int)(fmod($wait, 1) * 1e6));
-        fwrite($s, "GET $path HTTP/1.1\r\nHost: $host\r\nUser-Agent: MuDeskClient data check\r\nAccept: */*\r\nConnection: close\r\n\r\n");
-        $r = '';
-        for ($end = microtime(true) + $wait; strlen($r) < 65536 && !feof($s) && microtime(true) < $end;) {
-            $d = fread($s, 8192);
-            if ($d === false || ($d === '' && stream_get_meta_data($s)['timed_out'])) {
+        stream_set_blocking($s, false);
+        $more = static function () use ($s, $end): bool {      // (something has come, or its end; false: the time is over)
+            $r    = [$s];
+            $w    = $e = null;
+            $left = (int)(($end - microtime(true)) * 1e6);
+            return $left > 0 && @stream_select($r, $w, $e, intdiv($left, 1000000), $left % 1000000) > 0;
+        };
+        while ($tls && ($ok = @stream_socket_enable_crypto($s, true, STREAM_CRYPTO_METHOD_TLS_CLIENT)) !== true) {
+            if ($ok === false || !$more()) {
+                fclose($s);
+                return null;
+            }
+        }
+        @fwrite($s, "GET $path HTTP/1.1\r\nHost: $host\r\nUser-Agent: MuDeskClient data check\r\nAccept: */*\r\nConnection: close\r\n\r\n");
+        for ($r = ''; strlen($r) < 65536 && $more();) {
+            $d = @fread($s, 8192);
+            if ($d === false || ($d === '' && feof($s))) {
                 break;
             }
             $r .= $d;

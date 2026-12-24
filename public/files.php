@@ -206,8 +206,7 @@ switch ($a) {
             Http::fail('not_found', 404);
         }
         $lock = Files::uploads($u['id']);  // one upload of the user at a time
-        $in   = fopen('php://input', 'rb');
-        $size = (int)($_SERVER['CONTENT_LENGTH'] ?? 0);          // none with a chunked body: the copy below stops anyway
+        $size = (int)($_SERVER['CONTENT_LENGTH'] ?? 0);          // none with a chunked body: read no longer than it fits, below
         // a file replaced stays until the new one is whole (see $partOf). Deleted first, as before, one a program of the
         // remote session had open (Windows) was only marked for deletion: the new one could not be made (invalid_path), and
         // the old one's data went once the program closed it
@@ -216,8 +215,9 @@ switch ($a) {
         }
         $over = $offset === 0 ? is_file($path) : is_file($partOf($path));
         $dest = $over ? $partOf($path) : $path;
+        $rel  = substr($path, strlen(Files::root($u['id'])) + 1);
         if ($over && $offset === 0 && !$last) {
-            Files::notePart($u['id'], substr($path, strlen(Files::root($u['id'])) + 1));
+            Files::notePart($u['id'], $rel);
         }
         if ($offset !== 0 && (!is_file($dest) || filesize($dest) !== $offset)) {
             Http::fail('offset');
@@ -227,7 +227,7 @@ switch ($a) {
         $left = Files::quotaLeft($u['id'], $old);
         // one that counts no more than the file it replaces always fits (Files::charge), but one at a time: with another's part
         // half sent, and its file renamed, there was no end to them (13 times the quota, one a round)
-        $same = $left < $old - $had && !Files::halfSent($u['id'], $path);
+        $same = $left < $old - $had && array_diff_key(Files::halfSent($u['id']), [$rel => 0]) === [];
         $left = $same ? $old - $had : $left;
         $room = $left === PHP_INT_MAX ? $left : $left + $had - $offset;   // bytes that fit: the first 4 KB are counted at once
         $full = static function () use ($offset, $over, $path, $dropPart): never {   // (of a replacement nothing stays: the old file does)
@@ -240,24 +240,17 @@ switch ($a) {
         if ($offset === 0 && !$last) {                            // recorded from the first chunk, whatever the client sends later
             Audit::log('file_upload_start', ['path' => $p, 'size' => $size], null, true);
         }
-        $out = @fopen($dest, 'ab');
-        if ($out === false) {                                     // a name the file system refuses
-            Http::fail('invalid_path');
-        }
-        $n = stream_copy_to_stream($in, $out, $room === PHP_INT_MAX ? null : $room + 1);
-        fclose($out);
-        clearstatcache(true, $dest);
-        // the connection cut before its whole body came: none of it is kept, so the same piece can be sent again. Before, it was
-        // taken as whole: a cut last piece put a file cut short in the place of the old one
-        if ($n !== false && $n < $size) {
-            Files::cutBack($dest, $offset);
+        // the connection cut before its whole body came: none of it is written, so the same piece can be sent again. Before, it
+        // was taken as whole: a cut last piece put a file cut short in the place of the old one
+        [$in, $n] = Http::upload($room);
+        if ($n < $size) {
             Http::fail('offset');
         }
-        // charged once written (a session may have taken the room meanwhile); over the quota what this request wrote is dropped
-        $new = Files::cost($offset + (int)$n);
-        if ($n === false || $n > $room || !Files::charge($u['id'], $new - $had, $old, $same && $new <= $old ? PHP_INT_MAX : 0)) {
-            Files::cutBack($dest, $offset);
-            $full();
+        // (a session may have taken the room meanwhile, or changed the file: nothing written then, or taken back)
+        $new = Files::cost($offset + $n);
+        $err = $n > $room ? 'quota' : Files::append($u['id'], $dest, $in, $offset, $n, $old, $same && $new <= $old ? PHP_INT_MAX : 0);
+        if ($err !== null) {
+            $err === 'quota' ? $full() : Http::fail($err);
         }
         if ($last && $over) {
             // in its place; a file another process has open (Windows) cannot be replaced: tried again for half a second (a
@@ -271,13 +264,11 @@ switch ($a) {
                 }
                 usleep(10000);
             }
-            $dest = $path;
-            clearstatcache(true, $path);
         }
         if ($last) {
-            Audit::log('file_upload', ['path' => $p, 'size' => filesize($path)], null, true);
+            Audit::log('file_upload', ['path' => $p, 'size' => $offset + $n], null, true);
         }
-        Http::json(['ok' => true, 'size' => filesize($dest)]);
+        Http::json(['ok' => true, 'size' => $offset + $n]);
 
     default:
         Http::fail('unknown_action', 404);

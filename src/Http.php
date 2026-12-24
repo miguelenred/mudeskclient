@@ -156,15 +156,6 @@ final class Http
     /** Common headers, HTTPS enforcement and client allow-list. Call first in every entry point. */
     public static function guard(): void
     {
-        // a backup being put in place (a few seconds): refused; else a restore that starts now waits for this request to end
-        // (Backup::enter: run/requests.lock held shared). Before, a request that came in just before it wrote on into the
-        // data put in place (a store saved over the backup's, an audit line signed with the replaced key). First of all: one
-        // that had read the settings while they were moved (none: every address allowed) went on with those
-        if (!Backup::enter()) {
-            self::$serviceIn === null && Backup::repair();   // (one cut off, and this request goes on; never by the WebSocket service)
-            Backup::enter() || ErrorPage::send(503, 'restoring');
-            Config::folders(Config::dir()) || ErrorPage::send(500, 'data_dir');   // (those Config::load left to the restore)
-        }
         header('X-Content-Type-Options: nosniff');
         header('Referrer-Policy: no-referrer');
         header('X-Frame-Options: DENY');
@@ -173,16 +164,25 @@ final class Http
         // (a window of another site that opened this page, or that it opened, cannot reach it: before, one opened from another
         // site's page could be sent elsewhere by it, as a sign-in look-alike. The page's own windows are of this site)
         header('Cross-Origin-Opener-Policy: same-origin');
-        header('Content-Security-Policy: ' . self::csp());
         header_remove('X-Powered-By');                         // (which PHP runs: not told, as expose_php off does)
+        if (self::isHttps()) {
+            header('Strict-Transport-Security: max-age=31536000');
+        }
+        // a backup being put in place (a few seconds): refused; else a restore that starts now waits for this request to end
+        // (Backup::enter: run/requests.lock held shared). Before, a request that came in just before it wrote on into the
+        // data put in place (a store saved over the backup's, an audit line signed with the replaced key). Before anything of
+        // the data is read: one that had read the settings while they were moved (none: every address allowed) went on with those
+        if (!Backup::enter()) {
+            self::$serviceIn === null && Backup::repair();   // (one cut off, and this request goes on; never by the WebSocket service)
+            Backup::enter() || ErrorPage::send(503, 'restoring');
+            Config::folders(Config::dir()) || ErrorPage::send(500, 'data_dir');   // (those Config::load left to the restore)
+        }
+        header('Content-Security-Policy: ' . self::csp());
         // this computer itself (development) needs no HTTPS, but not a proxy on it: every client would count as local
         $local = in_array($_SERVER['REMOTE_ADDR'] ?? '', ['127.0.0.1', '::1'], true) && !self::fromProxy();
         if (Config::get('force_https') && !self::isHttps() && !$local) {
             Audit::anonymous() && Audit::log('access_denied', ['reason' => 'http_not_https', 'uri' => self::uri()], null, false);
             ErrorPage::send(403, 'https');
-        }
-        if (self::isHttps()) {
-            header('Strict-Transport-Security: max-age=31536000');
         }
         if (!Access::clientAllowed(self::clientIp())) {
             Audit::anonymous() && Audit::log('access_denied', ['reason' => 'client_ip_not_allowed', 'uri' => self::uri()], null, false);
@@ -332,6 +332,23 @@ final class Http
             }
         }
         return $raw;
+    }
+
+    /**
+     * The raw body of an upload once it has come, whole or to $most bytes and some more: its stream, at its start, and how many
+     * came (less than its Content-Length: cut). For what must not be left half written while the network brings it. PHP keeps
+     * the body anyway as it is read (16 KB in memory, the rest in a temporary file), and most of the times all of it before
+     * the script begins.
+     * @return array{resource, int}
+     */
+    public static function upload(int $most = PHP_INT_MAX): array
+    {
+        $in  = fopen('php://input', 'rb');
+        $len = (int)($_SERVER['CONTENT_LENGTH'] ?? 0);         // (0: sent in chunks, unknown)
+        fseek($in, 0, SEEK_END);
+        for ($n = (int)ftell($in); $n <= $most && ($len === 0 || $n < $len) && ($d = (string)fread($in, 65536)) !== ''; $n += strlen($d));
+        rewind($in);
+        return [$in, $n];
     }
 
     /**

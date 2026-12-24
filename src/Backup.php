@@ -497,7 +497,8 @@ final class Backup
      * all of it is in place (repair()). Every session ends first (the remote ones, and the web ones after: their users are
      * the backup's now; a remote one that does not end in time: nothing moves). $about: what its audit line says of this
      * backup, also when another request puts it right (over()). True, 'restoring' (another is at it), 'backup_restore' (all as it was), or
-     * 'backup_kept' (not all of it could go back: set aside; the users, tried again first by the next requests, while restoring()).
+     * 'backup_kept' (not all of it could go back: set aside), or 'backup_users' (nor the users: the next requests go on trying, while
+     * restoring()).
      */
     public static function restore(string $dir, array $with = [], array $about = []): bool|string
     {
@@ -507,7 +508,7 @@ final class Backup
         }
         $tmp  = Config::dir('tmp/');
         $plan = ['old' => 'tmp/restore-old-' . bin2hex(random_bytes(6)), 'new' => str_starts_with($dir, $tmp) ? 'tmp/' . substr($dir, strlen($tmp)) : $dir,
-            'items' => [], 'about' => $about];
+            'items' => [], 'about' => $about, 'at' => time()];
         try {
             if (!self::note($plan)) {                           // (meanwhile Config::load makes no folder of these again)
                 return self::over($plan, 'backup_restore');
@@ -541,12 +542,13 @@ final class Backup
 
     /**
      * $fn once the requests that came in before the flag have ended (enter()), theirs held off while things move. One still
-     * running after $waitRequests (a long download) does not stop it: it goes ahead, as before.
+     * running after $waitRequests (a long download) does not stop it: it goes ahead, as before. $since: when the flag went up,
+     * for one cut off put right: none came in after that, so those the restore waited for already are not waited for again.
      */
-    private static function quiet(callable $fn): mixed
+    private static function quiet(callable $fn, int|float $since = INF): mixed
     {
         self::leave();                                          // (this request's own)
-        $end = microtime(true) + self::$waitRequests;
+        $end = min($since, microtime(true)) + self::$waitRequests;
         while (!($gate = @Store::hold(Config::dir('run/requests.lock'), LOCK_EX | LOCK_NB, $busy) ?: null) && $busy === 1 && microtime(true) < $end) {
             usleep(50000);
         }
@@ -564,8 +566,8 @@ final class Backup
     /**
      * The restore's $plan on the disk before it goes on (Store: whole or not at all, also if the power fails): its being there
      * is the flag that a restore is under way. Where it sets things aside ('old') and has the backup's ('new'); each item it
-     * moves, whether it was there and whether the backup has it ('items'); 'kept', where the audit replaced goes; 'done', all
-     * in place; 'undo', since when it tries to put things back. False when it cannot be written (a full disk).
+     * moves, whether it was there and whether the backup has it ('items'); 'kept', where the audit replaced goes; 'at', when it
+     * began; 'done', all in place; 'undo', since when it tries to put things back. False when it cannot be written (a full disk).
      */
     private static function note(array $plan): bool
     {
@@ -621,7 +623,7 @@ final class Backup
             return null;
         }
         $is = static fn(string $k, string $like): bool => is_string($plan[$k] ?? null) && preg_match("~^$like$~D", $plan[$k]) === 1;
-        if (!$is('old', 'tmp/restore-old-[0-9a-f]{12}') || !$is('new', 'tmp/restore-[0-9a-z]+') || !is_int($plan['undo'] ?? 0)
+        if (!$is('old', 'tmp/restore-old-[0-9a-f]{12}') || !$is('new', 'tmp/restore-[0-9a-z]+') || !is_int($plan['undo'] ?? 0) || !is_int($plan['at'] ?? 0)
             || !is_array($plan['about'] ?? null) || !is_array($plan['items'] ?? null)
             || (($plan['items'] !== [] || !empty($plan['done'])) && !$is('kept', 'audit-replaced-[0-9-]+'))) {
             return null;
@@ -680,16 +682,20 @@ final class Backup
      * A restore that did not get to its end put back as it was, and the flag down: 'backup_restore'. What cannot go back (on
      * Windows, a file an antivirus has open, say) is tried again for $tryFor; what cannot even so is never removed: kept in
      * the data folder, said in the server's log ('backup_kept'), and the gateway goes on at once. Except without the users:
-     * nobody could sign in, and the page would offer to begin anew. The next requests then try again, for $undoFor.
+     * nobody could sign in, and the page would offer to begin anew. The next requests then try again, for $undoFor
+     * ('backup_users', said in the log the first time).
      */
     private static function back(array $plan): string
     {
         for ($end = microtime(true) + self::$tryFor; ($lost = self::undo($plan)) !== [] && microtime(true) < $end;) {
             usleep(50000);
         }
+        $first = !isset($plan['undo']);
         $plan += ['undo' => time()];
         if (in_array('users.json', $lost, true) && !file_exists(Config::dir('users.json')) && time() - $plan['undo'] < self::$undoFor && self::note($plan)) {
-            return 'backup_kept';
+            $first && error_log('MuDeskClient: a restore that failed could not put back ' . implode(', ', $lost) . ' yet: nobody can sign in meanwhile; each request tries again, for '
+                . self::$undoFor . ' s at most, and what was there is in ' . Config::dir($plan['old']));
+            return 'backup_users';
         }
         $old = Config::dir($plan['old']);
         if (!@rmdir($old) && is_dir($old)) {                     // (where the rename fails, as restore-old-*: kept too)
@@ -705,19 +711,29 @@ final class Backup
     private static function finish(array $plan): bool
     {
         [, $old] = self::folders($plan);
-        if (self::keepAudit($old, $plan['kept'])) {              // (when it cannot be: $old stays, said)
-            // the rest is not needed any more: renamed first, and the housekeeping removes it if nobody does (it never
-            // removes restore-old-*). A file still open in it, on Windows: removed all but that one
-            $done = Config::dir('tmp/restore-done-' . bin2hex(random_bytes(6)));
-            if (!self::moved($old, $done)) {
-                Files::remove($old);
-                is_dir($old) && self::moved($old, $done);
-            }
-        }
+        self::keepAudit($old, $plan['kept']) && self::discard($old);   // (when it cannot be kept: $old stays, said)
         foreach (glob(Config::dir('sessions/sess_*')) ?: [] as $f) {   // signed out: their users are the backup's
             @unlink($f);
         }
         return self::over($plan, true);
+    }
+
+    /**
+     * Folder $old (tmp/restore-old-*), what a restore replaced, not needed any more: renamed first, and the housekeeping removes
+     * it if nobody does. A file still open in it, on Windows: all but that one removed, and $old noted (<folder>.spent) for the
+     * housekeeping to come back to it: it removes no other restore-old-*. Before, that file stayed for good: the users of before
+     * the restore, with the hashes of their passwords, say.
+     */
+    public static function discard(string $old): void
+    {
+        $done = Config::dir('tmp/restore-done-' . bin2hex(random_bytes(6)));
+        if (!self::moved($old, $done)) {
+            @touch("$old.spent");
+            Files::remove($old);
+            is_dir($old) && self::moved($old, $done);
+            clearstatcache();
+        }
+        is_dir($old) || @unlink("$old.spent");
     }
 
     /** The end of a restore, $done: said in the audit, and the flag down (last: cut off before, it is only said twice). */
@@ -752,7 +768,7 @@ final class Backup
             }
             if ($alone && ($plan = self::plan()) !== null) {
                 self::$auditKept = [];
-                self::quiet(static fn(): bool|string => empty($plan['done']) ? self::back($plan) : self::finish($plan));
+                self::quiet(static fn(): bool|string => empty($plan['done']) ? self::back($plan) : self::finish($plan), $plan['at'] ?? INF);
             } elseif (time() - $since >= self::$undoFor) {
                 Store::delete(self::PLAN);
                 error_log('MuDeskClient: a restore cut off could not be put right (' . ($alone ? 'run/restoring.json is damaged' : 'run/restore.lock cannot be locked')

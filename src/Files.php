@@ -86,52 +86,65 @@ final class Files
 
     /**
      * Renames $src to $dst, both in the user's folder (the file manager, and the remote computer through the shared folder).
-     * The parts of uploads are not moved: one by itself is refused, those inside a folder moved go (their upload would not
-     * find them). The quota is let be passed by a part only until it takes its file's place (files.php): before, one moved
-     * away was never found again, and twice the quota stayed for good. $tick: called while a folder is walked (a session's
-     * keep-alive: walking 20,000 files takes longer than the page waits before it connects again).
+     * The parts of uploads are not moved: one by itself is refused, those inside a folder moved go with the move, in one go
+     * (their upload would not find them, nor halfSent()). The quota is let be passed by a part only until it takes its file's
+     * place (files.php): before, one moved away was never found again, and twice the quota stayed for good. $tick: called while
+     * a folder is walked (a session's keep-alive: walking 20,000 files takes longer than the page waits before it connects again).
      */
     public static function rename(string $uid, string $src, string $dst, ?callable $tick = null): bool
     {
         if (self::isPart($src)) {
             return false;
         }
-        $root = self::root($uid);
-        $in   = [];
-        if (is_dir($src)) {
-            // (nothing inside it past the longest path PHP opens: moved into a deep folder, its files were there no more, for
-            // the quota or to be deleted)
-            if (strlen($dst) > strlen($src) && strlen($dst) + self::deepest($src, PHP_MAXPATHLEN, $tick) >= PHP_MAXPATHLEN - 64) {
-                return false;
-            }
-            $real = (string)realpath($src) . DIRECTORY_SEPARATOR;
-            foreach (self::notedParts($uid) as $rel) {          // (by its real path: noted in another case on Windows)
-                $p = (string)realpath(self::partOf("$root/$rel"));
-                str_starts_with($p, $real) && $in[] = substr($p, strlen($real));
-            }
-        }
-        if (self::replace($uid, $src, $dst) !== null) {       // (a file there, replaced by a folder too: its room goes back)
+        // (nothing inside a folder past the longest path PHP opens: moved into a deep one, its files were there no more, for
+        // the quota or to be deleted)
+        if (is_dir($src) && strlen($dst) > strlen($src) && strlen($dst) + self::deepest($src, PHP_MAXPATHLEN, $tick) >= PHP_MAXPATHLEN - 64) {
             return false;
         }
-        clearstatcache();
-        foreach (is_dir($dst) ? self::notedParts($uid) : [] as $rel) {   // (and one begun meanwhile)
-            str_starts_with("$root/$rel", "$src/") && $in[] = substr(self::partOf("$root/$rel"), strlen($src) + 1);
+        $in = self::partsIn($uid, $src);
+        return self::alone($uid, static function () use ($uid, $src, $dst, $in): bool {
+            $in += self::partsIn($uid, $src, $in);             // (and one begun meanwhile)
+            if (self::replace($uid, $src, $dst) !== null) {    // (a file there, replaced by a folder too: its room goes back)
+                return false;
+            }
+            foreach ($in as $p) {
+                $p !== null && is_file("$dst/$p") && self::drop($uid, "$dst/$p");
+            }
+            return true;
+        });
+    }
+
+    /**
+     * Where the parts of the uploads noted (notedParts()) are, or would be, inside folder $dir of the user's: noted file => its
+     * part's path from $dir on, null when not in it. By the real path of its folder (on Windows noted in another case, or by a
+     * short name). Not for those of $but, known already.
+     * @return array<string, ?string>
+     */
+    private static function partsIn(string $uid, string $dir, array $but = []): array
+    {
+        $in   = [];
+        $real = is_dir($dir) ? (string)realpath($dir) . DIRECTORY_SEPARATOR : null;
+        foreach ($real === null ? [] : self::notedParts($uid) as $rel) {
+            if (!array_key_exists($rel, $but)) {
+                $part     = self::partOf(self::root($uid) . "/$rel");
+                $at       = (string)realpath(dirname($part)) . DIRECTORY_SEPARATOR;
+                $in[$rel] = str_starts_with($at, $real) ? substr($at, strlen($real)) . basename($part) : null;
+            }
         }
-        foreach (array_unique($in) as $p) {
-            is_file("$dst/$p") && self::isPart("$dst/$p") && self::delete($uid, "$dst/$p");
-        }
-        return true;
+        return $in;
     }
 
     /**
      * The lock of the user's uploads (one at a time; no file moved, deleted or put in its place meanwhile), until the handle
-     * given is closed; false when it cannot be taken (with $wait false, when another has it).
+     * given is closed. With $wait false, false when another has it, or it cannot be taken; else that is an error: nothing of
+     * theirs goes on without it.
      *
      * @return resource|false
      */
     public static function uploads(string $uid, bool $wait = true)
     {
-        return Store::hold(Config::dir("tmp/upload-$uid.lock"), $wait ? LOCK_EX : LOCK_EX | LOCK_NB);
+        return Store::hold(Config::dir("tmp/upload-$uid.lock"), $wait ? LOCK_EX : LOCK_EX | LOCK_NB)
+            ?: ($wait ? throw new \RuntimeException("Cannot lock the user's uploads") : false);
     }
 
     /**
@@ -153,17 +166,21 @@ final class Files
         return is_file($f) ? array_values(array_filter(explode("\n", (string)@file_get_contents($f)), 'strlen')) : [];
     }
 
-    /** Whether the part of an upload that replaces a file of the user's, another one than $path, is there half sent (charge()'s $top). */
-    public static function halfSent(string $uid, string $path = ''): bool
+    /**
+     * What the parts of the user's uploads count, those there now, half sent: the file each is to replace (relative to their
+     * folder) => bytes. Under the counter's lock (alone()), just what it counts of them: made, longer or gone only under it.
+     * @return array<string, int>
+     */
+    public static function halfSent(string $uid): array
     {
-        $mine = $path === '' ? '' : self::partOf($path);
+        $out = [];
         foreach (self::notedParts($uid) as $rel) {
             $part = self::partOf(self::root($uid) . "/$rel");
-            if ($part !== $mine && is_file($part)) {
-                return true;
+            if (is_file($part)) {
+                $out[$rel] = self::counts($part);
             }
         }
-        return false;
+        return $out;
     }
 
     public static function path(string $uid, string $rel): ?string
@@ -363,7 +380,7 @@ final class Files
             $left > 0 && self::charge($uid, -min($need, $left) * self::ENTRY);
             return $made ? null : (file_exists($path) ? 'exists' : 'invalid_name');
         };
-        return self::quota() === 0 ? $make() : self::alone($uid, $make);   // (one made by two requests at once: counted once)
+        return self::alone($uid, $make);               // (one made by two requests at once: counted once)
     }
 
     /**
@@ -553,16 +570,58 @@ final class Files
         return $out;
     }
 
-    /** Takes back what a request wrote at the end of $file, which had $at bytes before it (none: made by it, it goes); false: it could not. */
-    public static function cutBack(string $file, int $at): bool
+    /** Bytes of an upload written at a time (append()), as many as the page sends: a session's write waits for no more. */
+    private const PIECE = 2 << 20;
+
+    /**
+     * Puts $bytes of $in, a body that has come whole (Http::upload()), at the end of the user's file $path, which has $at bytes
+     * (0: made if it is not there). A PIECE at a time, measured, charged ($old, $top: charge()) and written in one go (alone()),
+     * so that a file never holds what is not counted. Null when done, else the error key, and what this wrote goes; not when a
+     * session emptied or wrote the file meanwhile ('offset'): what it has then is its own, and counted. Before, a piece was
+     * written as it came and charged once whole: emptied by a session meanwhile, its room given back, and the connection cut, the
+     * file was made as long as before the piece, and nothing of it counted: past the quota, a file each time, without end.
+     */
+    public static function append(string $uid, string $path, $in, int $at, int $bytes, int $old = 0, int $top = 0): ?string
     {
-        if ($at === 0) {
-            return @unlink($file);
-        }
-        $h  = @fopen($file, 'r+');
-        $ok = $h !== false && ftruncate($h, $at);
-        $h !== false && fclose($h);
-        return $ok;
+        [$n, $end, $out, $made] = [$at, $at + $bytes, null, false];
+        $piece = static function () use ($uid, $path, $in, $at, $end, $old, $top, &$n, &$out, &$made): ?string {
+            clearstatcache(true, $path);
+            $there = is_file($path);
+            if (($there ? filesize($path) : 0) !== $n || ($out !== null && fstat($out)['size'] !== $n)) {
+                return 'offset';
+            }
+            $more = min($end - $n, self::PIECE);
+            $cost = self::cost($n + $more) - ($there ? self::cost($n) : 0);
+            $paid = self::charge($uid, $cost, $old, $top);
+            if ($paid && $out === null) {
+                $out = @fopen($path, 'cb') ?: null;
+                if ($out === null) {                               // a name the file system refuses
+                    self::charge($uid, -$cost);
+                    return 'invalid_path';
+                }
+                $made = !$there;
+                fseek($out, $n);
+            }
+            if ($paid && stream_copy_to_stream($in, $out, $more) === $more) {
+                $n += $more;
+                return null;
+            }
+            // the room taken by a session since its first piece, or the host's disk full
+            if ($out !== null && ftruncate($out, $at)) {
+                self::charge($uid, self::cost($at) - self::cost($paid ? $n + $more : $n));
+                if ($made) {
+                    fclose($out);
+                    $out = null;
+                    self::drop($uid, $path);
+                }
+            }
+            return $paid ? 'offset' : 'quota';
+        };
+        do {
+            $err = self::alone($uid, $piece);
+        } while ($err === null && $n < $end);
+        $out !== null && fclose($out);
+        return $err;
     }
 
     /** What a file of $size bytes counts in the quota. */
@@ -778,9 +837,12 @@ final class Files
         // a folder set aside first (it goes at once for the user); one that cannot be (a file open in it, on Windows), where it
         // is. Then each file deleted and its room given back under the counter's lock, one by one: a big folder in one go held
         // it, and with it every session and upload of the user, and the registry of everybody's sessions waiting for it; its
-        // size taken ahead counted twice a file a session emptied meanwhile. The counter read first: one to be counted again is
-        // counted with the folder still there
+        // size taken ahead counted twice a file a session emptied meanwhile. The parts of uploads in it before that: set aside,
+        // halfSent() does not see them. The counter read first: one to be counted again is counted with the folder still there
         self::counter($uid, static fn(int &$used): int => $used);
+        foreach (self::partsIn($uid, $path) as $p) {
+            $p !== null && is_file("$path/$p") && self::drop($uid, "$path/$p");
+        }
         self::deleteIn($uid, is_dir($path) && !self::isLink($path) ? self::aside($uid, $path) ?? $path : $path);
     }
 
@@ -870,25 +932,36 @@ final class Files
     }
 
     /**
-     * What a file about to be made smaller may bring the user's quota back to (charge()'s $top), when $used is counted: that,
-     * above the quota. 0 while an upload that replaces a file is under way or half sent: its part counts too, and goes when it
-     * is dropped (else, emptied then, each file made room for one more: past the quota, round after round).
+     * What is counted, $used, before a file is made smaller, for backTo(): without the parts of uploads, and those. (Under the
+     * counter's lock.)
+     * @return array{int, int}
      */
-    public static function backTo(string $uid, int $used): int
+    public static function level(string $uid, int $used): array
     {
-        if ($used <= self::quota() || ($lock = @self::uploads($uid, false)) === false) {
-            return 0;
-        }
-        $half = self::halfSent($uid);
-        fclose($lock);
-        return $half ? 0 : $used;
+        $parts = array_sum(self::halfSent($uid));
+        return [$used - $parts, $parts];
+    }
+
+    /**
+     * What may be counted all the same (charge()'s $top) so that the user's files are again what they were at $level (level()):
+     * that, and of the parts then those still there; or the one there now, when it counts no more than the file it is to replace
+     * (files.php takes that one from somebody above the quota). One dropped since leaves no room: else each file emptied while
+     * one was there made room for one more, past the quota, round after round. (Under the counter's lock.)
+     */
+    public static function backTo(string $uid, array $level): int
+    {
+        $parts = self::halfSent($uid);
+        $sum   = array_sum($parts);
+        $alone = count($parts) === 1 && $sum <= self::counts(self::root($uid) . '/' . array_key_first($parts));
+        return $level[0] + ($alone ? $sum : min($level[1], $sum));
     }
 
     /**
      * Runs $fn (given its handle) under the lock of the user's quota counter; this process may have it already. For the counter
      * itself, and for who measures a file of the user's, charges what it is to take (charge()) and writes it, with nobody else
-     * writing it or making it smaller meanwhile (with a quota only). Before, a session that had measured a file and not yet
-     * written it while another one emptied it wrote it again uncounted: past the quota, round after round.
+     * writing it or making it smaller meanwhile (without a quota nothing is counted: as it is). Before, a session that had
+     * measured a file and not yet written it while another one emptied it wrote it again uncounted: past the quota, round after
+     * round.
      */
     public static function alone(string $uid, callable $fn): mixed
     {
@@ -897,6 +970,9 @@ final class Files
             return $fn(self::$counters[$file]);
         }
         if (!isset(self::$counters[$file])) {
+            if (self::quota() === 0) {
+                return $fn(null);
+            }
             self::closeCounters('');                 // one kept: a request works for one user (tests go through many)
             self::$counters[$file] = Store::lockFile($file, 'c+');   // (this account's only: its lock held by another, every write waited)
         }

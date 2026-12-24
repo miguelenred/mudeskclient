@@ -66,10 +66,13 @@ final class Maintenance
             }
         }
         // a backup uploaded to restore and never restored, its reading cut off, or what a restore that worked could not
-        // remove: after an hour. Never restore-old-*: the data a restore set aside, cut off or not put back (Backup::restore);
-        // nor any of them while one is under way
+        // remove: after an hour. Never restore-old-*: the data a restore set aside, cut off or not put back (Backup::restore),
+        // unless it says it is not needed (Backup::discard); nor any of them while one is under way
         foreach (Backup::restoring() ? [] : (glob(Config::dir('tmp/restore-*')) ?: []) as $f) {
-            if (!str_starts_with(basename($f), 'restore-old-') && self::older($f, $old)) {
+            if (preg_match('~/restore-old-[0-9a-f]{12}\.spent$~D', $f)) {
+                Backup::discard(substr($f, 0, -6));
+                $out['tmp'] += (int)!is_file($f);
+            } elseif (!str_starts_with(basename($f), 'restore-old-') && self::older($f, $old)) {
                 is_dir($f) ? Files::remove($f) : @unlink($f);
                 $out['tmp']++;
             }

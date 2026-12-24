@@ -316,16 +316,18 @@ final class Transport
         if (!is_resource($this->sock)) {                       // (closed: a second disconnect, say)
             throw new ProtocolException('Connection closed', 'closed');
         }
-        $moved = microtime(true);
-        $until = $moved + $most;                               // a server reading a byte now and then held the worker for ever
+        $moved = $now = $until = null;                         // (no clock for what goes at once, nearly all: a system call in WSL)
         while ($data !== '') {
-            $now = microtime(true);
-            if ($now > $until || ($this->gw === null && $now - $moved > 15)) {
+            if ($until !== null && (($now = microtime(true)) > $until || ($this->gw === null && $now - $moved > 15))) {
                 throw new ProtocolException('Write timeout', 'closed');
             }
             $n = @fwrite($this->sock, $data);
             if ($n === false) {
                 throw new ProtocolException('Connection lost (write)', 'closed');
+            }
+            if ($until === null && $n < strlen($data)) {
+                $moved = $now = microtime(true);
+                $until = $now + $most;                         // a server reading a byte now and then held the worker for ever
             }
             if ($n === 0) {
                 if (feof($this->sock)) { // reset by the peer: TLS writes return 0, not false, and the socket stays writable

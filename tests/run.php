@@ -2443,7 +2443,7 @@ check('ZIP names: device names with spaces before the extension made harmless to
 // folder itself the same way. The marks that change the text's direction go ("x\u{202E}fdp.exe" was read as "xexe.pdf")
 $znBad = ["\u{2024}\u{2024}\\\u{2024}\u{2024}\\Startup\\run.bat" => '__/__/Startup/run.bat', "..\u{2216}..\u{2216}x.bat" => '.._.._x.bat', "a\u{B4}..\u{B4}..\u{B4}x.bat" => 'a_.._.._x.bat',
     "a\u{2216}\u{2026}\u{2024}\u{2216}x" => 'a____x', ".\u{2026}" => '._', "\u{2026}" => '_', "\u{2026}\u{2026}\\x" => '__/x', "..\u{2216}.." => '.._', "x\u{2216}. \u{2024}\u{2216}y" => 'x_. __y',
-    "C\u{2236}\u{2216}Users\u{2216}x.bat" => 'C__Users_x.bat', "C\u{589}x" => 'C_x', "C\u{2026}\\Users\\x.bat" => 'C_/Users/x.bat', "\u{FF23}\u{2026}x.bat" => "\u{FF23}_x.bat",
+    "C\u{2236}\u{2216}Users\u{2216}x.bat" => 'C__Users_x.bat', "C\u{589}x" => 'C_x', "C\u{2026}\\Users\\x.bat" => 'C_/Users/x.bat', "c\u{2026}.txt" => 'c_.txt', "\u{FF23}\u{2026}x.bat" => "\u{FF23}_x.bat",
     "\u{2216}\u{2216}192.0.2.1\u{2216}s" => '__192.0.2.1_s', "\u{B4}x.bat" => '_x.bat', "x.pdf\u{2236}Zone.Identifier" => 'x.pdf_Zone.Identifier', "x.exe\u{589}\u{589}\$DATA" => 'x.exe__$DATA',
     "nul\u{2026}txt" => 'nul_txt', "a\u{2216}con\u{2024}txt" => 'a_con_txt', "NUL\u{3000}.txt" => "_NUL\u{3000}.txt",
     "x\u{202E}fdp.exe" => 'xfdp.exe', "\u{2067}a\u{2069}" => 'a', ".\u{202A}.\\\u{202E}..\\x" => 'x', "C\u{2066}ON" => '_CON', "x.exe\u{2026}Zone.Identifier" => 'x.exe_Zone.Identifier', "x\u{2026}zone\u{2024}identifier" => 'x_zone_identifier', "\u{202E}" => '', "a\xFF\u{2026}" => '_'];
@@ -4648,6 +4648,41 @@ $fcSeen[] = [...$fcGone, $fcOn($q, $fcOpen($q, '\c', 0x2, 1), $fcWrite(0, 500000
 $q->closeAll();
 $q->release();
 $fcSeen[] = $fcUsed();
+// ... also one another session deletes just as this one opens it to write (its names on the disk were looked at then, none already:
+// what it wrote stayed counted). Here the disk's first open deletes it before giving it
+final class GoneAsOpened
+{
+    public $context;
+    private $h;
+
+    public function stream_open(string $path, string $mode): bool
+    {
+        stream_wrapper_restore('file');
+        $this->h = fopen($path, $mode);
+        return MuDesk\Files::drop('costtest', $path);
+    }
+
+    public function stream_read(int $n): string|false { return fread($this->h, $n); }
+    public function stream_write(string $d): int { return (int)fwrite($this->h, $d); }
+    public function stream_tell(): int { return (int)ftell($this->h); }
+    public function stream_eof(): bool { return feof($this->h); }
+    public function stream_stat(): array|false { return fstat($this->h); }
+    public function stream_seek(int $at, int $how): bool { return fseek($this->h, $at, $how) === 0; }
+    public function stream_truncate(int $size): bool { return ftruncate($this->h, $size); }
+    public function stream_close(): void { fclose($this->h); }
+    public function url_stat(string $path, int $flags): array|false { return false; }
+}
+$fcMade(0, 10);
+$q   = new Rdpdr($client, 'costtest', true, false, $dir);
+$fcA = $fcOpen($q, '\doc', 0x2, 1);
+MuDesk\Files::quotaLeft('costtest');
+stream_wrapper_unregister('file');
+stream_wrapper_register('file', 'GoneAsOpened');
+$fcSeen[] = [$fcOn($q, $fcA, $fcWrite(0, 60000)), is_file(MuDesk\Files::root('costtest') . '/doc')];
+$st($q, $dirp($fcA, 47, 0x02, ''));
+$q->closeAll();
+$q->release();
+$fcSeen[] = $fcUsed();
 // a folder renamed over a file it replaces (where the system does it): the file's room goes back with it (before, it stayed counted)
 $fcMade(0, 300000);
 mkdir(MuDesk\Files::root('costtest') . '/dir');
@@ -4687,7 +4722,67 @@ unlink("$tmp/twice.php");
 $fcSeen[] = $fcUsed();
 MuDesk\Files::removeAll('costtest');
 check('drive quota: the room of a file emptied used by another where both fit; a deleted one still written to, a folder renamed over a file, and two sessions making one file at once, or one writing it as the other empties it, counted right', $fcSeen,
-    [0, 0xC000007F, 0, true, [1000000, 1000000], [0, 0, 0, 0, 0, true, 0xC000007F, 0, 0], [500000, 500000], [true, 0], 0, 0xC0000035, [3 * 4096, 3 * 4096], 0, 0, [2 * 4096 + 200001, 2 * 4096 + 200001]]);
+    [0, 0xC000007F, 0, true, [1000000, 1000000], [0, 0, 0, 0, 0, true, 0xC000007F, 0, 0], [500000, 500000], [0, false], [0, 0], [true, 0], 0, 0xC0000035, [3 * 4096, 3 * 4096], 0, 0, [2 * 4096 + 200001, 2 * 4096 + 200001]]);
+// ... and never lost either with the replacement of another file half sent, or while a request of theirs has the uploads' lock
+// (before 1.6.0 was released, the room was not kept for it then: the document stayed empty); no more room by it
+$fcSeen = [];
+foreach (['nothing', 'part', 'lock'] as $k) {
+    $fcMade(300, 100000);
+    $fcRoot = MuDesk\Files::root('costtest');
+    file_put_contents("$fcRoot/doc2", str_repeat('o', 5000));
+    if ($k === 'part') {
+        MuDesk\Files::notePart('costtest', 'doc2');
+        file_put_contents(MuDesk\Files::partOf("$fcRoot/doc2"), str_repeat('p', 5000));
+    }
+    $fcLock   = $k === 'lock' ? MuDesk\Files::uploads('costtest') : null;
+    $q        = new Rdpdr($client, 'costtest', true, false, $dir);
+    $fcA      = $fcOpen($q, '\doc', 0x2, 5);
+    $fcSeen[] = [$fcOn($q, $fcA, $fcWrite(0, 100000)), $fcOn($q, $fcA, $fcWrite(100000, 1)), $fcUsed()[0] - $fcUsed()[1]];
+    $q->closeAll();
+    $q->release();
+    $fcLock === null || fclose($fcLock);
+}
+check('drive quota: a file saved over by someone above the quota not lost with a replacement half sent, nor while their uploads\' lock is held', $fcSeen, array_fill(0, 3, [0, 0xC000007F, 0]));
+// the folder of a replacement half sent renamed: the part goes with it in one go, for whoever has the counter's lock. Before, it
+// was still there for a moment under the new name, counted and not known as a part: room for one file more past the quota, each time
+$fcMade(0, 10);
+$fcRoot = MuDesk\Files::root('costtest');
+mkdir("$fcRoot/pt0");
+file_put_contents("$fcRoot/pt0/a", 'a');
+$fcP = proc_open([PHP_BINARY, '-r', 'require $argv[1]; use MuDesk\Files; MuDesk\Config::load($argv[2]); $r = Files::root("costtest"); echo "on\n"; for ($n = $hit = 0; !is_file($argv[3]); $n++) {'
+    . ' Files::alone("costtest", static function () use ($r, &$hit) { clearstatcache(); $hit += (int)(glob("$r/pt*/.mudesk-upload-*") !== [] && !Files::halfSent("costtest")); }); }'
+    . ' echo json_encode([$n > 0, $hit]);', __DIR__ . '/../src/bootstrap.php', "$tmp/config.php", "$tmp/stop"], [1 => ['pipe', 'w']], $fcPipes, null, null, PHP_OS_FAMILY === 'Windows' ? ['bypass_shell' => true] : []);
+fgets($fcPipes[1]);
+$fcSeen = [];
+for ($i = 0; $i < 60; $i++) {
+    MuDesk\Files::notePart('costtest', "pt$i/a");
+    MuDesk\Files::charge('costtest', 4096);
+    MuDesk\Files::alone('costtest', static fn(): int => (int)file_put_contents(MuDesk\Files::partOf("$fcRoot/pt$i/a"), 'half'));
+    $fcSeen[json_encode([MuDesk\Files::rename('costtest', "$fcRoot/pt$i", "$fcRoot/pt" . ($i + 1)), glob("$fcRoot/pt" . ($i + 1) . '/.mudesk-upload-*')])] = true;
+}
+touch("$tmp/stop");
+$fcSeen = [array_keys($fcSeen), json_decode((string)stream_get_contents($fcPipes[1]), true), $fcUsed()[0] - $fcUsed()[1]];
+fclose($fcPipes[1]);
+proc_close($fcP);
+unlink("$tmp/stop");
+check('file manager: the folder of a replacement half sent renamed, its part gone with it in one go for the counter', $fcSeen, [['[true,[]]'], [true, 0], 0]);
+// an upload's body written a piece at a time, each measured and charged with nobody else writing the file: past the quota at one
+// of them, or the file not as it is said to be (a session wrote it meanwhile), nothing of it stays, in the folder or the counter
+MuDesk\Settings::save(['files_quota_mb' => 3]);
+$fcMade(0, 10);
+$fcPut = static function (string $name, int $at, int $bytes) use ($fcRoot, $fcUsed): array {
+    $in = fopen('php://temp', 'w+b');
+    fwrite($in, str_repeat('b', $bytes));
+    rewind($in);
+    $r = MuDesk\Files::append('costtest', "$fcRoot/$name", $in, $at, $bytes);
+    [$used, $has] = $fcUsed();
+    return [$r, is_file("$fcRoot/$name") ? filesize("$fcRoot/$name") : null, $used - $has];
+};
+$fcSeen = [$fcPut('body2', 0, 3500000), $fcPut('body', 0, 2621440), $fcPut('body', 2621440, 600000), $fcPut('body', 2621440, 100000), $fcPut('body', 5, 10), $fcPut('body2', 9, 10), $fcPut('body2', 0, 0)];
+MuDesk\Settings::save(['files_quota_mb' => 1]);
+check('file manager: an upload written in pieces, each charged with it; past the quota, or on a file changed meanwhile, nothing of it stays', $fcSeen,
+    [['quota', null, 0], [null, 2621440, 0], ['quota', 2621440, 0], [null, 2721440, 0], ['offset', 2721440, 0], ['offset', null, 0], [null, 0, 0]]);
+MuDesk\Files::removeAll('costtest');
 // a link in the folder (the server's administrator made it: nothing of MuDeskClient does), hard or symbolic, deleted or with a
 // file put in its place, from the session or on the page, goes alone: the file it leads to keeps what it has, and counts as
 // before (it was emptied, as the bytes of a deleted file are freed for whoever has it open still, and given back)
@@ -7762,6 +7857,8 @@ spl_autoload_register(static function (string $class): void {
         require $file;
     }
 });
+// (PHP's messages never in an answer, as in the application's: they went before its status, whatever php.ini these tests run with)
+\PHP_SAPI === 'cli' || \ini_set('display_errors', '0');
 // (the tests rewrite config.php between requests: never an older copy from OPcache, on by itself in PHP's web server since 8.5)
 \function_exists('opcache_invalidate') && \opcache_invalidate(__DIR__ . '/../config.php', true);
 Config::load(__DIR__ . '/../config.php');
@@ -12688,6 +12785,15 @@ $late[] = $wres($cfs)[0];
 clearstatcache();
 check('shared folder: a move and a clipboard file wait for the uploads of the user', [$early, $late, filesize($cpath)],
     [['a', 400000], [400, 'a', 'uploaded', 200], 1000]);
+// ... and nothing of theirs goes on without that lock when it cannot be taken (here a folder where it goes): an error, and
+// everything as it was (before 1.6.0 was released, an upload, a move and a delete went on at the same time as any other)
+$ulock = MuDesk\Config::dir('tmp/upload-' . $wu['id'] . '.lock');
+unlink($ulock);
+mkdir($ulock);
+$noLock = [$files('move', 'mv-a.txt', '&to=mv-c.txt'), $files('delete', 'mv-a.txt'), $files('upload', 'mv-d.txt', '&o=0&last=1', 'd'), $files('upload', 'mv-a.txt', '&o=0&last=1', 'd')];
+rmdir($ulock);
+check('file manager: a move, a delete or an upload whose lock cannot be taken is an error, everything as it was',
+    [$noLock, @file_get_contents("$uroot/mv-a.txt"), file_exists("$uroot/mv-c.txt"), file_exists("$uroot/mv-d.txt"), $files('list', '')], [[500, 500, 500, 500], 'a', false, false, 200]);
 @unlink("$uroot/mv-a.txt");
 @unlink("$uroot/mv-b.txt");
 $wres($wreq("rdp.php?a=clipfile&sid=$csid&n=0&o=0", str_repeat('c', 400000)));   // as it was, for the quota's checks below
@@ -13419,7 +13525,8 @@ $expoRace = [$probeNew($srvOf($expoPort['raced'])), MuDesk\Exposure::state()['by
     MuDesk\Exposure::probe($srvOf($expoPort['closed']), 'another code')['state'] ?? null];
 // where this site answered is asked again when a request comes with another name, whose site may be a neighbour's with a copy
 // of the public script (before, only where it was found readable: that request found it protected, every 10 minutes); one
-// where this site has not answered for an hour is forgotten. With several, one in its turn (told by when the last look was)
+// where this site has not answered for an hour is forgotten. With several, one in its turn, the next to the last one asked
+// (before 1.6.0 was released, told by when the last look was: with somebody every 30 minutes and three of them, always the same)
 $expoTurn = static function (int $n): void {
     file_put_contents(MuDesk\Config::dir('run/exposure.json'), json_encode(['at' => 600 * $n] + MuDesk\Exposure::state()));
 };
@@ -13442,7 +13549,7 @@ $expoShut(false);
 $expoRace[] = array_map(static function (int $n) use ($expoTurn, $probeNow, $srvOf, $expoPort): ?string {
     $expoTurn($n);
     return $probeNow($srvOf($expoPort['closed'], "/m$n/../public/api.php"));
-}, [1, 2, 3, 4, 5]);                                                           // (found readable: asked there each time)
+}, [1, 4, 7, 10, 13]);                                                         // (every 30 minutes; once found readable, asked there each time)
 $expoRace[] = $expoWhere();
 // (nobody waits for those that do not answer: three of them, 2 s each, made a page wait 6 s every 10 minutes)
 $expoMute = stream_socket_server('tcp://127.0.0.1:0');
@@ -13463,7 +13570,7 @@ MuDesk\Exposure::save('ok', 'server');
 check('data folder readable from the web: a browser\'s proof stands over what the server finds meanwhile; where this site answered asked again with a request of another name',
     $expoRace, ['exposed', 'browser', 'exposed', 'exposed', ['ok', ['open'], 'exposed'], ['ok', ['closed'], 'unknown', ['closed']],
     ['ok', 'ok', ['closed', 'open'], 'exposed', ['open', 'closed']], ['ok', 'ok', ['open', 'closed'], true], ...array_fill(0, 5, ['ok', ['/public', '/public', '/n0/../public']]),
-    ['ok', 'ok', 'exposed', 'exposed', 'exposed'], ['open', 'closed', 'closed'], ['ok', true, 1], true]);
+    array_fill(0, 5, 'exposed'), ['open', 'closed', 'closed'], ['ok', true, 1], true]);
 @unlink("$app/public/index.php");
 @unlink(MuDesk\Config::dir('run/exposure.json'));
 foreach ($expoSrv as $p) {
@@ -13471,6 +13578,25 @@ foreach ($expoSrv as $p) {
     proc_close($p);
 }
 MuDesk\Files::remove($expoRoot);
+// a server asked over TLS has one time for all of it: to connect, the handshake and the answer. Here it begins the handshake
+// after 1.5 s, sends its tickets (TLS 1.3) and says nothing until it closes, 7 s later. Before, 3.5 s; on Linux, those 7 s, or
+// for ever: a page waiting every 10 minutes for whatever answers there
+$tlKey  = openssl_pkey_new(['config' => $cnf, 'private_key_bits' => 2048]);
+openssl_x509_export(openssl_csr_sign(openssl_csr_new(['commonName' => 'mudo.test'], $tlKey, ['config' => $cnf]), null, $tlKey, 1, ['config' => $cnf, 'digest_alg' => 'sha256']), $tlPem);
+openssl_pkey_export($tlKey, $tlKeyPem, null, ['config' => $cnf]);
+file_put_contents("$tmp/mudo.pem", $tlPem . $tlKeyPem);
+$tlP = proc_open([PHP_BINARY, '-r', '$s = stream_socket_server("tcp://127.0.0.1:0", $e, $m, STREAM_SERVER_BIND | STREAM_SERVER_LISTEN, stream_context_create(["ssl" => ["local_cert" => $argv[1]]]));'
+    . ' echo substr(strrchr(stream_socket_get_name($s, false), ":"), 1), "\n"; $c = stream_socket_accept($s, 60); usleep(1500000); @stream_socket_enable_crypto($c, true, STREAM_CRYPTO_METHOD_TLS_SERVER);'
+    . ' usleep(7000000); fclose($c);', "$tmp/mudo.pem"], [1 => ['pipe', 'w'], 2 => ['file', $nul, 'w']], $tlPipes, null, null, PHP_OS_FAMILY === 'Windows' ? ['bypass_shell' => true] : []);
+$tlTo   = ['SERVER_ADDR' => '127.0.0.1', 'SERVER_PORT' => (int)fgets($tlPipes[1]), 'HTTPS' => 'on', 'HTTP_HOST' => 'mudo.test'];
+$tlFrom = microtime(true);
+$tlGot  = MuDesk\Exposure::fetch($tlTo, '/data/web-check.txt');
+$tlTook = microtime(true) - $tlFrom;
+proc_terminate($tlP);
+fclose($tlPipes[1]);
+proc_close($tlP);
+unlink("$tmp/mudo.pem");
+check('data folder readable from the web: a server that does not answer over TLS not waited for longer than 2 s in all', [$tlGot, $tlTook < 3.0], [null, true], sprintf('%.1f s', $tlTook));
 check('data folder readable from the web: found by the gateway itself (beside the page and above it) or proved by a browser with the file\'s code now; never protected by a request from elsewhere alone; nothing works meanwhile (API, page, health.php), all of it again once protected; looked at again soon; a code on PHP\'s built-in server too',
     $expoSeen, [['/mudesk/data/web-check.txt', '/data/x', '/a/b/c'], [true, false, null], ['exposed', 'ok', 'unknown', 'exposed'],
     ['exposed', 'exposed', 'exposed', '/public', 'ok'], [false, true, true, false, true],
@@ -14264,7 +14390,10 @@ check('backup: what a restore undone could not put back at once tried again ther
         ['backup_kept', true, '{"backup":{}}']]);
 $wf9New();
 MuDesk\Backup::$move = static fn(string $a, string $b): bool => !str_ends_with($a, 'users.json') || str_ends_with($b, 'users.json') && str_contains($b, 'restore-old-') ? @rename($a, $b) : false;
+$wf9Yet = static fn(): int => substr_count((string)@file_get_contents("$wf9.log"), 'could not put back users.json yet: nobody can sign in meanwhile');
+$wf9Yets = $wf9Yet();
 $wf9Got = [$wf9Restore(), $wf9Is(), $wf9In(), $wf9Is(), $wf9Lines()];
+$wf9Yets = [$wf9Yet() - $wf9Yets, str_contains((string)@file_get_contents("$wf9.log"), basename((glob("$wf9/data/tmp/restore-old-*") ?: ['none'])[0]))];
 file_put_contents("$wf9/data/users.json", '{"late":{}}');
 MuDesk\Backup::$move = null;
 array_push($wf9Got, $wf9In(), $wf9In(), $wf9Is(), $wf9Lines(), (string)@file_get_contents((glob("$wf9/data/restore-kept-*") ?: [''])[0] . '/users.json.meanwhile'));
@@ -14276,9 +14405,42 @@ MuDesk\Store::update('run/restoring', static function (array &$a): void {
 });
 array_push($wf9Got, $wf9In(), $wf9Is(), $wf9Lines());
 MuDesk\Backup::$move = null;
-check('backup: the users a restore undone could not put back tried again by the next requests, what one wrote meanwhile kept; given up after 5 minutes', $wf9Got,
-    ['backup_kept', '4 before, left, restoring', false, '4 before, left, restoring', [], true, true, '5 before, left', [['undone', 'backup_restore', 'ana', false]], '{"late":{}}',
-        'backup_kept', false, true, '4 before, left', [['undone', 'backup_kept', 'ana', false]]]);
+check('backup: the users a restore undone could not put back said so (its own error, and once in the log, with where they are), tried again by the next requests, what one wrote meanwhile kept; given up after 5 minutes', [...$wf9Got, $wf9Yets],
+    ['backup_users', '4 before, left, restoring', false, '4 before, left, restoring', [], true, true, '5 before, left', [['undone', 'backup_restore', 'ana', false]], '{"late":{}}',
+        'backup_users', false, true, '4 before, left', [['undone', 'backup_kept', 'ana', false]], [1, true]]);
+// a file of what a restore replaced that another program holds as it ends (Windows; here one that cannot be deleted): the
+// housekeeping removes it once it can. Before 1.6.0 was released, it stayed for good: the users before the restore, with the
+// hashes of their passwords
+$wf9New();
+$wf9Hold = static fn(string $old, bool $on): bool => PHP_OS_FAMILY === 'Windows' ? @chmod("$old/users.json", $on ? 0444 : 0666) : @chmod($old, $on ? 0500 : 0700);
+MuDesk\Backup::$move = static fn(string $a, string $b): bool => str_contains($b, '/restore-done-') ? $wf9Hold($a, true) && false : @rename($a, $b);
+$wf9Got  = [$wf9Restore()];
+$wf9Left = static fn(): array => array_map(static fn(string $f): string => (string)preg_replace('~[0-9a-f]{12}~', '', basename($f)), glob("$wf9/data/tmp/restore-old-*{,/*}", GLOB_BRACE) ?: []);
+$wf9Got[] = $wf9Left();
+MuDesk\Maintenance::run();
+$wf9Got[] = $wf9Left();
+$wf9Hold((glob("$wf9/data/tmp/restore-old-*", GLOB_ONLYDIR) ?: ['none'])[0], false);
+MuDesk\Backup::$move = null;
+MuDesk\Maintenance::run();
+$wf9Got[] = $wf9Left();
+if (here($wf9Got[1] !== [], 'the superuser deletes any file', 'backup: a file a restore replaced, held as it ends, removed by the housekeeping')) {
+    check('backup: a file of what a restore replaced, held by another program as it ends, removed by the housekeeping once it can be', $wf9Got,
+        [true, ['restore-old-', 'restore-old-.spent', 'users.json'], ['restore-old-', 'restore-old-.spent', 'users.json'], []]);
+}
+// one cut off put right without waiting again for a request that was there before it began (a long download): the restore waited
+// for it already, and none came in since. Before 1.6.0 was released, 15 s more, everybody refused meanwhile
+MuDesk\Backup::$waitRequests = 6.0;
+$wf9Slow = MuDesk\Store::hold("$wf9/data/run/requests.lock", LOCK_SH);
+$wf9Got  = [];
+foreach ([60, 5] as $ago) {
+    MuDesk\Store::update('run/restoring', static fn(array &$a): array => $a = ['old' => 'tmp/restore-old-0123456789ab', 'new' => 'tmp/restore-new', 'items' => [], 'about' => [], 'at' => time() - $ago]);
+    $from     = microtime(true);
+    $wf9Got[] = [$wf9In(), microtime(true) - $from < 4.0];
+    MuDesk\Backup::leave();
+}
+fclose($wf9Slow);
+MuDesk\Backup::$waitRequests = 0.0;
+check('backup: a restore cut off put right at once, a download from before it still going on', $wf9Got, [[true, true], [true, true]]);
 // the request that puts one right goes on (Http::guard) with what is there after, nothing read before: an address the settings
 // do not allow stays out also while they are set aside. One the WebSocket service runs is refused, and moves nothing
 $wf9Guard = static function (string $ip, string $more = '') use ($wf9Php): string {
@@ -14528,7 +14690,8 @@ file_put_contents("$ba/data/run/restoring.json", '{"old":"tmp/restore-old-012345
 $busy = array_slice($baApi($baU, ['action' => 'state']), 0, 2);   // (status and answer: not the cookies)
 $s    = fsockopen('127.0.0.1', $baPort, $en, $es, 30);              // (the page: it asks again by itself)
 fwrite($s, "GET /backup.php HTTP/1.0\r\nHost: 127.0.0.1\r\nAccept: text/html\r\n\r\n");
-$busy[] = preg_match('~^HTTP/1\.[01] 503 .*\r\nRefresh: 3\r\n.*<h1>Restoring a backup</h1>~s', (string)stream_get_contents($s)) === 1;
+$busy[] = preg_match('~^HTTP/1\.[01] 503 .*\r\nRefresh: 3\r\n.*<h1>Restoring a backup</h1>~s', $r = (string)stream_get_contents($s)) === 1;
+$busy[] = preg_match_all('~^(X-Frame-Options: DENY|Permissions-Policy: .+|X-Content-Type-Options: nosniff|Content-Security-Policy: .+|X-Powered-By: .+)\r$~m', $r);   // (as any other page's)
 fclose($s);
 fclose($baHold);                                                   // (it was cut off: put right by the next request, which goes on)
 $stale = [$baApi($baU, ['action' => 'state'])[0], $baApi($baU, ['action' => 'state'])[0]];
@@ -14548,8 +14711,8 @@ MuDesk\Files::remove($ba);
 MuDesk\Files::remove($bk);
 check('backup over the web: prepared with a password of 10 characters at least (a file the server cannot read said then), downloaded once, by an administrator only; sent in pieces in order, restored with its password (a wrong one keeps it), one at a time, every session ended; "restoring" meanwhile, the page asking again by itself, and the next request puts right one cut off and goes on',
     $baSeen, [['backup_weak', 403, 'backup_unreadable'], [200, true, 404, 403, [true, 404]],
-    [[200, 6], [413, 6], [200, 6 + (8 << 20)], [413, 0]], [200, 'offset', 200, 403, 'backup_piece'],
-    ['backup_password', [[503, ['error' => 'restoring']], true], [503, ['error' => 'restoring'], true], [200, 200], [200, ['ok' => true]], 'signed out', 9, null, [], ['backup_restore']]]);
+    [[200, 6], [413, 6], [200, 6 + (8 << 20)], [413, 6 + (8 << 20)]], [200, 'offset', 200, 403, 'backup_piece'],
+    ['backup_password', [[503, ['error' => 'restoring']], true], [503, ['error' => 'restoring'], true, 4], [200, 200], [200, ['ok' => true]], 'signed out', 9, null, [], ['backup_restore']]]);
 
 // users who are not administrators make no connections unless the administrator allows it (off by default): no new one, no
 // .rdp import (the same request), and their own keep their target (options and name may change); administrators always can
@@ -15774,6 +15937,76 @@ proc_close($cuP);
 MuDesk\Files::delete($wu['id'], $cuFile);
 @unlink("$tmp/cut.php");
 check('upload: a last piece cut short dropped, the file it was to replace as it was', $cuSeen, [false, 'offset', 'primera', false, 'tercera']);
+// ... nor is a file longer than what it counts when a session of the user's empties it as its next piece comes, and the connection
+// is cut then (before, and in 1.5.0, it was made again as long as before that piece, with nothing counted: past the quota, one
+// file after another, without end). Here php://input gives a part of the body, the file is emptied, and no more comes
+file_put_contents("$tmp/cutin.php", <<<'PHP'
+<?php
+final class CutIn
+{
+    public $context;
+    private $h;
+    private bool $in = false, $cut = false;
+    private int $reads = 0;
+
+    public function stream_open(string $path, string $mode): bool
+    {
+        stream_wrapper_restore('php');
+        $this->h = fopen($path, $mode);
+        stream_wrapper_unregister('php');
+        stream_wrapper_register('php', self::class);
+        $this->in = $path === 'php://input' && isset($_GET['uid']);
+        return $this->h !== false;
+    }
+
+    public function stream_read(int $n): string|false
+    {
+        if ($this->in && ++$this->reads > 1) {
+            if (!$this->cut) {
+                $this->cut = true;
+                MuDesk\Files::freed($_GET['uid'], static function (): int {
+                    $f   = MuDesk\Files::root($_GET['uid']) . '/' . $_GET['p'];
+                    $was = MuDesk\Files::cost((int)filesize($f));
+                    file_put_contents($f, '');
+                    clearstatcache();
+                    return $was - MuDesk\Files::cost(0);
+                });
+            }
+            return '';
+        }
+        return fread($this->h, $n);
+    }
+
+    public function stream_write(string $d): int { return (int)fwrite($this->h, $d); }
+    public function stream_eof(): bool { return $this->in ? $this->cut : feof($this->h); }
+    public function stream_tell(): int { return (int)ftell($this->h); }
+    public function stream_stat(): array|false { return fstat($this->h); }
+    public function stream_seek(int $at, int $how): bool { return !$this->in && fseek($this->h, $at, $how) === 0; }
+}
+stream_wrapper_unregister('php');
+stream_wrapper_register('php', 'CutIn');
+PHP);
+$cuQuota = MuDesk\Settings::get('files_quota_mb');
+MuDesk\Settings::save(['files_quota_mb' => 1]);
+[$cuP, $cuPt] = webServer(['-d', 'auto_prepend_file=' . "$tmp/cutin.php", '-t', "$app/public"]);
+$cuSeen = [];
+foreach (['', '&uid=' . $wu['id']] as $cuI => $cuWho) {
+    $s = fsockopen('127.0.0.1', $cuPt, $en, $es, 30);
+    fwrite($s, "POST /files.php?a=upload&p=vaciado.bin&o=" . 500000 * $cuI . "$cuWho HTTP/1.0\r\nHost: 127.0.0.1\r\nUser-Agent: test\r\nCookie: MUDESKSID=$wsid\r\nX-CSRF: $wcsrf\r\n"
+        . "Content-Type: application/octet-stream\r\nContent-Length: 500000\r\n\r\n" . str_repeat('v', 500000));
+    $r = (string)stream_get_contents($s);
+    fclose($s);
+    clearstatcache();
+    $cuSeen[] = [json_decode(substr($r, (int)strpos($r, "\r\n\r\n") + 4), true), (int)@filesize(MuDesk\Files::root($wu['id']) . '/vaciado.bin'),
+        1048576 - MuDesk\Files::quotaLeft($wu['id']) - MuDesk\Files::usage($wu['id'])];
+}
+proc_terminate($cuP);
+proc_close($cuP);
+@unlink("$tmp/cutin.php");
+MuDesk\Files::delete($wu['id'], MuDesk\Files::root($wu['id']) . '/vaciado.bin');
+MuDesk\Settings::save(['files_quota_mb' => $cuQuota]);
+check('upload: a file emptied by a session as its next piece comes, the connection cut then: not made longer than what it counts', $cuSeen,
+    [[['ok' => true, 'size' => 500000], 500000, 0], [['error' => 'offset'], 0, 0]]);
 
 // the data kept, each case on data of its own (a power cut, a full disk, a clock put right, two requests at once)
 @mkdir("$tmp/st/data", 0700, true);

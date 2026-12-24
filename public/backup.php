@@ -2,7 +2,7 @@
 // MuDeskClient - https://miguelenred.es/mudeskclient - Apache License 2.0
 declare(strict_types=1);
 
-use MuDesk\{Audit, Auth, Backup, Config, ErrorPage, Files, Http};
+use MuDesk\{Audit, Auth, Backup, Config, ErrorPage, Http};
 
 require __DIR__ . '/../src/bootstrap.php';
 
@@ -63,22 +63,24 @@ if ($q('a') === 'upload' && ($_SERVER['REQUEST_METHOD'] ?? '') === 'POST') {
     if (($no = $why($size)) !== null) {
         Http::fail(...$no);
     }
+    // refused, or the connection cut before all of it came: none of it is written
+    [$in, $n] = Http::upload((int)min(8 << 20, $free === false ? PHP_INT_MAX : $free - (512 << 20)));
+    if (($no = $n < $size ? ['offset'] : $why($n)) !== null) {
+        Http::fail(...$no);
+    }
     clearstatcache(true, $file);
     if ($at < 0 || ($at > 0 && (!is_file($file) || filesize($file) !== $at))) {
         Http::fail('offset');
     }
-    $in  = fopen('php://input', 'rb');
     $out = @fopen($file, $at === 0 ? 'wb' : 'ab');
     if ($out === false) {
         Http::fail('internal', 500);
     }
-    $n = (int)stream_copy_to_stream($in, $out, (int)min(8 << 20, $free === false ? PHP_INT_MAX : $free - (512 << 20)) + 1);
-    fclose($out);
-    // refused, or the connection cut before all of it came: none of it is kept
-    if (($no = $n < $size ? ['offset'] : $why($n)) !== null) {
-        Files::cutBack($file, $at);
-        Http::fail(...$no);
+    if (stream_copy_to_stream($in, $out) !== $n) {      // (the disk full after all: what it had stays)
+        ftruncate($out, min($at, fstat($out)['size']));
+        Http::fail('offset');
     }
+    fclose($out);
     Http::json(['ok' => true, 'size' => $at + $n]);
 }
 Http::fail('unknown_action', 404);

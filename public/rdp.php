@@ -409,17 +409,23 @@ $cleanup = static function () use (&$cleaned, &$drive, &$rec, &$recs, $sess, $si
         Http::$over = null;                                   // (its end carried out: what its browser had not taken goes to it)
     }
 };
+// the session's end: written while it is still registered (a restore waits until no session is, Backup::restore: written
+// after, the line went into the data the restore had just put in place), then all of it let go. The WebSocket service stopping
+// meanwhile waits for it: before (1.5.0 too), one that told it to end between its line and the rest had its end written twice
+$ended = static function (array $how, bool $ok = false) use ($cleanup, $audit, $sess): void {
+    WebSocket::$ending = true;
+    try {
+        Audit::log('rdp_end', $audit + $how + Counted::missed($sess->counted->counts()), null, $ok);
+    } finally {
+        $cleanup();
+        WebSocket::$ending = false;
+    }
+};
 // a fatal error (memory, time limit) skips finally: the session files, clipboard files and print jobs stayed on disk
-register_shutdown_function(static function () use (&$cleaned, $cleanup, $audit, $started, $sess): void {
+register_shutdown_function(static function () use (&$cleaned, $ended, $started): void {
     if (!$cleaned) {
         ini_set('memory_limit', (string)(memory_get_usage() + (16 << 20)));   // the memory of the failed request is still held
-        try {
-            // (stopped by the WebSocket service: see WebSocket::endOnStop)
-            Audit::log('rdp_end', $audit + ['reason' => WebSocket::$stopped ? 'stopped' : 'fatal', 'seconds' => time() - $started]
-                + Counted::missed($sess->counted->counts()), null, false);   // (still registered: see the end)
-        } finally {
-            $cleanup();
-        }
+        $ended(['reason' => WebSocket::$stopped ? 'stopped' : 'fatal', 'seconds' => time() - $started]);   // (by the WebSocket service: see WebSocket::endOnStop)
     }
 });
 // a balancing group's computer that does not answer: the next one in its order, looked for only now that the session is
@@ -760,8 +766,7 @@ $build = static function () use (&$client, &$dvc, &$rail, &$clip, &$snd, &$drive
 $build();
 } catch (Throwable $e) {
     error_log('MuDeskClient: ' . $e);
-    Audit::log('rdp_end', $audit + ['reason' => 'internal'], null, false);   // (still registered: see the end)
-    $cleanup();
+    $ended(['reason' => 'internal']);
     $status(['end' => 'internal']);
     exit;
 }
@@ -1438,18 +1443,15 @@ try {
     }
     $client->trace?->close(['reason' => $reason, 'errorInfo' => sprintf('0x%08x', $client->errorInfo), 'seconds' => time() - $started,
         'bytesIn' => $bytesIn + (isset($client->t) ? $client->t->bytesIn : 0), 'bytesOut' => $bytesOut + (isset($client->t) ? $client->t->bytesOut : 0)]);
-    // its end written while it is still registered: a restore waits until no session is (Backup::restore). Written after,
-    // the line went into the data the restore had just put in place
-    try {
-        $drive?->closeAll();                      // (as $cleanup does: before, for their lines left out to be said here too)
-        $drive?->removeLocal(false);
-        Audit::log('rdp_end', $audit + ['reason' => $reason, 'errorInfo' => $client->errorInfo, 'seconds' => time() - $started,
-                               'in' => $bytesIn + (isset($client->t) ? $client->t->bytesIn : 0), 'out' => $bytesOut + (isset($client->t) ? $client->t->bytesOut : 0)]
-                               + Counted::missed($sess->counted->counts()),
-                   null, in_array($reason, ['user', 'browser_closed', 'disconnected', 'idle', 'closed', 'replaced'], true));
-    } finally {
-        $cleanup();
-    }
+    WebSocket::$ending = true;                    // (see $ended; not before: telling the computer goodbye may take a while)
+    $drive?->closeAll();                          // (as $cleanup does: before, for their lines left out to be said here too)
+    $drive?->removeLocal(false);
+    $ended(['reason' => $reason, 'errorInfo' => $client->errorInfo, 'seconds' => time() - $started,
+        'in' => $bytesIn + (isset($client->t) ? $client->t->bytesIn : 0), 'out' => $bytesOut + (isset($client->t) ? $client->t->bytesOut : 0)],
+        in_array($reason, ['user', 'browser_closed', 'disconnected', 'idle', 'closed', 'replaced'], true));
+}
+if (WebSocket::$stopped) {                    // (told while it ended: nothing more to its browser, which the service lets go)
+    exit;
 }
 if ($reason !== 'browser_closed') {
     $emit(Client::F_STATUS, json_encode(['end' => $reason, 'detail' => $detail, 'errorInfo' => $client->errorInfo] + ($certHost !== null ? ['host' => $certHost] : [])

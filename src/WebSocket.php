@@ -26,6 +26,8 @@ final class WebSocket
     private const OWN_MAX   = 73728;         // a connection's own part (see own()): a native client's data packet, whole
     /** In a session's process: true once the service told it to end (see endOnStop); rdp.php's end then says 'stopped'. */
     public static bool $stopped = false;
+    /** In a session's process: true while its end is carried out (rdp.php): told to end then, it goes on ending (see endOnStop). */
+    public static bool $ending = false;
 
     /** Sec-WebSocket-Accept for a client's Sec-WebSocket-Key, or null when the key is none (16 bytes in base64). */
     public static function accept(string $key): ?string
@@ -287,15 +289,16 @@ final class WebSocket
      * In a session's process of the service (a copy of it, or tools/ws-session.php), before rdp.php: told to end by the
      * service (SIGTERM: its browser left and it did not end, or the service stops; SIGINT and SIGUSR1 as well; on Windows
      * Ctrl+Break, sent by the spawner), it ends as a session that fails does, through rdp.php's own end: audited, its files
-     * removed, its recording closed. Once: told again while it ends, it goes on ending. Before, the signal ended it at once,
-     * with none of that (its registration and its files stayed until taken for stale, and its end was never audited).
+     * removed, its recording closed. Once: told again, or first, while it ends, it goes on ending (rdp.php ends the process
+     * then). Before, the signal ended it at once, with none of that (its registration and its files stayed until taken for
+     * stale, and its end was never audited).
      */
     public static function endOnStop(): void
     {
         $end = static function (): void {
             if (!self::$stopped) {
                 self::$stopped = true;
-                exit(0);                              // (its shutdown functions run: rdp.php's end)
+                self::$ending || exit(0);             // (its shutdown functions run: rdp.php's end)
             }
         };
         if (function_exists('pcntl_signal') && function_exists('pcntl_async_signals')) {

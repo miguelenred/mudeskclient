@@ -17820,11 +17820,11 @@ $hsHold = $hsRun('hold', static function (string $sid): bool {
 MuDesk\Files::delete($wu['id'], MuDesk\Files::root($wu['id']) . '/hostile.bin');
 check('session with a hostile computer that takes the answers of the shared folder slowly: it ends within 30 s of being ended',
     [$hsHold[0], $hsHold[1]], [true, true], json_encode($hsHold));
-// one whose process dies of a fatal error (here its memory run out once connected, in a copy of rdp.php): its end audited
-// all the same, said as that, with how many lines were left out, and nothing of it stays registered
+// one whose process dies of a fatal error (here its memory run out once connected, in a copy of rdp.php, with a limit: the
+// system's own refusal, without one, ends the whole test web server): its end audited all the same, said as that, with how many lines were left out, and nothing of it stays registered
 $hourLeft(60);
 $hsDead = str_replace('        $due = $client->sendInput();', '        $sess->counted = new Counted("", [], ["clip_hour" => intdiv(time(), 3600), "clip_lines" => 2000, "clip_cut" => 1]);'
-    . ' $sess->counted->audit("clip", "clip_late", ["sid" => $sid], []); $full = str_repeat("x", 1 << 40);' . "\n"
+    . ' $sess->counted->audit("clip", "clip_late", ["sid" => $sid], []); ini_set("memory_limit", "256M"); $full = str_repeat("x", 1 << 30);' . "\n"
     . '        $due = $client->sendInput();', (string)file_get_contents("$app/public/rdp.php"), $hsDeadN);
 file_put_contents("$app/public/rdp-fatal.php", $hsDead);
 $hsDead = $hsRun('hold', null, 'rdp-fatal.php');
@@ -17833,6 +17833,23 @@ check('session whose process dies of a fatal error: its end audited as that, wit
     [$hsDeadN, $hsDead[0], array_map(static fn(array $r): array => [$r['reason'], $r['ok'], $r['clip_missed'] ?? null],
         MuDesk\Audit::search(['event' => 'rdp_end', 'q' => $hsDead[3]], 0, 5)['rows']), MuDesk\Sessions::info($hsDead[3])],
     [1, true, [['fatal', false, 1]], null], json_encode($hsDead));
+// ... and one told to end by the WebSocket service stopping between its end's line and the rest of its end (here it tells
+// itself, in a copy of rdp.php): said once, as why it ended, and nothing of it left. Before (1.5.0 too), said twice
+if (here(function_exists('posix_kill') && function_exists('pcntl_async_signals'), 'PHP without posix and pcntl')) {
+    $hsLine = "Audit::log('rdp_end', \$audit + \$how + Counted::missed(\$sess->counted->counts()), null, \$ok);";
+    file_put_contents("$app/public/rdp-told.php", str_replace($hsLine, "$hsLine WebSocket::endOnStop(); posix_kill(getmypid(), SIGTERM); usleep(1000);", (string)file_get_contents("$app/public/rdp.php"), $hsToldN));
+    $hsTold = $hsRun('hold', static function (string $sid): bool {
+        MuDesk\Sessions::kill($sid);
+        for ($end = microtime(true) + 30; microtime(true) < $end && MuDesk\Sessions::info($sid) !== null; usleep(100000)) {
+        }
+        usleep(500000);
+        return MuDesk\Sessions::info($sid) === null;
+    }, 'rdp-told.php');
+    unlink("$app/public/rdp-told.php");
+    check('session told to end by its service stopping while its end is carried out: audited once, as why it ended',
+        [$hsToldN, $hsTold[0], $hsTold[1], array_column(MuDesk\Audit::search(['event' => 'rdp_end', 'q' => $hsTold[3]], 0, 5)['rows'], 'reason')],
+        [1, true, true, ['killed']], json_encode($hsTold));
+}
 $hsQuota = MuDesk\Settings::get('files_quota_mb');
 MuDesk\Settings::save(['files_quota_mb' => 100]);
 for ($end = microtime(true) + 10; microtime(true) < $end && MuDesk\Sessions::active($wu['id']) !== []; usleep(50000)) {

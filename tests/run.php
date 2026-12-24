@@ -11538,7 +11538,7 @@ if (!$wsWin) {
     foreach (['zero' => '/dev/zero', 'folder' => $scRoot, 'loop' => "$scRoot/srv/loop.crt"] as $n => $to) {
         symlink($to, "$scRoot/srv/$n.crt");
         mkdir("$scRoot/etc/letsencrypt/live/$n", 0700, true);
-        symlink($to, "$scRoot/etc/letsencrypt/live/$n/fullchain.pem");
+        symlink($n === 'loop' ? "$scRoot/etc/letsencrypt/live/loop/fullchain.pem" : $to, "$scRoot/etc/letsencrypt/live/$n/fullchain.pem");
     }
     symlink('/dev/zero', "$scRoot/srv/other.crt");
     $scGot['links'] = MuDesk\SiteCertificate::find(['app.example.com'], $scRoot)[0];
@@ -12263,7 +12263,7 @@ if (here(!$wsWin, 'not on Windows: the service starts it on Linux and macOS')) {
 // for the next connection, in the same process; a name with none, the same one as before; closed when the gateway is turned
 // off, open when it is on again, closed with gateway_tls => false; without a certificate that it can read, never open, the
 // file said to the log once however many times it tries. (The port 8443 of every address, one of this computer's own here,
-// and the server's folders, a test's.)
+// and the server's folders, a test's. The busy port, taken once the service runs: it would hold it too, given it at its start)
 if (here(!$wsWin, 'not on Windows: the service starts it on Linux and macOS')) {
     $scFree = $tlsFree();
     $scBoot = (string)file_get_contents("$app/src/bootstrap.php");
@@ -12285,16 +12285,19 @@ if (here(!$wsWin, 'not on Windows: the service starts it on Linux and macOS')) {
     $scGives  = static fn(string $pem): callable => static fn(): bool => $scServed() === ($pem === '' ? '' : openssl_x509_fingerprint($pem, 'sha256'));
     $scState  = static fn(): array => (array)json_decode((string)@file_get_contents($scSays), true);
     $scPut($scTree);
-    file_put_contents($scNote, 'app.example.com');
     MuDesk\Settings::save(['rdg_enabled' => true]);
-    $taken = stream_socket_server("tcp://127.0.0.1:$scFree");
     [$scProc, $scPipes, $scWs] = $wsStart([], ['TLS_RETRY' => 1], null, ['-d', 'memory_limit=-1'], ['gateway_tls' => null]);
     stream_set_blocking($scPipes[2], false);
     $scConf = static function (mixed $tls) use ($app, $tmp, $scWs): void {
         file_put_contents("$app/config.php.new", '<?php return ' . var_export(['data_dir' => "$tmp/data", 'confirm_new_certificates' => false, 'websocket_listen' => "127.0.0.1:$scWs", 'gateway_tls' => $tls], true) . ';');
         rename("$app/config.php.new", "$app/config.php");
     };
-    $scRes = ['busy' => $tlsWait(static fn(): bool => $scState() === ['state' => 'busy', 'port' => $scFree], 10)];
+    $taken = stream_socket_server("tcp://127.0.0.1:$scFree");
+    $scTwo = @stream_socket_server("tcp://127.0.0.1:$scFree");                       // (WSL 1 lets two programs listen on one port, as Windows does)
+    $scTwo !== false && fclose($scTwo);
+    file_put_contents($scNote, 'app.example.com');
+    $scRes = ['busy' => !here($scTwo === false, 'not in WSL 1: two programs may listen on one port', 'gateway\'s own port by itself: a busy one')
+        || $tlsWait(static fn(): bool => $scState() === ['state' => 'busy', 'port' => $scFree], 10)];
     fclose($taken);
     $scRes['open'] = [$tlsWait($scGives($scSite), 15), $tlsWait(static fn(): bool => $scState() === ['state' => 'on', 'port' => $scFree, 'name' => 'app.example.com',
         'until' => MuDesk\Certificate::read($scSite)['end']], 3)];

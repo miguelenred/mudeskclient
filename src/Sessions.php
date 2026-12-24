@@ -158,17 +158,21 @@ final class Sessions
     /**
      * Whether session $sid is registered (touched as alive if $touch): what its end is decided by. On Windows one written anew
      * by another process (see put()) cannot be opened for an instant: looked at again under the registry's lock, which that
-     * process has. Before, taken for gone, and its session ended as stale.
+     * process has. Before, taken for gone, and its session ended as stale. $bytes: its size, from that same look.
      */
-    public static function registered(string $sid, bool $touch = false): bool
+    public static function registered(string $sid, bool $touch = false, ?int &$bytes = null): bool
     {
         if (!self::validSid($sid)) {
             return false;
         }
         $f     = self::file($sid, 'json');
-        $there = static function () use ($f, $touch): bool {
+        $there = static function () use ($f, $touch, &$bytes): bool {
             clearstatcache(true, $f);
-            return is_file($f) && (!$touch || @touch($f));
+            if (!is_file($f)) {
+                return false;
+            }
+            $bytes = (int)@filesize($f);
+            return !$touch || @touch($f);
         };
         if ($there()) {
             return true;
@@ -584,15 +588,18 @@ final class Sessions
 
     /**
      * The session is still registered (touched as alive, unless $touch says no); false once its file is gone (removed as
-     * stale: not made again). An end written in it (see kill) is read by the next read(), as its message.
+     * stale: not made again). An end written in it (see kill) is read by the next read(), as its message: its file is read
+     * only when its size says there is one (see put).
      */
     public function heartbeat(bool $touch = true): bool
     {
-        if (!self::registered($this->sid, $touch)) {
+        if (!self::registered($this->sid, $touch, $bytes)) {
             return false;
         }
-        $why = self::info($this->sid)['end'] ?? null;
-        $this->end ??= is_string($why) ? "\x09" . $why : null;
+        if ($this->end === null && $bytes % 2 === 1) {
+            $why       = self::info($this->sid)['end'] ?? null;
+            $this->end = is_string($why) ? "\x09" . $why : null;
+        }
         return true;
     }
 
@@ -1142,13 +1149,16 @@ final class Sessions
     /**
      * Writes a session's file whole (a reader never sees half of it). On Windows a file another request is reading cannot be
      * replaced ("Access denied"): tried again for up to half a second; false if it never could (the temporary file removed).
+     * With an end asked for in it (see kill) its size is odd, and without one even: a session looks at its file's time and size
+     * each 15 s, and need not read it to know.
      */
     private static function put(string $sid, array $info, string $ext = 'json'): bool
     {
         $file = self::file($sid, $ext);
         $tmp  = $file . '.' . bin2hex(random_bytes(4)) . '.tmp';
         $old  = umask(0077);                     // (this account's only, as the stores: never readable by other sites' users)
-        $ok   = file_put_contents($tmp, json_encode($info));
+        $body = (string)json_encode($info);
+        $ok   = file_put_contents($tmp, strlen($body) % 2 === (int)isset($info['end']) ? $body : $body . ' ');
         umask($old);
         if ($ok === false) {
             @unlink($tmp);

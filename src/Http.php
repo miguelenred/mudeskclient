@@ -335,7 +335,8 @@ final class Http
      */
     public static function send(string $b): void
     {
-        if (self::$serviceIn !== null) {
+        // (one piece and nothing kept, as nearly all of them: there is nothing to look at before it)
+        if (self::$serviceIn !== null || (self::$rest === '' && self::$ended === null && strlen($b) <= 65536)) {
             echo $b;
             return;
         }

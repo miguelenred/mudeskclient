@@ -1866,6 +1866,25 @@ $qeR[] = [MuDesk\Sessions::kill($qeS), MuDesk\Sessions::info($qeS), is_file("$tm
 MuDesk\Sessions::cleanup($qeS);
 check('sessions: ended also when the message that says so cannot reach it (its queue full), in its next heartbeat', $qeR,
     [true, null, [], true, [true, false], [true, "\x09signed_out", ["\x09signed_out"], ["\x09signed_out"]], [false, null, false]]);
+// ... and its next heartbeat reads its registration only when its size says that an end is in it: odd with one, even without,
+// however long its texts are and whatever changes it. Before (1.6.0 not released yet), read whole each 15 s
+$szR = [];
+foreach (['', 'a', 'ab', 'ñ'] as $szI => $szName) {
+    $szS = bin2hex(random_bytes(16));
+    $szA = MuDesk\Sessions::register($szS, ['uid' => 'u-size', 'user' => "q$szName", 'token' => 't']);
+    $szN = static function () use ($tmp, $szS): int {
+        clearstatcache();
+        return filesize("$tmp/data/run/$szS.json") % 2;
+    };
+    $szR[$szI] = [$szN(), $szA->heartbeat(), $szA->ending(), MuDesk\Sessions::recording($szS, "by$szName"), $szN(), $szA->heartbeat(), $szA->ending()];
+    MuDesk\Sessions::kill($szS, ['', 'k', 'signed_out', 'killed'][$szI]);
+    MuDesk\Sessions::recording($szS, null);
+    array_push($szR[$szI], $szN(), $szA->heartbeat(), $szA->ending());
+    $szA->close();
+}
+check('sessions: an end asked for told by the size of its registration, whatever its texts and what changes it after', $szR,
+    array_map(static fn(string $why): array => [0, true, null, true, 0, true, null, 1, true, "\x09$why"], ['', 'k', 'signed_out', 'killed']));
+unset($szR, $szI, $szName, $szS, $szA, $szN);
 // ... and one whose registration another process is writing anew at that moment (Windows: it cannot be opened for an instant;
 // here gone for half a second, under the registry's lock as each write is): alive. Before, taken for gone, and ended as stale
 $hbS = bin2hex(random_bytes(16));

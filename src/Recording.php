@@ -423,6 +423,25 @@ final class Recording
             && ($as === 'owner' || ($as === 'admin' && ($info['by'] ?? null) === ($u['username'] ?? false)));
     }
 
+    /**
+     * What is known of recording $sid, for user $u to play: any for administrators and auditors, their own for the others;
+     * else the request ends here. One still being made, only for the user who started it in their own session: an
+     * administrator's or an auditor's view of it, played again and again, followed the session a second behind (no
+     * administrator watches a live session). Nor one that ended while its session goes on (before, started and stopped again
+     * and again, its pieces followed the session).
+     */
+    public static function toPlay(string $sid, array $u): array
+    {
+        $info = self::info($sid);
+        if ($info === null || (!in_array($u['role'], ['admin', 'auditor'], true) && !self::ownedBy($info, $u))) {
+            Http::fail('not_found', 404);
+        }
+        if (self::live($info) && !self::ownedBy($info, $u)) {
+            Http::fail('recording_live', 409);
+        }
+        return $info;
+    }
+
     /** The recordings user $u started in their own sessions (their details, with their id), the newest first. */
     public static function mine(array $u): array
     {

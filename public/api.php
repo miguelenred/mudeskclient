@@ -893,20 +893,12 @@ switch ($action) {
     case 'recording.info':                 // any for administrators and auditors, a user's own (started in their session) for them
         $u = Auth::require();
         Recording::cleanup();
-        $info = Recording::info($str('sid'));
-        if ($info === null || (!in_array($u['role'], ['admin', 'auditor'], true) && !Recording::ownedBy($info, $u))) {
-            Http::fail('not_found', 404);
-        }
-        // (one whose session goes on: played only by the user who started it in their own session, see rdp.php's replay)
-        if (Recording::live($info) && !Recording::ownedBy($info, $u)) {
-            Http::fail('recording_live', 409);
-        }
-        Http::json(['recording' => $info]);
+        Http::json(['recording' => Recording::toPlay($str('sid'), $u)]);
 
     case 'admin.recordings':               // every recording, the newest first, for administrators and auditors: watched, made into a video
         $u = Auth::requireAuditor();
         Recording::cleanup();
-        // ('live': its session goes on, and it is not this user's: no play button, see recording.info)
+        // ('live': its session goes on, and it is not this user's: no play button, see Recording::toPlay)
         Http::json(['recordings' => array_map(static fn(array $r): array => array_intersect_key($r, array_flip(['id', 'user', 'conn', 'host', 'started',
             'ended', 'seconds', 'bytes', 'sound', 'truncated', 'width', 'height', 'started_as', 'by', 'kind', 'mime', 'running']))
             + ['live' => Recording::live($r) && !Recording::ownedBy($r, $u)], Recording::all()), 'keep_days' => Settings::get('record_days')]);
@@ -918,28 +910,18 @@ switch ($action) {
             'seconds', 'bytes', 'sound', 'truncated', 'width', 'height', 'kind', 'mime', 'running'])), Recording::mine($u))]);
 
     case 'recordings.delete':              // one of them deleted (not while it is being recorded); audited
-        $u    = Auth::require();
-        $info = Recording::info($str('id'));
-        if ($info === null || !Recording::ownedBy($info, $u)) {
+    case 'admin.recordings.delete':        // an administrator deletes any recording
+        $asAdmin = $action === 'admin.recordings.delete';
+        $u       = Auth::require($asAdmin);
+        $info    = Recording::info($str('id'));
+        if ($info === null || (!$asAdmin && !Recording::ownedBy($info, $u))) {
             Http::fail('not_found', 404);
         }
         if (!Recording::delete($str('id'))) {
             Http::fail('recording_running');
         }
-        Audit::log('recording_delete', ['rec' => $str('id'), 'sid' => $info['sid'] ?? '', 'conn' => $info['conn'] ?? ''], null, true);
-        Http::json(['ok' => true]);
-
-    case 'admin.recordings.delete':        // an administrator deletes any recording (not while it is being recorded); audited
-        Auth::require(true);
-        $info = Recording::info($str('id'));
-        if ($info === null) {
-            Http::fail('not_found', 404);
-        }
-        if (!Recording::delete($str('id'))) {
-            Http::fail('recording_running');
-        }
-        Audit::log('recording_delete', ['rec' => $str('id'), 'sid' => $info['sid'] ?? '', 'conn' => $info['conn'] ?? '', 'owner' => $info['user'] ?? '',
-            'as' => 'admin'], null, true);
+        Audit::log('recording_delete', ['rec' => $str('id'), 'sid' => $info['sid'] ?? '', 'conn' => $info['conn'] ?? '']
+            + ($asAdmin ? ['owner' => $info['user'] ?? '', 'as' => 'admin'] : []), null, true);
         Http::json(['ok' => true]);
 
     case 'data.exposed':                   // a page read data/web-check.txt: its code, if the file's now, stops the gateway

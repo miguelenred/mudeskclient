@@ -214,16 +214,7 @@ if ($a === 'replay') { // a recorded session, for an administrator or an auditor
     $ru   = Auth::require();
     Auth::release();
     $rsid = is_string(Http::input()['sid'] ?? null) ? Http::input()['sid'] : '';
-    $info = Recording::info($rsid);
-    if ($info === null || (!in_array($ru['role'], ['admin', 'auditor'], true) && !Recording::ownedBy($info, $ru))) {
-        Http::fail('not_found', 404);
-    }
-    // one still being made, only by the user who started it in their own session: an administrator's or an auditor's view
-    // of it, played again and again, followed the session a second behind (no administrator watches a live session). Nor one
-    // that ended while its session goes on (before, started and stopped again and again, its pieces followed the session)
-    if (Recording::live($info) && !Recording::ownedBy($info, $ru)) {
-        Http::fail('recording_live', 409);
-    }
+    $info = Recording::toPlay($rsid, $ru);
     Audit::log('recording_view', ['sid' => $rsid, 'conn' => $info['conn'] ?? '', 'owner' => $info['user'] ?? ''], null, true);
     stream_start();
     $whole = Recording::read($rsid, static function (string $p): bool {

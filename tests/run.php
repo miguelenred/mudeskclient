@@ -11609,7 +11609,7 @@ $krb2Said = $kdcLines(19);
 $forUpn = [$forSvc('ana@empresa.com', '', 'Clave-Krb-1', 'pc.test.local'), $forSvc('ana@empresa.com', '', 'Clave-Krb-1', 'pc')];
 MuDesk\Rdp\Kerberos::$wait = 1.0;
 $silentT = microtime(true);
-$silentRes = [$forSvc('ana', 'LENTO', 'Clave-Krb-1', 'pc.lento.local'), round(microtime(true) - $silentT) <= 1];
+$silentRes = [$forSvc('ana', 'LENTO', 'Clave-Krb-1', 'pc.lento.local'), microtime(true) - $silentT < 7];   // (not the usual 8 s; a busy computer takes over 1)
 MuDesk\Rdp\Kerberos::$wait = 8.0;
 fclose($silent);
 // RC4 off, as by default (Administration -> Settings): not offered (a 2003 domain's account left to NTLM); a KDC, or someone

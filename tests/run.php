@@ -17913,7 +17913,13 @@ file_put_contents("$cdir/short.php", str_replace("const TOKEN = 'CHANGE-ME';", "
 file_put_contents("$cdir/old.php", str_replace(["const TOKEN = 'CHANGE-ME';", 'const LIFETIME = 86400;'], ["const TOKEN = 'clave-de-prueba-larga';", 'const LIFETIME = -1;'], $csrc));
 file_put_contents("$cdir/accent.php", str_replace("const TOKEN = 'CHANGE-ME';", "const TOKEN = 'contraseña-de-prueba';", $csrc));   // (no browser sends it: closed)
 file_put_contents("$cdir/future.php", str_replace("const TOKEN = 'CHANGE-ME';", "const TOKEN = 'clave-de-prueba-larga';", $csrc));
-touch("$cdir/future.php", time() + 86400 * 365);                  // (a date ahead of the clock, as an FTP client may keep it)
+touch("$cdir/future.php", time() + 86400 * 365);                  // (a date ahead of the clock, as an FTP client may keep it: its other one counts)
+file_put_contents("$cdir/future-old.php", str_replace(["const TOKEN = 'CHANGE-ME';", 'const LIFETIME = 86400;'], ["const TOKEN = 'clave-de-prueba-larga';", 'const LIFETIME = -1;'], $csrc));
+touch("$cdir/future-old.php", time() + 86400 * 365);              // (and its day over)
+file_put_contents("$cdir/clock.php", str_replace(["const TOKEN = 'CHANGE-ME';", '$now   = time();'], ["const TOKEN = 'clave-de-prueba-larga';", '$now   = time() - 7200;'], $csrc, $cn));   // (the clock put back since)
+file_put_contents("$cdir/spaces.php", str_replace("const TOKEN = 'CHANGE-ME';", "const TOKEN = 'una clave de prueba';", $csrc));
+file_put_contents("$cdir/space-end.php", str_replace("const TOKEN = 'CHANGE-ME';", "const TOKEN = 'una clave de prueba ';", $csrc));   // (no browser sends it)
+file_put_contents("$cdir/latin1.php", str_replace("const TOKEN = 'CHANGE-ME';", "const TOKEN = 'contrase\xf1a-de-prueba';", $csrc));      // (as a browser sends it)
 $cloop = (string)preg_replace('~(function unsafe\(string \$ip\): bool\s*\{)~', "\$1\n    return false;", str_replace("const TOKEN = 'CHANGE-ME';", "const TOKEN = 'clave-de-prueba-larga';", $csrc), 1);
 file_put_contents("$cdir/loop.php", $cloop);                     // (its remote computers below are on this one)
 // (the same, saying a byte first and its request 0.3 s later: the connection reset by then)
@@ -17975,11 +17981,14 @@ foreach (["x.example\nPHP Fatal error: made up", 'x.example<b>', "x.example\x1b[
 }
 $cwrong   = $cget('mine.php?a=ping', 'otra');
 $checks[] = [str_contains($cwrong[2], "\r\ncontent-type: text/plain; charset=utf-8"), str_contains($cget('mine.php')[2], "\r\nvary: accept-language")];
-// (1.6.0's review) a token no browser can send in a header, and a date ahead of the clock: closed (before, the one never
-// worked and said nothing, the other never expired); a list for a text (h[]=, f[]=): refused, without PHP's warning; the
+// (1.6.0's review) a token no browser can send in a header: closed (before, it never worked and said nothing); one with spaces
+// inside, or in Latin-1 as a browser sends it: as ever; a date ahead of the clock does not count, its other one does (before,
+// that file never expired), and with both ahead its day starts now; a list for a text (h[]=, f[]=): refused, without PHP's warning; the
 // page opened with more after its name (check.php/x, check.php/): 404 (before, its relative addresses led elsewhere, and its
 // data folder's test said OK while the folder could be downloaded); a zone in the host: no host
-$checks[] = [array_slice($cget('accent.php'), 0, 2), $cget('future.php')[0], $cget('future.php?a=ping', 'clave-de-prueba-larga')[0],
+$checks[] = [$cget('space-end.php')[0], array_slice($cget('spaces.php?a=ping', 'una clave de prueba'), 0, 2), array_slice($cget('latin1.php?a=ping', "contrase\xf1a-de-prueba"), 0, 2),
+    array_slice($cget('future.php?a=ping', 'clave-de-prueba-larga'), 0, 2), $cget('future-old.php')[0], $cn, array_slice($cget('clock.php?a=ping', 'clave-de-prueba-larga'), 0, 2)];
+$checks[] = [array_slice($cget('accent.php'), 0, 2),
     json_decode($cget('mine.php?a=rdp&h[]=x', 'clave-de-prueba-larga')[1], true)['error'] ?? '', $cget('mine.php?a=data_end&f[]=x', 'clave-de-prueba-larga')[1],
     array_slice($cget('mine.php/x'), 0, 2), $cget('mine.php/x?a=ping', 'clave-de-prueba-larga')[0], $cget('mine.php/')[0],
     json_decode($cget('mine.php?a=rdp&h=' . rawurlencode('fe80::1%1') . '&p=3389', 'clave-de-prueba-larga')[1], true)['error'] ?? ''];
@@ -18097,9 +18106,10 @@ proc_close($cweb);
 $clog     = (string)@file_get_contents("$cdir/php.log");
 $checks[] = [str_contains($clog, "outgoing RDP test to 127.0.0.1:$cport asked from 127.0.0.1 (refused: 127.0.0.1)"), str_contains($clog, 'made up'), str_contains($clog, "\x1b"),
     str_contains($clog, 'Array to string')];
-check('hosting diagnostics: closed with the token it comes with, one shorter than 16 characters or of other characters than ASCII\'s; its checks with the right token only (a wrong one answered as plain text); nothing a day after it was put there, or with a date ahead of the clock; opened by its own name only; no RDP test to this server, link-local or cloud metadata, each logged; a host that is no name or address refused before it is logged (before, a new line in it wrote a line of its own in PHP\'s log), a list for a text without PHP\'s warning; its answers not kept, its page\'s policy; a slow remote computer given 10 s; its certificate read',
+check('hosting diagnostics: closed with the token it comes with, one shorter than 16 characters or one no browser sends; its checks with the right token only (a wrong one answered as plain text); nothing a day after it was put there, whatever its dates; opened by its own name only; no RDP test to this server, link-local or cloud metadata, each logged; a host that is no name or address refused before it is logged (before, a new line in it wrote a line of its own in PHP\'s log), a list for a text without PHP\'s warning; its answers not kept, its page\'s policy; a slow remote computer given 10 s; its certificate read',
     $checks, [403, true, false, 403, [200, 'ok'], 403, 410, 410, 403, 403, ...array_fill(0, 7, 'Address not allowed'), ...array_fill(0, 3, 'Invalid host or port'), [true, true],
-        [[403, "Change TOKEN in this file to one of 16 characters or more (letters, digits and signs, without accents or spaces) to use it, and delete it when done.\n"], 410, 410,
+        [403, [200, 'ok'], [200, 'ok'], [200, 'ok'], 410, 2, [200, 'ok']],
+        [[403, "Change TOKEN in this file to one of 16 characters or more (letters, digits and signs, without accents, nor a space at either end) to use it, and delete it when done.\n"],
          'Invalid host or port', 'ok', [404, "Open this file by its own address, with nothing after its name.\n"], 404, 404, 'Invalid host or port'],
         [true, true, true],
         ['The remote computer did not give its whole answer within 10 s', true, ['TLS', 'Pruebas MuDesk', date('Y-m-d', (int)openssl_x509_parse($sgC)['validTo_time_t'])]],
@@ -18129,8 +18139,8 @@ foreach ($ctexts as $ck => $cv) {
 foreach ([...array_filter($ccall[1]), ...array_map(static fn($k) => "js_$k", array_filter($ccall[2]))] as $ck) {
     isset($ctexts[$ck]) || $cbad[] = "$ck (missing)";
 }
-$ces = ['es', 'MuDeskClient · diagnóstico del hosting', 'Conectando…', "Cambia TOKEN en este fichero por uno de 16 caracteres o más (letras, números y signos, sin tildes, eñes ni espacios) para usarlo, y bórralo al terminar.\n", 'Token no válido o sin cambiar'];
-$cen = ['en', 'MuDeskClient · hosting diagnostics', 'Connecting…', "Change TOKEN in this file to one of 16 characters or more (letters, digits and signs, without accents or spaces) to use it, and delete it when done.\n", 'Invalid or unchanged token'];
+$ces = ['es', 'MuDeskClient · diagnóstico del hosting', 'Conectando…', "Cambia TOKEN en este fichero por uno de 16 caracteres o más (letras, números y signos, sin tildes ni eñes, ni un espacio al principio o al final) para usarlo, y bórralo al terminar.\n", 'Token no válido o sin cambiar'];
+$cen = ['en', 'MuDeskClient · hosting diagnostics', 'Connecting…', "Change TOKEN in this file to one of 16 characters or more (letters, digits and signs, without accents, nor a space at either end) to use it, and delete it when done.\n", 'Invalid or unchanged token'];
 check('hosting diagnostics: its page and plain answers in the first of Spanish and English the browser asks for, as the application, else in English; every text in both',
     [$clang, count($ctexts) > 60, $cbad, array_map(static fn(string $h): string => MuDesk\I18n::accept($h), ['es-ES,es;q=0.9', 'en-US', '', 'fr, es;q=0.8', 'fr-FR, en;q=0.9, es;q=0.8', 'fr, de'])],
     [[$ces, $cen, $cen, $ces, $cen, $cen], true, [], ['es', 'en', 'en', 'es', 'en', 'en']]);

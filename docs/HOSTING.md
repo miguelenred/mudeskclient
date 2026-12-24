@@ -8,7 +8,7 @@ This is the technical reference. For a step-by-step guide for every level (a hos
 
 The first run makes most of these checks by itself, before the administrator is created ([INSTALL](INSTALL.md), first run). `tools/check.php` is for checking a hosting before installing, or again later:
 
-1. Edit `TOKEN` at the top of `tools/check.php`: 16 characters or more (with `CHANGE-ME`, as it comes, or a shorter one, it does nothing: it has no limit of tries).
+1. Edit `TOKEN` at the top of `tools/check.php`: 16 characters or more, without accents (with `CHANGE-ME`, as it comes, or a shorter one, it does nothing: it has no limit of tries).
 2. Copy it into `public/` on the hosting (the `tools/` folder is denied to the web) and open it in the browser (in Spanish or English, whichever of the two comes first in the browser's languages, as the application). Open it by its own address (`.../public/check.php`): any other that leads to it (two slashes in a row, something after its name) is refused, as its tests would look in another place. It works for a day after it was copied (or changed): then it refuses, in case it was forgotten there; copy it again to use it again.
 3. Run the six tests:
    - **PHP environment**: version, OpenSSL, disabled functions, limits, Unix sockets. It warns about PHP outside 8.1–8.6, `display_errors` on and `memory_limit` below 128M.

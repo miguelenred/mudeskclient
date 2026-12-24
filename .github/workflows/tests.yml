@@ -25,17 +25,31 @@ jobs:
       matrix:
         os: [ubuntu-latest, windows-latest]
         php: ['8.1', '8.2', '8.3', '8.4', '8.5', '8.6']
+        ext: ['openssl, sockets']
+        include:
+          # (Windows without PHP's sockets extension too: a session's input is then a file, and sessions are not shared)
+          - os: windows-latest
+            php: '8.6'
+            ext: openssl
     runs-on: ${{ matrix.os }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       - uses: shivammathur/setup-php@eb7c497e18156a6bbabfef1d3a82760b9eda3962 # v2
         with:
           php-version: ${{ matrix.php }}
-          extensions: openssl
+          extensions: ${{ matrix.ext }}
           ini-values: error_reporting=-1, display_errors=On, display_startup_errors=On, log_errors=Off
           coverage: none
       - name: Unit tests (protocol, security, audit, clipboard, typed text)
         run: php tests/run.php 2>&1 | tee php.log
+      # (before, PHP for Windows was given openssl alone: the sessions' sockets and sharing were never tested there, and the
+      # run was green all the same)
+      - name: Nothing left out for want of an extension it was given
+        if: contains(matrix.ext, 'sockets')
+        run: |
+          if grep -E '^Not run: (PHP for Windows without its sockets extension|no reason given)' php.log; then
+            exit 1
+          fi
       - name: Fuzz tests (random and mutated PDUs against the RDP core and the channels)
         run: php tests/fuzz.php --strict 2>&1 | tee -a php.log
       - name: No PHP warning, notice or deprecation

@@ -3,7 +3,7 @@
 declare(strict_types=1);
 /*
  * MuDeskClient - hosting diagnostics.
- * 1) Copy it into public/ and change TOKEN in the copy (16 characters or more, no accents or spaces).  2) Open it in the
+ * 1) Copy it into public/ and change TOKEN in the copy (16 characters or more, without accents).  2) Open it in the
  * browser.  3) DELETE the file when done.
  * No PHP 8 syntax: an old PHP opens it too and says its version is too old. Its texts in Spanish or English, the first of
  * the two in the browser's languages, as the application picks them (src/I18n.php accept()).
@@ -15,8 +15,8 @@ const TOKEN_MIN = 16;           // least characters of the token: whoever copies
 
 // every text a person sees, in both languages; the script's ones (js_*) go to the page in its language
 const TEXTS = [
-    'token_unset'         => ['en' => 'Change TOKEN in this file to one of {min} characters or more (letters, digits and signs, without accents or spaces) to use it, and delete it when done.',
-                              'es' => 'Cambia TOKEN en este fichero por uno de {min} caracteres o más (letras, números y signos, sin tildes, eñes ni espacios) para usarlo, y bórralo al terminar.'],
+    'token_unset'         => ['en' => 'Change TOKEN in this file to one of {min} characters or more (letters, digits and signs, without accents, nor a space at either end) to use it, and delete it when done.',
+                              'es' => 'Cambia TOKEN en este fichero por uno de {min} caracteres o más (letras, números y signos, sin tildes ni eñes, ni un espacio al principio o al final) para usarlo, y bórralo al terminar.'],
     'expired'             => ['en' => 'This diagnostics file was uploaded more than a day ago, or its date is ahead of this server\'s clock, and it no longer works: delete it from the server (upload it again if you need it).',
                               'es' => 'Este diagnóstico se subió hace más de un día, o su fecha va por delante del reloj de este servidor, y ya no funciona: bórralo del servidor (súbelo de nuevo si lo necesitas).'],
     'own_name'            => ['en' => 'Open this file by its own address, with nothing after its name.', 'es' => 'Abre este fichero por su propia dirección, sin nada detrás de su nombre.'],
@@ -113,15 +113,25 @@ const TEXTS = [
 
 // expired (uploaded or changed more than a day ago), or with the token unchanged or a short one (before, any: with no
 // limit of tries, a short one could be guessed): no test and no form
-// (a date ahead of the clock, kept by an FTP client: before, it never expired. A token of other characters than ASCII's
-// letters, digits and signs: a browser cannot send it in a header, so it never worked, and nothing said why)
-$uploaded = max((int)@filemtime(__FILE__), (int)@filectime(__FILE__));   // (an FTP client that keeps the date: the creation one)
-$bad      = TOKEN === 'CHANGE-ME' || strlen(TOKEN) < TOKEN_MIN || !preg_match('/^[\x21-\x7e]+$/D', TOKEN);
+// (when it was uploaded: the later of its two dates, changed and created, for an FTP client that keeps the first; one ahead
+// of the clock does not count, or it would never expire. Both ahead, the server's clock put right since: its day starts now)
+$now   = time();
+$dates = static function () use ($now): array {
+    clearstatcache();
+    return array_filter([(int)@filemtime(__FILE__), (int)@filectime(__FILE__)], static function (int $t) use ($now): bool {
+        return $t <= $now + 300;
+    });
+};
+$uploaded = $dates() ?: (@touch(__FILE__, $now) ? $dates() : []);
+// (what a browser cannot send in a header as it is here never worked, and nothing said why: a space at either end, or letters
+// with accents, which it sends in Latin-1. A file saved in Latin-1 has them that way)
+$bad = TOKEN === 'CHANGE-ME' || strlen(TOKEN) < TOKEN_MIN || !preg_match('/^[^\x00-\x20\x7f-\x9f]([^\x00-\x08\x0a-\x1f\x7f-\x9f]*[^\x00-\x20\x7f-\x9f])?$/D', TOKEN)
+    || (preg_match('/[\x80-\xff]/', TOKEN) && preg_match('//u', TOKEN));
 header('Vary: Accept-Language');                  // (each answer in the browser's language)
 header('Cache-Control: no-store');
 header('X-Content-Type-Options: nosniff');
 header('Content-Type: text/plain; charset=utf-8');   // (the page and the JSON answers say their own)
-if (time() - $uploaded > LIFETIME || $uploaded > time() + 300 || $bad) {
+if ($bad || $uploaded === [] || $now - max($uploaded) > LIFETIME) {
     http_response_code($bad ? 403 : 410);
     exit(t($bad ? 'token_unset' : 'expired', ['min' => TOKEN_MIN]) . "\n");
 }

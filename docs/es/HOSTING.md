@@ -8,7 +8,7 @@ Esta es la referencia técnica. Para una guía paso a paso para todos los nivele
 
 La primera ejecución hace por sí sola la mayoría de estas comprobaciones, antes de crear el administrador ([INSTALACION](INSTALACION.md), primer arranque). `tools/check.php` sirve para comprobar un hosting antes de instalar, o de nuevo más adelante:
 
-1. Cambia `TOKEN` al principio de `tools/check.php`: 16 caracteres o más (con `CHANGE-ME`, como viene, o con uno más corto, no hace nada: no tiene límite de intentos).
+1. Cambia `TOKEN` al principio de `tools/check.php`: 16 caracteres o más, sin tildes ni eñes (con `CHANGE-ME`, como viene, o con uno más corto, no hace nada: no tiene límite de intentos).
 2. Cópialo dentro de `public/` en el hosting (la carpeta `tools/` está cerrada a la web) y ábrelo en el navegador (en español o en inglés, el primero de los dos en los idiomas del navegador, como la aplicación). Ábrelo por su propia dirección (`.../public/check.php`): cualquier otra que lleve a él (dos barras seguidas, algo detrás de su nombre) se rechaza, porque sus pruebas mirarían en otro sitio. Funciona durante un día desde que se copió (o se cambió): después se niega, por si se olvidó allí; cópialo de nuevo para volver a usarlo.
 3. Ejecuta las seis pruebas:
    - **Entorno PHP**: versión, OpenSSL, funciones desactivadas, límites, sockets Unix. Avisa si PHP no es 8.1–8.6, si `display_errors` está activo y si `memory_limit` es menor de 128M.

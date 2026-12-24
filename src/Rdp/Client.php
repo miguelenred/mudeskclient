@@ -83,6 +83,8 @@ final class Client
     private array $handlers = [];
     /** @var array<int,list<string>> chunks of the channel message being received */
     private array $chanBuf = [];
+    /** @var array<int,int> their total size */
+    private array $chanLen = [];
     private array $railCaps = [];              // RemoteApp: the server's capability sets 23 and 24 (Demand Active)
     private array $chanTotal = [];             // channel id -> size the first chunk of a message announced
     private const CHANNEL_MAX = 67108864;      // largest channel message (a 4K screenshot copied is 33 MB)
@@ -91,8 +93,6 @@ final class Client
      * same (rdpgfx.js OUTPUT_MAX and DESKTOP_MAX, session.js, stream-worker.js), compared by tests/run.php.
      */
     public const SIDE_MAX = 32766, AREA_MAX = 1 << 26;
-    /** @var array<int,int> their total size */
-    private array $chanLen = [];
     /** @var array<int,true> channels whose message is being left out (larger than the memory can hold) */
     private array $chanSkip = [];
     private bool $saidLeftOut = false;       // one left out for its size was written in the log

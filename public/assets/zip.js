@@ -19,7 +19,7 @@ export function crc32(u8, crc = 0) {
 export const ZIP_MAX_ENTRIES = 0xffff;
 
 /** A device's name for Windows; with spaces before its extension ("nul .txt") too, as Windows drops them (those its code pages make one too). */
-const DEVICE = /^(con|prn|aux|nul|com[0-9¹²³]|lpt[0-9¹²³]|conin\$|conout\$|clock\$)[ \u2000-\u200a\u3000]*(\..*)?$/i;
+export const DEVICE_NAME = /^(con|prn|aux|nul|com[0-9¹²³]|lpt[0-9¹²³]|conin\$|conout\$|clock\$)[ \u2000-\u200a\u3000]*(\..*)?$/i;
 
 /** What the code pages Windows gives to any language turn these into, where they have not got them. */
 const ALIKE = { '\xb4': '/', '\u2216': '/', '\u0589': ':', '\u2236': ':', '\u2024': '.', '\u2026': '.' };
@@ -29,7 +29,7 @@ const ALIKES = /[\xb4\u0589\u2024\u2026\u2216\u2236]/g;
 function astray(p) {
   const real = p.replace(ALIKES, (c) => ALIKE[c]);
   return real !== p && (real[0] === '/' || /\u2026Zone[.\u2024]Identifier/i.test(p) || /^[A-Za-z\xa9\xae\xb0\xb5\xc0-\u024f\u2122\u221a\u266a\u266b\uff21-\uff5a][\u0589\u2026\u2236]/.test(p)
-    || real.split('/').some((n) => /^[. ]*\.[. ]*$/.test(n) || DEVICE.test(n) || (n.includes(':') && !/[\u0531-\u0588]/.test(n))));
+    || real.split('/').some((n) => /^[. ]*\.[. ]*$/.test(n) || DEVICE_NAME.test(n) || (n.includes(':') && !/[\u0531-\u0588]/.test(n))));
 }
 
 /**
@@ -41,7 +41,7 @@ function astray(p) {
  */
 export function zipName(path) {
   return String(path).split(/[\\/]+/).map((p) => p.replace(/[\u202a-\u202e\u2066-\u2069]/g, '').replace(/[\x00-\x1f\x7f<>:"|?*\xa5\u2044\u20a9\u2215\ufe68\uff0e\uff0f\uff1a\uff3c]/g, '_').replace(/[. ]+$/, ''))
-    .filter((p) => p !== '').map((p) => (astray(p) ? p.replace(ALIKES, '_') : p)).map((p) => (DEVICE.test(p) ? '_' + p : p)).join('/');
+    .filter((p) => p !== '').map((p) => (astray(p) ? p.replace(ALIKES, '_') : p)).map((p) => (DEVICE_NAME.test(p) ? '_' + p : p)).join('/');
 }
 
 /**

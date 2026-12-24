@@ -5,6 +5,8 @@
 // Device I/O Request of MS-RDPEFS, from its DeviceId on) and sends the answer back; the folder's files go nowhere else.
 'use strict';
 
+import { DEVICE_NAME } from './zip.js';
+
 const ST = {
   OK: 0, NO_MORE_FILES: 0x80000006, UNSUCCESSFUL: 0xC0000001, INVALID_PARAMETER: 0xC000000D, NO_SUCH_FILE: 0xC000000F,
   ACCESS_DENIED: 0xC0000022, NAME_INVALID: 0xC0000033, COLLISION: 0xC0000035, PATH_NOT_FOUND: 0xC000003A, DISK_FULL: 0xC000007F,
@@ -64,8 +66,7 @@ const fail = (status) => Object.assign(new Error('status'), { name: 'Status', st
  * another computer's share sends this computer's Windows sign-in to it), a device name, or one Windows trims (a trailing dot
  * or space). Existing files are read and written as before.
  */
-const risky = (name) => /^(desktop\.ini|autorun\.inf)$|\.(lnk|url|scf|library-ms|searchconnector-ms|website)$|[. ]$/i.test(name)
-  || /^(con|prn|aux|nul|com[0-9¹²³]|lpt[0-9¹²³]|conin\$|conout\$|clock\$)(\..*)?$/i.test(name);
+const risky = (name) => /^(desktop\.ini|autorun\.inf)$|\.(lnk|url|scf|library-ms|searchconnector-ms|website)$|[. ]$/i.test(name) || DEVICE_NAME.test(name);
 
 /** A folder by its handle (File System Access: Chrome, Edge): read and write. Folders have no times there: when it was chosen. */
 class HandleFs {

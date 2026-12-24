@@ -621,9 +621,11 @@ $endOf    = static fn(string $m): string => ord($m[0] ?? "\0") === 5 ? 'user'
     : (in_array(substr($m, 1), ['signed_out', 'replaced'], true) ? substr($m, 1) : 'killed');
 // why the session ends without its page asking, or null: looked at every 15 s, and each second while its browser does not
 // take what is written to it (Http::held; $took: whether it took any of it since the last look. One that takes nothing gives
-// its place back after a minute, as one that left without a word)
-Http::$over = $over = static function (bool $took = true) use ($sess, $user, $conn, $started, $endsAt, $endOf): ?string {
-    if (!$sess->heartbeat($took)) {
+// its place back after a minute, as one that left without a word): then, only whether it was told to end; its account and its
+// connection, four files read, every 15 s as well (as a tunnel's: RdGateway::serve)
+Http::$over = $over = static function (?bool $took = null) use ($sess, $user, $conn, $started, $endsAt, $endOf): ?string {
+    static $looked = 0;
+    if (!$sess->heartbeat($took ?? true)) {
         // its registration gone: with an end told first, maybe not read yet (its browser's next connection, which takes its
         // place: before, said as stale, a failure); else removed as stale (the worker was held over a minute): ended, the page
         // connects again (no input reached it any more)
@@ -637,6 +639,10 @@ Http::$over = $over = static function (bool $took = true) use ($sess, $user, $co
     if ($sess->ending() !== null) {
         return $endOf($sess->ending());
     }
+    if ($took !== null && time() - $looked < 15) {
+        return null;
+    }
+    $looked = time();
     // the account removed or disabled (also if the message that ends it was lost): the session ends. Not a new password:
     // every change ends the remote sessions that must end (Sessions::killUser), while an own change keeps those of the web
     // session that made it; comparing the session version here ended those too.

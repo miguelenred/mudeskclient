@@ -144,8 +144,7 @@ switch ($a) {
     case 'move':      // ?p=from&to=destination: moved or renamed (the destination must not exist)
         // under the lock of the user's uploads: a file uploaded meanwhile to the destination was replaced by the move (a
         // rename replaces what is there; it was checked for just before)
-        $lock = Store::lockFile(Config::dir('tmp/upload-' . $u['id'] . '.lock'));
-        flock($lock, LOCK_EX);
+        $lock = Files::uploads($u['id']);
         $to  = $q('to');
         $err = Files::move($u['id'], $p, $to);
         if ($err !== null) {
@@ -182,8 +181,7 @@ switch ($a) {
         Http::json(['ok' => true]);
 
     case 'delete':    // a folder goes with everything in it (the page asks first)
-        $lock = Store::lockFile(Config::dir('tmp/upload-' . $u['id'] . '.lock'));   // after a chunk still being written (a cancelled upload)
-        flock($lock, LOCK_EX);
+        $lock = Files::uploads($u['id']);  // after a chunk still being written (a cancelled upload)
         if ($path === Files::root($u['id'])) {
             Http::fail('invalid_path');
         }
@@ -207,8 +205,7 @@ switch ($a) {
         if (!is_dir(dirname($path))) {
             Http::fail('not_found', 404);
         }
-        $lock = Store::lockFile(Config::dir('tmp/upload-' . $u['id'] . '.lock'));   // one upload of the user at a time
-        flock($lock, LOCK_EX);
+        $lock = Files::uploads($u['id']);  // one upload of the user at a time
         $in   = fopen('php://input', 'rb');
         $size = (int)($_SERVER['CONTENT_LENGTH'] ?? 0);          // none with a chunked body: the copy below stops anyway
         // a file replaced stays until the new one is whole (see $partOf). Deleted first, as before, one a program of the
@@ -227,7 +224,11 @@ switch ($a) {
         }
         $old  = $over && is_file($path) ? Files::cost((int)filesize($path)) : 0;   // the file replaced: the quota may be passed by it
         $had  = $offset === 0 ? 0 : Files::cost($offset);         // (what came of this one before, counted already)
-        $left = max(Files::quotaLeft($u['id'], $old), $old - $had);   // (one that counts no more than it: always, see Files::charge)
+        $left = Files::quotaLeft($u['id'], $old);
+        // one that counts no more than the file it replaces always fits (Files::charge), but one at a time: with another's part
+        // half sent, and its file renamed, there was no end to them (13 times the quota, one a round)
+        $same = $left < $old - $had && !Files::halfSent($u['id'], $path);
+        $left = $same ? $old - $had : $left;
         $room = $left === PHP_INT_MAX ? $left : $left + $had - $offset;   // bytes that fit: the first 4 KB are counted at once
         $full = static function () use ($offset, $over, $path, $dropPart): never {   // (of a replacement nothing stays: the old file does)
             $offset > 0 && $over && $dropPart($path);
@@ -254,7 +255,7 @@ switch ($a) {
         }
         // charged once written (a session may have taken the room meanwhile); over the quota what this request wrote is dropped
         $new = Files::cost($offset + (int)$n);
-        if ($n === false || $n > $room || !Files::charge($u['id'], $new - $had, $old, $new)) {
+        if ($n === false || $n > $room || !Files::charge($u['id'], $new - $had, $old, $same && $new <= $old ? PHP_INT_MAX : 0)) {
             Files::cutBack($dest, $offset);
             $full();
         }

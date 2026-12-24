@@ -4536,8 +4536,8 @@ check('drive quota: an Office document saved over counts as what there is at eve
     [0, 0, 255 * 4096, 255 * 4096]]);
 // ... and saves over a larger file of theirs: emptied as it is opened or by its end (the first thing a program does), then
 // written again through any handle on it, up to what it counted. Before, its room was given back as it was emptied and every
-// write refused: the file was left empty. That room is that file's alone and once: not another file's, nor another session's,
-// nor there once it is closed or the session ends; someone who gets under the quota without it uses it as before
+// write refused: the file was left empty. It can take it again alone and once: not another file, nor another session, nor it
+// once it is closed or the session ends; someone who gets under the quota without it uses it as before
 $fcMade = static function (int $small, int $doc) use ($tmp): void {
     MuDesk\Files::removeAll('costtest');
     for ($i = 0; $i < $small; $i++) {
@@ -4573,9 +4573,61 @@ $q->release();
 $fcSeen[] = [$fcUsed(), $fcOn($q2, $fcOpen($q2, '\doc', 0x2, 1), $fcWrite(0, 5000))];
 $q2->closeAll();
 $q2->release();
-check('drive quota: a file saved over counts what it did until it is closed: someone above the quota never loses it, and gets no more room by it', $fcSeen, [
+check('drive quota: a file saved over can be written again up to what it counted until it is closed: someone above the quota never loses it, and gets no more room by it', $fcSeen, [
     [0, 0, 0, 1048576, 300 * 4096 + 100000], [0, 0, 0, 0, 1048576, 300 * 4096 + 100000], [0, 0, 0xC000007F, 0, 1048576, 300 * 4096 + 100000], [0, 0, 0, 1048576, 300 * 4096 + 100000],
-    [0, 0xC000007F, 0, -1, -1, 0xC000007F, 0], [300 * 4096 + 100000, 300 * 4096 + 100000], [true, 100000], [[301 * 4096, 301 * 4096], 0xC000007F]]);
+    [0, 0xC000007F, 0, -1, -1, 0xC000007F, 0], [300 * 4096 + 100000, 300 * 4096 + 100000], [true, 4096], [[301 * 4096, 301 * 4096], 0xC000007F]]);
+// ... its room there at once for any other file, of any session, as its bytes are gone (before 1.6.0 was released, only once it
+// was closed); two of them emptied and written again above the quota count no more than before, whoever takes that room first,
+// and no more either with the part of an upload counted as one is emptied, and dropped then; and nothing written, nothing
+// charged, wherever it is said to go (0 bytes at 9 MB took 9 MB of quota until the folder was counted again, or were refused)
+$fcMade(0, 900000);
+$q      = new Rdpdr($client, 'costtest', true, false, $dir);
+$q2     = new Rdpdr($client, 'costtest', true, false, $dir);
+$fcA    = $fcOpen($q, '\doc', 0x2, 1);
+$fcSeen = [$fcOn($q, $fcA, $fcEnd(0)), $fcUsed(), $fcOn($q2, $fcB = $fcOpen($q2, '\b', 0x2, 2), $fcWrite(0, 800000)), $fcOn($q, $fcA, $fcWrite(0, 900000)),
+    $fcOn($q, $fcA, $fcWrite(0, 200000)), $fcOn($q, $fcA, $fcWrite(9 << 20, 0)), $fcOn($q2, $fcB, $fcWrite(700000, 0))];
+$q->closeAll();
+$q2->closeAll();
+$q->release();
+$q2->release();
+$fcSeen[] = $fcUsed();
+$fcMade(300, 100000);
+file_put_contents(MuDesk\Files::root('costtest') . '/doc2', str_repeat('o', 100000));
+$q      = new Rdpdr($client, 'costtest', true, false, $dir);
+$q2     = new Rdpdr($client, 'costtest', true, false, $dir);
+$fcMost = 0;
+for ($i = 0; $i < 3; $i++) {
+    $fcD2          = $i === 0 ? $q : $q2;                                       // (the same session; two)
+    [$fcA, $fcB] = [$fcOpen($q, '\doc', 0x2, 1), $fcOpen($fcD2, '\doc2', 0x2, 1)];
+    foreach ([[$q, $fcA, $fcEnd(0)], [$fcD2, $fcB, $fcEnd(10)], [$q, $fcA, $fcWrite(0, 100000)], [$q, $fcA, $fcWrite(100000, 5000)], [$fcD2, $fcB, $fcWrite(10, 99990)]] as [$fcD, $f, $x]) {
+        $i === 0 && $fcSeen[] = $fcOn($fcD, $f, $x);
+        $i > 0 && $fcOn($fcD, $f, $x);
+        $fcMost = max($fcMost, $fcUsed()[0]);
+    }
+    $q->closeAll();
+    $q2->closeAll();
+}
+$q->release();
+$q2->release();
+$fcSeen[] = [$fcMost, $fcUsed()[0] <= $fcMost, $fcUsed()[0] - $fcUsed()[1]];
+$fcMade(0, 900000);
+$fcRoot = MuDesk\Files::root('costtest');
+MuDesk\Files::notePart('costtest', 'doc');
+$fcSeen[] = MuDesk\Files::charge('costtest', 900000, 900000);
+file_put_contents(MuDesk\Files::partOf("$fcRoot/doc"), str_repeat('p', 900000));
+$q        = new Rdpdr($client, 'costtest', true, false, $dir);
+$fcA      = $fcOpen($q, '\doc', 0x2, 1);
+$fcSeen[] = [$fcOn($q, $fcA, $fcEnd(0)), MuDesk\Files::drop('costtest', MuDesk\Files::partOf("$fcRoot/doc")), $fcOn($q, $fcOpen($q, '\b', 0x2, 2), $fcWrite(0, 700000)),
+    $fcOn($q, $fcA, $fcWrite(0, 900000))];
+$q->closeAll();
+$q->release();
+$fcMade(300, 100000);
+$q        = new Rdpdr($client, 'costtest', true, false, $dir);
+$fcSeen[] = [$fcDo('\doc', 0x2, 1, 0x40, $fcEnd(0))[1], $fcDo('\doc', 0x2, 1, 0x40, $fcWrite(0, 100000))[1]];   // (closed, its room no longer kept)
+$q->release();
+check('drive quota: a file emptied gives its room back at once, to any other of any session; two above the quota emptied and written again count no more than before; 0 bytes written count nothing',
+    $fcSeen, [0, [4096, 4096], 0, 0xC000007F, 0, 0, 0, [1000000, 1000000], 0, 0, 0, 0xC000007F, 0,
+    [300 * 4096 + 200000, true, 0], true, [0, true, 0, 0xC000007F], [0, 0xC000007F]]);
 $fcMade(0, 900000);
 $q      = new Rdpdr($client, 'costtest', true, false, $dir);
 $fcA    = $fcOpen($q, '\doc', 0x40000000, 5);
@@ -4665,6 +4717,28 @@ $fcLinks = static function (callable $link) use (&$q, $client, $dir, $fcMade, $f
 $fcWant = ['drive, deleted' => [5000, null, true], 'drive, replaced' => [5000, 1, true], 'page, deleted' => [5000, null, true], 'page, replaced' => [5000, 1, true]];
 if (here(($fcSeen = $fcLinks('link')) !== [], 'no hard link can be made here')) {
     check('shared folder: a hard link deleted or replaced goes alone, the file stays as it was under its other name', $fcSeen, $fcWant);
+}
+// ... and two names of one file, one renamed over the other: it counts as it did (before, its size was given back each time that
+// the system left both there, as Linux does)
+$fcOne = static function (callable $link) use (&$q, $client, $dir, $fcMade, $fcDo, $fcTo, $fcUsed): array {
+    $fcMade(0, 300000);
+    $root = MuDesk\Files::root('costtest');
+    if (!@$link("$root/doc", "$root/link")) {
+        return [];
+    }
+    MuDesk\Files::usage('costtest', true);
+    $q    = new Rdpdr($client, 'costtest', true, false, $dir);
+    $seen = [];
+    foreach ([['doc', 'link'], ['link', 'doc'], ['doc', 'link']] as [$from, $to]) {
+        MuDesk\Files::rename('costtest', "$root/$from", "$root/$to");
+        $fcDo("\\$from", 0x10000, 1, 0x40, $fcTo("\\$to", 1));
+        $seen[] = $fcUsed()[0] - $fcUsed()[1];
+    }
+    $q->release();
+    return $seen;
+};
+if (here(($fcSeen = $fcOne('link')) !== [], 'no hard link can be made here')) {
+    check('shared folder: a file renamed over another name of its own (a hard link) counts as before', $fcSeen, [0, 0, 0]);
 }
 if (here(($fcSeen = $fcLinks('symlink')) !== [], 'no symbolic link can be made here')) {
     check('shared folder: a symbolic link deleted or replaced goes alone, the file it leads to stays as it was', $fcSeen, $fcWant);
@@ -12752,6 +12826,22 @@ $mq[] = $mqLeft === MuDesk\Files::quotaLeft($wu['id']);                         
 $files('delete', 'mq.bin');
 check('file manager: a replacement whose old file was moved away before its last chunk refused past the quota (its part dropped); one near the quota in two chunks taken',
     $mq, [200, 200, 200, [400, 'quota', false, 600 * 1024, []], [200, 200, 200, 700 * 1024, []], true]);
+// a replacement as large as its file always fits, but one at a time: with its file renamed, deleted (its room given back), or
+// replaced by a rename while the replacement is half sent, another is refused past the quota. Before, each round left one more
+// counted: 13 times the quota
+$nq    = [];
+$nqTop = 0;
+foreach (['nq0' => ['move', '&to=nq1'], 'nq1' => ['move', '&to=nq2'], 'nq2' => ['move', '&to=NQ2'], 'NQ2' => ['delete', '']] as $name => [$then, $more]) {
+    $name === 'nq0' && $nq[] = $files('upload', 'nq0', '&o=0&last=1', str_repeat('a', 700 * 1024));
+    $nq[]  = [$files('upload', $name, '&o=0', str_repeat('b', 700 * 1024)), $files($then, $name, $more)];
+    $nqTop = max($nqTop, 1048576 - MuDesk\Files::quotaLeft($wu['id']));
+}
+$nq[] = [$files('upload', 'nq0', '&o=' . (700 * 1024), 'b'), $files('upload', 'nq0', '&o=' . (700 * 1024 + 1) . '&last=1', 'b'), (int)@filesize("$wroot/nq0"), $parts()];   // (that one goes on, its file renamed)
+$files('delete', 'nq0');
+$files('list', '', '&count=1');
+$nq[] = 1048576 - MuDesk\Files::quotaLeft($wu['id']);
+check('file manager: a replacement half sent as its file is renamed or deleted, round after round, no way past the quota; that one goes on',
+    [$nq, $nqTop], [[200, [200, 200], [400, 200], [400, 200], [400, 200], [200, 200, 700 * 1024 + 2, []], 300 * 1024], 1048576]);
 // a list of a folder no longer walks the whole folder (seconds with many files, under the counter's lock): it shows the
 // counter; the folder is counted again when the file manager opens or refreshes (count=1)
 $listUsage = static function (string $more) use ($wreq, $wres): ?int {
@@ -13329,7 +13419,10 @@ $expoRace = [$probeNew($srvOf($expoPort['raced'])), MuDesk\Exposure::state()['by
     MuDesk\Exposure::probe($srvOf($expoPort['closed']), 'another code')['state'] ?? null];
 // where this site answered is asked again when a request comes with another name, whose site may be a neighbour's with a copy
 // of the public script (before, only where it was found readable: that request found it protected, every 10 minutes); one
-// where this site has not answered for an hour is forgotten
+// where this site has not answered for an hour is forgotten. With several, one in its turn (told by when the last look was)
+$expoTurn = static function (int $n): void {
+    file_put_contents(MuDesk\Config::dir('run/exposure.json'), json_encode(['at' => 600 * $n] + MuDesk\Exposure::state()));
+};
 $expoWhere = static fn(): array => array_map(static fn(array $w): string => (string)array_search($w['SERVER_PORT'], $expoPort, true), MuDesk\Exposure::state()['where']);
 $expoShut  = static fn(bool $on): bool => rename("$expoRoot/open/data/web-check." . ($on ? 'txt' : 'old'), "$expoRoot/open/data/web-check." . ($on ? 'old' : 'txt'));
 $expoRace[] = [$probeNew($srvOf($expoPort['open'])), $expoWhere(), $expoShut(false) ? $probeNow($srvOf($expoPort['closed'])) : 'not moved'];
@@ -13343,10 +13436,23 @@ $expoShut(true);
 $expoRace[] = [$probeNew($srvOf($expoPort['open'])), rename("$expoRoot/open/public/assets/datacheck.js", "$expoRoot/open/public/assets/away.js") ? $probeNow($srvOf($expoPort['closed'])) : 'not moved',
     $expoWhere(), rename("$expoRoot/open/public/assets/away.js", "$expoRoot/open/public/assets/datacheck.js")];
 for ($i = 0; $i < 5; $i++) {
-    $expoRace[] = [$probeNow($srvOf($expoPort['closed'], "/n$i/../public/api.php")), count(MuDesk\Exposure::state()['where'])];
+    $expoRace[] = [$probeNow($srvOf($expoPort['closed'], "/n$i/../public/api.php")), array_column(MuDesk\Exposure::state()['where'], 'dir')];
 }
 $expoShut(false);
-$expoRace[] = [$probeNow($srvOf($expoPort['closed'], '/n9/../public/api.php')), $expoWhere()[0]];
+$expoRace[] = array_map(static function (int $n) use ($expoTurn, $probeNow, $srvOf, $expoPort): ?string {
+    $expoTurn($n);
+    return $probeNow($srvOf($expoPort['closed'], "/m$n/../public/api.php"));
+}, [1, 2, 3, 4, 5]);                                                           // (found readable: asked there each time)
+$expoRace[] = $expoWhere();
+// (nobody waits for those that do not answer: three of them, 2 s each, made a page wait 6 s every 10 minutes)
+$expoMute = stream_socket_server('tcp://127.0.0.1:0');
+$expoSlow = static fn(string $dir): array => MuDesk\Exposure::target($srvOf((int)substr((string)strrchr((string)stream_socket_get_name($expoMute, false), ':'), 1), "/$dir/api.php"));
+$expoSync();
+$expoAt($srvOf($expoPort['closed']));
+MuDesk\Exposure::save('ok', 'server', array_map(static fn(string $d): array => ['SERVER_PORT' => (int)substr((string)strrchr((string)stream_socket_get_name($expoMute, false), ':'), 1)] + $expoSlow($d), ['a', 'b', 'c']));
+$expoFrom   = microtime(true);
+$expoRace[] = [$probeNow($srvOf($expoPort['closed'])), microtime(true) - $expoFrom < 1.8, count(array_filter(array_column(MuDesk\Exposure::state()['where'], 'gone')))];
+fclose($expoMute);
 // (what 1.5.0 kept, one place, is one of them)
 $expoAt($srvOf($deadP));
 file_put_contents(MuDesk\Config::dir('run/exposure.json'), json_encode(['where' => MuDesk\Exposure::target($srvOf($deadP))] + MuDesk\Exposure::state()));
@@ -13356,8 +13462,8 @@ MuDesk\Config::load("$tmp/config.php");
 MuDesk\Exposure::save('ok', 'server');
 check('data folder readable from the web: a browser\'s proof stands over what the server finds meanwhile; where this site answered asked again with a request of another name',
     $expoRace, ['exposed', 'browser', 'exposed', 'exposed', ['ok', ['open'], 'exposed'], ['ok', ['closed'], 'unknown', ['closed']],
-    ['ok', 'ok', ['closed', 'open'], 'exposed', ['open', 'closed']], ['ok', 'ok', ['open', 'closed'], true], ['ok', 3], ['ok', 3], ['ok', 3], ['ok', 3], ['ok', 3],
-    ['exposed', 'open'], true]);
+    ['ok', 'ok', ['closed', 'open'], 'exposed', ['open', 'closed']], ['ok', 'ok', ['open', 'closed'], true], ...array_fill(0, 5, ['ok', ['/public', '/public', '/n0/../public']]),
+    ['ok', 'ok', 'exposed', 'exposed', 'exposed'], ['open', 'closed', 'closed'], ['ok', true, 1], true]);
 @unlink("$app/public/index.php");
 @unlink(MuDesk\Config::dir('run/exposure.json'));
 foreach ($expoSrv as $p) {

@@ -62,8 +62,9 @@ final class Rdpdr implements Channel
     private int $minor = 0x000C;             // the protocol's minor version in use: ours (1.12), or the server's when older
     private int $quota;                  // bytes this session took in advance and may still write (PHP_INT_MAX: no quota)
     /**
-     * What each file open made smaller gave back, still counted in the quota: that file's until it is closed (see grow()).
-     * @var array<string, int> path => bytes
+     * Each file open made smaller: what it gave back, which it may take again until it is closed, and up to what the quota
+     * counted then (see shrink()).
+     * @var array<string, array{int, int}> path => [bytes, counted]
      */
     private array $rooms = [];
     private int $device = self::DRIVE;
@@ -239,7 +240,7 @@ final class Rdpdr implements Channel
         }
         unset($h);
         [$this->handles, $this->listed] = [[], 0];
-        $this->giveRooms();
+        $this->rooms = [];
     }
 
     /**
@@ -511,9 +512,9 @@ final class Rdpdr implements Channel
 
     /**
      * Quota used ($bytes > 0; false when the user's has not that much left) or given back (< 0) by this session. Taken from
-     * the user's counter a batch at a time; what the session frees beyond two batches goes back to it at once.
+     * the user's counter a batch at a time; what the session frees beyond two batches goes back to it at once. $top: see Files::charge.
      */
-    private function charge(int $bytes): bool
+    private function charge(int $bytes, int $top = 0): bool
     {
         if ($this->quota === PHP_INT_MAX) {
             // a quota the administrator set since: taken up from now on (looked for every 30 s; before, never in this session)
@@ -521,7 +522,7 @@ final class Rdpdr implements Channel
                 Settings::forget();                          // (the settings read again: this process has run for hours)
                 if (Files::quotaLeft($this->uid) !== PHP_INT_MAX) {
                     $this->quota = 0;
-                    return $this->charge($bytes);
+                    return $this->charge($bytes, $top);
                 }
             }
             // none: not past the disk's free space less a reserve (looked at every 30 s, what was written counted meanwhile).
@@ -542,11 +543,8 @@ final class Rdpdr implements Channel
             $need = $bytes - $this->quota;
             if (Files::charge($this->uid, $need + self::BATCH)) {
                 $this->quota += $need + self::BATCH;
-            } elseif (Files::charge($this->uid, $need)) {        // the last bytes of the quota
+            } elseif (Files::charge($this->uid, $need, 0, $top)) {        // the last bytes of the quota
                 $this->quota += $need;
-            } elseif ($this->rooms !== [] && Files::quotaLeft($this->uid, array_sum($this->rooms)) >= $need) {
-                $this->giveRooms();                              // (enough with what files made smaller left: theirs no longer)
-                return $this->charge($bytes);
             } else {
                 return false;
             }
@@ -565,54 +563,35 @@ final class Rdpdr implements Channel
     }
 
     /**
-     * Counts a file open made smaller by $fn (which returns by how many bytes of the quota) under the counter's lock. They stay
-     * counted, kept for that file until it is closed: a program that saves over a file empties it first, and what it then
-     * writes, if it counts no more than what was there, always fits. Before, someone above the quota (it was made smaller, or
-     * their files count more since an update) lost the file: emptied, its room given back, and every write refused.
+     * A file open made smaller by $fn (which returns by how many bytes of the quota) under the counter's lock: their room goes
+     * back at once. Until it is closed, the file can take them again up to what the quota counted then, also above it: a program
+     * that saves over a file empties it first. Before, someone above the quota (it was made smaller, or their files count more
+     * since an update) lost the file: emptied, and every write refused.
      */
     private function shrink(string $path, callable $fn): void
     {
-        Files::freed($this->uid, function () use ($path, $fn): int {
+        Files::freed($this->uid, function (int $used) use ($path, $fn): int {
             $n = $fn();
-            if ($this->quota === PHP_INT_MAX || $n <= 0) {
-                return $n;
+            if ($n > 0) {
+                $top                = max(0, Files::backTo($this->uid, $used), ...array_column($this->rooms, 1));
+                $this->rooms[$path] = [($this->rooms[$path][0] ?? 0) + $n, $top];
             }
-            $this->rooms[$path] = ($this->rooms[$path] ?? 0) + $n;
-            return 0;
+            return $n;
         });
     }
 
-    /** Quota for $bytes more of the file $path (< 0: not used after all): first what it left when it was made smaller, then as charge(). */
+    /** Quota for $bytes more of the file $path (< 0: not used after all): as charge(), and what it had before it was made smaller (shrink()). */
     private function grow(string $path, int $bytes): bool
     {
-        if ($this->quota === PHP_INT_MAX) {
-            return $this->charge($bytes);
+        if (!isset($this->rooms[$path])) {
+            return $bytes === 0 || $this->charge($bytes);
         }
-        $room = $this->rooms[$path] ?? 0;
-        $own  = min($bytes, $room);
-        if ($own !== 0) {                                    // (taken first: charge() may lend what the others left)
-            $this->rooms[$path] = $room - $own;
+        [$room, $top] = $this->rooms[$path];
+        if (!$this->charge($bytes, $bytes <= $room ? $top : 0)) {
+            return false;
         }
-        $ok = $bytes <= $own || $this->charge($bytes - $own);
-        if (!$ok && $own !== 0) {
-            $this->rooms[$path] = ($this->rooms[$path] ?? 0) + $own;
-        }
-        return $ok;
-    }
-
-    /** What files made smaller left, given back to the user's quota: $path's once no handle has it open, or everyone's. */
-    private function giveRooms(?string $path = null): void
-    {
-        if ($path === null) {
-            $n = array_sum($this->rooms);
-            $this->rooms = [];
-        } elseif (!isset($this->rooms[$path]) || in_array($path, array_column($this->handles, 'path'), true)) {
-            return;
-        } else {
-            $n = $this->rooms[$path];
-            unset($this->rooms[$path]);
-        }
-        Files::charge($this->uid, -$n);
+        $this->rooms[$path][0] = max(0, $room - $bytes);
+        return true;
     }
 
     private static function filetime(int $t): int
@@ -628,11 +607,7 @@ final class Rdpdr implements Channel
     private function io(Reader $r): void
     {
         clearstatcache(); // long-running process: file sizes change from the session and from web uploads
-        $this->device = $r->u32();
-        $fileId       = $r->u32();
-        $cid          = $r->u32();
-        $major        = $r->u32();
-        $minor        = $r->u32();
+        [, $this->device, $fileId, $cid, $major, $minor] = unpack('V5', $r->bytes(20));   // (at once: a third of the time)
         $this->c->trace?->count(sprintf('rdpdr:%s:irp%02x.%x', $this->device === self::PRINTER ? 'printer' : 'drive', $major, $minor), $r->left());
         if ($this->device === self::PRINTER ? !$this->printer : ($this->device !== self::DRIVE || !$this->drive)) {
             $this->reply($cid, self::NO_SUCH_DEVICE, str_repeat("\0", 5));   // only the devices announced
@@ -906,7 +881,9 @@ final class Rdpdr implements Channel
             }
             $this->listed -= count($h['list']['names'] ?? []);
             unset($this->handles[$id]);
-            $this->giveRooms($h['path']);
+            if (isset($this->rooms[$h['path']]) && !in_array($h['path'], array_column($this->handles, 'path'), true)) {
+                unset($this->rooms[$h['path']]);
+            }
         }
         $this->reply($cid, self::OK, str_repeat("\0", 5));
     }
@@ -941,28 +918,33 @@ final class Rdpdr implements Channel
 
     private function write(Reader $r, int $id, int $cid): void
     {
-        $len = $r->u32();
-        $off = $r->u64();
+        ['n' => $len, 'at' => $off] = unpack('Vn/Pat', $r->bytes(12));
         if ($off < 0) {                                     // 2^63 or more: fseek() would fail and fwrite() append, uncharged
             $this->reply($cid, self::INVALID_PARAMETER, pack('VC', 0, 0));
             return;
         }
         $r->skip(20);
         $data = $r->bytes(min($len, $r->left()));
-        $fh   = isset($this->handles[$id]) ? $this->fh($this->handles[$id], true) : null;
+        $fh   = !empty($this->handles[$id]['write']) ? $this->handles[$id]['fh'] : null;   // (open already, most times)
+        $fh ??= isset($this->handles[$id]) ? $this->fh($this->handles[$id], true) : null;
         if ($fh === null) {
             $this->reply($cid, self::ACCESS_DENIED, pack('VC', 0, 0));
+            return;
+        }
+        if ($data === '') {                                 // nothing to write: the file does not grow (before, the quota up to $off
+            $this->reply($cid, self::OK, pack('VC', 0, 0)); // was charged, and never given back)
             return;
         }
         // false: its end past 2^63 (no integer: the session ended with a TypeError), or a position the system refuses (Linux,
         // past the largest file it holds: fwrite() then wrote where the file was, after charging the quota); null: no room for it
         $n = $off > PHP_INT_MAX - strlen($data) ? false : $this->alone(function () use ($fh, $id, $off, $data): int|false|null {
             $was = fseek($fh, 0, SEEK_END) === 0 ? (int)ftell($fh) : 0;   // (its size: half the time of fstat(), what the lock takes)
-            if (fseek($fh, $off) !== 0) {
+            if ($off !== $was && fseek($fh, $off) !== 0) {              // (at its end already)
                 return false;
             }
-            $grow = Files::cost(max($was, $off + strlen($data))) - Files::cost($was);
-            if (!$this->grow($this->handles[$id]['path'], $grow)) {
+            $end  = $off + strlen($data);
+            $grow = $end > $was ? Files::cost($end) - Files::cost($was) : 0;
+            if ($grow !== 0 && !$this->grow($this->handles[$id]['path'], $grow)) {
                 return null;
             }
             $n = @fwrite($fh, $data);
@@ -1094,9 +1076,9 @@ final class Rdpdr implements Channel
                     $ok = Files::rename($this->uid, $h['path'], $target, static fn() => Transport::tick());
                     $this->audit('drive_rename', ['from' => $this->rel($h['path']), 'to' => $this->rel($target)], $ok);
                     if ($ok) {
-                        $room = $this->rooms[$h['path']] ?? 0;            // (what it left when made smaller goes on with it)
-                        unset($this->rooms[$h['path']]);                 // (first: renamed to its own name, it is the same one)
-                        $room > 0 && $this->rooms[$target] = ($this->rooms[$target] ?? 0) + $room;
+                        $room = $this->rooms[$h['path']] ?? null;         // (what it may take again goes on with it)
+                        unset($this->rooms[$h['path']], $this->rooms[$target]);   // (first: renamed to its own name, it is the same one)
+                        $room !== null && $this->rooms[$target] = $room;
                         $this->handles[$id]['path'] = $target;
                     } else {
                         $status = self::ACCESS_DENIED;
@@ -1121,7 +1103,7 @@ final class Rdpdr implements Channel
     {
         $class = $r->u32();
         $limit = $this->quota === PHP_INT_MAX ? 0 : Settings::get('files_quota_mb') * 1048576;
-        $free  = max(0, (int)min($limit === 0 ? (int)@disk_free_space($this->root) : $this->quota + Files::quotaLeft($this->uid, array_sum($this->rooms)), 1 << 50));
+        $free  = max(0, (int)min($limit === 0 ? (int)@disk_free_space($this->root) : $this->quota + Files::quotaLeft($this->uid), 1 << 50));
         // the folder's bytes counted again at most every 30 s (each count walks it: 7-17 s with 20,000 files, and the server
         // asks for the volume's size as often as it likes)
         if ($limit === 0 && ($this->usage === null || microtime(true) - $this->usage[0] > 30)) {

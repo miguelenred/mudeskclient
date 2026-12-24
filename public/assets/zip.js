@@ -18,8 +18,8 @@ export function crc32(u8, crc = 0) {
 /** Entries a ZIP holds (without ZIP64, which this writer does not make; the gateway's ZipStream has the same limits). */
 export const ZIP_MAX_ENTRIES = 0xffff;
 
-/** A device's name for Windows; with spaces before its extension ("nul .txt") too, as Windows drops them (those its code pages make one too): the only list of them in the page. */
-export const DEVICE = /^(con|prn|aux|nul|com[0-9¹²³]|lpt[0-9¹²³]|conin\$|conout\$|clock\$)[ \u2000-\u200a\u3000]*(\..*)?$/i;
+/** A device's name for Windows; with spaces before its extension ("nul .txt") too, as Windows drops them (those its code pages make one too). */
+const DEVICE = /^(con|prn|aux|nul|com[0-9¹²³]|lpt[0-9¹²³]|conin\$|conout\$|clock\$)[ \u2000-\u200a\u3000]*(\..*)?$/i;
 
 /** What the code pages Windows gives to any language turn these into, where they have not got them. */
 const ALIKE = { '\xb4': '/', '\u2216': '/', '\u0589': ':', '\u2236': ':', '\u2024': '.', '\u2026': '.' };

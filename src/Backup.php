@@ -77,13 +77,8 @@ final class Backup
         if (self::restoring()) {
             return false;
         }
-        if (self::$gate === null && ($h = @Store::lockFile(Config::dir('run/requests.lock'))) !== false) {
-            if (flock($h, LOCK_SH)) {                // (waits while a restore moves things: then the flag says what to do)
-                self::$gate = $h;
-            } else {
-                fclose($h);
-            }
-        }
+        // (waits while a restore moves things: then the flag says what to do)
+        self::$gate ??= @Store::hold(Config::dir('run/requests.lock'), LOCK_SH) ?: null;
         if (self::restoring()) {                     // (one started meanwhile)
             self::leave();
             return false;
@@ -251,26 +246,23 @@ final class Backup
         $snap  = [];
         $audit = array_filter($entries, static fn(array $e): bool => str_starts_with((string)$e[0], 'audit/'));
         $all   = $audit !== [] ? Audit::holdDays() : false;
-        if ($audit !== [] && ($l = @Store::lockFile(Config::dir('audit/.lock'))) !== false) {
+        if ($audit !== [] && ($l = @Store::hold(Config::dir('audit/.lock'), LOCK_SH)) !== false) {
             try {
-                if (flock($l, LOCK_SH)) {
-                    $listed = array_column($audit, 1, 0);
-                    foreach (self::under('audit') as $e) {
-                        if (!isset($listed[$e[0]])) {
-                            $audit[] = $entries[] = $e;
-                        }
+                $listed = array_column($audit, 1, 0);
+                foreach (self::under('audit') as $e) {
+                    if (!isset($listed[$e[0]])) {
+                        $audit[] = $entries[] = $e;
                     }
-                    foreach ($audit as [$name, $path]) {
-                        clearstatcache(true, $path);
-                        $v = str_ends_with($name, '.jsonl') ? @filesize($path) : @file_get_contents($path);
-                        if ($v !== false) {
-                            $snap[$name] = $v;
-                        }
+                }
+                foreach ($audit as [$name, $path]) {
+                    clearstatcache(true, $path);
+                    $v = str_ends_with($name, '.jsonl') ? @filesize($path) : @file_get_contents($path);
+                    if ($v !== false) {
+                        $snap[$name] = $v;
                     }
                 }
             } finally {
-                flock($l, LOCK_UN);
-                fclose($l);
+                self::free($l);
             }
         }
         $json = (string)json_encode($manifest + ['files' => count($entries)], Http::JSON);
@@ -284,13 +276,9 @@ final class Backup
             // a data store (its .lock beside it): read whole under its shared lock, as Store::read does, so it is never taken
             // between an update's steps, and a request saving it meanwhile waits for the read instead of failing (on Windows
             // a file open here cannot be replaced: "Cannot write store" after half a second)
-            if (str_ends_with($path, '.json') && is_file("$path.lock") && ($l = @Store::lockFile("$path.lock")) !== false) {
-                try {
-                    $data = flock($l, LOCK_SH) ? @file_get_contents($path) : false;
-                } finally {
-                    flock($l, LOCK_UN);
-                    fclose($l);
-                }
+            if (str_ends_with($path, '.json') && is_file("$path.lock") && ($l = @Store::hold("$path.lock", LOCK_SH)) !== false) {
+                $data = @file_get_contents($path);
+                self::free($l);
                 if ($data === false) {
                     if (!file_exists($path)) {
                         continue;
@@ -558,22 +546,18 @@ final class Backup
     private static function quiet(callable $fn): mixed
     {
         self::leave();                                          // (this request's own)
-        $gate = @Store::lockFile(Config::dir('run/requests.lock'));
-        $held = false;
-        for ($end = microtime(true) + self::$waitRequests; $gate !== false && !($held = flock($gate, LOCK_EX | LOCK_NB)) && microtime(true) < $end;) {
+        $end = microtime(true) + self::$waitRequests;
+        while (!($gate = @Store::hold(Config::dir('run/requests.lock'), LOCK_EX | LOCK_NB, $busy) ?: null) && $busy === 1 && microtime(true) < $end) {
             usleep(50000);
         }
-        if ($gate !== false && !$held) {
+        if ($gate === null && $busy === 1) {
             error_log('MuDeskClient: a restore went ahead with requests still running');
         }
         try {
             @file_put_contents(Config::dir('run/restored'), bin2hex(random_bytes(8)));   // (a backup being taken ends there: write())
             return $fn();
         } finally {
-            if ($gate !== false) {
-                $held && flock($gate, LOCK_UN);   // (after the flag is gone: the requests waiting go on, with the data there is now)
-                fclose($gate);
-            }
+            self::free($gate);                 // (after the flag is gone: the requests waiting go on, with the data there is now)
         }
     }
 

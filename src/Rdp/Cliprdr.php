@@ -324,28 +324,29 @@ final class Cliprdr implements Channel
 
     private function fileList(string $data): void
     {
-        $r           = new Reader($data);
-        $n           = $r->u32();
-        $this->files = [];
         // 65,535 files at most (what a ZIP holds; before, no limit but the message's: 113,000 names took 9 s of the gateway's
-        // CPU and a 31 MB frame to the page), each name read up to its end
-        for ($i = 0; $i < $n && $i < self::$filesMax && $r->left() >= 592; $i++) {
-            $d             = new Reader($r->bytes(592));
-            $d->skip(36);
-            $attr          = $d->u32();
-            $d->skip(24);
-            $hi            = $d->u32();
-            $lo            = $d->u32();
-            $raw           = $d->bytes(520);
-            for ($end = 0; $end < 520 && substr($raw, $end, 2) !== "\0\0"; $end += 2) {
+        // CPU and a 31 MB frame to the page), each in 592 bytes: its attributes, size and name, read up to its end
+        $n    = min((new Reader($data))->u32(), self::$filesMax, intdiv(strlen($data) - 4, 592));
+        $u32  = static fn(int $i, int $at): int => unpack('V', $data, 4 + 592 * $i + $at)[1];
+        $dirs = [];
+        for ($i = 0; $i < $n; $i++) {
+            if ($u32($i, 36) & 0x10) {
+                $dirs[$i] = true;
             }
-            $this->files[] = ['name' => Text::fromUtf16(substr($raw, 0, $end)), 'size' => $hi * 4294967296 + $lo, 'dir' => (bool)($attr & 0x10)];
         }
+        $names = (static function () use ($data, $n): \Generator {
+            for ($i = 0; $i < $n; $i++) {
+                yield Text::fromUtf16(substr($data, 4 + 592 * $i + 72, 520));
+            }
+        })();
         // relative paths inside the copy, as safe in the browser's ZIP (Files::zipNames: no "..", drive letters, look-alikes of
-        // separators, names Windows refuses, two files with one name); the same index kept (the server's files are asked for by it)
-        foreach (Files::zipNames(array_column($this->files, 'name'), array_column($this->files, 'dir')) as $i => $name) {
-            $this->files[$i]['name'] = strtr($name, '/', '\\');
+        // separators, names Windows refuses, two files with one name); the same index kept (the server's files are asked for by
+        // it). All of them before the list is made: with both at once it took 12 MB more
+        $this->files = [];
+        foreach (Files::zipNames($names, $dirs) as $i => $name) {
+            $this->files[] = ['name' => strtr($name, '/', '\\'), 'size' => $u32($i, 64) * 4294967296 + $u32($i, 68), 'dir' => isset($dirs[$i])];
         }
+        unset($dirs, $names, $name);                          // (their room, for the message to the page)
         $this->audit('clip_from_remote', ['type' => 'files'] + self::listed($this->files));
         $this->toBrowser('F' . json_encode($this->files, JSON_UNESCAPED_UNICODE));
     }

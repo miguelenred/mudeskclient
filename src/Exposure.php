@@ -17,12 +17,12 @@ namespace MuDesk;
  * that loads proves it again while it is still readable). The code changes each time it is looked at; on PHP's built-in
  * server, which never asks itself, every 10 minutes (before, it never had one there, and no browser could stop it).
  *
- * Where this site answered, or was found readable (the address, port, name and folder), is kept, KEPT places of them, and each
- * asked again with the request's: a request with another name or path (another of the server's names, a path after the
- * script's) never finds it protected alone (before, only where it was found readable: with the name of a neighbour's site that
- * gives a copy of OURS, a folder that had just become readable went on as protected). The first ones stay: with all of them
- * taken, a new one takes only the last one's room, and that one takes it back if it answers, so requests that name one place
- * after another do not push out where this site really is; one that does not answer goes after an hour of it (GONE).
+ * Where this site answered, or was found readable (the address, port, name and folder), is kept, KEPT places of them, and one
+ * asked again with the request's: where it was found readable, else each in its turn. So a request with another name or path
+ * (another of the server's names, a path after the script's) does not find it protected alone look after look (before, only
+ * where it was found readable: with the name of a neighbour's site that gives a copy of OURS, a folder that had just become
+ * readable went on as protected). The first ones stay: requests that name one place after another do not push out where this
+ * site really is; one that does not answer makes nobody wait more than SOON, and goes after an hour of it (GONE).
  *
  * What a request names can steer where the server asks (a web server builds its name from the request's Host; its port is
  * never taken from the request, see target), so only this site's answers count: readable only with the file's code now (no other site has it), protected only where
@@ -31,7 +31,7 @@ namespace MuDesk;
 final class Exposure
 {
     public const AGAIN_OK = 600, AGAIN_EXPOSED = 30, PROOF_FOR = 300;
-    private const KEPT = 3, GONE = 3600;
+    private const KEPT = 3, GONE = 3600, WAIT = 2.0, SOON = 0.3;
 
     /** A line of public/assets/datacheck.js, read beside the page: the server asked is this site, not another one. */
     private const OURS = 'export async function checkDataFolder(';
@@ -84,9 +84,9 @@ final class Exposure
             }
             return $kept;
         }
-        $i        = min($i, self::KEPT - 1);
+        $i        = $state === 'exposed' ? min($i, self::KEPT - 1) : $i;
         $kept[$i] = ['gone' => 0] + $place;
-        return $state === 'exposed' ? [...array_splice($kept, $i, 1), ...$kept] : $kept;
+        return $state === 'exposed' ? [...array_splice($kept, $i, 1), ...$kept] : array_slice($kept, 0, self::KEPT);
     }
 
     /**
@@ -169,20 +169,20 @@ final class Exposure
                 $was  = self::save($was['state'], $was['by'], $was['where'], $seenAt, $was['token']);
                 $code = $was['token'];
             }
-            // here, and at every place kept: protected only when each one that is this site says so too, and the one where it was
-            // found readable (the first) too. Before, one place alone was kept while it answered: a neighbour's kept first, or
-            // this one's lost by an answer that failed once, and it was never asked at its own again with the other's name
+            // here, and at one of the places kept: protected only when the one where it was found readable (the first) says so too,
+            // else one of the others in its turn (all of them at once: 2 s each that did not answer, for who came then). Before,
+            // one place alone was kept while it answered: a neighbour's kept first, or this one's lost by an answer that failed
+            // once, and it was never asked at its own again with the other's name
             [$here, $own] = [self::target($srv), self::ownPath($srv)];
             $state = self::look($here, $own, $code);
             $where = self::keep($was['where'], $here, $state);
-            foreach ($was['where'] as $i => $w) {
-                $w = ['gone' => 0] + $w;
-                if ($state === 'exposed' || $w === ['gone' => 0] + $here) {
-                    continue;
-                }
-                $there = self::look($w, $own, $code, true);
+            $kept  = array_filter($was['where'], static fn(array $w): bool => ['gone' => 0] + $w !== ['gone' => 0] + $here);
+            if ($state !== 'exposed' && $kept !== []) {
+                $found = $was['state'] === 'exposed' && isset($kept[0]);
+                $w     = $found ? $kept[0] : array_values($kept)[intdiv((int)$was['at'], self::AGAIN_OK) % count($kept)];
+                $there = self::look($w, $own, $code, $found ? null : self::SOON);
                 $where = self::keep($where, $w, $there);
-                $state = $there === 'exposed' || ($there === 'unknown' && $i === 0 && $was['state'] === 'exposed') ? $there : $state;
+                $state = $there === 'exposed' || ($there === 'unknown' && $found) ? $there : $state;
             }
             if ($state === 'unknown' && $was['state'] === 'exposed' && $was['by'] === 'server' && time() - $seenAt < self::AGAIN_OK) {
                 return self::save('exposed', 'server', $was['where'], $seenAt, $was['token']);
@@ -196,20 +196,22 @@ final class Exposure
 
     /**
      * Whether the file with $code can be read at $w (see target), beside the page's folder, one above it or at $own (ownPath):
-     * 'exposed', 'ok' (this site is there and does not give it) or 'unknown'. $once: one that does not answer is not asked more
-     * (a place kept: each question may take 2 s).
+     * 'exposed', 'ok' (this site is there and does not give it) or 'unknown'. $soon: the seconds it has to answer them all;
+     * when it does not answer one, it is not asked more.
      */
-    private static function look(array $w, ?string $own, string $code, bool $once = false): string
+    private static function look(array $w, ?string $own, string $code, ?float $soon = null): string
     {
+        $end  = microtime(true) + ($soon ?? 0.0);
+        $wait = static fn(): float => $soon === null ? self::WAIT : max(0.01, $end - microtime(true));
         $seen = [];
         foreach (array_unique(array_filter([self::path("{$w['dir']}/../data/web-check.txt"), self::path("{$w['dir']}/data/web-check.txt"), $own])) as $path) {
-            $seen[] = $got = self::fetch($w, $path, Config::WEB_CHECK . "\n" . $code);
-            if ($got === null && $once) {
+            $seen[] = $got = self::fetch($w, $path, Config::WEB_CHECK . "\n" . $code, $wait());
+            if ($got === null && $soon !== null) {
                 return 'unknown';
             }
         }
         return in_array(true, $seen, true) ? 'exposed'
-            : (in_array(false, $seen, true) && self::fetch($w, self::path("{$w['dir']}/assets/datacheck.js"), self::OURS) === true ? 'ok' : 'unknown');
+            : (in_array(false, $seen, true) && self::fetch($w, self::path("{$w['dir']}/assets/datacheck.js"), self::OURS, $wait()) === true ? 'ok' : 'unknown');
     }
 
     /**
@@ -233,8 +235,7 @@ final class Exposure
      */
     public static function save(string $state, string $by, array $where = [], int $seen = 0, ?string $token = null): array
     {
-        $lock = @Store::lockFile(Config::dir('run/exposure-save.lock'));   // (held for these writes alone; exposure.lock, for a whole look)
-        $lock && flock($lock, LOCK_EX);
+        $lock = @Store::hold(Config::dir('run/exposure-save.lock'));   // (held for these writes alone; exposure.lock, for a whole look)
         try {
             if ($token !== null && ($now = self::state())['token'] !== $token) {
                 return $now;
@@ -287,10 +288,10 @@ final class Exposure
     /**
      * Asks the server the request came to ($srv: SERVER_ADDR, SERVER_PORT, HTTPS, HTTP_HOST) for $path: true when it gives
      * the file with $expect (the check file's first line, unless said), false when it answers anything else, null when it
-     * could not be asked (2 s at most). Each part of the path is sent encoded: before, a folder with a space ("/Mu Desk/")
-     * made a request a strict server refused (400), taken for "protected".
+     * could not be asked ($wait seconds at most to connect, and to answer). Each part of the path is sent encoded: before, a
+     * folder with a space ("/Mu Desk/") made a request a strict server refused (400), taken for "protected".
      */
-    public static function fetch(array $srv, string $path, string $expect = Config::WEB_CHECK): ?bool
+    public static function fetch(array $srv, string $path, string $expect = Config::WEB_CHECK, float $wait = self::WAIT): ?bool
     {
         $path = implode('/', array_map('rawurlencode', explode('/', $path)));
         $addr = (string)($srv['SERVER_ADDR'] ?? '');
@@ -301,14 +302,14 @@ final class Exposure
         $ctx  = stream_context_create(['ssl' => ['verify_peer' => false, 'verify_peer_name' => false, 'allow_self_signed' => true, 'SNI_enabled' => true,
             'peer_name' => $name, 'security_level' => 1]]);   // (this site's own certificate: a key of 1024 bits or more)
         $s = @stream_socket_client(($tls ? 'tls://' : 'tcp://') . (str_contains($addr, ':') ? "[$addr]" : $addr) . ':' . ((int)($srv['SERVER_PORT'] ?? 0) ?: ($tls ? 443 : 80)),
-            $en, $es, 2, STREAM_CLIENT_CONNECT, $ctx);
+            $en, $es, $wait, STREAM_CLIENT_CONNECT, $ctx);
         if ($s === false) {
             return null;
         }
-        stream_set_timeout($s, 2);
+        stream_set_timeout($s, (int)$wait, (int)(fmod($wait, 1) * 1e6));
         fwrite($s, "GET $path HTTP/1.1\r\nHost: $host\r\nUser-Agent: MuDeskClient data check\r\nAccept: */*\r\nConnection: close\r\n\r\n");
         $r = '';
-        for ($end = microtime(true) + 2; strlen($r) < 65536 && !feof($s) && microtime(true) < $end;) {
+        for ($end = microtime(true) + $wait; strlen($r) < 65536 && !feof($s) && microtime(true) < $end;) {
             $d = fread($s, 8192);
             if ($d === false || ($d === '' && stream_get_meta_data($s)['timed_out'])) {
                 break;

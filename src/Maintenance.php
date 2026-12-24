@@ -155,12 +155,12 @@ final class Maintenance
                 @unlink($f);
                 continue;
             }
-            $l = @Store::hold(Config::dir("tmp/upload-$uid.lock"), LOCK_EX | LOCK_NB);
+            $l = @Files::uploads($uid, false);
             if ($l === false) {
                 continue;
             }
             $keep = [];
-            foreach (array_filter(explode("\n", (string)@file_get_contents($f)), 'strlen') as $rel) {
+            foreach (Files::notedParts($uid) as $rel) {
                 $path = Files::path($uid, $rel);
                 $part = $path === null ? null : Files::partOf($path);
                 if ($part === null || !is_file($part)) {

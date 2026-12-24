@@ -768,10 +768,7 @@ final class Audit
         // and its last line (.last, with its MAC: if that line is not found, lines were removed at the end), and the line
         // before the first one kept (if the first line does not follow it, lines were removed at the start). Lines
         // written while checking are left for the next check (a line still being written was reported as changed).
-        $lock = Store::lockFile($dir . '/.lock');
-        if ($lock !== false) {                 // (without it, nothing can be written either)
-            flock($lock, LOCK_SH);
-        }
+        $lock = Store::hold($dir . '/.lock', LOCK_SH);   // (without it, nothing can be written either)
         $days = array_reverse(self::days());
         clearstatcache();
         $size = $days === [] ? 0 : (int)filesize("$dir/" . end($days) . '.jsonl');

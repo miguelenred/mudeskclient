@@ -39,7 +39,7 @@ final class Settings
         // signing in with a Windows account (WindowsLogin): the RDP computer of the domain that checks it ('' = off)
         'ad_host'               => '',
         'ad_port'               => 3389,
-        'ad_domain'             => '',     // the domain's NetBIOS name (EMPRESA), or '.' for the computer's own accounts
+        'ad_domain'             => '',     // the accounts' domain: its NetBIOS name (EMPRESA), '.' for the computer's own accounts, '' for the domain it belongs to
         'ad_create'             => false,  // a Windows account without a MuDeskClient user gets one when it signs in
         'ad_cert'               => '',     // SHA-256 of that computer's certificate, pinned when set (WindowsLogin): never from a request
         // signing in with OpenID Connect (Oidc): the provider's issuer ('' = off), this application's client id and secret
@@ -215,9 +215,6 @@ final class Settings
         if (isset($in['oidc_domains'])) {
             $s['oidc_domains'] = array_values(array_unique(array_filter(array_map(static fn($d) => strtolower(trim(trim((string)$d), " @\t")),
                 is_array($in['oidc_domains']) ? array_filter($in['oidc_domains'], 'is_scalar') : []), static fn($d) => (bool)preg_match('~^[a-z0-9.-]+$~D', $d))));
-        }
-        if ($s['ad_host'] !== '' && $s['ad_domain'] === '') {
-            return 'ad_domain';                                 // which accounts: the domain's, or "." for that computer's own
         }
         if (($in['oidc_secret'] ?? '') !== '' && $s['oidc_issuer'] !== '') {   // a new secret; an empty one keeps the stored one
             $s['oidc_secret'] = Crypto::encrypt(Crypto::appKey(), (string)$in['oidc_secret'], 'oidc');

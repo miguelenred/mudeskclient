@@ -53,7 +53,8 @@ final class WindowsLogin
                     return 'ad_cert';
                 }
                 Transport::tlsWorked($tlsKey, $t->tlsInfo()['protocol']);
-                CredSsp::authenticate($t, Der::subjectPublicKey($cert), $user, $domain, $password, (string)Settings::get('ad_host'), false, $kerberos);
+                CredSsp::authenticate($t, Der::subjectPublicKey($cert), $user, $domain !== '' ? $domain : null, $password,
+                    (string)Settings::get('ad_host'), false, $kerberos);
                 fclose($t->sock);
                 return 'ok';
             } catch (ProtocolException $e) {

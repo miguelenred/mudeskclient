@@ -39,7 +39,8 @@ final class Ntlm
     /** The password, sealed for as long as this is held (see Secret): in the clear only while the response is made. */
     private Secret $password;
 
-    public function __construct(private string $user, public string $domain, #[\SensitiveParameter] string|Secret $password, private string $spn = '')
+    /** $domain: ".", the server's own accounts; null, those of the domain it belongs to (each name taken from its challenge). */
+    public function __construct(private string $user, public ?string $domain, #[\SensitiveParameter] string|Secret $password, private string $spn = '')
     {
         $this->password = Secret::from($password);
     }
@@ -91,13 +92,15 @@ final class Ntlm
         $pairs           = self::avPairs(self::field($challengeMsg, 40));
 
         $timestamp = null;
+        $named     = match ($this->domain) { '.' => 1, null => 2, default => 0 };     // its NetBIOS name, or its domain's
         foreach ($pairs as [$id, $v]) {
             if ($id === 7) {
                 $timestamp = $v;
-            } elseif ($id === 1 && $this->domain === '.') { // ".\user": local account of the server (its NetBIOS name)
+            } elseif ($id === $named) {
                 $this->domain = Text::fromUtf16($v);
             }
         }
+        $this->domain ??= '';
         // the MIC announced when the challenge has a timestamp (MS-NLMP 3.1.5.1.2); the channel bindings and the target name
         // whatever it has (before, only with a timestamp: a server leaving it out got an answer bound neither to its
         // certificate nor to its name, easier to relay to a service that checks them only when the client sends them)

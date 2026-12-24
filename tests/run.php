@@ -221,6 +221,21 @@ $named = new Ntlm('User', 'Server', 'Password');
 $named->negotiate();
 check('NTLM local account domain', $local->domain, 'Server');
 check('NTLM local account message', bin2hex($a1), bin2hex($named->authenticate($chal, $fixed)));
+// no domain given (null, the sign-in with a Windows account): the one the server belongs to (AvNbDomainName), and the result
+// equals typing it; an empty one (user@domain) stays empty. A hostile server's: none, an enormous one, one of characters that
+// are not a name: only this answer changes with it, never a warning or another password's proof
+$ownDomain = static function (?string $domain, ?string $said) use ($chal, $fixed, $info, $u16): array {
+    $pairs = ($said === null ? '' : pack('vv', 2, strlen($said)) . $said) . substr($info, 16);
+    $x = new Ntlm('User', $domain, 'Password');
+    $x->negotiate();
+    $m = $x->authenticate(substr_replace(substr($chal, 0, -strlen($info)), pack('vv', strlen($pairs), strlen($pairs)), 40, 4) . $pairs, $fixed);
+    return [$x->domain, bin2hex($m)];
+};
+[$own, $typed] = [$ownDomain(null, $u16('Domain')), $ownDomain('Domain', $u16('Domain'))];
+check('NTLM without a domain: the one the server belongs to, as typed; none, an enormous or an odd one said by the server', [
+    $own === $typed, $own[0], $ownDomain('', $u16('Domain'))[0], $ownDomain(null, null)[0], strlen($ownDomain(null, str_repeat($u16('A'), 32000))[0]),
+    $ownDomain(null, $u16("..\\x\r\n<b>"))[0], $ownDomain(null, "\x00\xd8A")[0], $ownDomain(null, $u16('.'))[0]],
+    [true, 'Domain', '', '', 32000, "..\\x\r\n<b>", "\u{FFFD}", '.']);
 
 // NTOWFv2 takes the user name in Unicode uppercase, as Windows: "josé" is the account "JOSÉ" (strtoupper left "JOSé"
 // and NLA failed for user names with accents); a short challenge is a protocol error, not PHP warnings
@@ -968,6 +983,13 @@ $notCountedLock = MuDesk\Store::read('ratelimit')['u:ana.win'] ?? null;
 MuDesk\Settings::pin('ad_cert', (string)$winFp[0]);
 $winOk  = [MuDesk\WindowsLogin::check('ana.win', 'Clave-Windows-1'), trim((string)fgets($nlaPipes[1]))];
 $winBad = [MuDesk\WindowsLogin::check('ana.win', 'Otra-clave-99'), trim((string)fgets($nlaPipes[1]))];
+// no domain written: the computer's own, as its answer says; its own accounts (".") are others here: the test server's is of TEST
+$winOwn = [];
+foreach ([['', 'Clave-Windows-1'], ['', 'Otra-clave-99'], ['.', 'Clave-Windows-1']] as [$d, $p]) {
+    $saved    = MuDesk\Settings::save(['ad_host' => '127.0.0.1', 'ad_port' => $nlaPort, 'ad_domain' => $d]);
+    $winOwn[] = [is_array($saved), MuDesk\WindowsLogin::check('ana.win', $p), trim((string)fgets($nlaPipes[1]))];
+}
+MuDesk\Settings::save(['ad_domain' => 'TEST']);
 $dt = new MuDesk\Rdp\Transport('127.0.0.1', $nlaPort);                          // the gateway's own NLA: credentials delegated
 $dt->send("\x03\x00\x00\x13\x0e\xe0\x00\x00\x00\x00\x00" . pack('CCvV', 1, 0, 8, 3));
 $dt->recvPdu();
@@ -1187,8 +1209,10 @@ $_SESSION = [];
 check('Windows accounts: only the computer pinned checks them (none pinned or another one: refused, not counted); one lock however the domain is typed', [
     // (the test server sees the connection end during or right after TLS: "tls" or "drop")
     [$noPin[0], in_array($noPin[1], ['tls', 'drop'], true)], [strlen((string)$winFp[0]), in_array($winFp[1], ['tls', 'drop'], true)], [$otherPc[0], in_array($otherPc[1], ['tls', 'drop'], true)],
-    $notCounted, $notCountedLock, MuDesk\Settings::save(['ad_host' => 'pc.test', 'ad_domain' => ''])],
-    [['ad_cert', true], [64, true], ['ad_cert', true], 'ad_unavailable', null, 'ad_domain']);
+    $notCounted, $notCountedLock],
+    [['ad_cert', true], [64, true], ['ad_cert', true], 'ad_unavailable', null]);
+check('Windows accounts: without a domain, the computer\'s own, taken from its answer; a wrong password and an account of the computer refused', $winOwn,
+    [[true, 'ok', 'ok none'], [true, 'auth_failed', 'bad none'], [true, 'auth_failed', 'bad none']]);
 check('Windows accounts: checked with NLA without delegating the password; made when allowed; a password changed in Windows forgets the saved ones', [
     $winOk, $winBad, $winDelegated, $unknown, $made, $winUser['source'] ?? null, password_verify('Clave-Windows-1', $winUser['pass'] ?? ''), $wrongWin, $localAsWin,
     $changed, MuDesk\Crypto::unwrapKey('Clave-Nueva-22', $after['dek'], $after['id']) !== null, array_column(MuDesk\Connections::all($after['id']), 'pass'),

@@ -72,16 +72,17 @@ final class CredSsp
     /**
      * Returns the server's Windows version from the NTLM challenge ([major, minor, build]) when it sends it. Without
      * $delegate the credentials are not sent: the server's answer to the NTLM authentication (its key, bound) already says
-     * the user name and password are right, which is all a sign-in check needs (WindowsLogin).
+     * the user name and password are right, which is all a sign-in check needs (WindowsLogin). A null $domain: the one the
+     * server belongs to, as its challenge says (NTLM then: Kerberos needs its name beforehand).
      */
-    public static function authenticate(Transport $t, string $pubKey, string $user, string $domain, #[\SensitiveParameter] string|Secret $password, string $host,
+    public static function authenticate(Transport $t, string $pubKey, string $user, ?string $domain, #[\SensitiveParameter] string|Secret $password, string $host,
                                         bool $delegate = true, bool $kerberos = true): ?array
     {
         $password = Secret::from($password);
         self::$kerberos = false;
         // Kerberos first (as Windows' Negotiate), when this server can get a ticket for TERMSRV/<host>; else NTLM. The
         // server refusing the ticket throws 'kerberos': the caller connects again and signs in with NTLM ($kerberos false)
-        if ($kerberos && ($krb = Kerberos::forService($user, $domain, $password, 'TERMSRV', $host)) !== null) {
+        if ($kerberos && $domain !== null && ($krb = Kerberos::forService($user, $domain, $password, 'TERMSRV', $host)) !== null) {
             self::$kerberos = true;
             self::withKerberos($t, $krb, $pubKey, $user, $domain, $password, $delegate);
             return null;

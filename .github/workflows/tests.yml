@@ -243,7 +243,7 @@ jobs:
           sudo sysctl -q kernel.yama.ptrace_scope=0
           peek() { sudo -u www-data python3 -c "open('/proc/$1/mem', 'rb')" 2> /dev/null && echo read || echo not; }
           sudo setpriv --reuid www-data --regid www-data --groups www-data,mudesk-gateway sleep 60 &
-          sleep 1
+          for i in $(seq 1 100); do pgrep -x sleep -u www-data > /dev/null && break; sleep 0.1; done
           test "$(peek "$(pgrep -x sleep -u www-data | tail -1)")" = read
           for p in $front $(pgrep -f tools/ws-server.php); do test "$(peek "$p")" = not; done
           # renewed: the script run as certbot runs it; the next connection gets the new certificate, nothing restarted

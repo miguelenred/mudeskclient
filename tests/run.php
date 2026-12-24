@@ -1864,6 +1864,21 @@ $qeR[] = [MuDesk\Sessions::kill($qeS), MuDesk\Sessions::info($qeS), is_file("$tm
 MuDesk\Sessions::cleanup($qeS);
 check('sessions: ended also when the message that says so cannot reach it (its queue full), in its next heartbeat', $qeR,
     [true, null, [], true, [true, false], [true, "\x09signed_out", ["\x09signed_out"], ["\x09signed_out"]], [false, null, false]]);
+// ... and one whose registration another process is writing anew at that moment (Windows: it cannot be opened for an instant;
+// here gone for half a second, under the registry's lock as each write is): alive. Before, taken for gone, and ended as stale
+$hbS = bin2hex(random_bytes(16));
+$hbA = MuDesk\Sessions::register($hbS, ['uid' => 'u-beat', 'user' => 'q', 'token' => 't']);
+$hbP = proc_open([PHP_BINARY, '-r', '$l = fopen($argv[1], "c+"); flock($l, LOCK_EX); rename($argv[2], "$argv[2].away"); echo "away\n"; usleep(500000); rename("$argv[2].away", $argv[2]);',
+    "$tmp/data/run/register.lock", "$tmp/data/run/$hbS.json"], [1 => ['pipe', 'w']], $hbPipes);
+$hbR = [trim((string)fgets($hbPipes[1])), $hbA->heartbeat()];
+fclose($hbPipes[1]);
+proc_close($hbP);
+$hbR[] = $hbA->heartbeat(false);
+unlink("$tmp/data/run/$hbS.json");
+$hbR[] = $hbA->heartbeat();
+$hbA->close();
+check('sessions: one whose registration is being written anew by another process at its heartbeat is alive; gone, it is not', $hbR, ['away', true, true, false]);
+unset($hbS, $hbA, $hbP, $hbPipes, $hbR);
 // a session id that is a path: nothing written or removed out of the folder of the sessions
 file_put_contents("$tmp/data/decoy.json", '{}');
 file_put_contents("$tmp/data/decoy.mode", 'file');
@@ -2161,7 +2176,7 @@ unset($wsdGot, $wsdCase, $wsdP, $wsdPipes);
 // it why, however long it takes. One taken at once: whole, nothing looked at. Before, one write, held in it
 $hhP = proc_open([PHP_BINARY, '-r', <<<'HH'
     require $argv[1];
-    [$asked, $sizes, $slow, $all] = [0, [], 0, ''];
+    [$asked, $sizes, $slow, $all, $from] = [0, [], 0, '', hrtime(true)];
     MuDesk\Http::$over = static function () use (&$asked): ?string {
         return ++$asked > 2 ? 'killed' : null;
     };
@@ -2173,8 +2188,8 @@ $hhP = proc_open([PHP_BINARY, '-r', <<<'HH'
     }, 1);
     MuDesk\Http::send(str_repeat('x', 60000));
     MuDesk\Http::send(str_repeat('x', 65536 + 10));
-    $first = [$sizes, $asked, MuDesk\Http::aborted()];
-    [$sizes, $slow, $all] = [[], 300000, ''];
+    $first = [$sizes, $asked === 0 || hrtime(true) - $from >= 1e9, MuDesk\Http::aborted()];   // (a second gone by, on a busy computer: looked at)
+    [$sizes, $slow, $all, $asked] = [[], 300000, '', 0];
     $sent = random_bytes(40 * 65536);
     MuDesk\Http::send($sent);
     $n    = count($sizes);
@@ -2187,7 +2202,7 @@ $hhP = proc_open([PHP_BINARY, '-r', <<<'HH'
 $hhGot = (string)stream_get_contents($hhPipes[2]);
 proc_close($hhP);
 check('session over HTTP whose browser takes its frames slowly: sent in pieces, its end looked at between them and carried out at once, then all the rest and why it ended',
-    json_decode($hhGot, true) ?? $hhGot, [[[60000, 65536, 10], 0, false], [true, true, 3, 'killed', true], true, 3, false]);
+    json_decode($hhGot, true) ?? $hhGot, [[[60000, 65536, 10], true, false], [true, true, 3, 'killed', true], true, 3, false]);
 unset($hhP, $hhPipes, $hhGot);
 // the service's opening: the request as the web server would give it to rdp.php. Through the proxy on this machine
 // (127.0.0.1, or [::1]: its address read whole, it was cut to "::1]"), the client's address is the last X-Forwarded-For
@@ -16646,7 +16661,7 @@ check('session with a hostile computer that copies over and over and ends the se
 // all of it and is told so, a slow one too (700 KB/s; the time a closing one has, a second here: before, cut by it with 2 MB left).
 // Before, held in the write: its registration not touched, a minute later it counted in no limit and its files were removed, a slow
 // network's session too, and no end reached it for as long as its browser took a little now and then
-$slRun = static function (bool $takes) use ($hsPem, $nul, $tmp, $wu, $wcsrf, $wsStart, $wsEnd, $wsOpen, $wsSend): array {
+$slRun = static function (bool $takes, bool $again = false) use ($hsPem, $nul, $tmp, $wu, $wcsrf, $wsStart, $wsEnd, $wsOpen, $wsSend): array {
     $srv  = proc_open([PHP_BINARY, __DIR__ . '/fixtures/hostile_server.php', 'draw', $hsPem, '90'], [1 => ['pipe', 'w'], 2 => ['file', $nul, 'w']], $pipes);
     $conn = MuDesk\Connections::save($wu['id'], ['host' => '127.0.0.1', 'port' => (int)trim((string)fgets($pipes[1])), 'security' => 'tls', 'user' => 'ana',
         'clipboard' => false, 'drive' => false, 'printer' => false, 'audio' => false], null);
@@ -16669,13 +16684,14 @@ $slRun = static function (bool $takes) use ($hsPem, $nul, $tmp, $wu, $wcsrf, $ws
     }
     @touch($reg);
     $t    = microtime(true);
-    $done = MuDesk\Sessions::kill($sid);
+    $done = $again ? $next[1] === 101 : MuDesk\Sessions::kill($sid);
     $told = null;
-    while (MuDesk\Sessions::info($sid) !== null && microtime(true) - $t < 30) {
+    do {
         usleep(100000);
-    }
-    $gone = MuDesk\Sessions::info($sid) === null;
-    $row  = MuDesk\Audit::search(['event' => 'rdp_end', 'q' => $sid], 0, 1)['rows'][0] ?? [];
+        $gone = MuDesk\Sessions::info($sid) === null;
+        $row  = $gone ? MuDesk\Audit::search(['event' => 'rdp_end', 'q' => $sid], 0, 1)['rows'][0] ?? [] : [];
+    } while ($row === [] && microtime(true) - $t < 30);
+    $again && fclose($next[0]);
     if ($takes) {
         stream_set_timeout($s, 20);
         for ($due = microtime(true); ($d = fread($s, 65536)) !== false && $d !== '';) {
@@ -16701,8 +16717,8 @@ $slRun = static function (bool $takes) use ($hsPem, $nul, $tmp, $wu, $wcsrf, $ws
     MuDesk\Connections::delete($wu['id'], $conn['id']);
     return [$st, $said, $kept, $done, $told, $gone, $row['reason'] ?? null];
 };
-check('session through the WebSocket service whose browser takes little or nothing of what its computer draws: kept registered while it takes some, ended at once by an administrator, audited as that; all that waited for it, then why, if it takes it',
-    [$slRun(false), $slRun(true)], [[101, ['activated', 'full'], false, true, null, true, 'killed'], [101, ['activated', 'full'], true, true, [true, true, 8], true, 'killed']]);
+check('session through the WebSocket service whose browser takes little or nothing of what its computer draws: kept registered while it takes some, ended at once by an administrator or its page\'s next one, audited as that; all that waited for it, then why, if it takes it',
+    [$slRun(false, true), $slRun(false), $slRun(true)], [[101, ['activated', 'full'], false, true, null, true, 'replaced'], [101, ['activated', 'full'], false, true, null, true, 'killed'], [101, ['activated', 'full'], true, true, [true, true, 8], true, 'killed']]);
 
 // an upload's last piece that came cut short (the network gone, the web server handing over what it had): dropped, the file it
 // was to replace stays as it was (before, the cut one took its place). Here the server says 500 bytes more than it got
@@ -16858,6 +16874,7 @@ $reset();
 $u = Users::create('stale', 'Vieja-clave-11', 'user', false);
 $out['stale'] = [Users::setPassword($u['id'], 'Admin-clave-22', null, true), Users::setPassword($u['id'], 'Otra-clave-333', random_bytes(32), false, true, $u),
     password_verify('Admin-clave-22', Users::get($u['id'])['pass'])];
+// One whose page connects again in its place: ended as replaced (before 1.6.0 was released, as stale, a failure).
 // a folder deleted: its room given back, nothing left behind; a user deleted: what goes with it runs before its files go
 Settings::save(['files_quota_mb' => 50]);
 $r = Files::root($u['id']);
@@ -16882,6 +16899,15 @@ $out['folder going'] = [Files::quotaLeft($u['id']) === $left];
 Maintenance::run(); clearstatcache(); $out['folder going'][] = is_dir($gone);
 touch($gone, time() - 4000); clearstatcache(); Files::remove($gone, true, microtime(true) - 1); clearstatcache(); $out['folder going'][] = is_file("$gone/d") || is_file("$gone/2");
 Maintenance::run(); clearstatcache(); $out['folder going'][] = is_dir($gone);
+    if ($again) {                                     // (its token, among the first bytes it was sent)
+        stream_set_timeout($s, 5);
+        while (!preg_match('/"token":"([^"]+)"/', $raw, $tok) && strlen($raw) < 65536 && ($d = fread($s, 1024)) !== false && $d !== '') {
+            $raw .= $d;
+        }
+        $next = $wsOpen($port);
+        $wsSend($next[0], 1, json_encode(['csrf' => $wcsrf, 'body' => ['c' => $conn['id'], 'sid' => bin2hex(random_bytes(16)), 'w' => 800, 'h' => 600,
+            'replaces' => $sid, 'rtoken' => $tok[1] ?? '']]));
+    }
 Files::usage($u['id'], true); $out['folder going'][] = Files::quotaLeft($u['id']) === $kept;
 file_put_contents("$r/last", 'x');
 Users::create('jefe', 'Jefe-clave-1111', 'admin', false);

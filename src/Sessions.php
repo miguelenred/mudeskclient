@@ -149,6 +149,32 @@ final class Sessions
         return is_array($i) ? $i : null;
     }
 
+    /**
+     * Whether session $sid is registered (touched as alive if $touch): what its end is decided by. On Windows one written anew
+     * by another process (see put()) cannot be opened for an instant: looked at again under the registry's lock, which that
+     * process has. Before, taken for gone, and its session ended as stale.
+     */
+    public static function registered(string $sid, bool $touch = false): bool
+    {
+        if (!self::validSid($sid)) {
+            return false;
+        }
+        $f     = self::file($sid, 'json');
+        $there = static function () use ($f, $touch): bool {
+            clearstatcache(true, $f);
+            return is_file($f) && (!$touch || @touch($f));
+        };
+        if ($there()) {
+            return true;
+        }
+        $lock = Store::lockFile(Config::dir('run/register.lock'));
+        flock($lock, LOCK_EX);
+        $ok = $there();
+        flock($lock, LOCK_UN);
+        fclose($lock);
+        return $ok;
+    }
+
     /** Whether session $sid runs: registered, and its file touched within STALE seconds (a process killed leaves it behind). */
     public static function alive(string $sid): bool
     {
@@ -546,9 +572,7 @@ final class Sessions
      */
     public function heartbeat(bool $touch = true): bool
     {
-        $f = self::file($this->sid, 'json');
-        clearstatcache(true, $f);
-        if (!is_file($f) || ($touch && !@touch($f))) {
+        if (!self::registered($this->sid, $touch)) {
             return false;
         }
         $why = self::info($this->sid)['end'] ?? null;

@@ -605,8 +605,16 @@ $endOf    = static fn(string $m): string => ord($m[0] ?? "\0") === 5 ? 'user'
 // take what is written to it (Http::held; $took: whether it took any of it since the last look. One that takes nothing gives
 // its place back after a minute, as one that left without a word)
 Http::$over = $over = static function (bool $took = true) use ($sess, $user, $conn, $started, $endsAt, $endOf): ?string {
-    if (!$sess->heartbeat($took)) {           // its file removed as stale (the worker was held over a minute): ended, the
-        return 'stale';                       // page connects again (no input reached it any more)
+    if (!$sess->heartbeat($took)) {
+        // its registration gone: with an end told first, maybe not read yet (its browser's next connection, which takes its
+        // place: before, said as stale, a failure); else removed as stale (the worker was held over a minute): ended, the page
+        // connects again (no input reached it any more)
+        foreach ($sess->ending() === null ? $sess->read() : [] as $m) {
+            if (in_array(ord($m[0] ?? "\0"), [5, 9], true)) {
+                return $endOf($m);
+            }
+        }
+        return $sess->ending() === null ? 'stale' : $endOf($sess->ending());
     }
     if ($sess->ending() !== null) {
         return $endOf($sess->ending());

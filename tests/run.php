@@ -13815,20 +13815,25 @@ check('RD Gateway: the channel binding of a certificate signed with RSASSA-PSS a
     MuDesk\Rdp\Gateway::bindings(openssl_x509_read($pssKeyPem)) === md5(pack('VVVVV', 0, 0, 0, 0, strlen($pssKeyApp)) . $pssKeyApp, true)], [true, true]);
 
 // the gateway's local socket pair made with other connections waiting at its listener (another account of the server's,
-// say): those let go, its own found (before, after 4 the pair failed: every later session through a gateway in that process)
+// say): those let go, its own found (before, after 4 the pair failed: every later session through a gateway in that process).
+// What is written at one end read at the other; on Windows with PHP's sockets extension, its listener's port only its own
 $gpPair = new ReflectionMethod(MuDesk\Rdp\Gateway::class, 'pair');
 $gpNew  = static fn(): MuDesk\Rdp\Gateway => (new ReflectionClass(MuDesk\Rdp\Gateway::class))->newInstanceWithoutConstructor();
-$gpPair->invoke($gpNew());                                               // (its listener made)
-$gpAt   = stream_socket_get_name((new ReflectionProperty(MuDesk\Rdp\Gateway::class, 'listener'))->getValue(), false);
-$gpRogues = array_map(static fn(): mixed => stream_socket_client("tcp://$gpAt"), range(1, 6));
+$gpRogues = [];
 try {
-    $gpPair->invoke($gpNew());
-    $gpGot = 'paired';
-} catch (MuDesk\Rdp\ProtocolException $e) {
+    $gpPair->invoke($gpNew());                                           // (its listener made)
+    $gpAt     = stream_socket_get_name((new ReflectionProperty(MuDesk\Rdp\Gateway::class, 'listener'))->getValue(), false);
+    $gpRogues = array_map(static fn(): mixed => stream_socket_client("tcp://$gpAt"), range(1, 6));
+    $gpPair->invoke($gp = $gpNew());
+    [$gpIn, $gpOut] = [$gp->inner(), (new ReflectionProperty($gp, 'outer'))->getValue($gp)];
+    fwrite($gpIn, 'there');
+    stream_set_blocking($gpOut, true);
+    $gpGot = [fread($gpOut, 16), PHP_OS_FAMILY !== 'Windows' || !extension_loaded('sockets') || @stream_socket_server("tcp://$gpAt") === false];
+} catch (Throwable $e) {
     $gpGot = $e->getMessage();
 }
 array_map('fclose', $gpRogues);
-check('RD Gateway: its local socket pair made while other connections wait at its listener', $gpGot, 'paired');
+check('RD Gateway: its local socket pair made while other connections wait at its listener, whose port nobody else can take', $gpGot, ['there', true]);
 // a session through the gateway reaches the computer behind it, with TLS and NLA through the tunnel (before, the client's end
 // of the tunnel took no TLS: every session through a gateway failed there); the X.224 request carries the broker's routing
 // token; the gateway's certificate pinned; audited

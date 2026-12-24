@@ -238,7 +238,7 @@ final class Gateway
         if (!is_resource(self::$listener)) {
             // (on Windows its port its own where PHP's sockets extension allows it: bound as PHP binds, another account could
             // bind it too, take the client's end, and the pair failed)
-            self::$listener = (PHP_OS_FAMILY === 'Windows' ? \MuDesk\Sessions::listenLocal(true) : null)
+            self::$listener = (PHP_OS_FAMILY === 'Windows' ? \MuDesk\Sessions::listenLocal(noDelay: true) : null)
                 ?? (@stream_socket_server('tcp://127.0.0.1:0', $en, $es, STREAM_SERVER_BIND | STREAM_SERVER_LISTEN,
                 stream_context_create(['socket' => ['tcp_nodelay' => true]])) ?: null);
         }

@@ -18224,11 +18224,10 @@ file_put_contents("$cdir/mine.php", str_replace("const TOKEN = 'CHANGE-ME';", "c
 file_put_contents("$cdir/short.php", str_replace("const TOKEN = 'CHANGE-ME';", "const TOKEN = 'corta';", $csrc));   // (shorter than 16: closed)
 file_put_contents("$cdir/old.php", str_replace(["const TOKEN = 'CHANGE-ME';", 'const LIFETIME = 86400;'], ["const TOKEN = 'clave-de-prueba-larga';", 'const LIFETIME = -1;'], $csrc));
 file_put_contents("$cdir/accent.php", str_replace("const TOKEN = 'CHANGE-ME';", "const TOKEN = 'contraseña-de-prueba';", $csrc));   // (no browser sends it: closed)
-file_put_contents("$cdir/future.php", str_replace("const TOKEN = 'CHANGE-ME';", "const TOKEN = 'clave-de-prueba-larga';", $csrc));
-touch("$cdir/future.php", time() + 86400 * 365);                  // (a date ahead of the clock, as an FTP client may keep it: its other one counts)
-file_put_contents("$cdir/future-old.php", str_replace(["const TOKEN = 'CHANGE-ME';", 'const LIFETIME = 86400;'], ["const TOKEN = 'clave-de-prueba-larga';", 'const LIFETIME = -1;'], $csrc));
-touch("$cdir/future-old.php", time() + 86400 * 365);              // (and its day over)
-file_put_contents("$cdir/clock.php", str_replace(["const TOKEN = 'CHANGE-ME';", '$now   = time();'], ["const TOKEN = 'clave-de-prueba-larga';", '$now   = time() - 7200;'], $csrc, $cn));   // (the clock put back since)
+foreach (['ahead' => 0, 'ahead-later' => 2 * 86400, 'ahead-over' => 4 * 86400 + 600] as $cf => $cs) {   // (dated three days ahead, as an FTP client may keep it: read now, two days later and once the day of that date is over)
+    file_put_contents("$cdir/$cf.php", str_replace(["const TOKEN = 'CHANGE-ME';", 'time()'], ["const TOKEN = 'clave-de-prueba-larga';", "(time() + $cs)"], $csrc));
+    touch("$cdir/$cf.php", time() + 3 * 86400);
+}
 file_put_contents("$cdir/spaces.php", str_replace("const TOKEN = 'CHANGE-ME';", "const TOKEN = 'una clave de prueba';", $csrc));
 file_put_contents("$cdir/space-end.php", str_replace("const TOKEN = 'CHANGE-ME';", "const TOKEN = 'una clave de prueba ';", $csrc));   // (no browser sends it)
 file_put_contents("$cdir/latin1.php", str_replace("const TOKEN = 'CHANGE-ME';", "const TOKEN = 'contrase\xf1a-de-prueba';", $csrc));      // (as a browser sends it)
@@ -18294,12 +18293,12 @@ foreach (["x.example\nPHP Fatal error: made up", 'x.example<b>', "x.example\x1b[
 $cwrong   = $cget('mine.php?a=ping', 'otra');
 $checks[] = [str_contains($cwrong[2], "\r\ncontent-type: text/plain; charset=utf-8"), str_contains($cget('mine.php')[2], "\r\nvary: accept-language")];
 // (1.6.0's review) a token no browser can send in a header: closed (before, it never worked and said nothing); one with spaces
-// inside, or in Latin-1 as a browser sends it: as ever; a date ahead of the clock does not count, its other one does (before,
-// that file never expired), and with both ahead its day starts now; a list for a text (h[]=, f[]=): refused, without PHP's warning; the
+// inside, or in Latin-1 as a browser sends it: as ever; a file dated ahead of the clock works until a day after that date, as
+// one dated today; a list for a text (h[]=, f[]=): refused, without PHP's warning; the
 // page opened with more after its name (check.php/x, check.php/): 404 (before, its relative addresses led elsewhere, and its
 // data folder's test said OK while the folder could be downloaded); a zone in the host: no host
 $checks[] = [$cget('space-end.php')[0], array_slice($cget('spaces.php?a=ping', 'una clave de prueba'), 0, 2), array_slice($cget('latin1.php?a=ping', "contrase\xf1a-de-prueba"), 0, 2),
-    array_slice($cget('future.php?a=ping', 'clave-de-prueba-larga'), 0, 2), $cget('future-old.php')[0], $cn, array_slice($cget('clock.php?a=ping', 'clave-de-prueba-larga'), 0, 2)];
+    array_slice($cget('ahead.php?a=ping', 'clave-de-prueba-larga'), 0, 2), array_slice($cget('ahead-later.php?a=ping', 'clave-de-prueba-larga'), 0, 2), $cget('ahead-over.php?a=ping', 'clave-de-prueba-larga')[0]];
 $checks[] = [array_slice($cget('accent.php'), 0, 2),
     json_decode($cget('mine.php?a=rdp&h[]=x', 'clave-de-prueba-larga')[1], true)['error'] ?? '', $cget('mine.php?a=data_end&f[]=x', 'clave-de-prueba-larga')[1],
     array_slice($cget('mine.php/x'), 0, 2), $cget('mine.php/x?a=ping', 'clave-de-prueba-larga')[0], $cget('mine.php/')[0],
@@ -18420,7 +18419,7 @@ $checks[] = [str_contains($clog, "outgoing RDP test to 127.0.0.1:$cport asked fr
     str_contains($clog, 'Array to string')];
 check('hosting diagnostics: closed with the token it comes with, one shorter than 16 characters or one no browser sends; its checks with the right token only (a wrong one answered as plain text); nothing a day after it was put there, whatever its dates; opened by its own name only; no RDP test to this server, link-local or cloud metadata, each logged; a host that is no name or address refused before it is logged (before, a new line in it wrote a line of its own in PHP\'s log), a list for a text without PHP\'s warning; its answers not kept, its page\'s policy; a slow remote computer given 10 s; its certificate read',
     $checks, [403, true, false, 403, [200, 'ok'], 403, 410, 410, 403, 403, ...array_fill(0, 7, 'Address not allowed'), ...array_fill(0, 3, 'Invalid host or port'), [true, true],
-        [403, [200, 'ok'], [200, 'ok'], [200, 'ok'], 410, 2, [200, 'ok']],
+        [403, [200, 'ok'], [200, 'ok'], [200, 'ok'], [200, 'ok'], 410],
         [[403, "Change TOKEN in this file to one of 16 characters or more (letters, digits and signs, without accents, nor a space at either end) to use it, and delete it when done.\n"],
          'Invalid host or port', 'ok', [404, "Open this file by its own address, with nothing after its name.\n"], 404, 404, 'Invalid host or port'],
         [true, true, true],

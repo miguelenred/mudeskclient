@@ -2653,8 +2653,9 @@ function adminSettings() {
         check(t('s_rdg_enabled'), { name: 'rdg_enabled', checked: !!s.rdg_enabled }), h('small', { class: 'muted' }, t('s_rdg_enabled_help')),
         field(t('s_rdg_hours'), h('input', { name: 'rdg_hours', type: 'number', min: 1, max: 24, value: s.rdg_hours ?? 4 }), t('s_rdg_hours_help')),
         // (the port the WebSocket service itself opens, with LiteSpeed: said while it is open, or why it cannot)
-        s.rdg_port && h('p', { class: s.rdg_port.state === 'on' ? 'small' : 'small warn' }, s.rdg_port.state === 'on'
+        s.rdg_port && h('p', { class: s.rdg_port.trusted ? 'small' : 'small warn' }, s.rdg_port.state === 'on'
           ? t('rdg_port_on', s.rdg_port.port, s.rdg_port.name, s.rdg_port.until ? new Date(s.rdg_port.until * 1000).toLocaleDateString(getLang()) : '?')
+            + (s.rdg_port.trusted ? '' : ' ' + t('rdg_port_untrusted'))
           : t('rdg_port_off', s.rdg_port.port, t('rdg_port_' + s.rdg_port.state))),
         rdgSignBox(s.rdg_sign)),
       h('div', { class: 'card' }, h('h2', {}, t('sso_h')),

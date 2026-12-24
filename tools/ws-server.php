@@ -1173,32 +1173,11 @@ function forgetService(mixed $keep = null): void
 /**
  * A PHP started for a session or a tunnel (tools/ws-session.php), where the service cannot copy itself and is not on
  * Windows: its pipes in $pipes (0 its input, 1 its output, not blocking), or false.
- * PHP marks none of its sockets and files to be closed when a program starts (only its own ends of proc_open's pipes): so
- * that it does not hold the others' browsers and the listening port (a browser that left not let go, a service started
- * again unable to listen), each of them is /dev/null in it (one handle for all, put at those numbers by proc_open). Before, a
- * shell closed them, but Debian's sh cannot name a descriptor past 9: with a few connections open, none started at all.
- * (They are listed in /proc/self/fd; macOS has no /proc: in /dev/fd. Before, none was found there.)
+ * It holds none of the others' browsers nor the listening port (WebSocket::startBare).
  */
 function startPhp(string $mem, ?array &$pipes): mixed
 {
-    return startBare([PHP_BINARY, ...PHP_INI, '-d', "memory_limit=$mem", __DIR__ . '/ws-session.php'], [0 => ['pipe', 'r'], 1 => ['pipe', 'w'], 2 => STDERR], $pipes);
-}
-
-/** A program started with $spec (proc_open's), holding none of this process's sockets and files (see startPhp), or false. */
-function startBare(array $cmd, array $spec, ?array &$pipes): mixed
-{
-    $null = fopen('/dev/null', 'r');
-    $fds  = is_dir('/proc/self/fd') ? '/proc/self/fd' : '/dev/fd';
-    clearstatcache();
-    foreach (scandir($fds) ?: [] as $n) {
-        // (a pipe, by its kind: left, see above)
-        if (ctype_digit($n) && (int)$n > 2 && ((int)(@stat("$fds/$n")['mode'] ?? 0) & 0170000) !== 0010000) {
-            $spec[(int)$n] = $null;
-        }
-    }
-    $proc = proc_open($cmd, $spec, $pipes);
-    is_resource($null) && fclose($null);
-    return $proc;
+    return WebSocket::startBare([PHP_BINARY, ...PHP_INI, '-d', "memory_limit=$mem", __DIR__ . '/ws-session.php'], [0 => ['pipe', 'r'], 1 => ['pipe', 'w'], 2 => STDERR], $pipes);
 }
 
 /**
@@ -1207,7 +1186,7 @@ function startBare(array $cmd, array $spec, ?array &$pipes): mixed
  * with the service; started again after it ended (its reason in the service's log, as its own message says it), TLS_RETRY
  * seconds later, twice as long each time it ends again within a minute (5 minutes at most: a certificate it cannot read is
  * said that often, not every 10 s); stopped and started again when it changes, stopped when it goes, the gateway is turned
- * off or the service stops (killed 5 s after being told). It holds none of the service's sockets (startBare), and ends by itself when
+ * off or the service stops (killed 5 s after being told). It holds none of the service's sockets (WebSocket::startBare), and ends by itself when
  * the service ends however it ends: its standard input is this process's pipe, closed then (a copy of the service closes
  * its own: forgetService).
  */
@@ -1240,7 +1219,7 @@ function tlsTurn(int $now): void
         return;
     }
     if ($conf !== '' && $now - $f['at'] >= min(300, TLS_RETRY << min($f['fails'], 5))) {
-        $proc = startBare([PHP_BINARY, ...PHP_INI, __DIR__ . '/ws-tls.php', '--parent'], [0 => ['pipe', 'r'], 1 => STDERR, 2 => STDERR], $pipes);
+        $proc = WebSocket::startBare([PHP_BINARY, ...PHP_INI, __DIR__ . '/ws-tls.php', '--parent'], [0 => ['pipe', 'r'], 1 => STDERR, 2 => STDERR], $pipes);
         if (!is_resource($proc)) {
             fwrite(STDERR, "MuDeskClient gateway: its HTTPS port's process could not be started (gateway_tls)\n");
             $f['at'] = $now;

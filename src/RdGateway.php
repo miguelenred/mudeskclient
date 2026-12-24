@@ -461,7 +461,7 @@ final class RdGateway
     public static function address(?string $page = null): array
     {
         $tls  = self::tls();
-        $tls  = $tls !== null && $tls['cert'] === '' && (!self::direct() || (self::port()['state'] ?? '') !== 'on') ? null : $tls;
+        $tls  = $tls !== null && $tls['cert'] === '' && (!(self::direct() || self::listenOnly()) || (self::port()['state'] ?? '') !== 'on') ? null : $tls;
         $conf = Config::get('gateway_url') !== null ? 'gateway_url' : (Config::get('public_url') !== null ? 'public_url' : null);
         if ($conf !== null) {
             $pub = Config::publicUrl($conf);
@@ -558,11 +558,11 @@ final class RdGateway
      * RDG_OUT_DATA among them, before any of their settings is looked at). ['cert' => the certificate's file (its chain after
      * it), 'key' => its private key's (the certificate's own file when it holds both), 'listen' => the address and port,
      * '0.0.0.0:8443' when not given, 'port' => that port]; null: none.
-     *  - config.php's gateway_tls, when it is set: null when it is not whole (no certificate, a listening address that is not
-     *    one), or false, which turns it off;
-     *  - without it, by itself where LiteSpeed serves the page (siteNames()), 'cert' '' then: the service looks for the site's
-     *    (SiteCertificate). Never with public_url or gateway_url: the gateway already is at that address, behind another web
-     *    server.
+     *  - config.php's gateway_tls, when it is set: null when it is not whole (a key without its certificate, a listening
+     *    address that is not one), or false, which turns it off. With that address only, 'cert' '': the service looks for
+     *    the site's (SiteCertificate), whatever web server serves the page, once the site has a name (siteNames());
+     *  - without it, by itself where LiteSpeed serves the page, 'cert' '' too. Never with public_url or gateway_url: the
+     *    gateway already is at that address, behind another web server.
      * Open only while the gateway is on (tlsTurn, in tools/ws-server.php).
      *
      * @return ?array{cert: string, key: string, listen: string, port: int}
@@ -575,11 +575,18 @@ final class RdGateway
                 ? ['cert' => '', 'key' => '', 'listen' => '0.0.0.0:8443', 'port' => 8443] : null;
         }
         [$cert, $key, $listen] = is_array($t) ? [$t['cert'] ?? '', $t['key'] ?? '', $t['listen'] ?? '0.0.0.0:8443'] : ['', '', ''];
-        if (!is_string($cert) || $cert === '' || !is_string($key) || !is_string($listen)
+        if (!is_string($cert) || !is_string($key) || !is_string($listen) || ($cert === '' && ($key !== '' || !self::listenOnly() || self::siteNames() === []))
             || !preg_match('/^(?:\d{1,3}(?:\.\d{1,3}){3}|\[[0-9A-Fa-f:.]{2,45}\]):([1-9]\d{0,4})$/D', $listen, $m) || (int)$m[1] > 65535) {
             return null;
         }
         return ['cert' => $cert, 'key' => $key !== '' ? $key : $cert, 'listen' => $listen, 'port' => (int)$m[1]];
+    }
+
+    /** Whether gateway_tls has a listening address and no certificate: the site's looked for, for that one. */
+    private static function listenOnly(): bool
+    {
+        $t = Config::get('gateway_tls');
+        return is_array($t) && isset($t['listen']) && ($t['cert'] ?? '') === '';
     }
 
     /** How many names of the site are kept for its certificate: the last ones an administrator opened the page by */
@@ -588,28 +595,41 @@ final class RdGateway
     /**
      * An administrator opened the page, or saved the settings (the caller knows it, signed in to the end: Auth::whole): the
      * site's name, for the gateway's own port to open by itself (tls()), noted in data/run/gateway-site when LiteSpeed serves
-     * this page, straight to the browser over HTTPS (not behind a proxy: the gateway goes through that one), and the gateway
-     * is on; else the note goes, and the port with it. Only an administrator's word: anybody may ask for the page by any name.
-     * The names before it are kept behind: one with no certificate (the server's address, say) does not close the port of the
-     * one that has it.
+     * this page over HTTPS and the gateway is on, or with any web server when gateway_tls has a listening address only; else
+     * the note goes, and the port with it. A visit through a proxy notes nothing by itself (the gateway goes through that
+     * one), and takes nothing away: who comes straight to the server still has the port. Only an administrator's word:
+     * anybody may ask for the page by any name. The names before it are kept behind: one with no certificate (the server's
+     * address, say) does not close the port of the one that has it.
      */
     public static function noteSite(): void
     {
-        $was = self::siteNames();
-        if (!self::liteSpeed() || !Settings::get('rdg_enabled')) {
+        if (!(self::liteSpeed() || self::listenOnly()) || !Settings::get('rdg_enabled')) {
             @unlink(Config::dir('run/gateway-site'));
             return;
         }
-        $hp = Http::isHttps() && self::direct() ? Http::at() : null;
+        $was = self::noted();
+        $hp  = Http::isHttps() && (self::direct() || self::listenOnly()) ? Http::at() : null;
         if ($hp !== null && $hp[0] !== ($was[0] ?? null)) {
             Exposure::put(Config::dir('run/gateway-site'), implode("\n", array_slice(array_unique([$hp[0], ...$was]), 0, self::SITE_NAMES)));
         }
     }
 
-    /** The names noteSite() noted, the last one first; none for a page that is not LiteSpeed's. */
+    /** The names noteSite() noted, the last one first. */
+    private static function noted(): array
+    {
+        return array_filter(explode("\n", (string)@file_get_contents(Config::dir('run/gateway-site'))));
+    }
+
+    /**
+     * The site's names, whose certificate is looked for, the first one that has any: with gateway_tls's listening address
+     * only, the one of the address fixed for the .rdp files (address()), if there is one; else those noted. None for a page
+     * that is not LiteSpeed's without it.
+     */
     public static function siteNames(): array
     {
-        return PHP_SAPI === 'cli' || self::liteSpeed() ? array_filter(explode("\n", (string)@file_get_contents(Config::dir('run/gateway-site')))) : [];
+        $own = self::listenOnly();
+        $pub = !$own ? null : (Config::get('gateway_url') !== null ? 'gateway_url' : (Config::get('public_url') !== null ? 'public_url' : null));
+        return $pub !== null ? array_filter([Config::publicUrl($pub)['host'] ?? '']) : ($own || PHP_SAPI === 'cli' || self::liteSpeed() ? self::noted() : []);
     }
 
     /** Whether LiteSpeed (OpenLiteSpeed says the same) serves this page. */
@@ -626,8 +646,9 @@ final class RdGateway
 
     /**
      * (tools/ws-tls.php) What it says of the gateway's own port, for port(): 'state' ('on': open; 'none': no certificate for
-     * the site; 'read': it or its key cannot be read; 'busy': the port is not free), 'port' and, open, its certificate's
-     * 'name' and 'until'. Null: closed.
+     * the site; 'read': it or its key cannot be read; 'key': its key is another's or has a password; 'busy': the port is not
+     * free), 'port' and, open, its certificate's 'name' and 'until', and whether this server trusts it ('trusted'). Null:
+     * closed.
      */
     public static function portSays(?array $said): void
     {

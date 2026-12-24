@@ -2035,6 +2035,20 @@ await settle();
   answers['admin.settings'] = answer0;
   check('admin: reconnecting before the hosting\'s cut, off by default, explained with the limit seen; sent',
     JSON.stringify([renewOff, renewSeen, sent?.rdp_renew]) === JSON.stringify([[true, false, true], true, true]), JSON.stringify({ renewOff, renewSeen, sent: sent?.rdp_renew }));
+  // the gateway's own port: nothing without it; open, with its certificate; a warning when this server does not trust that
+  // certificate, or when the port cannot be opened (and why)
+  const portSaid = [];
+  for (const p of [undefined, { state: 'on', trusted: true }, { state: 'on', trusted: false }, { state: 'on' }, { state: 'key' }, { state: 'read', trusted: false }]) {
+    answers['admin.settings'] = (b) => (b.settings ? answer0(b) : { ...answer0(b), settings: { ...answer0(b).settings, rdg_port: p && { port: 8443, name: 'desk.example.com', until: 1893456000, ...p } } });
+    await go('#/admin/users');
+    await go('#/admin/settings');
+    const said = appEl.querySelectorAll('p').filter((e) => e.textContent.includes('8443'));
+    portSaid.push(said.map((e) => [e.textContent.includes('desk.example.com') ? 'open' : 'closed', e.className.includes('warn') && 'warned',
+      ...['untrusted', 'key', 'read'].filter((k) => e.textContent.includes(t('rdg_port_' + k)))].filter(Boolean).join(' ')).join('|'));
+  }
+  answers['admin.settings'] = answer0;
+  check('admin: the gateway\'s own port said open with its certificate, warned when that is not a trusted one, or why it cannot be',
+    JSON.stringify(portSaid) === JSON.stringify(['', 'open', 'open warned untrusted', 'open warned untrusted', 'closed warned key', 'closed warned read']), JSON.stringify(portSaid));
 }
 
 // ------------------------------------------------------------ administration: an auditor reads the audit and the sessions only

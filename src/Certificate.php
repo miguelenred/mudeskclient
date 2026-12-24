@@ -4,19 +4,23 @@ declare(strict_types=1);
 
 namespace MuDesk;
 
+use MuDesk\Rdp\{Der, Reader};
+
 /** What an X.509 certificate says (a computer's, a gateway's, the administrator's for signing .rdp files). */
 final class Certificate
 {
     /**
      * What openssl_x509_parse() reads in it ([] when it is none), without PHP's warning for a date that is none (any
-     * computer's certificate may bring one), and 'end': when it ends (end()), to use instead of validTo_time_t.
+     * computer's certificate may bring one), 'end': when it ends (end()), to use instead of validTo_time_t, and 'names':
+     * those it is for (names()), to use instead of the text of its extension.
      *
      * @return array<string, mixed>
      */
     public static function read(\OpenSSLCertificate|string $cert): array
     {
-        $x = @openssl_x509_parse($cert);
-        return is_array($x) ? $x + ['end' => self::end((string)($x['validTo'] ?? ''))] : [];
+        $cert = @openssl_x509_read($cert);                       // (its text read once: that is what takes the time)
+        $x    = $cert === false ? false : @openssl_x509_parse($cert);
+        return is_array($x) ? $x + ['end' => self::end((string)($x['validTo'] ?? '')), 'names' => self::names($cert)] : [];
     }
 
     /**
@@ -37,7 +41,7 @@ final class Certificate
      */
     public static function sites(array $x): array
     {
-        return array_values(array_filter(self::alternative($x, 'DNS'), static fn(string $n): bool => !str_contains($n, '*')));
+        return array_values(array_filter($x['names']['DNS'] ?? [], static fn(string $n): bool => !str_contains($n, '*')));
     }
 
     /**
@@ -50,17 +54,46 @@ final class Certificate
         $name = strtolower(rtrim($name, '.'));
         $ip   = Access::pton(trim($name, '[]'));
         if ($ip !== false) {
-            return in_array($ip, array_map([Access::class, 'pton'], self::alternative($x, 'IP Address')), true);
+            return in_array($ip, array_map([Access::class, 'pton'], $x['names']['IP'] ?? []), true);
         }
-        $names = self::alternative($x, 'DNS') ?: array_map('strtolower', array_filter((array)($x['subject']['CN'] ?? []), 'is_string'));
+        $names = ($x['names']['DNS'] ?? []) ?: array_map('strtolower', array_filter((array)($x['subject']['CN'] ?? []), 'is_string'));
         return $name !== '' && (in_array($name, $names, true) || (($dot = strpos($name, '.')) > 0 && in_array('*' . substr($name, $dot), $names, true)));
     }
 
-    /** The alternative names of a kind ('DNS', 'IP Address') a certificate has, in what read() says ($x), in lower case. */
-    private static function alternative(array $x, string $kind): array
+    /**
+     * The alternative names of a certificate (RFC 5280, 4.2.1.6): its sites' ('DNS', in lower case) and its addresses' ('IP'),
+     * each one as it is in it; none when they cannot be read. PHP gives them all in one text, where any other kind of name
+     * (a web address, a mail one) may hold ", DNS:" and what looks like one more: before 1.6.0 was released, taken for a site.
+     *
+     * @return array{DNS: string[], IP: string[]}
+     */
+    private static function names(\OpenSSLCertificate $cert): array
     {
-        preg_match_all('/(?:^|, )' . $kind . ':([^,\s]+)/', (string)($x['extensions']['subjectAltName'] ?? ''), $m);
-        return array_map('strtolower', $m[1]);
+        $out = ['DNS' => [], 'IP' => []];
+        try {
+            $pem = '';
+            @openssl_x509_export($cert, $pem);
+            $all = new Reader(Der::value(Der::fields(Der::value(Der::value((string)base64_decode((string)preg_replace('~-----[^-]+-----|\s~', '', $pem)))))[3] ?? ''));
+            while ($all->left() > 0) {
+                $e = new Reader(Der::read($all)[1]);             // (an extension: which one, whether critical, and its value)
+                if (Der::read($e)[1] !== "\x55\x1D\x11") {
+                    continue;
+                }
+                while (($v = Der::read($e))[0] !== 0x04) {
+                }
+                for ($names = new Reader(Der::value($v[1])); $names->left() > 0;) {
+                    [$kind, $name] = Der::read($names);
+                    if ($kind === 0x82 && preg_match('/^[\x21-\x7E]+$/D', $name)) {
+                        $out['DNS'][] = strtolower($name);
+                    } elseif ($kind === 0x87 && ($ip = @inet_ntop($name)) !== false) {
+                        $out['IP'][] = $ip;
+                    }
+                }
+            }
+        } catch (Rdp\ProtocolException) {
+            return ['DNS' => [], 'IP' => []];
+        }
+        return $out;
     }
 
     /**

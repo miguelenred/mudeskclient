@@ -11564,6 +11564,12 @@ check('a certificate\'s sites: a name, an address (IPv6 however it is written), 
     array_map(static fn(string $n): bool => MuDesk\Certificate::covers($scSan, $n), ['A.example.com.', '192.0.2.9', '[2001:db8::9]', 'cn.example.com', '192.0.2.90', 'evil.test', ''])
         + [7 => MuDesk\Certificate::covers(MuDesk\Certificate::read($scMade('', 5, cn: 'CN.example.com')), 'cn.example.com')],
     [true, true, true, false, false, false, false, true]);
+// (one that names another site inside a web address, as the text PHP gives of them all has it: ", DNS:victim.example.com")
+$scIn = MuDesk\Certificate::read($scMade("critical,@alt\n[alt]\nURI.1=\"http://a/, DNS:victim.example.com, IP Address:192.0.2.66\"\nDNS.1=mine.example.net\nemail.1=a@example.com\nDNS.2=*.example.org", 5));
+check('a certificate\'s sites: none that is only written inside a name of another kind (a web address)',
+    [str_contains((string)($scIn['extensions']['subjectAltName'] ?? ''), ', DNS:victim.example.com'), MuDesk\Certificate::sites($scIn),
+        array_map(static fn(string $n): bool => MuDesk\Certificate::covers($scIn, $n), ['victim.example.com', '192.0.2.66', 'mine.example.net', 'a.example.org'])],
+    [true, ['mine.example.net'], [false, false, true, true]]);
 // attacked: a configuration that names what is not the site's: a path outside its folders, a key that is not its, a file that
 // is no certificate or too large, one that includes itself or never ends its block; (not on Windows) a link to a device, to a
 // folder, to itself. Nothing found, nothing of those files' text said, and no wait
@@ -11593,6 +11599,19 @@ check('gateway\'s own port, attacked: a configuration with a key that is not the
 check('gateway\'s own port: the files that could not be read said, the key of the site\'s own certificate first, then those with its name in their path',
     $scFind($scOls($scVh) + [$scVhost => $scSsl('/srv/site.crt', '/srv/site.key') . $scSsl('/srv/app.example.com.crt', '/srv/x.key'), '/srv/site.crt' => $scSite]),
     ['none', ['/srv/site.key', '/srv/app.example.com.crt', '/srv/other.crt']]);
+// ... with the site's own trusted one, but its key shut, no other's that is not trusted (another customer's of the server,
+// self-signed, with this site's name: before 1.6.0 was released, served, and nothing said)
+openssl_pkey_export($scK, $scEnc, 'clave', ['config' => $cnf]);
+$scTwo = static fn(array $more): array => $scOls("listener A {\n  certFile /srv/site.crt\n  keyFile /srv/site.key\n}\nlistener B {\n  certFile /home/b/b.pem\n}")
+    + ['/srv/site.crt' => $scOwn, '/home/b/b.pem' => $scLate . $scP] + $more;
+check('gateway\'s own port: the site\'s trusted certificate with a key that cannot be read, or that has a password: that said, and no other taken that is not trusted; another trusted one, as before',
+    [$scFind($scTwo([])), $scFind($scTwo(['/srv/site.key' => $scEnc])), $scFind($scTwo([]), ['192.0.2.5', 'app.example.com']), $scFind($scTwo($scPems(['gateway' => $scOwn . $scP]))),
+        $scFind($scTwo(['/srv/site.key' => $scP])), $scFind(['/srv/site.crt' => $scSite] + $scTwo([])),
+        $scFind(['/srv/site.crt' => $scMade('DNS:other.example.com', 9, $scCa, $scCaK)] + $scTwo([])),
+        $scFind(['/home/b/b.pem' => $scMade('DNS:last.example.com', 9) . $scP] + $scTwo([]), ['last.example.com', 'app.example.com'])],
+    [['none', ['/srv/site.key']], ['none', ['/srv/site.key']], ['none', ['/srv/site.key']], ['/etc/mudesk-gateway/gateway.pem', '/etc/mudesk-gateway/gateway.pem', ['/srv/site.key']],
+        ['/srv/site.crt', '/srv/site.key', []], ['/home/b/b.pem', '/home/b/b.pem', ['/srv/site.key']], ['/home/b/b.pem', '/home/b/b.pem', []],
+        ['/home/b/b.pem', '/home/b/b.pem', ['/srv/site.key']]]);
 if (here(!$wsWin && posix_geteuid() !== 0, 'not on Windows nor as root: a folder that this user cannot read')) {
     $scPut(['/etc/letsencrypt/live/app.example.com/fullchain.pem' => $scSite, '/usr/local/lsws/conf/httpd_config.conf' => '']);
     chmod("$scRoot/etc/letsencrypt/live", 0);
@@ -11636,6 +11655,18 @@ $scSeen = [];
 foreach (['b', 'c', 'd', 'e', 'app', 'f'] as $n) {
     $scSeen = $scAs(['HTTP_HOST' => "$n.example.com"])[0];
 }
+// (a visit through a proxy: nothing noted nor taken away, and the port, open for who comes straight to the server, said)
+$scVia  = [$scAs(['HTTP_X_FORWARDED_FOR' => '198.51.100.7', 'HTTP_HOST' => 'front.example.com']),
+    (static function () use ($scAs): ?array {
+        $s0 = $_SERVER;
+        $_SERVER = ['HTTP_X_FORWARDED_FOR' => '198.51.100.7', 'SERVER_SOFTWARE' => 'LiteSpeed'] + $_SERVER;
+        $r = MuDesk\Settings::view()['rdg_port'] ?? null;
+        $_SERVER = $s0;
+        return $r;
+    })()];
+check('gateway\'s own port by itself: an administrator who comes through a proxy neither opens it nor closes it, and is told that it is open',
+    $scVia, [['f.example.com app.example.com e.example.com d.example.com c.example.com', 8443, 'front.example.com'],
+        ['state' => 'on', 'port' => 8443, 'name' => 'app.example.com', 'until' => 2000000000]]);
 $scPort = MuDesk\Settings::view()['rdg_port'] ?? null;
 touch($scSays, time() - 4 * MuDesk\RdGateway::PORT_SAID - 5);
 $scOld  = MuDesk\Settings::view()['rdg_port'] ?? null;
@@ -11646,6 +11677,33 @@ MuDesk\RdGateway::portSays(null);
 check('gateway\'s own port by itself: five names of the site kept, the last one first; what its process says told to the administration, not once it no longer says it, nor with the gateway off (then the site\'s names go, and with them the port)',
     [$scSeen, $scPort, $scOld, $scOff, is_file($scSays), is_file($scNote)],
     ['f.example.com app.example.com e.example.com d.example.com c.example.com', ['state' => 'on', 'port' => 8443, 'name' => 'app.example.com', 'until' => 2000000000], null, [null, ['', 0, 'app.example.com']], false, false]);
+
+// ... gateway_tls with a listening address only (before 1.6.0 was released, as false, and nothing said): the certificate
+// looked for, for the address of the .rdp files fixed in config.php, else for the page's, with any web server and also
+// through a proxy (the administrator asked for that port); one that is not whole, or not an address, none
+MuDesk\Settings::save(['rdg_enabled' => true]);
+$scOnly = ['gateway_tls' => ['listen' => '0.0.0.0:9443']];
+$scAny  = ['SERVER_SOFTWARE' => 'nginx'];
+$scSeen = [$scAs($scAny, $scOnly, false), $scAs(['HTTPS' => ''] + $scAny, $scOnly), $scAs($scAny, $scOnly)];
+MuDesk\RdGateway::portSays(['state' => 'on', 'port' => 9443, 'name' => 'app.example.com', 'until' => 2000000000, 'trusted' => true]);
+array_push($scSeen, $scAs($scAny, $scOnly), $scAs(['HTTP_X_FORWARDED_FOR' => '198.51.100.7', 'HTTP_X_FORWARDED_PROTO' => 'https'] + $scAny, $scOnly));
+$scNames = [];
+foreach ([[], ['public_url' => 'https://gw.example.com/mudesk'], ['gateway_url' => 'https://rdp.example.com:9443', 'public_url' => 'https://gw.example.com'], ['public_url' => 'gw.example.com']] as $more) {
+    $scSeen[] = array_slice($scAs($scAny, $more + $scOnly, false), 1);
+    MuDesk\Config::load("$tmp/pub.php");
+    $scNames[] = implode(' ', MuDesk\RdGateway::siteNames());
+    MuDesk\Config::load("$tmp/config.php");
+}
+foreach ([['listen' => '0.0.0.0:9443', 'key' => '/k.pem'], ['listen' => '9443'], ['listen' => '0.0.0.0:0'], ['listen' => ['0.0.0.0:9443']], [], ['key' => '/k.pem'], true] as $t) {
+    $scSeen[] = $scAs($scAny, ['gateway_tls' => $t], false)[1];
+}
+$scSeen[] = $scAs($scAny);
+MuDesk\RdGateway::portSays(null);
+check('gateway\'s own port with a listening address only: the certificate of the page\'s name, or of the address fixed in config.php, looked for with any web server, over HTTPS only; its address in the .rdp files once it is open; not whole, none; without gateway_tls, the name forgotten',
+    [$scSeen, $scNames], [[['', 0, 'app.example.com'], ['', 0, null], ['app.example.com', 9443, 'app.example.com'], ['app.example.com', 9443, 'app.example.com:9443'],
+        ['app.example.com', 9443, 'app.example.com:9443'], [9443, 'app.example.com:9443'], [9443, 'gw.example.com:9443'], [9443, 'rdp.example.com:9443'], [0, null], 0, 0, 0, 0, 0, 0, 0,
+        ['', 0, 'app.example.com']], ['app.example.com', 'gw.example.com', 'rdp.example.com', '']]);
+MuDesk\Settings::save(['rdg_enabled' => false]);
 
 // The gateway over HTTPS on a port of its own (config.php's gateway_tls, for OpenLiteSpeed and LiteSpeed: they refuse the
 // native clients' requests), tools/ws-tls.php started by the WebSocket service (Linux and macOS): a whole tunnel through
@@ -11704,7 +11762,8 @@ if (here(!$wsWin, 'not on Windows: the service starts it on Linux and macOS')) {
     $tlsPid    = static function () use ($tlsLinux, $tlsScript): int {              // the front's process (0: none)
         if ($tlsLinux) {
             foreach (glob('/proc/[0-9]*/cmdline') ?: [] as $f) {
-                if (array_intersect($tlsScript, explode("\0", (string)@file_get_contents($f))) !== []) {
+                $of = explode("\0", (string)@file_get_contents($f));
+                if (array_intersect($tlsScript, $of) !== [] && !in_array('--find', $of, true)) {
                     return (int)basename(dirname($f));
                 }
             }
@@ -11714,7 +11773,7 @@ if (here(!$wsWin, 'not on Windows: the service starts it on Linux and macOS')) {
         $o = (string)stream_get_contents($pp[1]);
         proc_close($p);
         foreach (explode("\n", $o) as $l) {
-            if (str_contains($l, $tlsScript[0]) || str_contains($l, $tlsScript[1])) {
+            if ((str_contains($l, $tlsScript[0]) || str_contains($l, $tlsScript[1])) && !str_contains($l, '--find')) {
                 return (int)trim($l);
             }
         }
@@ -12307,15 +12366,20 @@ if (here(!$wsWin, 'not on Windows: the service starts it on Linux and macOS')) {
 // off, open when it is on again, closed with gateway_tls => false; without a certificate that it can read, never open, the
 // file said to the log once however many times it tries. (The port 8443 of every address, one of this computer's own here,
 // and the server's folders, a test's. The busy port, taken once the service runs: it would hold it too, given it at its start)
-if (here(!$wsWin, 'not on Windows: the service starts it on Linux and macOS')) {
-    $scFree = $tlsFree();
-    $scBoot = (string)file_get_contents("$app/src/bootstrap.php");
-    mkdir("$app/src/own");
-    foreach (['RdGateway' => ['0.0.0.0:8443' => "127.0.0.1:$scFree", "'port' => 8443" => "'port' => $scFree", 'PORT_SAID = 30' => 'PORT_SAID = 1'],
-        'SiteCertificate' => ["string \$root = ''" => 'string $root = ' . var_export($scRoot, true)]] as $class => $with) {
+$scBoot  = (string)file_get_contents("$app/src/bootstrap.php");
+$scCopy  = static function (int $port, string $seek = '') use ($app, $scRoot, $scBoot): void {   // the copy so ($seek: what each search does first), or, with 0, as it was
+    foreach ($port === 0 ? [] : ['RdGateway' => ['0.0.0.0:8443' => "127.0.0.1:$port", "'port' => 8443" => "'port' => $port", 'PORT_SAID = 30' => 'PORT_SAID = 1'],
+        'SiteCertificate' => ["string \$root = ''" => 'string $root = ' . var_export($scRoot, true), "        \$s = ['root'" => "        $seek\n        \$s = ['root'"]] as $class => $with) {
+        is_dir("$app/src/own") || mkdir("$app/src/own");
         file_put_contents("$app/src/own/$class.php", strtr((string)file_get_contents(__DIR__ . "/../src/$class.php"), $with));
     }
-    file_put_contents("$app/src/bootstrap.php", str_replace("\nConfig::load(", "\nrequire __DIR__ . '/own/RdGateway.php';\nrequire __DIR__ . '/own/SiteCertificate.php';\nConfig::load(", $scBoot));
+    file_put_contents("$app/src/bootstrap.php", $port === 0 ? $scBoot
+        : str_replace("\nConfig::load(", "\nrequire __DIR__ . '/own/RdGateway.php';\nrequire __DIR__ . '/own/SiteCertificate.php';\nConfig::load(", $scBoot));
+    $port === 0 && MuDesk\Files::remove("$app/src/own");
+};
+if (here(!$wsWin, 'not on Windows: the service starts it on Linux and macOS')) {
+    $scFree = $tlsFree();
+    $scCopy($scFree);
     $scSite2  = $scMade('DNS:other.example.com', 90);
     $scTree   = $scOls($scVh) + [$scVhost => $scSsl('/srv/site.crt', '/srv/site.key'), '/srv/site.crt' => $scSite, '/srv/site.key' => $scP, '/srv/other.crt' => $scSite2, '/srv/other.key' => $scP];
     $scServed = static function () use ($scFree): string {                          // the certificate the port gives now ('': closed)
@@ -12343,7 +12407,7 @@ if (here(!$wsWin, 'not on Windows: the service starts it on Linux and macOS')) {
         || $tlsWait(static fn(): bool => $scState() === ['state' => 'busy', 'port' => $scFree], 10)];
     fclose($taken);
     $scRes['open'] = [$tlsWait($scGives($scSite), 15), $tlsWait(static fn(): bool => $scState() === ['state' => 'on', 'port' => $scFree, 'name' => 'app.example.com',
-        'until' => MuDesk\Certificate::read($scSite)['end']], 3)];
+        'until' => MuDesk\Certificate::read($scSite)['end'], 'trusted' => false], 3)];
     $scPid = $tlsPid();
     file_put_contents($scNote, "other.example.com\napp.example.com");
     $scRes['new_name'] = [$tlsWait($scGives($scSite2), 6), $tlsPid() === $scPid];
@@ -12363,17 +12427,118 @@ if (here(!$wsWin, 'not on Windows: the service starts it on Linux and macOS')) {
     $scRes['unread'] = $tlsWait(static fn(): bool => $scState() === ['state' => 'read', 'port' => $scFree], 10);
     sleep(4);
     $scRes['said_once'] = [$scServed(), substr_count((string)stream_get_contents($scPipes[2]), "MuDeskClient gateway: no certificate of none.example.com or other.example.com or app.example.com with its key found"
-        . " that the WebSocket service's user can read (docs/WEBSOCKET.md): cannot read $scRoot/srv/site.key, $scRoot/srv/other.crt\n")];
+        . " that the WebSocket service's user can read (docs/WEBSOCKET.md): cannot read $scRoot/srv/site.key, $scRoot/srv/other.crt (or it has a password)\n")];
     $wsEnd($scProc, $scPipes);
-    file_put_contents("$app/src/bootstrap.php", $scBoot);
-    array_map('unlink', glob("$app/src/own/*") ?: []);
-    rmdir("$app/src/own");
+    $scCopy(0);
     @unlink($scNote);
     @unlink($scSays);
     check('gateway\'s own port by itself: a busy one said, then open with the certificate of the web server\'s configuration; the site\'s new name with its own in the same process; closed with the gateway off or gateway_tls => false; no key it can read: never open, said once',
         $scRes, ['busy' => true, 'open' => [true, true], 'new_name' => [true, true], 'no_certificate_of_it' => [true, true], 'turned_off' => true, 'on_again' => true, 'false' => true,
             'unread' => true, 'said_once' => ['', 1]]);
 }
+
+// That process started here by hand (so on Windows too), on a port of 127.0.0.1. With gateway_tls written and a key that
+// has a password, or is another's: it ends at once and says so, to the administration too (before 1.6.0 was released, open,
+// and at the first connection it waited for the password for ever, also once the file was a good one); one put in its place
+// while it runs, said, and nobody kept waiting; a good one again, served, nothing restarted. Its clients that leave before
+// their TLS is over let go at once (before 1.6.0 was released, each held its place for HEAD_TIME: 40 of them, from an
+// address, kept its others out, and the process turned without pause meanwhile)
+$scGot  = [];
+$scSock = stream_socket_server('tcp://127.0.0.1:0');
+$scFree = (int)substr((string)strrchr((string)stream_socket_get_name($scSock, false), ':'), 1);
+fclose($scSock);
+$scKeep = is_file("$app/config.php") ? (string)file_get_contents("$app/config.php") : null;
+$scLog  = "$tmp/sc-tls.log";
+$scRun  = static function (array $conf, array $with = []) use ($app, $tmp, $scLog): array {   // [the process, its input]; $with: options for PHP
+    file_put_contents("$app/config.php", '<?php return ' . var_export($conf + ['data_dir' => "$tmp/data"], true) . ';');
+    $p = proc_open([PHP_BINARY, ...$with, "$app/tools/ws-tls.php"], [0 => ['pipe', 'r'], 1 => ['file', $scLog, 'w'], 2 => ['file', $scLog, 'a']], $pipes);
+    return [$p, $pipes[0]];
+};
+$scStop = static function (array $of) use ($scLog): string {                            // its log, once it ended
+    proc_terminate($of[0]);
+    fclose($of[1]);
+    proc_close($of[0]);
+    return (string)file_get_contents($scLog);
+};
+$scWait = static function (callable $until, float $secs): bool {
+    for ($end = microtime(true) + $secs; !($ok = (bool)$until()) && microtime(true) < $end; usleep(50000)) {
+    }
+    return $ok;
+};
+$scMeet = static function () use (&$scFree): array {                                    // [the certificate the port gives ('': none), the seconds it took]
+    $t = microtime(true);
+    $s = @stream_socket_client("tls://127.0.0.1:$scFree", $en, $es, 6, STREAM_CLIENT_CONNECT,
+        stream_context_create(['ssl' => ['verify_peer' => false, 'verify_peer_name' => false, 'capture_peer_cert' => true]]));
+    $c = $s !== false ? stream_context_get_params($s)['options']['ssl']['peer_certificate'] ?? null : null;   // (none: closed as it began, which PHP takes for open)
+    $s !== false && fclose($s);
+    return [$c === null ? '' : (string)openssl_x509_fingerprint($c, 'sha256'), microtime(true) - $t];
+};
+$scIs   = static fn(string $pem): string => (string)openssl_x509_fingerprint($pem, 'sha256');
+$scTold = static fn(): array => (array)json_decode((string)@file_get_contents($scSays), true);
+$scPem  = "$tmp/sc-own.pem";
+$scSet  = ['gateway_tls' => ['cert' => $scPem, 'listen' => "127.0.0.1:$scFree"]];
+MuDesk\Settings::save(['rdg_enabled' => true]);
+$scCopy($scFree);
+foreach (['password' => $scSite . $scEnc, 'another\'s' => $scSite . $scP2, 'no certificate' => "x\n"] as $n => $text) {
+    file_put_contents($scPem, $text);
+    $scProc     = $scRun($scSet);
+    $scEnded    = $scWait(static function () use ($scProc, &$scCode): bool {
+        $st     = proc_get_status($scProc[0]);
+        $scCode = $st['exitcode'];
+        return !$st['running'];
+    }, 15);
+    $scGot[$n]  = [$scEnded, $scCode, $scTold(), trim($scStop($scProc))];
+}
+$scSaid = [true, 1, ['state' => 'key', 'port' => $scFree],
+    "MuDeskClient gateway: the key in $scPem is not the one of the certificate in $scPem, or it has a password (it must have none)"];
+file_put_contents($scPem, $scSite . $scP);
+$scProc = $scRun($scSet);
+$scGot['good'] = $scWait(static fn(): bool => $scMeet()[0] === $scIs($scSite), 15);
+for ($i = 0; $i < 60 && $scMeet()[0] === $scIs($scSite); $i++) {                        // (each one leaves as soon as it is in, or before)
+}
+$scGot['leave'] = $i;
+file_put_contents($scPem, $scSite . $scEnc);
+$scBad  = $scMeet();
+$scGot['changed'] = [$scBad[0], $scBad[1] < 4, $scWait(static fn(): bool => ($scTold()['state'] ?? '') === 'key', 8)];
+file_put_contents($scPem, $scLate . $scP);
+$scGot['good again'] = [$scMeet()[0] === $scIs($scLate), $scWait(static fn(): bool => ($scTold()['until'] ?? 0) === MuDesk\Certificate::read($scLate)['end'], 8)];
+$scStop($scProc);
+check('gateway over HTTPS of its own: a key with a password, or another\'s: said, and it does not open; one that comes to have it: nobody waits, and it is said; a good one in its place served, nothing restarted; clients that leave as they come, more than one address may have, keep nobody out',
+    $scGot, ['password' => $scSaid, 'another\'s' => $scSaid, 'no certificate' => $scSaid, 'good' => true, 'leave' => 60, 'changed' => ['', true, true], 'good again' => [true, true]]);
+unlink($scPem);
+
+// By itself, on a server whose certificates take 2 s to look at: another process does it, and nobody waits meanwhile, when an
+// administrator comes by a name that has none (before 1.6.0 was released, all its tunnels stopped then, each time); that
+// name not looked for again as they come by one and the other; one that has its own, found, and the first one again. (With
+// a php.ini that names an extension that is not there: what PHP says of it as it starts, to the log, not before the paths)
+$scCopy($scFree, 'file_put_contents(' . var_export("$tmp/sc-seeks", true) . ', "x", FILE_APPEND); sleep(2);');
+$scPut($scPems(['app' => $scSite . $scP, 'other' => $scOther . $scP]));
+@unlink("$tmp/sc-seeks");
+file_put_contents($scNote, 'app.example.com');
+$scIni  = "$tmp/sc-php.ini";
+file_put_contents($scIni, (($f = php_ini_loaded_file()) !== false ? file_get_contents($f) : '') . "\n[PHP]\ndisplay_errors=1\ndisplay_startup_errors=1\nextension=no-such-one\n");
+$scProc = $scRun([], ['-c', $scIni]);
+$scGot  = ['open' => $scWait(static fn(): bool => $scMeet()[0] === $scIs($scSite), 20)];
+$scMost = 0.0;
+foreach (["192.0.2.5\napp.example.com", "app.example.com\n192.0.2.5", "192.0.2.5\napp.example.com", "app.example.com\n192.0.2.5", "192.0.2.5\napp.example.com"] as $i => $names) {
+    file_put_contents($scNote, $names);
+    for ($end = microtime(true) + ($i === 0 ? 4 : 1.2); microtime(true) < $end; usleep(100000)) {
+        [$c, $secs] = $scMeet();
+        $scMost     = max($scMost, $c === $scIs($scSite) ? $secs : 99.0);
+    }
+}
+$scGot += ['nobody waits' => $scMost < 1.5, 'looked for' => (int)@filesize("$tmp/sc-seeks")];
+file_put_contents($scNote, "other.example.com\napp.example.com\n192.0.2.5");
+$scGot['another name'] = $scWait(static fn(): bool => $scMeet()[0] === $scIs($scOther), 12);
+file_put_contents($scNote, "app.example.com\nother.example.com\n192.0.2.5");
+$scGot['the first again'] = $scWait(static fn(): bool => $scMeet()[0] === $scIs($scSite), 12);
+$scGot['said'] = [$scTold()['state'] ?? '', substr_count($scStop($scProc), 'MuDeskClient gateway: ')];
+$scCopy(0);
+$scKeep === null ? unlink("$app/config.php") : file_put_contents("$app/config.php", $scKeep);
+array_map(static fn(string $f): bool => @unlink($f), ["$tmp/sc-seeks", $scIni, $scLog, $scNote, $scSays]);
+MuDesk\Settings::save(['rdg_enabled' => false]);
+check('gateway\'s own port by itself: its certificate looked for by another process (2 s here), nobody waiting meanwhile; a name that has none, not again each time an administrator comes by it; one that has its own, found, and the first one again',
+    $scGot, ['open' => true, 'nobody waits' => true, 'looked for' => 2, 'another name' => true, 'the first again' => true, 'said' => ['on', 1]]);
 $scPut([]);
 
 // Remote Desktop Gateway (MS-TSGU over WebSocket) against a gateway played by tests/fixtures/rdg_server.php: signed in with

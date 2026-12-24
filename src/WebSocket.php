@@ -207,6 +207,30 @@ final class WebSocket
     }
 
     /**
+     * A program started with $spec (proc_open's) that holds none of this process's sockets and files, or false. PHP marks none
+     * of them to be closed when a program starts (only its own ends of proc_open's pipes): so that it does not hold the
+     * others' browsers and the listening port (a browser that left not let go, a service started again unable to listen), each
+     * of them is /dev/null in it (one handle for all, put at those numbers by proc_open). Before, a shell closed them, but
+     * Debian's sh cannot name a descriptor past 9: with a few connections open, none started at all. (They are listed in
+     * /proc/self/fd; macOS has no /proc: in /dev/fd. Before, none was found there. Windows gives a program no socket unasked)
+     */
+    public static function startBare(array $cmd, array $spec, ?array &$pipes): mixed
+    {
+        $null = PHP_OS_FAMILY === 'Windows' ? null : fopen('/dev/null', 'r');
+        $fds  = is_dir('/proc/self/fd') ? '/proc/self/fd' : '/dev/fd';
+        clearstatcache();
+        foreach ($null === null ? [] : (scandir($fds) ?: []) as $n) {
+            // (a pipe, by its kind: left, see above)
+            if (ctype_digit($n) && (int)$n > 2 && ((int)(@stat("$fds/$n")['mode'] ?? 0) & 0170000) !== 0010000) {
+                $spec[(int)$n] = $null;
+            }
+        }
+        $proc = proc_open($cmd, $spec, $pipes);
+        is_resource($null) && fclose($null);
+        return $proc;
+    }
+
+    /**
      * The bytes each connection of a process of $max may hold whatever the others do, past the $buffers (see buffers()) all of
      * them share: 72 KB, less where they would come to more than half as much again. Before, those whose client or browser took
      * nothing (of sessions running, ended or replaced by another) could fill what all share, and no other was read meanwhile.

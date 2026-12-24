@@ -12,7 +12,9 @@ namespace MuDesk;
  *
  * One is taken only when it is for the site's name and its key is its own, whatever the configuration says: another site's
  * certificate, or a key that is not its, is left out. One whose authority this server trusts goes before any other: Remote
- * Desktop clients take no other without asking, and a self-signed one, which often ends later, may be anybody's.
+ * Desktop clients take no other without asking, and a self-signed one, which often ends later, may be anybody's. Where the
+ * site has one of these, but its key cannot be read, none is taken either: a self-signed one of its name may be of another
+ * customer of this server.
  */
 final class SiteCertificate
 {
@@ -27,8 +29,8 @@ final class SiteCertificate
 
     /**
      * The files of the site's certificate and of its key ([certificate, key]; null: none), and those named that could not be
-     * read, this site's first. Of the certificates for the first of $names (a site's names, or its address) that has any: one
-     * of an authority trusted here, else any; of these, the one that ends last. $root, where the server's folders are, and
+     * read (a key with a password neither), this site's first. Of the certificates for the first of $names (a site's names,
+     * or its address) that has any: one of an authority trusted here, else any; of these, the one that ends last. $root, where the server's folders are, and
      * $trusted, the authorities' files instead of the system's: for the tests.
      *
      * @param string[] $names
@@ -48,7 +50,7 @@ final class SiteCertificate
         foreach (glob($root . self::LETS) ?: [] as $f) {
             $s['pairs'][] = [$f, [dirname($f) . '/privkey.pem']];
         }
-        [$best, $rank] = [null, []];
+        [$best, $rank, $shutOut] = [null, [], null];          // ($shutOut: which name a trusted one is for, its key not read)
         $shut = array_fill_keys(array_filter([$root . self::OLS . '/conf', $root . dirname(self::LETS, 2)], static fn(string $d): bool => @is_dir($d) && !@is_readable($d)), 0);
         foreach ($s['pairs'] as [$cert, $keys]) {
             $pem = self::pem($cert, $shut);
@@ -57,24 +59,47 @@ final class SiteCertificate
             if ($of === []) {
                 continue;
             }
-            $is = [-array_key_first($of), (int)(@openssl_x509_checkpurpose((string)$pem, X509_PURPOSE_SSL_SERVER, $trusted, $cert) === true), $x['end'] ?? 0];
-            if ($best !== null && $is <= $rank) {
+            $is = [-array_key_first($of), (int)self::trusted((string)$pem, $cert, $trusted), $x['end'] ?? 0];
+            if ($best !== null && $is <= $rank && !$is[1]) {
                 continue;
             }
+            [$mine, $closed] = [null, false];
             foreach ($keys as $key) {
                 $own = $key === $cert ? $pem : self::pem($key, $shut);
-                if ($own !== null && @openssl_x509_check_private_key((string)$pem, $own)) {
-                    [$best, $rank] = [[$cert, $key], $is];
+                if ($own !== null && self::pair((string)$pem, $own)) {
+                    $mine = $key;
                     break;
                 }
-                isset($shut[$key]) && $shut[$key] = 2;           // (this site's own key: the first one to say)
+                if (isset($shut[$key]) || str_contains((string)$own, 'ENCRYPTED')) {
+                    [$shut[$key], $closed] = [2, true];          // (this site's own key: the first one to say)
+                }
             }
+            if ($mine === null) {
+                $shutOut = $closed && $is[1] ? max($shutOut ?? $is[0], $is[0]) : $shutOut;
+            } elseif ($best === null || $is > $rank) {
+                [$best, $rank] = [[$cert, $mine], $is];
+            }
+        }
+        if ($shutOut !== null && $best !== null && !$rank[1] && $shutOut >= $rank[0]) {
+            $best = null;
         }
         foreach ($shut as $f => $n) {
             $shut[$f] = $n + (int)(str_replace($names, '', $f) !== $f);
         }
         arsort($shut);
         return [$best, array_keys($shut)];
+    }
+
+    /** Whether the certificate $cert and the key $key (their files' text) are a pair, and that key opens without a password. */
+    public static function pair(string $cert, string $key): bool
+    {
+        return @openssl_x509_check_private_key($cert, [$key, '']);
+    }
+
+    /** Whether an authority that this server trusts (or of $trusted's files) gave a site the certificate $pem, of the file $file. */
+    public static function trusted(string $pem, string $file, array $trusted = []): bool
+    {
+        return @openssl_x509_checkpurpose($pem, X509_PURPOSE_SSL_SERVER, $trusted, $file) === true;
     }
 
     /** Whether $file is a file as such (or a link to one: Let's Encrypt's are; no device or pipe) of 1 to $max bytes. */

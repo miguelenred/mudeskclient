@@ -18,7 +18,8 @@ declare(strict_types=1);
  * released, it went as it came: its own X-Forwarded-For believed, any path of the service reached).
  * A process of its own that never copies itself: a TLS connection's state lives in one process only (a copy that closed
  * it would send the client its end; the service copies itself for its sessions and tunnels). The certificate's files are
- * read at each connection: a renewed certificate is used from the next one on, with nothing restarted.
+ * read at each connection: a renewed certificate is used from the next one on, with nothing restarted. One found by itself
+ * is looked for again, when it must be, by another process (this file with --find), never by the one that relays.
  */
 use MuDesk\{Certificate, Config, Http, RdGateway, Sessions, SiteCertificate, WebSocket};
 
@@ -42,6 +43,10 @@ define('OWN', WebSocket::own(BUFFERS, MAX_CONNS));
 
 $tls   = RdGateway::tls();
 $found = $tls !== null && $tls['cert'] === '';      // (by itself, with LiteSpeed: the site's certificate looked for)
+if (in_array('--find', $argv ?? [], true)) {        // (the files of the site's certificate and of its key, if any: see $say)
+    echo implode("\0", $found ? SiteCertificate::find(RdGateway::siteNames())[0] ?? [] : []);
+    exit;
+}
 if ($tls === null) {
     fwrite(STDERR, "MuDeskClient gateway: no gateway_tls in config.php (or not whole: 'cert', and 'listen' an address and port)\n");
     exit(1);
@@ -60,7 +65,7 @@ if ($found) {
     [$pair, $shut] = SiteCertificate::find($names);
     if ($pair === null) {
         $cannot($shut !== [] ? 'read' : 'none', 'no certificate of ' . implode(' or ', $names) . " with its key found that the WebSocket service's user can read (docs/WEBSOCKET.md)"
-            . ($shut !== [] ? ': cannot read ' . implode(', ', array_slice($shut, 0, 3)) : ''));
+            . ($shut !== [] ? ': cannot read ' . implode(', ', array_slice($shut, 0, 3)) . ' (or it has a password)' : ''));
     }
     [$tls['cert'], $tls['key']] = $pair;
 }
@@ -69,6 +74,20 @@ foreach (array_unique([$tls['cert'], $tls['key']]) as $f) {
         $cannot('read', "cannot read $f (gateway_tls; the WebSocket service's user must be able to read it)");
     }
 }
+/**
+ * What its certificate says (Certificate::read), whether its key is its own and opens without a password ('key': each
+ * connection would fail) and whether this server trusts it ('trusted'), worked out again when their files change, and every
+ * hour: read as text, then once each time that it is looked at (PORT_SAID)
+ */
+$cert = static function () use (&$tls): array {
+    static $was = ['', []];
+    $text = array_map(static fn(string $f): string => (string)@file_get_contents($f, false, null, 0, 1 << 20), [$tls['cert'], $tls['key']]);
+    $now  = hash('sha256', implode("\0", [$tls['cert'], intdiv(time(), 3600), ...$text]));
+    if ($was[0] !== $now) {
+        $was = [$now, ['key' => SiteCertificate::pair(...$text), 'trusted' => SiteCertificate::trusted($text[0], $tls['cert'])] + Certificate::read($text[0])];
+    }
+    return $was[1];
+};
 // the service on this computer: where it listens on every address, its loopback one (its X-Forwarded-For is believed only
 // from this computer: see WebSocket::server)
 $ws   = (string)(Config::get('websocket_listen') ?: '127.0.0.1:8091');
@@ -77,9 +96,13 @@ if (!preg_match('/^(?:127\.\d{1,3}\.\d{1,3}\.\d{1,3}|\[::1\]):\d{1,5}$/D', $back
     fwrite(STDERR, "MuDeskClient gateway: websocket_listen ($ws) is not on this computer's loopback or every address: the service would not believe the clients' addresses\n");
     exit(1);
 }
+if (!$cert()['key']) {
+    $cannot('key', "the key in {$tls['key']} is not the one of the certificate in {$tls['cert']}, or it has a password (it must have none)");
+}
 $ctx = stream_context_create([
     'socket' => ['tcp_nodelay' => true, 'backlog' => 128],
     'ssl'    => ['local_cert' => $tls['cert'], 'local_pk' => $tls['key'], 'verify_peer' => false, 'disable_compression' => true,
+                 'passphrase' => '',            // (none asked for on a terminal, for ever, if the key comes to have one)
                  'honor_cipher_order' => true, 'ciphers' => 'HIGH:!aNULL:!MD5', 'reneg_limit' => 0],
 ]);
 $srv = @stream_socket_server('tcp://' . $tls['listen'], $en, $es, STREAM_SERVER_BIND | STREAM_SERVER_LISTEN, $ctx);
@@ -91,30 +114,60 @@ fwrite(STDERR, "MuDeskClient gateway: HTTPS on {$tls['listen']}, to the WebSocke
 
 /**
  * Every PORT_SAID seconds: the port is open, and with which certificate, said to the administration (RdGateway::port). One
- * found by itself is looked for again, for the next connections, when the site has a new name that it is not for, and, every
- * hour at most, when it is no longer there or ended (one renewed in its place is read at each connection)
+ * found by itself is looked for again when the site's last name is not one of its, or when it is no longer there or ended (one
+ * renewed in its place is read at each connection): what was not found, not again within the hour. It is another process's
+ * work ($seek: it, its output and the name looked for), since a server with thousands of sites takes seconds to look at:
+ * before 1.6.0 was released, no tunnel's byte went meanwhile, each time an administrator came by another name.
  */
-$say = static function () use (&$tls, $found, $ctx): void {
-    static $looked = [0, null];
-    $read  = static fn(): array => Certificate::read((string)@file_get_contents($tls['cert'], false, null, 0, 1 << 20));
-    $x     = $read();
-    $names = $found ? RdGateway::siteNames() : [];
-    if ($names !== [] && (($looked[1] ?? $names) !== $names && !Certificate::covers($x, $names[0]) || ($x['end'] ?? 0) < time() && time() - $looked[0] > 3600)) {
-        $looked[0] = time();
-        [$pair] = SiteCertificate::find($names);
-        if ($pair !== null) {
-            [$tls['cert'], $tls['key']] = $pair;
-            stream_context_set_option($ctx, ['ssl' => ['local_cert' => $pair[0], 'local_pk' => $pair[1]]]);
-            $x = $read();
+[$seek, $sought] = [null, []];
+foreach ($found ? $names : [] as $n) {               // (looked for already, as it started: those before the one it has)
+    if (Certificate::covers($cert(), $n)) {
+        break;
+    }
+    $sought[$n] = time();
+}
+$say = static function () use ($cert, &$tls, $found, &$seek, &$sought): void {
+    $x      = $cert();
+    $names  = $found ? RdGateway::siteNames() : [];
+    $sought = array_intersect_key($sought, array_flip([...$names, '']));
+    $for    = $names === [] ? null : (($x['end'] ?? 0) < time() ? '' : (Certificate::covers($x, $names[0]) ? null : $names[0]));
+    if ($for !== null && $seek === null && time() - ($sought[$for] ?? 0) > 3600) {
+        $sought[$for] = time();
+        $ini  = php_ini_loaded_file();
+        // (what PHP says as it starts, an extension loaded twice say, to the log: never before what it answers)
+        $proc = WebSocket::startBare([PHP_BINARY, ...($ini !== false ? ['-c', $ini] : []), '-d', 'display_errors=stderr', __FILE__, '--find'], [0 => ['pipe', 'r'], 1 => ['pipe', 'w'], 2 => STDERR], $pipes);
+        if (is_resource($proc)) {
+            $seek = [$proc, $pipes[1], $for];
         }
     }
-    $looked[1] = $names;
     $of = array_filter($names, static fn(string $n): bool => Certificate::covers($x, $n)) ?: [Certificate::name($x) ?: Certificate::sites($x)[0] ?? ''];
-    RdGateway::portSays(['state' => 'on', 'port' => $tls['port'], 'name' => reset($of), 'until' => $x['end'] ?? null]);
+    RdGateway::portSays(['state' => $x['key'] ? 'on' : (is_readable($tls['cert']) && is_readable($tls['key']) ? 'key' : 'read'), 'port' => $tls['port']]
+        + ($x['key'] ? ['name' => reset($of), 'until' => $x['end'] ?? null, 'trusted' => $x['trusted']] : []));
+};
+/** (each turn) The process that looks for a certificate, once it ended: what it found, for the next connections */
+$seen = static function () use ($cert, &$tls, &$seek, &$sought, $ctx, $say): void {
+    if (proc_get_status($seek[0])['running']) {
+        return;
+    }
+    [$pair, $for] = [explode("\0", (string)stream_get_contents($seek[1])), $seek[2]];   // (two paths: a pipe holds them)
+    fclose($seek[1]);
+    $seek = null;
+    if (count($pair) === 2) {
+        [$tls['cert'], $tls['key']] = $pair;
+        stream_context_set_option($ctx, ['ssl' => ['local_cert' => $pair[0], 'local_pk' => $pair[1]]]);
+        $x = $cert();
+        if (($x['end'] ?? 0) >= time() && ($for === '' || Certificate::covers($x, $for))) {
+            unset($sought[$for]);                     // (found: the name before it may be looked for again)
+        }
+    }
+    $say();
 };
 $say();
 $saidAt = microtime(true);
-register_shutdown_function(static fn() => RdGateway::portSays(null));
+register_shutdown_function(static function () use (&$seek): void {
+    $seek !== null && proc_terminate($seek[0], 9);
+    RdGateway::portSays(null);
+});
 
 $stop = false;
 if (function_exists('pcntl_async_signals')) {
@@ -265,6 +318,7 @@ while (!$stop || $conns !== []) {
         $say();
         $saidAt = $now;
     }
+    $seek !== null && $seen();
     // (full: its port not looked at, the next ones left waiting there; looked at and not taken, each turn would be one
     // without pause, the CPU at 100 % for as long as they waited)
     $r    = $stop || (count($conns) >= MAX_CONNS && leaving($conns) === null) ? [] : [$srv];
@@ -338,7 +392,9 @@ while (!$stop || $conns !== []) {
         $room = ($may[$id] ?? false) ? max(BUFFERS - $total, OWN - strlen($c['toB']) - strlen($c['toC']) - strlen($c['buf'])) : 0;
         if ($c['st'] === 'shake' && isset($rs[get_resource_id($c['c'])])) {
             $ok = @stream_socket_enable_crypto($c['c'], true, STREAM_CRYPTO_METHOD_TLSv1_2_SERVER | STREAM_CRYPTO_METHOD_TLSv1_3_SERVER);
-            if ($ok === false) {
+            if ($ok === false || ($ok === 0 && feof($c['c']))) {
+                // (its client left meanwhile: PHP says that it waits for more, and select() that there is something to
+                // read; before 1.6.0 was released, so for HEAD_TIME, its place taken and this loop turning without pause)
                 drop($c);
             } elseif ($ok === true) {
                 $c['st'] = 'head';

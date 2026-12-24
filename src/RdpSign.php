@@ -149,55 +149,68 @@ final class RdpSign
     private const ITERATIONS_MAX = 2000000;
 
     /**
+     * The DER element of $s at $at: [its tag, where its value starts, its length], null when it does not end within $to.
+     *
+     * @return ?array{int, int, int}
+     */
+    private static function tlv(string $s, int $at, int $to): ?array
+    {
+        if ($at + 2 > $to) {
+            return null;
+        }
+        [$tag, $len, $p] = [ord($s[$at]), ord($s[$at + 1]), $at + 2];
+        if ($len & 0x80) {
+            $n = $len & 0x7F;
+            if ($n < 1 || $n > 4 || $p + $n > $to) {
+                return null;                           // (an indefinite length, or too long: not read)
+            }
+            $len = (int)hexdec(bin2hex(substr($s, $p, $n)));
+            $p  += $n;
+        }
+        return $p + $len <= $to ? [$tag, $p, $len] : null;
+    }
+
+    /** Where the element two after the one of $der at $at starts, null when those two are not whole. */
+    private static function pastTwo(string $der, int $at): ?int
+    {
+        for ($i = 0; $i < 2; $i++) {
+            $e = self::tlv($der, $at, strlen($der));
+            if ($e === null) {
+                return null;
+            }
+            $at = $e[1] + $e[2];
+        }
+        return $at;
+    }
+
+    /**
      * The rounds a PKCS#12 file ($der) asks for its integrity check (its MacData's iterations; 1 when it does not say), null
      * when that cannot be read (not DER of that shape: OpenSSL then says what it is). OpenSSL makes them all before it can
      * refuse a wrong password: a file asking for 2^31 of them held a PHP for minutes.
      */
     public static function macIterations(string $der): ?int
     {
-        $tlv = static function (string $s, int $at): ?array {   // [tag, start of the value, its length] of the element at $at
-            if ($at + 2 > strlen($s)) {
-                return null;
-            }
-            [$tag, $len, $p] = [ord($s[$at]), ord($s[$at + 1]), $at + 2];
-            if ($len & 0x80) {
-                $n = $len & 0x7F;
-                if ($n < 1 || $n > 4 || $p + $n > strlen($s)) {
-                    return null;                       // (an indefinite length, or too long: not read)
-                }
-                $len = (int)hexdec(bin2hex(substr($s, $p, $n)));
-                $p  += $n;
-            }
-            return $p + $len <= strlen($s) ? [$tag, $p, $len] : null;
-        };
-        $pfx = $tlv($der, 0);
+        $size = strlen($der);
+        $pfx  = self::tlv($der, 0, $size);
         if ($pfx === null || $pfx[0] !== 0x30) {
             return null;
         }
-        $at = $pfx[1];
-        for ($i = 0; $i < 2; $i++) {                  // version, authSafe
-            $e = $tlv($der, $at);
-            if ($e === null) {
-                return null;
-            }
-            $at = $e[1] + $e[2];
+        $at = self::pastTwo($der, $pfx[1]);           // version, authSafe
+        if ($at === null) {
+            return null;
         }
-        $mac = $at < $pfx[1] + $pfx[2] ? $tlv($der, $at) : null;
+        $mac = $at < $pfx[1] + $pfx[2] ? self::tlv($der, $at, $size) : null;
         if ($mac === null || $mac[0] !== 0x30) {
             return $mac === null && $at === $pfx[1] + $pfx[2] ? 1 : null;
         }
-        $at = $mac[1];
-        for ($i = 0; $i < 2; $i++) {                  // mac (DigestInfo), macSalt
-            $e = $tlv($der, $at);
-            if ($e === null) {
-                return null;
-            }
-            $at = $e[1] + $e[2];
+        $at = self::pastTwo($der, $mac[1]);           // mac (DigestInfo), macSalt
+        if ($at === null) {
+            return null;
         }
         if ($at >= $mac[1] + $mac[2]) {
             return 1;
         }
-        $it = $tlv($der, $at);
+        $it = self::tlv($der, $at, $size);
         // (more than 4 bytes: past what any tool makes, and past what an int of PHP holds when it is 8)
         return $it !== null && $it[0] === 0x02 && $it[2] >= 1 && $it[2] <= 8 ? ($it[2] > 4 ? PHP_INT_MAX : (int)hexdec(bin2hex(substr($der, $it[1], $it[2])))) : null;
     }
@@ -213,24 +226,9 @@ final class RdpSign
     {
         $max  = 0;
         $seen = 0;
-        $tlv  = static function (string $s, int $at, int $to): ?array {   // [tag, start of the value, its length], within $to
-            if ($at + 2 > $to) {
-                return null;
-            }
-            [$tag, $len, $p] = [ord($s[$at]), ord($s[$at + 1]), $at + 2];
-            if ($len & 0x80) {
-                $n = $len & 0x7F;
-                if ($n < 1 || $n > 4 || $p + $n > $to) {
-                    return null;
-                }
-                $len = (int)hexdec(bin2hex(substr($s, $p, $n)));
-                $p  += $n;
-            }
-            return $p + $len <= $to ? [$tag, $p, $len] : null;
-        };
-        $whole = static function (string $s, int $from, int $to) use ($tlv): bool {   // elements that end exactly at $to
+        $whole = static function (string $s, int $from, int $to): bool {   // elements that end exactly at $to
             for ($at = $from, $n = 0; $at < $to && $n < 4096; $n++) {
-                $e = $tlv($s, $at, $to);
+                $e = self::tlv($s, $at, $to);
                 if ($e === null) {
                     return false;
                 }
@@ -238,14 +236,14 @@ final class RdpSign
             }
             return $at === $to;
         };
-        $walk = static function (string $s, int $from, int $to, int $depth) use (&$walk, $tlv, $whole, &$max, &$seen): void {
+        $walk = static function (string $s, int $from, int $to, int $depth) use (&$walk, $whole, &$max, &$seen): void {
             for ($at = $from; $at < $to && $seen++ < 20000;) {
-                $e = $tlv($s, $at, $to);
+                $e = self::tlv($s, $at, $to);
                 if ($e === null) {
                     return;
                 }
                 [$tag, $p, $len] = $e;
-                if ($tag === 0x30 && ($a = $tlv($s, $p, $p + $len)) !== null && $a[0] === 0x04 && ($b = $tlv($s, $a[1] + $a[2], $p + $len)) !== null
+                if ($tag === 0x30 && ($a = self::tlv($s, $p, $p + $len)) !== null && $a[0] === 0x04 && ($b = self::tlv($s, $a[1] + $a[2], $p + $len)) !== null
                     && $b[0] === 0x02 && $b[2] >= 1) {
                     $max = max($max, $b[2] > 4 ? PHP_INT_MAX : (int)hexdec(bin2hex(substr($s, $b[1], $b[2]))));
                 }

@@ -225,25 +225,13 @@ function listenOn(string $at, bool $share, ?string &$es = null): mixed
 
 /**
  * (Windows) A listening socket on a port of this computer of this service's own (a --shard's, its sessions' way back), not
- * blocking, or false (why: $es). PHP for Windows binds every listening socket with SO_REUSEADDR, which lets a process of
- * another account of this computer bind the same port and be given some of its connections: with PHP's sockets extension
- * it is bound exclusively (SO_EXCLUSIVEADDRUSE); without it, as PHP binds it (the installer says so).
+ * blocking, or false (why: $es). With PHP's sockets extension no other process can bind it (Sessions::listenLocal); without
+ * it, as PHP binds it (the installer says so).
  */
 function listenHere(?string &$es = null): mixed
 {
-    static $kept = [];                                // (the extension's sockets, alive as long as their streams)
     if (WINDOWS && extension_loaded('sockets')) {
-        $s = @socket_create(AF_INET, SOCK_STREAM, SOL_TCP);
-        // (SO_EXCLUSIVEADDRUSE is ~SO_REUSEADDR: -5; the extension has no name for it)
-        if ($s !== false && @socket_set_option($s, SOL_SOCKET, -5, 1) && @socket_bind($s, '127.0.0.1', 0) && @socket_listen($s, 512)) {
-            @socket_set_option($s, SOL_TCP, TCP_NODELAY, 1);   // (Windows: the connections it accepts take it)
-            $kept[] = $s;
-            $l      = socket_export_stream($s);
-            stream_set_blocking($l, false);
-            return $l;
-        }
-        $es = $s !== false ? socket_strerror(socket_last_error($s)) : 'no socket';
-        return false;
+        return Sessions::listenLocal(512, true, $es) ?? false;
     }
     $l = @stream_socket_server('tcp://127.0.0.1:0', $en, $es, STREAM_SERVER_BIND | STREAM_SERVER_LISTEN,
         stream_context_create(['socket' => ['backlog' => 512, 'tcp_nodelay' => true]]));

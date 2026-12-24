@@ -70,17 +70,20 @@ final class Sessions
      * (Windows) a listening socket on 127.0.0.1 whose port is its own, not blocking; null without PHP's sockets extension.
      * Bound with SO_EXCLUSIVEADDRUSE: PHP's own binds (stream_socket_server) set SO_REUSEADDR, which on Windows lets another
      * socket bind the same port, another account's too, and that one then got some of the connections and what they carried
-     * (a session's secret, its input). Accepted connections take Nagle's delay off when $noDelay. The stream lives on its own
-     * (the extension's socket only refers to it): closed when closed or no longer referred to. Before, its socket kept here as
-     * well, for good: a session dropped without close() went on listening, and its port was taken for a running session.
+     * (a session's secret, its input). Accepted connections take Nagle's delay off when $noDelay. $es: why there is none. The
+     * stream lives on its own (the extension's socket only refers to it): closed when closed or no longer referred to. Before,
+     * its socket kept here as well, for good: a session dropped without close() went on listening, and its port was taken for
+     * a running session.
      */
-    public static function listenLocal(bool $noDelay = false): mixed
+    public static function listenLocal(int $backlog = 128, bool $noDelay = false, ?string &$es = null): mixed
     {
+        $es = 'no socket';
         if (!function_exists('socket_export_stream') || ($s = @socket_create(AF_INET, SOCK_STREAM, SOL_TCP)) === false) {
             return null;
         }
         // (SO_EXCLUSIVEADDRUSE is ~SO_REUSEADDR: -5; the extension has no name for it)
-        if (!@socket_set_option($s, SOL_SOCKET, -5, 1) || !@socket_bind($s, '127.0.0.1', 0) || !@socket_listen($s, 128)) {
+        if (!@socket_set_option($s, SOL_SOCKET, -5, 1) || !@socket_bind($s, '127.0.0.1', 0) || !@socket_listen($s, $backlog)) {
+            $es = socket_strerror(socket_last_error($s));
             socket_close($s);
             return null;
         }

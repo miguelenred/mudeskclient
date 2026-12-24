@@ -2346,10 +2346,10 @@ $all[$i] = 'last';
 fclose($fh);
 $back = new ReflectionMethod(MuDesk\Audit::class, 'backwards');
 check('audit: read backwards in blocks, the same numbered lines', iterator_to_array($back->invoke(null, $bw), true) === array_reverse($all, true), true);
-// the lines counted in blocks (a pass through every line took 40 % of a search): as many as lines() gives, with empty
+// the lines counted in blocks (a pass through every line took 40 % of a search): as many as sealed() gives, with empty
 // lines, lines of only CRs, a first line that is empty, no newline at the end and blocks of 1 MB cut anywhere
 $cnt   = new ReflectionMethod(MuDesk\Audit::class, 'count');
-$lns   = new ReflectionMethod(MuDesk\Audit::class, 'lines');
+$lns   = new ReflectionMethod(MuDesk\Audit::class, 'sealed');
 $cases = [$bw, "\nA\n\r\n\r\r\nB\r\n\n" . 'C', "\r\nx", '', "\n\n", 'solo', str_repeat('y', 1048575) . "\n\nz\n", str_repeat('y', 1048576) . "\n\r\nz",
     str_repeat("ab\n", 400000) . "\n"];
 $counts = [];
@@ -2363,7 +2363,7 @@ foreach ($cases as $i => $c) {
         unlink($f);
     }
 }
-check('audit: lines counted in blocks as lines() gives them', array_map(static fn($c) => $c[0] === $c[1], $counts), array_fill(0, count($cases), true));
+check('audit: lines counted in blocks as the check of the log numbers them', array_map(static fn($c) => $c[0] === $c[1], $counts), array_fill(0, count($cases), true));
 unlink($bw);
 mkdir("$tmp/big/data/audit", 0700, true);
 file_put_contents("$tmp/big/config.php", '<?php return ["data_dir" => ' . var_export("$tmp/big/data", true) . '];');
@@ -2473,6 +2473,55 @@ check('file manager: moved and renamed; never into itself, over something or out
 $seD = "$tmp/same";
 @mkdir($seD);
 file_put_contents("$seD/uno.txt", 'x');
+// ... and the log with it checked, its MAC made in pieces: right as it is, changed when a byte of it is (before, out of memory
+// where PHP has 128 MB). Those around the size of a piece too, whatever is cut by its edge
+unlink("$tmp/big/data/audit/" . date('Y-m-d') . '.jsonl');
+file_put_contents("$tmp/big/line.php", <<<'PHP'
+    <?php
+    require $argv[1];
+    MuDesk\Config::load($argv[2]);
+    MuDesk\Audit::log('login_ok', [], 'bob', true);
+    $f   = MuDesk\Config::dir('audit') . '/' . date('Y-m-d') . '.jsonl';
+    $p   = substr(rtrim(file_get_contents($f)), -34, 32);
+    $h   = fopen($f, 'ab');
+    $big = static function (int $pieces, int $size) use (&$p, $h): void {
+        $ctx = hash_init('sha256', HASH_HMAC, MuDesk\Crypto::appKey());
+        $put = static function (string $s) use ($h, $ctx): void {
+            fwrite($h, $s);
+            hash_update($ctx, $s);
+        };
+        $put('{"event":"clip_files_download","files":["x');
+        for ($i = 0; $i < $pieces; $i++) {
+            $put(str_repeat('y', $size));
+        }
+        $put('"],"p":"' . $p . '"');
+        hash_update($ctx, '}');
+        fwrite($h, ',"h":"' . ($p = substr(hash_final($ctx), 0, 32)) . "\"}\n");
+    };
+    $big(40, 1 << 20);
+    $big(1, 131071 - 120);
+    for ($i = 0; $i < 260; $i++) {                    // (from a line shorter than a piece to one with its end cut anywhere by it)
+        $big(1, 131071 - 240 + $i);
+    }
+    fclose($h);
+    (new ReflectionMethod(MuDesk\Audit::class, 'putLast'))->invoke(null, dirname($f), $p, '');
+    MuDesk\Audit::log('login_ok', [], 'bob', true);
+    gc_mem_caches();
+    ini_set('memory_limit', '64M');
+    $v  = MuDesk\Audit::verify();
+    $h  = fopen($f, 'r+b');
+    fseek($h, 20 << 20);
+    fwrite($h, 'z');
+    fclose($h);
+    $v2 = MuDesk\Audit::verify();
+    echo json_encode([$v['ok'], $v['lines'], $v['problems'], array_map(static fn($p) => array_slice($p, 1), $v2['problems'])]);
+    PHP);
+$proc = proc_open([PHP_BINARY, '-d', 'memory_limit=512M', "$tmp/big/line.php", __DIR__ . '/../src/bootstrap.php', "$tmp/big/config.php"], [1 => ['pipe', 'w'], 2 => ['pipe', 'w']], $pipes);
+$bigOut = [json_decode((string)stream_get_contents($pipes[1]), true), (string)preg_replace('/\s+/', ' ', trim((string)stream_get_contents($pipes[2])))];
+fclose($pipes[1]);
+fclose($pipes[2]);
+proc_close($proc);
+check('audit: a log with a line of 40 MB, and others cut anywhere by the pieces they are read in, checked in little memory', $bigOut, [[true, 264, [], [[2, 'changed']]], '']);
 file_put_contents("$seD/dos.txt", 'y');
 $seLink = @link("$seD/dos.txt", "$seD/cuatro.txt");
 $seCi   = is_file("$seD/UNO.TXT");

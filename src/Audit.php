@@ -192,25 +192,41 @@ final class Audit
         return $h;
     }
 
-    /** Non-empty lines of a day file as number (from 1) => line, up to $size bytes (all with -1), one at a time. */
-    private static function lines(string $file, int $size = -1): \Generator
+    /**
+     * Non-empty lines of a day file, one at a time, up to $size bytes (all with -1), as what verify() asks of each: its number
+     * (from 1) => its "p", its "h" and whether that is its MAC, or null when it is no line of the chain. One longer than two of
+     * LINE_MAX is read and hashed in pieces of that: before, whole, three times over in memory, and one of 40 MB (as 1.5.0
+     * could write: see fit()) stopped the check where PHP has 128 MB.
+     */
+    private static function sealed(string $file, int $size = -1): \Generator
     {
         $h = self::open($file);
         if ($h === false) {
             return;
         }
-        $n = 0;
-        while (($size < 0 || ftell($h) < $size) && ($l = fgets($h)) !== false) {
+        $n   = 0;
+        $max = 2 * self::LINE_MAX;
+        while (($size < 0 || ftell($h) < $size) && ($l = fgets($h, $max)) !== false) {
+            $ctx = null;
+            while (strlen($l) === $max - 1 && $l[-1] !== "\n" && ($more = fgets($h, $max - 128)) !== false) {
+                $ctx ??= hash_init('sha256', HASH_HMAC, Crypto::appKey());
+                hash_update($ctx, substr($l, 0, -128));       // (its end, where "p" and "h" are, goes with the next piece)
+                $l = substr($l, -128) . $more;
+            }
             $l = rtrim($l, "\r\n");
-            if ($l !== '') {
-                yield ++$n => $l;
+            if ($l === '' && $ctx === null) {
+                continue;
+            }
+            if (!preg_match(self::CHAINED, $l, $m)) {
+                yield ++$n => null;
+                continue;
             }
         }
         fclose($h);
     }
 
     /**
-     * The same, last first, read from the end in blocks of 1 MB: a day of hundreds of MB no longer goes into memory (it
+     * Those lines whole, last first, read from the end in blocks of 1 MB: a day of hundreds of MB no longer goes into memory (it
      * stopped sign-ins). $numbered: the line numbers too (one more pass to count them). $longest: a longer line is passed
      * over without being put together in memory (see sinceLogin).
      */
@@ -276,6 +292,8 @@ final class Audit
         fclose($h);
         return $n + preg_match('/[^\r\n]/', $tail);
     }
+            $ctx === null || hash_update($ctx, $m[1] . '}');
+            yield ++$n => [$m[2], $m[3], hash_equals($ctx === null ? self::mac($m[1] . '}') : substr(hash_final($ctx), 0, 32), $m[3])];
 
     /** Changed fields between two records, as {field: [old, new]}; secret fields only say that they changed. */
     public static function changes(array $old, array $new, array $secret = []): array
@@ -794,11 +812,11 @@ final class Audit
         };
         foreach ($days as $i => $d) {
             // a line at a time; the newest day up to $size (the line numbers are the same as search())
-            foreach (self::lines("$dir/$d.jsonl", $i < count($days) - 1 ? -1 : $size) as $num => $l) {
+            foreach (self::sealed("$dir/$d.jsonl", $i < count($days) - 1 ? -1 : $size) as $num => $line) {
                 $n = $num - 1;
                 $lines++;
                 $end = [$d, $n + 2];
-                if (!preg_match(self::CHAINED, $l, $m)) {
+                if ($line === null) {
                     if ($prev === null && $plain < $legacy) {   // lines of earlier versions, written before the chain existed
                         $plain++;
                     } else {
@@ -807,15 +825,16 @@ final class Audit
                     }
                     continue;
                 }
-                if (!hash_equals(self::mac($m[1] . '}'), $m[3])) {
+                [$p, $h, $good] = $line;
+                if (!$good) {
                     $add([$d, $n + 1, 'changed']);
-                } elseif ($prev !== null && $m[2] !== $prev) {     // (the first kept line: see below)
+                } elseif ($prev !== null && $p !== $prev) {        // (the first kept line: see below)
                     $add([$d, $n + 1, 'missing_before']);
                 }
-                $start ??= [$d, $n + 1, $m[2]];
-                $head = $head === $m[3] ? null : $head;         // (still there: a purge cut off half way, nothing missing)
-                $prev = $m[3];
-                $seen ??= $m[3] === $last ? true : null;
+                $start ??= [$d, $n + 1, $p];
+                $head = $head === $h ? null : $head;            // (still there: a purge cut off half way, nothing missing)
+                $prev = $h;
+                $seen ??= $h === $last ? true : null;
             }
         }
         // the first line kept follows the last one purged (or none: the chain started there). Before, any line could be

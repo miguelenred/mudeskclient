@@ -44,6 +44,9 @@ export function audioFrames({ tag, ch, bits, align }, n) {
   return align > 4 * ch && (align - 4 * ch) % (4 * ch) === 0 ? Math.floor(n / align) * (((align - 4 * ch) * 2) / ch + 1) : 0;
 }
 
+/** Whether a sound format is one the page plays: 1 or 2 channels, 8 to 192 kHz. */
+export const playable = (fmt) => !!fmt && fmt.ch >= 1 && fmt.ch <= 2 && fmt.rate >= 8000 && fmt.rate <= 192000;
+
 /** Decodes one audio chunk. fmt: {tag, ch, rate, bits, align}. Returns one Float32Array per channel. */
 export function decodeAudio(fmt, u8) {
   const ch = fmt.ch, frames = audioFrames(fmt, u8.length);
@@ -179,7 +182,7 @@ export class AudioPlayer {
     }
     const fmt = this.formats[d[1] | (d[2] << 8)];
     // the gateway only takes formats the page plays (1-2 channels, 8-192 kHz); a chunk of any other is dropped, never thrown
-    if (!fmt || !(fmt.ch >= 1 && fmt.ch <= 2) || !(fmt.rate >= 8000 && fmt.rate <= 192000)) return;
+    if (!playable(fmt)) return;
     this.#play(fmt, d.subarray(3), this.line);
   }
 

@@ -30,6 +30,8 @@ const FT = (ms) => BigInt(Math.max(0, Math.floor(ms))) * 10000n + 11644473600000
 const enc = (s) => { const b = new Uint8Array(s.length * 2); for (let i = 0; i < s.length; i++) { b[2 * i] = s.charCodeAt(i) & 0xff; b[2 * i + 1] = s.charCodeAt(i) >> 8; } return b; };
 const dec = (b) => { let s = ''; for (let i = 0; i + 1 < b.length; i += 2) s += String.fromCharCode(b[i] | (b[i + 1] << 8)); return s.replace(/\0+$/, ''); };
 
+/** The answer to a question about a file or the volume: what is said of it (buf), or that it is not known here. */
+const withInfo = (c, buf) => (buf ? c.head(ST.OK).u32(buf.length).bytes(buf).done() : c.head(ST.NOT_SUPPORTED).u32(0).done());
 /** Bytes written little-endian, one field after another. (Before, an array for each: most of what a big listing took.) */
 class Out {
   constructor() { this.n = 0; this.#room(128); }
@@ -476,7 +478,7 @@ export class LocalFolder {
       5: () => new Out().u64(size).u64(size).u32(1).u8(h.delete || h.file?.delete ? 1 : 0).u8(st.dir ? 1 : 0).done(),
       35: () => new Out().u32(attrs).u32(0).done(),
     }[cls]?.();
-    return buf ? c.head(ST.OK).u32(buf.length).bytes(buf).done() : c.head(ST.NOT_SUPPORTED).u32(0).done();
+    return withInfo(c, buf);
   }
 
   async #setInfo(c, v, d, file) {
@@ -535,7 +537,7 @@ export class LocalFolder {
       7: () => new Out().u64(units).u64(free).u64(free).u32(8).u32(512).done(),
       4: () => new Out().u32(7).u32(c.fs.readonly ? 0x2 : 0).done(),   // FILE_DEVICE_DISK; FILE_READ_ONLY_DEVICE
     }[cls]?.();
-    return buf ? c.head(ST.OK).u32(buf.length).bytes(buf).done() : c.head(ST.NOT_SUPPORTED).u32(0).done();
+    return withInfo(c, buf);
   }
 
   /**

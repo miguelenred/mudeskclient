@@ -723,9 +723,7 @@ export class RdpSession {
         this.canvas.width = w;
         this.canvas.height = h;
       }
-      this.#railPaint();
-      clearTimeout(this.rail.refresh);                    // and then all of it drawn again by the server (Refresh Rect)
-      this.rail.refresh = setTimeout(() => { if (this.sid) this.refresh(); }, 400);
+      this.#railAgain();
     }
     this.fit();
   }
@@ -1435,6 +1433,13 @@ export class RdpSession {
     return this.multi ? this.views.filter((v) => v.x !== null && v.ctx) : [{ ctx: this.ctx, canvas: this.canvas, x: 0, y: 0 }];
   }
 
+  /** The windows again, then all of it drawn again by the server (Refresh Rect). */
+  #railAgain() {
+    this.#railPaint();
+    clearTimeout(this.rail.refresh);
+    this.rail.refresh = setTimeout(() => { if (this.sid) this.refresh(); }, 400);
+  }
+
   /** The page (every screen's window) again: clear, then every window's visible part from the remote desktop. */
   #railPaint() {
     if (!this.rail) return;
@@ -1834,20 +1839,23 @@ export class RdpSession {
       return;
     }
     if (!this.token || !text) return;
+    this.#beforeText();
+    this.#post(new Uint8Array([...text].length > 1 ? [MSG.PASTE, ...new TextEncoder().encode(text)] : [MSG.TEXT, ...typedText(text)]));
+    if (this.sticky.size) this.#releaseSticky();
+  }
+
+  /** Before a text goes to the session: in use now, and what was typed before it goes first. */
+  #beforeText() {
     this.inputSeen = true;
     this.inputAt = Date.now();                           // (in use: see #planRenew)
     while (this.events.length || this.move) this.#packEvents();   // input typed before the text goes first
-    this.#post(new Uint8Array([...text].length > 1 ? [MSG.PASTE, ...new TextEncoder().encode(text)] : [MSG.TEXT, ...typedText(text)]));
-    if (this.sticky.size) this.#releaseSticky();
   }
 
   /** A text of the clipboard history: the gateway pastes it into the active remote application through the remote
    *  clipboard, whatever the phone keyboard option (see Client::pasteText). */
   pasteText(text) {
     if (!this.token || !text) return;
-    this.inputSeen = true;
-    this.inputAt = Date.now();                           // (in use: see #planRenew)
-    while (this.events.length || this.move) this.#packEvents();   // input typed before the text goes first
+    this.#beforeText();
     const b = new TextEncoder().encode(text), m = new Uint8Array(b.length + 1);
     m[0] = MSG.CLIP_PASTE;
     m.set(b, 1);
@@ -1982,15 +1990,18 @@ export class RdpSession {
       press(e, true);
       e.preventDefault();
     });
+    const lifted = (e) => {                              // a finger is up: whether it was the one followed, no longer so
+      touch.pts.delete(e.pointerId);
+      if (e.pointerId !== touch.id) return false;
+      clearTimeout(touch.timer);
+      touch.id = null;
+      return true;
+    };
     const up = (e) => {
       if (e.pointerType === 'touch' && this.touchpad) { this.#padTouch(e, 'up'); return; }
       if (e.pointerType === 'touch' && this.touchOn) { this.#touch(e, 2); return; }
       if (e.pointerType === 'touch') {
-        touch.pts.delete(e.pointerId);
-        if (e.pointerId !== touch.id) return;
-        clearTimeout(touch.timer);
-        touch.id = null;
-        if (touch.right) return;
+        if (!lifted(e) || touch.right) return;
         if (!touch.moved) {
           const [x, y] = this.#pos(e) || [-99, -99], t = this.tap;
           // tapping where the text cursor already is (e.g. the same text box again): open the keyboard now, inside the tap
@@ -2011,11 +2022,7 @@ export class RdpSession {
       if (e.pointerType === 'touch' && this.touchOn) { this.#touch(e, 3); return; }
       if (e.pointerType !== 'touch') { up(e); return; }
       // the browser took the touch (a system gesture starting on the screen): never a click; a drag under way ends there
-      touch.pts.delete(e.pointerId);
-      if (e.pointerId !== touch.id) return;
-      clearTimeout(touch.timer);
-      touch.id = null;
-      if (touch.moved && !touch.right) this.#mouse(0x1000, e);
+      if (lifted(e) && touch.moved && !touch.right) this.#mouse(0x1000, e);
     });
     c.addEventListener('wheel', (e) => {
       e.preventDefault();
@@ -2427,11 +2434,7 @@ export class RdpSession {
       v.fit?.();
     }
     this.fit();
-    if (this.rail) {                                     // its windows again, then all of it drawn again by the server
-      this.#railPaint();
-      clearTimeout(this.rail.refresh);
-      this.rail.refresh = setTimeout(() => { if (this.sid) this.refresh(); }, 400);
-    }
+    if (this.rail) this.#railAgain();
   }
 
   #reconnectNow() {

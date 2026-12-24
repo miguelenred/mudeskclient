@@ -4,7 +4,7 @@
 
 import { RdpSession } from './session.js';
 import { WebmWriter } from './webm.js';
-import { decodeAudio, micFormat, newLine, turn } from './audio.js';
+import { decodeAudio, micFormat, newLine, playable, turn } from './audio.js';
 import { newCanvas } from './gfx.js';
 import { drawPicture } from './pagerec.js';
 
@@ -161,7 +161,7 @@ export class SoundLine {
   micData(d, ms) { if (ms !== undefined) this.#piece(this.mic, this.mic.fmt, d, ms); }
 
   #piece(v, fmt, bytes, ms) {
-    if (!fmt || !(fmt.ch >= 1 && fmt.ch <= 2) || !(fmt.rate >= 8000 && fmt.rate <= 192000)) return;   // (as the page plays them)
+    if (!playable(fmt)) return;   // (as the page plays them)
     let chans;
     try {
       chans = decodeAudio(fmt, bytes);

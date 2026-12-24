@@ -31,6 +31,19 @@ export function el(id, data) {
   return join([idBytes(id), vsize(d.length), d]);
 }
 const elUint = (id, v, n) => el(id, uint(v, n));
+/** The file: its header, the seek head, info and tracks, the clusters of w (its clusters, their bytes, its cues) and the cues of track. */
+function webmFile(ebml, info, tracks, w, track) {
+  // the seek head first: its positions in 8 bytes, so its own length does not depend on them
+  const seekLen = el(ID.SeekHead, [0, 1, 2].map(() => el(ID.Seek, [el(ID.SeekID, uint(ID.Info)), elUint(ID.SeekPosition, 0, 8)]))).length;
+  const clustersAt = seekLen + info.length + tracks.length;
+  const cuesAt = clustersAt + w.offset;
+  const seek = el(ID.SeekHead, [[ID.Info, seekLen], [ID.Tracks, seekLen + info.length], [ID.Cues, cuesAt]]
+    .map(([id, at]) => el(ID.Seek, [el(ID.SeekID, uint(id)), elUint(ID.SeekPosition, at, 8)])));
+  const cues = el(ID.Cues, (w.cues.length ? w.cues : [[0, 0]]).map(([ms, at]) => el(ID.CuePoint, [elUint(ID.CueTime, ms),
+    el(ID.CueTrackPositions, [elUint(ID.CueTrack, track), elUint(ID.CueClusterPosition, clustersAt + at, 8)])])));
+  const segLen = seek.length + info.length + tracks.length + w.offset + cues.length;
+  return new Blob([ebml, join([idBytes(ID.Segment), vsize(segLen, 8)]), seek, info, tracks, ...w.clusters, cues], { type: 'video/webm' });
+}
 const elStr = (id, s) => el(id, enc.encode(s));
 const elFloat = (id, v) => { const b = new Uint8Array(8); new DataView(b.buffer).setFloat64(0, v); return el(id, b); };
 
@@ -224,15 +237,7 @@ export class WebmRemux {
     const frame = Math.round(1e9 / 15 / this.scale);     // (the last picture shows for a frame)
     const info = el(ID.Info, [elUint(ID.TimecodeScale, this.scale), elFloat(ID.Duration, this.end + frame),
       elStr(ID.MuxingApp, 'MuDeskClient'), elStr(ID.WritingApp, 'MuDeskClient')]);
-    const seekLen = el(ID.SeekHead, [0, 1, 2].map(() => el(ID.Seek, [el(ID.SeekID, uint(ID.Info)), elUint(ID.SeekPosition, 0, 8)]))).length;
-    const clustersAt = seekLen + info.length + this.tracks.length;
-    const cuesAt = clustersAt + this.offset;
-    const seek = el(ID.SeekHead, [[ID.Info, seekLen], [ID.Tracks, seekLen + info.length], [ID.Cues, cuesAt]]
-      .map(([id, at]) => el(ID.Seek, [el(ID.SeekID, uint(id)), elUint(ID.SeekPosition, at, 8)])));
-    const cues = el(ID.Cues, (this.cues.length ? this.cues : [[0, 0]]).map(([t, at]) => el(ID.CuePoint, [elUint(ID.CueTime, t),
-      el(ID.CueTrackPositions, [elUint(ID.CueTrack, this.videoTrack), elUint(ID.CueClusterPosition, clustersAt + at, 8)])])));
-    const segLen = seek.length + info.length + this.tracks.length + this.offset + cues.length;
-    return new Blob([this.ebml, join([idBytes(ID.Segment), vsize(segLen, 8)]), seek, info, this.tracks, ...this.clusters, cues], { type: 'video/webm' });
+    return webmFile(this.ebml, info, this.tracks, this, this.videoTrack);
   }
 }
 
@@ -339,15 +344,6 @@ export class WebmWriter {
         el(ID.Audio, [elFloat(ID.SamplingFrequency, 48000), elUint(ID.Channels, this.audio.channels)])]));
     }
     const tracksEl = el(ID.Tracks, tracks);
-    // the seek head first: its positions in 8 bytes, so its own length does not depend on them
-    const seekLen = el(ID.SeekHead, [0, 1, 2].map(() => el(ID.Seek, [el(ID.SeekID, uint(ID.Info)), elUint(ID.SeekPosition, 0, 8)]))).length;
-    const clustersAt = seekLen + info.length + tracksEl.length;
-    const cuesAt = clustersAt + this.offset;
-    const seek = el(ID.SeekHead, [[ID.Info, seekLen], [ID.Tracks, seekLen + info.length], [ID.Cues, cuesAt]]
-      .map(([id, at]) => el(ID.Seek, [el(ID.SeekID, uint(id)), elUint(ID.SeekPosition, at, 8)])));
-    const cues = el(ID.Cues, (this.cues.length ? this.cues : [[0, 0]]).map(([ms, at]) => el(ID.CuePoint, [elUint(ID.CueTime, ms),
-      el(ID.CueTrackPositions, [elUint(ID.CueTrack, 1), elUint(ID.CueClusterPosition, clustersAt + at, 8)])])));
-    const segLen = seek.length + info.length + tracksEl.length + this.offset + cues.length;
-    return new Blob([ebml, join([idBytes(ID.Segment), vsize(segLen, 8)]), seek, info, tracksEl, ...this.clusters, cues], { type: 'video/webm' });
+    return webmFile(ebml, info, tracksEl, this, 1);
   }
 }

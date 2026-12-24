@@ -5439,7 +5439,6 @@ foreach (['drive', 'clip'] as $ev) {
     }
     $rows = array_map(static fn(string $s): array => MuDesk\Audit::search(['event' => $ev, 'q' => $s], 0, 5)['rows'], $sids);
     $rlSeen[] = [array_map('count', $rows), array_values(array_filter(array_map(static fn(array $r): array => [$r['event'], $r['lines'] ?? null], array_merge(...$rows)), static fn(array $r): bool => $r[0] === $ev . '_audit_cut')), $missed];
-    $sess->close();
     $next = new Counted('', [], ["{$ev}_hour" => $hour - 1, "{$ev}_lines" => 2000, "{$ev}_bytes" => Counted::BYTES, "{$ev}_cut" => 1]);   // (the hour before's)
     $next->audit($ev, $ev . '_next', ['sid' => $sids[0]], []);
     $big  = new Counted('', [], ["{$ev}_hour" => $hour, "{$ev}_lines" => 300, "{$ev}_bytes" => Counted::BYTES - 1]);

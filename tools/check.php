@@ -230,11 +230,15 @@ function arg(string $k): string
     return isset($_GET[$k]) && is_string($_GET[$k]) ? $_GET[$k] : '';
 }
 
-/** A php.ini value in bytes ('128M', '1G', '-1'...). */
+/** A php.ini size ('128M', '1G', '-1'...) in bytes; -1 for no limit (as src/Setup.php bytes()). */
 function bytes(string $v): int
 {
+    $v = trim($v);
+    if ($v === '' || $v === '-1') {
+        return -1;
+    }
     $n = (int)$v;
-    $u = strtolower(substr(trim($v), -1));
+    $u = strtolower(substr($v, -1));
     return $u === 'g' ? $n << 30 : ($u === 'm' ? $n << 20 : ($u === 'k' ? $n << 10 : $n));
 }
 
@@ -396,10 +400,10 @@ function certificateEnd(string $t): ?int
     return gmdate('YmdHis\Z', (int)$end) === $t ? $end : null;
 }
 
-/** The IPv4 and IPv6 addresses of a name ([] when it has none or is not a name). */
+/** The IPv4 and IPv6 addresses of a name ([] when it has none or is not a name), as src/Access.php resolve(). */
 function addresses(string $name): array
 {
-    if (!preg_match('~^[a-z0-9.-]+$~', $name)) {
+    if (!preg_match('~^[a-z0-9.-]+$~D', $name)) {
         return [];
     }
     $ips = gethostbynamel($name) ?: [];
@@ -418,7 +422,7 @@ function addresses(string $name): array
  */
 function unsafe(string $ip): bool
 {
-    $b = (string)@inet_pton($ip);
+    $b = strpbrk($ip, "\0%") === false ? (string)@inet_pton($ip) : '';   // (as Access::pton)
     $p = substr($b, 0, 12);
     if (strlen($b) === 16 && ($p === "\0\0\0\0\0\0\0\0\0\0\xff\xff" || $p === "\0\x64\xff\x9b\0\0\0\0\0\0\0\0" || $p === str_repeat("\0", 12))) {
         $b = substr($b, 12);
@@ -448,7 +452,7 @@ function own(): array
             }
         }
         foreach ($all as $a) {
-            $b = @inet_pton($a);
+            $b = strpbrk($a, "\0%") === false ? @inet_pton($a) : false;
             if ($b === false) {
                 continue;
             }

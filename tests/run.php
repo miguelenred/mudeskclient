@@ -2335,6 +2335,7 @@ $anSeen = [count($anKept), $anLog('audit_omitted', [])];
 $anHour();
 $_SERVER['HTTP_USER_AGENT'] = 'the-next-one';
 MuDesk\Audit::refused('access_denied', ['reason' => 'csrf']);
+$anSeen[] = count($anLog('audit_omitted', []));
 MuDesk\Audit::omitted();
 unset($_SERVER['HTTP_USER_AGENT']);
 $anRow  = MuDesk\Audit::search(['event' => 'audit_omitted'])['rows'];
@@ -2347,7 +2348,7 @@ $anBig = $anLog('audit_omitted', ['lines', 'at_least', 'from'])[0];
 file_put_contents($anFile, str_repeat("\n", 2 << 20));
 MuDesk\Audit::omitted();
 check('audit: what the limit left out said once the hour is over: how many, of what, whose, whatever they were', [...$anSeen, $anBig, $anLog('audit_omitted', ['lines', 'at_least', 'from'])[0]],
-    [1, [], 1, ['ip' => '', 'user' => '', 'event' => 'audit_omitted', 'ok' => false, 'of' => 'access_denied', 'reason' => 'csrf', 'lines' => 3, 'from' => ['203.0.113.77' => 3],
+    [1, [], 1, 1, ['ip' => '', 'user' => '', 'event' => 'audit_omitted', 'ok' => false, 'of' => 'access_denied', 'reason' => 'csrf', 'lines' => 3, 'from' => ['203.0.113.77' => 3],
         'users' => ['dos' => 2, 'uno' => 1], 'ua' => '', 'ws' => ''], true, [], ['lines' => 514000, 'from' => ['203.0.113.9' => 14000]], ['lines' => 2 << 20, 'at_least' => true]]);
 // ... what is kept of them to say it bounded too: 2 MB an hour of each event and reason
 $anFile = "$tmp/data/run/omitted-" . intdiv(time(), 3600) . '-access_denied-csrf';
@@ -11119,6 +11120,65 @@ check('certificates: when one ends, read the same by the application and by tool
     [$sgWas(MuDesk\Certificate::end(...)), $sgWas($sgCopy), array_filter(array_map(MuDesk\Certificate::end(...), $sgNone), 'is_int'), array_filter(array_map($sgCopy, $sgNone), 'is_int'),
      $sgSame($sgMany), count(array_filter(array_map(MuDesk\Certificate::end(...), $sgMany), 'is_int')) > 100],
     [array_values($sgDates), array_values($sgDates), [], [], [], true]);
+// ... and copies of the browser's language, of a php.ini size, of a name's addresses and of the addresses not connected to:
+// each says what the application's says (the names looked up in a DNS of the test's: one with IPv4 only, IPv6 only, none)
+$ckSrc = (string)file_get_contents(__DIR__ . '/../tools/check.php');
+$ckOf  = static function (string $name, string $src, string $in = '') use (&$ckGone): string {      // (a function's text, taken out)
+    preg_match('/^' . $in . '((?:private |public )?(?:static )?)function ' . $name . '\(.*?^' . $in . '\}/ms', $src, $m) || $ckGone[] = $name;
+    return isset($m[0]) ? str_replace('private static', 'public static', $m[0]) : '';
+};
+$ckGone = [];
+eval('namespace CheckCopies; const DNS_AAAA = 0;
+    function gethostbynamel(string $n): array|false { return ["v4.test" => ["192.0.2.1", "192.0.2.2"], "both.test" => ["192.0.2.3"]][$n] ?? false; }
+    function dns_get_record(string $n, int $type): array|false { return ["v6.test" => [["ipv6" => "2001:db8::1"], ["ipv6" => "2001:db8::2"]], "both.test" => [["ipv6" => "2001:db8::3"]]][$n] ?? false; }
+    final class App { private static array $seen = []; private static int $lookups = 0; private static mixed $a = __NAMESPACE__ . "\\gethostbynamel"; '
+    . $ckOf('resolve', (string)file_get_contents(__DIR__ . '/../src/Access.php'), '    ') . ' } '
+    . implode("\n", array_map(static fn(string $n): string => $ckOf($n, $ckSrc), ['bytes', 'addresses', 'unsafe', 'own'])));
+$ckLang = static function (string $header) use ($ckOf, $ckSrc): string {                          // (a new one each time: it keeps its answer)
+    $was = $_SERVER['HTTP_ACCEPT_LANGUAGE'] ?? null;
+    $_SERVER['HTTP_ACCEPT_LANGUAGE'] = $header;
+    $l = eval('return (static ' . str_replace('function lang(', 'function (', $ckOf('lang', $ckSrc)) . ')();');
+    if ($was === null) {
+        unset($_SERVER['HTTP_ACCEPT_LANGUAGE']);
+    } else {
+        $_SERVER['HTTP_ACCEPT_LANGUAGE'] = $was;
+    }
+    return $l;
+};
+$ckDiff = static fn(array $of, callable $copy, callable $app): array => array_values(array_filter($of, static fn(string $x): bool => $copy($x) !== $app($x)));
+$ckHere = [];
+foreach (function_exists('net_get_interfaces') ? (@net_get_interfaces() ?: []) : [] as $if) {
+    array_push($ckHere, ...array_map(static fn(array $u): string => (string)($u['address'] ?? ''), $if['unicast'] ?? []));
+}
+$ckAddr = [...$ckHere, '192.0.2.77', '::ffff:192.0.2.77', '127.0.0.1', '127.255.0.9', '128.0.0.1', '0.0.0.0', '0.1.2.3', '1.0.0.0', '169.254.169.254', '169.253.0.1', '100.100.100.200',
+    '100.100.100.201', '10.0.0.5', '192.168.1.1', '8.8.8.8', '::', '::1', '::2', '::127.0.0.1', '::ffff:127.0.0.1', '::ffff:10.0.0.5', '64:ff9b::7f00:1', '64:ff9b::a00:5',
+    '64:ff9b:1::7f00:1', 'fe80::1', 'febf::1', 'fec0::1', 'fd00:ec2::254', 'fd00:ec2::255', '2001:db8::1', 'fe80::1%2', '', 'x', '1.2.3', "127.0.0.1\0"];
+mt_srand(20261224);
+for ($i = 0; $i < 3000; $i++) {
+    $b = $i % 3 === 0 ? pack('N', mt_rand(0, 0xFFFFFFFF)) : (["\0\0\0\0\0\0\0\0\0\0\xff\xff", "\0\x64\xff\x9b\0\0\0\0\0\0\0\0", str_repeat("\0", 12), "\xfe\x80\0\0\0\0\0\0\0\0\0\0", '2001:db8:abc'][$i % 5]
+        . ["\x7f\0\0", "\xa9\xfe\1", "\0\0\0", "\x0a\1\2", "\x64\x64\x64"][mt_rand(0, 4)] . chr(mt_rand(0, 255)));
+    $ckAddr[] = (string)inet_ntop($b);
+}
+mt_srand();
+[$ckOwn, $ckAt] = [MuDesk\Access::$ownAddresses, $_SERVER['SERVER_ADDR'] ?? null];
+[MuDesk\Access::$ownAddresses, $_SERVER['SERVER_ADDR']] = [null, '192.0.2.77'];
+@unlink(MuDesk\Config::dir('run/own-addresses.json'));
+$ckApp  = static fn(string $ip): bool => MuDesk\Access::unsafe($ip) || MuDesk\Access::own($ip);
+$ckRes  = ['bytes' => $ckDiff(['128M', '1G', '512K', '64m', '2g', '9k', ' 128M ', '1048576', '0', '-1', ' -1 ', '', 'x', '1.5G', '-5M', "64M\n"], 'CheckCopies\bytes', \Closure::bind(static fn(string $v): int => self::bytes($v), null, MuDesk\Setup::class)),
+    'lang' => $ckDiff(['', 'es', 'en', 'es-ES,es;q=0.9,en;q=0.8', 'en-GB,en;q=0.9,es;q=0.8', 'fr-FR,fr;q=0.9', 'fr, es;q=0.5', 'ES-mx', ' en', 'xx,,es', 'e', 'english', "\0es,es", str_repeat('x,', 5000) . 'es'],
+        $ckLang, MuDesk\I18n::accept(...)),
+    'addresses' => $ckDiff(['v4.test', 'v6.test', 'both.test', 'none.test', '', 'a b', "v4.test\n", 'V4.test', 'v4.test/x', 'v4_test', '../v4.test'], 'CheckCopies\addresses', CheckCopies\App::resolve(...)),
+    'unsafe' => $ckDiff($ckAddr, 'CheckCopies\unsafe', $ckApp),
+    'own' => $ckDiff($ckAddr, static fn(string $ip): bool => in_array(MuDesk\Access::plain((string)MuDesk\Access::pton($ip)), CheckCopies\own(), true) && MuDesk\Access::pton($ip) !== false, MuDesk\Access::own(...)),
+    'seen' => [CheckCopies\addresses('v6.test'), CheckCopies\bytes('2g'), $ckLang('fr, es;q=0.5'), array_map(CheckCopies\unsafe(...), ['192.0.2.77', '192.0.2.78']),
+        count(array_unique(array_map($ckApp, $ckAddr))), array_filter(array_diff($ckHere, ['']), static fn(string $ip): bool => !str_contains($ip, '%') && !CheckCopies\unsafe($ip))]];
+[MuDesk\Access::$ownAddresses, $_SERVER['SERVER_ADDR']] = [$ckOwn, $ckAt];
+if ($ckAt === null) {
+    unset($_SERVER['SERVER_ADDR']);
+}
+@unlink(MuDesk\Config::dir('run/own-addresses.json'));
+check('hosting diagnostics: its copies of the application\'s functions (the language, a php.ini size, a name\'s addresses, this server\'s and the ones refused) say the same as them',
+    [$ckGone, $ckRes], [[], ['bytes' => [], 'lang' => [], 'addresses' => [], 'unsafe' => [], 'own' => [], 'seen' => [['2001:db8::1', '2001:db8::2'], 2 << 30, 'es', [true, false], 2, []]]]);
 MuDesk\Settings::signingCertificate($sgLoaded);
 $sgStored = MuDesk\Store::read('settings')['rdg_sign'] ?? [];
 $sgSigned = MuDesk\RdpSign::withSettings($sgLines);

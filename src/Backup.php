@@ -79,7 +79,7 @@ final class Backup
         }
         // (waits while a restore moves things: then the flag says what to do)
         self::$gate ??= @Store::hold(Config::dir('run/requests.lock'), LOCK_SH) ?: null;
-        if (self::restoring()) {                     // (one started meanwhile)
+        if (self::restoring(null, false)) {          // (one started meanwhile; never 1.5.0's: it moves nothing while this is held)
             self::leave();
             return false;
         }
@@ -821,13 +821,13 @@ final class Backup
 
     /**
      * Whether a restore is putting the backup in place now in data folder $dir (this one), or was cut off and is not put right
-     * yet (other requests wait: 503). One 1.5.0 began, updated meanwhile, has only its date: for $undoFor, as there.
+     * yet (other requests wait: 503). One 1.5.0 began ($old), updated meanwhile, has only its date: for $undoFor, as there.
      */
-    public static function restoring(?string $dir = null): bool
+    public static function restoring(?string $dir = null, bool $old = true): bool
     {
         $f = ($dir ?? Config::dir()) . '/' . self::PLAN;
         clearstatcache(true, "$f.json");
-        return is_file("$f.json") || (is_file($f) && time() - (int)@file_get_contents($f) < self::$undoFor);
+        return is_file("$f.json") || ($old && is_file($f) && time() - (int)@file_get_contents($f) < self::$undoFor);
     }
 
     /**

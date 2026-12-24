@@ -6,7 +6,7 @@ import { t, setLang, getLang, browserLang, LANGS } from './i18n.js';
 import { qrSvg } from './qr.js';
 import { checkDataFolder } from './datacheck.js';
 import { fmtSize } from './gfx.js';
-import { RdpSession, sealPassword } from './session.js';
+import { randomHex, RdpSession, sealPassword, touchOnly } from './session.js';
 import { ClipboardBridge } from './clipboard.js';
 import { AudioPlayer } from './audio.js';
 import { canMakeVideo, recordingVideo, videoEstimate } from './recvideo.js';
@@ -173,12 +173,13 @@ function checkBuild(build) {
   document.body.append(bar);
 }
 
+/** A request to api.php as fetch takes it: its action and arguments (body), with the session's token. */
+const jsonPost = (body) => ({ method: 'POST', cache: 'no-store', headers: { 'Content-Type': 'application/json', 'X-CSRF': S?.csrf || '' }, body: JSON.stringify(body) });
+/** Why the gateway refused a request: the code it answered, or other when it gave none. */
+const whyRefused = async (r, other = 'internal') => (await r.json().catch(() => ({}))).error || other;
+
 async function api(action, data = {}) {
-  const r = await reach('api.php', {
-    method: 'POST', cache: 'no-store',
-    headers: { 'Content-Type': 'application/json', 'X-CSRF': S?.csrf || '' },
-    body: JSON.stringify({ action, ...data }),
-  });
+  const r = await reach('api.php', jsonPost({ action, ...data }));
   const j = await r.json().catch(() => ({ error: 'internal' }));
   if ('setup' in j) { S = j; applyLang(); sessionState(); checkBuild(j.build); }   // e.g. after signing in: the language saved in the profile
   if (j.error) {
@@ -409,7 +410,7 @@ async function checkSession() {
   const later = (ms) => { clearTimeout(expiryTimer); expiryTimer = setTimeout(checkSession, ms); };   // (one chain only)
   if (!S?.user || ending) return;
   // (also with a remote session connected here: the web session ends it; an active one keeps the web session open)
-  const r = await fetch('api.php', { method: 'POST', cache: 'no-store', headers: { 'Content-Type': 'application/json', 'X-CSRF': S.csrf }, body: '{"action":"session.left"}' })
+  const r = await fetch('api.php', jsonPost({ action: 'session.left' }))
     .then((x) => x.json(), () => null).catch(() => null);
   if (r?.error === 'auth' || r?.error === 'csrf') return sessionEnded(r.reason || (Date.now() >= sessionEnds ? 'max_duration' : 'idle'));
   if (!r || r.error || !(r.left > 0)) return later(60000);   // the gateway out of reach: asked again later
@@ -600,8 +601,7 @@ function setupChecks(code, checks, out) {
 async function setupStream(code, seconds = 12) {
   const t0 = performance.now(), at = [];
   try {
-    const r = await fetch('api.php', { method: 'POST', cache: 'no-store', headers: { 'Content-Type': 'application/json', 'X-CSRF': S?.csrf || '' },
-      body: JSON.stringify({ action: 'setup.stream', setup_code: code, seconds }) });
+    const r = await fetch('api.php', jsonPost({ action: 'setup.stream', setup_code: code, seconds }));
     if (r.ok && r.body) {
       const rd = r.body.getReader(), dec = new TextDecoder();
       let buf = '';
@@ -629,8 +629,7 @@ async function setupStream(code, seconds = 12) {
 async function setupProcs(code, n = 20) {
   try {
     const all = await Promise.all(Array.from({ length: n }, async () => {
-      const r = await fetch('api.php', { method: 'POST', cache: 'no-store', headers: { 'Content-Type': 'application/json', 'X-CSRF': S?.csrf || '' },
-        body: JSON.stringify({ action: 'setup.wait', setup_code: code }) });
+      const r = await fetch('api.php', jsonPost({ action: 'setup.wait', setup_code: code }));
       if ([429, 503, 508].includes(r.status)) return { refused: r.status };
       if (!r.ok) throw new Error('HTTP ' + r.status);
       return r.json();
@@ -912,7 +911,6 @@ const GFX_MODES = () => ({ auto: t('gfx_auto'), on: t('gfx_on'), off: t('gfx_off
 const PASTE_MODES = () => ({ auto: t('paste_auto'), on: t('paste_on'), off: t('paste_off') });
 /** Which way a connection's clipboard or files may go (Connections::DIRECTIONS). */
 const WAYS = () => ({ both: t('way_both'), to_remote: t('way_to_remote'), from_remote: t('way_from_remote') });
-const touchOnly = () => matchMedia('(pointer: coarse)').matches && !matchMedia('(any-pointer: fine)').matches;
 /** Chrome, Edge: the Window Management API lists the screens. Firefox and Safari: the other screen is looked for (probeScreen). */
 const hasScreenApi = () => 'getScreenDetails' in window;
 const OTHER_SCREEN = 'mudesk-other-screen';             // localStorage: the other screen found before in this browser (before 1.4)
@@ -1293,7 +1291,7 @@ let fxDrag = null;                                       // what is being dragge
 const dragKey = () => {
   try {
     let k = localStorage.getItem('mudesk-drag-key');
-    if (!k) localStorage.setItem('mudesk-drag-key', k = [...crypto.getRandomValues(new Uint8Array(16))].map((b) => b.toString(16).padStart(2, '0')).join(''));
+    if (!k) localStorage.setItem('mudesk-drag-key', k = randomHex(16));
     return k;
   } catch { return ''; }
 };
@@ -2397,12 +2395,12 @@ function adminBackup() {
     const f = file.files?.[0];
     if (!f) throw new ApiError('backup_format');
     if (!await confirmDialog(t('bk_restore_q'))) return;
-    const id = [...crypto.getRandomValues(new Uint8Array(8))].map((b) => b.toString(16).padStart(2, '0')).join('');
+    const id = randomHex(8);
     for (let o = 0; o < f.size || o === 0; o += 2 << 20) {   // in pieces of 2 MB: within the hosting's limits
       fill(progress, t('bk_uploading', Math.floor((o / Math.max(1, f.size)) * 100)));
       const r = await reach(`backup.php?a=upload&id=${id}&o=${o}`, { method: 'POST', headers: { 'X-CSRF': S.csrf, 'Content-Type': 'application/octet-stream' },
         body: f.slice(o, o + (2 << 20)) });
-      if (!r.ok) throw new ApiError((await r.json().catch(() => ({}))).error || 'internal');
+      if (!r.ok) throw new ApiError(await whyRefused(r));
       if (f.size === 0) break;
     }
     fill(progress, t('bk_checking'));
@@ -2783,9 +2781,8 @@ function adminAudit() {
   // the gateway sends the export file itself; the JSON one, signed, is followed by its signature in base64: both are
   // kept byte for byte in a ZIP (audit.json and audit.json.sig). The CSV is made here and not signed.
   const save = (fmt) => attempt(async () => {
-    const r = await reach('api.php', { method: 'POST', cache: 'no-store', headers: { 'Content-Type': 'application/json', 'X-CSRF': S.csrf },
-      body: JSON.stringify({ action: 'admin.audit', filter: filter(), export: fmt === 'json' ? 'json' : 'rows' }) });
-    if (!r.ok) throw new ApiError((await r.json().catch(() => ({}))).error || 'internal');
+    const r = await reach('api.php', jsonPost({ action: 'admin.audit', filter: filter(), export: fmt === 'json' ? 'json' : 'rows' }));
+    if (!r.ok) throw new ApiError(await whyRefused(r));
     const bytes = new Uint8Array(await r.arrayBuffer());
     const end = fmt === 'json' ? bytes.lastIndexOf(10) + 1 : bytes.length;   // the file ends with a line break
     const file = bytes.subarray(0, end);
@@ -3422,7 +3419,7 @@ async function viewSession(id) {
   /** A document printed on MuDeskPDF: print it with the browser dialog or download it. */
   async function printJob(job) {
     const r = await reach(`rdp.php?a=print&sid=${s.sid}&job=${job.job}`, { method: 'POST', headers: { 'X-CSRF': S.csrf } });
-    if (!r.ok) { toast(errText((await r.json().catch(() => ({}))).error || 'not_found'), true); return null; }   // e.g. 'csrf': session expired
+    if (!r.ok) { toast(errText(await whyRefused(r, 'not_found')), true); return null; }   // e.g. 'csrf': session expired
     return r.blob();
   }
   function onPrint(job) {

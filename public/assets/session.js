@@ -32,11 +32,13 @@ const RENEW_FROM = 0.75, RENEW_IDLE = 3000, RENEW_LAST = 10000;
 // H.264 decoding in this browser (WebCodecs): the server only gets AVC420 offered when it works
 const AVC = typeof VideoDecoder === 'undefined' ? Promise.resolve(false)
   : VideoDecoder.isConfigSupported({ codec: 'avc1.42e01f', optimizeForLatency: true }).then((r) => !!r.supported, () => false);
+/** An identifier made here: n random bytes in hexadecimal. */
+export const randomHex = (n) => [...crypto.getRandomValues(new Uint8Array(n))].map((b) => b.toString(16).padStart(2, '0')).join('');
 const BUTTONS = [0x1000, 0x4000, 0x2000];               // left, middle, right
 const BUTTON_BITS = [1, 4, 2, 8, 16];                    // PointerEvent.button -> its bit in PointerEvent.buttons
 const MODIFIER = /^(Control|Alt|Shift|Meta|OS)/;
-// phones and tablets without a mouse or touchpad (the same test as app.js)
-const touchOnly = () => matchMedia('(pointer: coarse)').matches && !matchMedia('(any-pointer: fine)').matches;
+/** Phones and tablets without a mouse or touchpad. */
+export const touchOnly = () => matchMedia('(pointer: coarse)').matches && !matchMedia('(any-pointer: fine)').matches;
 /**
  * Several monitors resized to their windows: the same arrangement with the new sizes. Side by side (a row, as screens
  * usually are) or one above the other (a column), touching and aligned; the primary stays at 0,0. Null for any other
@@ -285,7 +287,7 @@ export class RdpSession {
   }
 
   #run() {
-    const sid = [...crypto.getRandomValues(new Uint8Array(16))].map((b) => b.toString(16).padStart(2, '0')).join('');
+    const sid = randomHex(16);
     this.nextMons = null;
     this.pendingLayout = false;
     this.sized = false;                                  // (the desktop's size not yet said by the server on this connection)

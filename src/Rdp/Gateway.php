@@ -153,11 +153,7 @@ final class Gateway
                 $this->legacy    = true;
                 $this->transport = 'http';
                 $this->seed      = true;
-                [$s, $cert2] = self::connect($gwHost, $ip, $port);
-                if (!hash_equals($this->certFingerprint, (string)openssl_x509_fingerprint($cert2, 'sha256'))) {
-                    fclose($s);
-                    throw new ProtocolException('Gateway: its second connection has another certificate', 'gateway');
-                }
+                $s = $this->connectAgain($gwHost, $ip, $port, 'its second connection');
                 [$outSock, $outIn, $this->sock, $this->in] = [$this->sock, $this->in, $s, ''];
                 if ($this->signIn('RDG_IN_DATA', $hostHeader, false, ...$creds) !== 200) {
                     throw new ProtocolException('Gateway: the IN channel was not opened', 'gateway');
@@ -175,6 +171,17 @@ final class Gateway
             $this->krb instanceof Kerberos && $this->krb->forget();
             $this->krb = null;
         }
+    }
+
+    /** Another TLS connection to the gateway ($which: what an error calls it), its certificate the one already checked. */
+    private function connectAgain(string $gwHost, string $ip, int $port, string $which)
+    {
+        [$s, $cert] = self::connect($gwHost, $ip, $port);
+        if (!hash_equals($this->certFingerprint, (string)openssl_x509_fingerprint($cert, 'sha256'))) {
+            fclose($s);
+            throw new ProtocolException("Gateway: $which has another certificate", 'gateway');
+        }
+        return $s;
     }
 
     /**
@@ -363,21 +370,9 @@ final class Gateway
             $ntlm->bindings = $bindings;
             $this->write($request("$scheme " . base64_encode($ntlm->negotiate())));
             [$status, $head] = $this->response();
-            $challenge = null;
-            $offered   = [];
-            foreach ($head['www-authenticate'] ?? [] as $v) {
-                foreach (explode(',', $v) as $one) {      // (several schemes may come in one header: "Negotiate, NTLM")
-                    if (preg_match('~^(\w+)(?:\s+([A-Za-z0-9+/=]+))?$~', trim($one), $m)) {
-                        $offered[] = strtolower($m[1]);
-                        $tok = isset($m[2]) && strcasecmp($m[1], $scheme) === 0 ? (string)base64_decode($m[2], true) : '';
-                        if (($at = strpos($tok, "NTLMSSP\0")) !== false) {
-                            $challenge = substr($tok, $at);   // (raw, or inside a Negotiate token)
-                        }
-                    }
-                }
-            }
-            if ($status === 401 && $challenge === null && $scheme === 'NTLM' && in_array('negotiate', $offered, true) && !in_array('ntlm', $offered, true)) {
-                continue;                             // not the NTLM scheme: the same messages under Negotiate
+            [$challenge, $offered, $other] = self::challenge($status, $head, $scheme);
+            if ($other) {
+                continue;
             }
             if ($status === 401 && $challenge === null) {   // (Kerberos only, a ticket this server could not get; Basic...)
                 throw new ProtocolException('Gateway: no NTLM sign-in (' . implode(', ', $offered) . ')', 'gateway_unsupported');
@@ -398,6 +393,28 @@ final class Gateway
             throw new ProtocolException("Gateway: HTTP $status to the sign-in", 'gateway');
         }
         throw new ProtocolException('Gateway: no sign-in', 'gateway');
+    }
+
+    /**
+     * What an answer (its $status and headers) to NTLM's first message under $scheme offers: [the challenge or null, the
+     * schemes, whether it is not the NTLM scheme but Negotiate: the same messages under that one].
+     */
+    private static function challenge(int $status, array $head, string $scheme): array
+    {
+        [$challenge, $offered] = [null, []];
+        foreach ($head['www-authenticate'] ?? [] as $v) {
+            foreach (explode(',', $v) as $one) {      // (several schemes may come in one header: "Negotiate, NTLM")
+                if (preg_match('~^(\w+)(?:\s+([A-Za-z0-9+/=]+))?$~', trim($one), $m)) {
+                    $offered[] = strtolower($m[1]);
+                    $tok = isset($m[2]) && strcasecmp($m[1], $scheme) === 0 ? (string)base64_decode($m[2], true) : '';
+                    if (($at = strpos($tok, "NTLMSSP\0")) !== false) {
+                        $challenge = substr($tok, $at);   // (raw, or inside a Negotiate token)
+                    }
+                }
+            }
+        }
+        return [$challenge, $offered, $status === 401 && $challenge === null && $scheme === 'NTLM'
+            && in_array('negotiate', $offered, true) && !in_array('ntlm', $offered, true)];
     }
 
     private static function guidParts(): array
@@ -848,6 +865,14 @@ final class Gateway
 
     // ------------------------------------------------------------------ the RDP bytes, both ways
 
+    /** Bytes the RDP client wrote, as DATA packets, behind what waits for the gateway. */
+    private function give(string $d): void
+    {
+        foreach (str_split($d, self::CHUNK) as $c) {
+            $this->out .= $this->wrap(self::packet(self::DATA, pack('v', strlen($c)) . $c));
+        }
+    }
+
     /**
      * Moves what the RDP client wrote into the tunnel (DATA packets) and what came out of it back to the client, without
      * waiting: what cannot be written now waits for the next turn. With much waiting for the gateway, the client's bytes
@@ -859,9 +884,7 @@ final class Gateway
     {
         if (!$this->closed) {
             while (strlen($this->out) < self::OUT_HIGH && ($d = @fread($this->outer, 65536)) !== false && $d !== '') {
-                foreach (str_split($d, self::CHUNK) as $c) {
-                    $this->out .= $this->wrap(self::packet(self::DATA, pack('v', strlen($c)) . $c));
-                }
+                $this->give($d);
                 $this->lastSent = microtime(true);
             }
             if ($this->lastSent > 0 && microtime(true) - $this->lastSent >= self::KEEPALIVE_EVERY) {
@@ -960,9 +983,7 @@ final class Gateway
         try {
             if (!$this->eof) {
                 while (!$this->closed && is_resource($this->outer) && ($d = @fread($this->outer, 65536)) !== false && $d !== '') {
-                    foreach (str_split($d, self::CHUNK) as $c) {
-                        $this->out .= $this->wrap(self::packet(self::DATA, pack('v', strlen($c)) . $c));
-                    }
+                    $this->give($d);
                 }
                 $asked = !$this->closed && ($bye = $this->wrap(self::packet(self::CLOSE_CHANNEL, pack('V', 0)))) !== '';
                 $asked && $this->out .= $bye;

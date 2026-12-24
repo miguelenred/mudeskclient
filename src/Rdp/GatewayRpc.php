@@ -95,16 +95,10 @@ trait GatewayRpc
             . "Content-Length: $length\r\n" . $this->cookieHeader() . "Authorization: $auth\r\n\r\n";
     }
 
-    /** A new TLS connection to the gateway, its certificate the one already checked. */
     private function rpcConnect()
     {
         [, $gwHost, $ip, $port] = $this->rpcHttp;
-        [$s, $cert] = self::connect($gwHost, $ip, $port);
-        if (!hash_equals($this->certFingerprint, (string)openssl_x509_fingerprint($cert, 'sha256'))) {
-            fclose($s);
-            throw new ProtocolException('Gateway: another connection has another certificate', 'gateway');
-        }
-        return $s;
+        return $this->connectAgain($gwHost, $ip, $port, 'another connection');
     }
 
     /**
@@ -131,19 +125,8 @@ trait GatewayRpc
                 $ntlm = $this->rpcNtlm();
                 $this->write($this->rpcRequestLine($verb, 0, "$scheme " . base64_encode($ntlm->negotiate())));
                 [$status, $head] = $this->response();
-                [$challenge, $offered] = [null, []];
-                foreach ($head['www-authenticate'] ?? [] as $v) {
-                    foreach (explode(',', $v) as $one) {
-                        if (preg_match('~^(\w+)(?:\s+([A-Za-z0-9+/=]+))?$~', trim($one), $m)) {
-                            $offered[] = strtolower($m[1]);
-                            $tok = isset($m[2]) && strcasecmp($m[1], $scheme) === 0 ? (string)base64_decode($m[2], true) : '';
-                            if (($at = strpos($tok, "NTLMSSP\0")) !== false) {
-                                $challenge = substr($tok, $at);
-                            }
-                        }
-                    }
-                }
-                if ($status === 401 && $challenge === null && $scheme === 'NTLM' && in_array('negotiate', $offered, true) && !in_array('ntlm', $offered, true)) {
+                [$challenge, , $other] = self::challenge($status, $head, $scheme);
+                if ($other) {
                     continue;
                 }
                 if ($status !== 401 || $challenge === null) {

@@ -813,16 +813,9 @@ final class Auth
             session_regenerate_id(true);
             self::storeKey($dek);
         }
-        // found again by its id under the lock: by its place, a passkey deleted meanwhile left a broken entry (no id) that
-        // made every later passkey sign-in of the user fail
-        $pkId = $u['passkeys'][$pk]['id'];
-        Users::update($u['id'], static function (array &$x) use ($pkId, $count): void {
-            foreach ($x['passkeys'] ?? [] as $j => $p) {
-                if (($p['id'] ?? null) === $pkId) {
-                    $x['passkeys'][$j]['count'] = $count;
-                    $x['passkeys'][$j]['used']  = date('c');
-                }
-            }
+        Users::updatePasskey($u['id'], $u['passkeys'][$pk]['id'], static function (array &$p) use ($count): void {
+            $p['count'] = $count;
+            $p['used']  = date('c');
         });
         return self::finish(Users::get($u['id']), $keys, 'passkey');
     }

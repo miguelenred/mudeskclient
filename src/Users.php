@@ -148,6 +148,21 @@ final class Users
     }
 
     /**
+     * The user's passkey $pkId changed by $fn (given by reference), found again by its id under the lock: by its place, a
+     * passkey deleted meanwhile left a broken entry (no id) that made every later passkey sign-in of the user fail.
+     */
+    public static function updatePasskey(string $id, string $pkId, callable $fn): void
+    {
+        self::update($id, static function (array &$u) use ($pkId, $fn): void {
+            foreach ($u['passkeys'] ?? [] as $i => $p) {
+                if (($p['id'] ?? null) === $pkId) {
+                    $fn($u['passkeys'][$i]);
+                }
+            }
+        });
+    }
+
+    /**
      * Deletes a user and what it keeps; false (nothing deleted) when it is the last enabled administrator (checked under the
      * lock). $then runs before its files go: with many of them, the hosting may end the request there (before, its sessions
      * went on then, its name stayed in the connections and nothing was audited).

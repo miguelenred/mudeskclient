@@ -236,13 +236,8 @@ switch ($action) {
             Http::fail('passkey_invalid');
         }
         $wrapped = Crypto::encrypt(WebAuthn::prfKey($prf, $u['passkeys'][$i]['id']), $dek, 'passkey:' . $u['id']);
-        $pkId = $u['passkeys'][$i]['id'];         // found again by its id under the lock (by its place: a broken entry)
-        Users::update($u['id'], static function (array &$x) use ($pkId, $wrapped): void {
-            foreach ($x['passkeys'] ?? [] as $j => $p) {
-                if (($p['id'] ?? null) === $pkId) {
-                    $x['passkeys'][$j]['dek'] = $wrapped;
-                }
-            }
+        Users::updatePasskey($u['id'], $u['passkeys'][$i]['id'], static function (array &$p) use ($wrapped): void {
+            $p['dek'] = $wrapped;
         });
         Audit::log('passkey_passwordless', ['name' => $u['passkeys'][$i]['name']], null, true);
         state();

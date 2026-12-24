@@ -2,7 +2,7 @@
 // Graphics pipeline, main thread: surfaces, the surface cache and their composition onto the desktop canvas.
 'use strict';
 
-import { grow, newCanvas, noBox } from './gfx.js';
+import { cssColor, grow, newCanvas, noBox } from './gfx.js';
 
 /** True when every pixel is opaque: the block can be written without blending. */
 const opaque = (px) => { for (let i = 0; i < px.length; i++) if (px[i] < 0xff000000) return false; return true; };
@@ -206,7 +206,7 @@ export class GfxSurfaces {
         break;
       case 'fill':
         if (s) {
-          s.ctx.fillStyle = `rgb(${o.color & 255},${(o.color >> 8) & 255},${(o.color >> 16) & 255})`;
+          s.ctx.fillStyle = cssColor(o.color);
           const later = [];
           for (const r of o.rects) {                     // (a negative size fills to the left or above)
             const w = r.r - r.l, h = r.b - r.t;

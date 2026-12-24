@@ -2,7 +2,7 @@
 // RDP session in the browser: receives frames from rdp.php, draws them on a canvas and sends input back.
 'use strict';
 
-import { boundsOf, desktopFits, gatewayRecords, grow, isTextCursor, LANE_ROOM, newCanvas, noBox, pngOf, pointerDecode } from './gfx.js';
+import { boundsOf, cssColor, desktopFits, gatewayRecords, grow, isTextCursor, LANE_ROOM, newCanvas, noBox, pngOf, pointerDecode } from './gfx.js';
 import { SCANCODES, ev, typedText } from './keymap.js';
 import { GfxSurfaces } from './gfxsurfaces.js';
 import { bitmapImage, drawBitmap, drawPattern, drawRop, drawText, glyphPath } from './orders.js';
@@ -950,7 +950,7 @@ export class RdpSession {
     }
     else if (o.op === 'pattern') { if (o.rop === 0xf0) drawPattern(c, o); else if (this.#may('rop', this.#area(o))) drawRop(c, o); }
     else if (o.op === 'fill') {
-      c.fillStyle = `rgb(${o.color & 255},${(o.color >> 8) & 255},${(o.color >> 16) & 255})`;
+      c.fillStyle = cssColor(o.color);
       c.fillRect(o.x, o.y, o.w, o.h);
     } else {
       c.save();

@@ -187,6 +187,9 @@ function lut(bpp) {
 /** A 24-bit pixel value (blue in the low byte) as 0xAABBGGRR. */
 const rgb24 = (v) => 0xff000000 | ((v & 0xff) << 16) | (v & 0xff00) | ((v >> 16) & 0xff);
 
+/** A colour (0xBBGGRR) as canvas styles take it. */
+export const cssColor = (c) => `rgb(${c & 255},${(c >> 8) & 255},${(c >> 16) & 255})`;
+
 /** Converts a pixel value of the given depth to 0xAABBGGRR (little-endian RGBA). */
 function toRgba(v, bpp, palette) {
   switch (bpp) {

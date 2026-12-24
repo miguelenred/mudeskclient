@@ -9,7 +9,7 @@
 const CACHE_CELLS = [600, 600, 1024], CACHE_PIXELS = [256, 1024, 4096];
 const CACHE_ALL = CACHE_CELLS.reduce((n, c, i) => n + c * CACHE_PIXELS[i], 0);   // (every cell full: 5 million)
 
-import { boundsOf, decodeBitmap, newCanvas, pixelRoom } from './gfx.js';
+import { boundsOf, cssColor, decodeBitmap, newCanvas, pixelRoom } from './gfx.js';
 
 const FIELD_BYTES = { 0x00: 1, 0x01: 2, 0x02: 1, 0x0a: 1, 0x0d: 2, 0x0e: 3, 0x13: 2, 0x18: 2, 0x1b: 3 };
 const HATCHES = [[0xff, 0xff, 0xff, 0x00, 0xff, 0xff, 0xff, 0xff], [0xf7, 0xf7, 0xf7, 0xf7, 0xf7, 0xf7, 0xf7, 0xf7],
@@ -160,7 +160,7 @@ export function drawText(ctx, o, paths) {
   ctx.beginPath();
   ctx.rect(o.x, o.y, o.w, o.h);
   ctx.clip();
-  ctx.fillStyle = `rgb(${o.color & 255},${(o.color >> 8) & 255},${(o.color >> 16) & 255})`;
+  ctx.fillStyle = cssColor(o.color);
   for (let i = 0; i < o.glyphs.length; i += 3) {
     const g = paths.get(o.glyphs[i]);
     if (!g) continue;

@@ -71,10 +71,12 @@ const ELEMENT_MAX = 64 << 20;                            // an element read whol
  * A WebM made by MediaRecorder (a recording made in the browser), given in pieces as it is read, made into one a player
  * can seek in: the segment and its clusters with their lengths (MediaRecorder leaves them unknown), the info with its
  * duration, its tracks as they were, the clusters with their blocks as they were, and the cues of the clusters that hold a
- * key frame of the video. A file cut short ends at its last whole element.
+ * key frame of the video. A file cut short ends at its last whole element. keep false: only read, for how far its video goes
+ * (videoEnd), nothing kept to make a file.
  */
 export class WebmRemux {
-  constructor() {
+  constructor(keep = true) {
+    this.keep = keep;
     this.buf = new Uint8Array(0);
     this.state = 'top';                                  // top, segment (its children), cluster (a cluster's)
     this.ebml = null;                                    // the EBML header, as it was
@@ -88,6 +90,7 @@ export class WebmRemux {
     this.cues = [];                                      // [time, offset of its cluster]
     this.open = null;                                    // the cluster being read: {time, parts, end (bytes left, -1: unknown), key}
     this.end = 0;                                        // the latest time of a block, in ticks
+    this.videoEnd = 0;                                   // ... and of a video's
     this.bad = false;
     this.parts = [];                                     // what came and is not read yet, kept apart until it is needed
     this.have = 0;
@@ -119,7 +122,7 @@ export class WebmRemux {
     if (this.state === 'cluster' && (!CLUSTER_CHILD.has(e.id) || this.open.end === 0)) this.#close();   // (an unknown length ends at the next non-child)
     if (this.state === 'top') {
       if (e.id === 0x18538067) { this.state = 'segment'; return e.len; }   // the segment: its children follow
-      if (e.size < 0) { this.bad = true; return 0; }
+      if (e.size < 0 || (!this.ebml && e.id !== 0x1A45DFA3)) { this.bad = true; return 0; }   // (not a WebM)
       if (b.length - o < e.len + e.size) { this.need = e.len + e.size; return 0; }
       if (e.id === 0x1A45DFA3) this.ebml = b.slice(o, o + e.len + e.size);
       return e.len + e.size;
@@ -133,7 +136,7 @@ export class WebmRemux {
     if (b.length - o < e.len + e.size) { this.need = e.len + e.size; return 0; }
     const whole = b.subarray(o, o + e.len + e.size), data = b.subarray(o + e.len, o + e.len + e.size);
     if (this.state === 'cluster') {
-      this.open.parts.push(whole.slice());
+      if (this.keep) this.open.parts.push(whole.slice());
       if (this.open.end > 0) this.open.end -= whole.length;
       if (e.id === 0xE7) this.open.time = readUint(data);
       else if (e.id === 0xA3 && data.length >= 4) this.#block(data, true);
@@ -188,7 +191,9 @@ export class WebmRemux {
     const time = this.open.time + new DataView(d.buffer, d.byteOffset + n, 2).getInt16(0);
     this.open.blocks++;
     this.end = Math.max(this.end, time);
-    if (track === this.videoTrack && (simple ? d[n + 2] & 0x80 : key) && this.open.key === null) this.open.key = time;
+    if (track !== this.videoTrack) return;
+    this.videoEnd = Math.max(this.videoEnd, time);
+    if ((simple ? d[n + 2] & 0x80 : key) && this.open.key === null) this.open.key = time;
   }
 
   /** (a cluster without blocks left out, and Blobs of 1 MB: before, 1 MB of empty clusters made 200,000 of them) */
@@ -197,7 +202,7 @@ export class WebmRemux {
     const { parts, key, blocks } = this.open;
     this.open = null;
     this.state = 'segment';
-    if (!blocks) return;
+    if (!blocks || !this.keep) return;
     const c = el(ID.Cluster, parts);
     if (key !== null) this.cues.push([key, this.offset]);
     this.small.push(c);

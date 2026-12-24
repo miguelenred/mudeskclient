@@ -9,6 +9,8 @@ const check = (name, ok, detail = '') => {
   if (!ok) failures++;
 };
 const settle = async () => { for (let i = 0; i < 20; i++) await new Promise((r) => setImmediate(r)); };
+// a recording stopped: its last picture 67 ms after the one before, then the rest
+const ended = async () => { await new Promise((r) => setTimeout(r, 100)); await settle(); };
 
 // ------------------------------------------------------------ browser doubles
 const drawn = [];                                        // what each canvas of the recording was given
@@ -49,6 +51,7 @@ globalThis.MediaRecorder = class {
   constructor(stream, o) { Object.assign(this, { stream, o, state: 'inactive', mimeType: o.mimeType || 'video/webm' }); recorders.push(this); }
   start(slice) { this.slice = slice; this.state = 'recording'; }
   stop() { this.state = 'inactive'; this.ondataavailable?.({ data: new Blob(['LAST']) }); this.onstop?.(); }
+  requestData() { this.give('\0'); }                    // (not a WebM: nothing to wait for)
   give(text) { this.ondataavailable?.({ data: new Blob([text]) }); }
 };
 const contexts = [];
@@ -113,7 +116,7 @@ const read = (m) => {
   const before = sent.map((s) => [s.type, s.gen, s.n, s.flags, s.bytes].join(':'));
   const head = sent[0]?.head;
   r.stop();
-  await settle();
+  await ended();
   r.onSound(new Uint8Array([87, 0, 0, ...new Uint8Array(17640)]));   // (after it stopped: not played)
   const after = sent.slice(2).map((s) => [s.n, s.flags, s.bytes].join(':'));
   const released = [track.stopped, ctx.closed, timers.every((x) => !x.f), ctx.played.length === sound.length, ctx.silent.join() === '0,dest,stopped', ctx.stopped === 2];
@@ -174,7 +177,7 @@ const read = (m) => {
   sent.length = 0;
   r5.start();
   r5.stop();
-  await settle();
+  await ended();
   late.push(recorders.length - n5, sent.map((m) => m.flags).join(), sent[0]?.head?.sound);
   const r6 = mic(), n6 = recorders.length;
   r6.start();
@@ -183,11 +186,72 @@ const read = (m) => {
   late.push(recorders.length - n6);
   ctxState = 'running';
   check('page recording: never in the microphone\'s AudioContext; in its own as soon as it runs',
-    JSON.stringify([ownOne, late]) === JSON.stringify([[true, '0,dest', 0, true, false], [0, 1, 2, 1, `${REC_FIRST},${REC_LAST}`, false, 0]]), JSON.stringify([ownOne, late]));
+    JSON.stringify([ownOne, late]) === JSON.stringify([[true, '0,dest', 0, true, false], [0, 1, 2, 1, `${REC_FIRST},0,${REC_LAST}`, false, 0]]), JSON.stringify([ownOne, late]));
   check('page recording: the sound mixed in the session\'s own AudioContext when it runs (a silent source keeping it going; left running after); none running: the picture alone, said',
     JSON.stringify(usedShared) === JSON.stringify([true, 'video,audio', '0,dest', false, '0,dest,stopped'])
       && JSON.stringify(alone) === JSON.stringify([true, 'video', 'video/webm;codecs=vp8', true, undefined, false]),
     JSON.stringify({ usedShared, alone }));
+}
+
+{
+  // a browser that falls behind: its video in pieces (WebM: a cluster of blocks at their times) goes only as far as `coded`.
+  // With less than 3 s to encode, every picture, as before; past it none, the sound all the same, and again as soon as it
+  // catches up; stopped, the screen as it ends is given and waited for, silent, and only then the rest goes. One that gives
+  // nothing more: a picture every 10 s, and waited for 10 s
+  const now0 = performance.now;
+  let now = 5000;
+  performance.now = () => now;
+  const surface = { name: 'desktop', width: 640, height: 480 };
+  const run = async (codes, seconds, stopAfter) => {
+    const session = shows(surface, { audio: { ctx: new AudioContext() },
+      soundFormats: new Uint8Array([70, ...new TextEncoder().encode(JSON.stringify([{ tag: 1, ch: 1, rate: 8000, bits: 8, align: 1 }]))]) });
+    const sent = [], r = new PageRecorder({ session, gen: 9, send: (m) => sent.push(read(m)), sound: true });
+    r.start();
+    const mr = recorders.at(-1), t0 = now, by = [];
+    let coded = -1, asked = 0;
+    mr.requestData = () => { asked++; };
+    mr.stop = () => { mr.state = 'inactive'; mr.stopped = now - t0; mr.onstop?.(); };
+    const head = [...el(0x1A45DFA3, new Uint8Array(4)), 0x18, 0x53, 0x80, 0x67, 0x01, 255, 255, 255, 255, 255, 255, 255,
+      ...el(0x1654AE6B, el(0xAE, [el(0xD7, Uint8Array.of(1)), el(0x83, Uint8Array.of(1))]))];
+    const give = () => {                                 // what it has encoded by now, up to the last picture given
+      const to = Math.min(codes(now - t0), r.last - r.first);
+      if (to <= coded) return;
+      const block = el(0xA3, Uint8Array.of(0x81, 0, 0, 0x80, 1)), cluster = el(0x1F43B675, [el(0xE7, Uint8Array.of(to >> 16, to >> 8 & 255, to & 255)), block]);
+      mr.ondataavailable({ data: new Blob([new Uint8Array([...(coded < 0 ? head : []), ...cluster])]) });
+      coded = to;
+    };
+    const step = async () => {
+      now += 1000 / 15;
+      if (Math.floor((now - t0) / 1000) > Math.floor((now - t0 - 1000 / 15) / 1000) || r.done) give();
+      await settle();
+      if (!r.done) { session.counts.frames++; r.onSound(new Uint8Array([87, 0, 0, ...new Uint8Array(500)])); }
+      const f = r.track.frames;
+      contexts.at(-1).currentTime = (now - t0) / 1000;
+      tick();
+      by[Math.floor((now - t0) / 1000)] = (by[Math.floor((now - t0) / 1000)] ?? 0) + r.track.frames - f;
+    };
+    for (let i = 0; i < seconds * 15; i++) await step();
+    const pictures = r.track.frames, played = contexts.at(-1).played.length;
+    const at = now - t0;
+    r.stop();
+    const silent = contexts.at(-1).stopped > 0;
+    await new Promise((f) => setTimeout(f, 100));        // (its last picture: a real timer, 67 ms at most after the one before)
+    const last = r.last - r.first;
+    for (let i = 0; i < stopAfter * 15 && !mr.stopped; i++) await step();
+    await settle();
+    return { pictures, by: by.join(), played, asked: asked > 0, silent, last: Math.round(at - last), after: mr.stopped - at, coded: coded - Math.floor(last), end: sent.at(-1).flags, extra: contexts.at(-1).played.length - played };
+  };
+  const well = await run((t) => t, 6, 20);
+  const slow = await run((t) => (t < 6000 ? t / 10 : t), 10, 20);   // (a tenth of what it is given for 6 s, then all)
+  const busy = await run((t) => t / 4, 8, 40);
+  const stuck = await run((t) => Math.min(t, 1000), 16, 40);
+  performance.now = now0;
+  check('page recording: a browser that keeps up is given every picture; one behind, none past 3 s to encode, all the sound, and again once it catches up; stopped, its end waited for; a stuck one, 10 s',
+    well.pictures === 91 && well.after < 200
+      && slow.pictures > 95 && slow.pictures < 125 && slow.by.split(',')[7] >= 14 && busy.pictures < 100 && busy.after > 1000
+      && [well, slow, busy].every((x) => Math.abs(x.coded) < 67) && stuck.pictures <= 16 + 45 + 2 && stuck.by.split(',').slice(6, 16).join('') === '0000000010' && stuck.after > 9900 && stuck.after < 10500
+      && [[well, 90], [slow, 150], [busy, 120], [stuck, 240]].every(([x, n]) => x.played === n && x.end === REC_LAST && x.asked && x.last === 0 && x.silent && x.extra === 0),
+    JSON.stringify({ well, slow, busy, stuck }));
 }
 
 {
@@ -234,9 +298,9 @@ const read = (m) => {
   const sent5 = [];
   const r5 = new PageRecorder({ session, gen: 7, send: (m) => sent5.push(read(m)) });
   r5.start();
-  recorders.at(-1).give('E');
+  recorders.at(-1).give('EEE');
   r5.stop();
-  await settle();
+  await ended();
   r5.abandon();
   r5.abandon();
   await settle();

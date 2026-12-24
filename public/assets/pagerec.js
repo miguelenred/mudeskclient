@@ -9,6 +9,8 @@ import { WebmRemux } from './webm.js';
 
 const FPS = 15;                                          // pictures a second at most
 const SLICE = 1000;                                      // ms of video in each piece sent
+const LATE = 3000;                                       // ms of video the browser may have still to encode, at most (see #behind)
+const STUCK = 10000;                                     // ... and how long none of it comes before it is waited for no more
 const CTX_WAIT = 300;                                    // ms an audio context of its own is given to start (never, on a page not used yet)
 const MAX_W = 3840, MAX_H = 2160;                        // a larger desktop is scaled into it
 export const REC = 22;                                   // the page's message with a piece of its recording (rdp.php)
@@ -76,7 +78,9 @@ export function drawPicture(out, s, at) {
  * sound and the microphone the remote computer hears on a line of its own (also while the page is muted), and records
  * both with MediaRecorder; each second's piece goes to send(message) in order: [22][u16 number][u32 piece][u8 flags]
  * (the first: + u16 length + JSON {mime, w, h, sound}), then its bytes. Stopped, the rest goes with REC_LAST; a browser
- * that cannot record says so with REC_FAILED.
+ * that cannot record says so with REC_FAILED. A browser that falls behind (a slow or busy computer) is given no more
+ * pictures until it has less than LATE to encode, and stopped it is given time for the screen as it ends; before, they
+ * waited in its memory (1080p, 30 s: 2.7 GB) and what was left was lost. The sound is never left out.
  *
  * session: {surface, drawSeen, ptr, mouseAt, counts: {frames}, soundFormats, micFormatMsg (the last frames 7 'F' and 13),
  * audio (its player: its AudioContext, running once the page was clicked or a key pressed)}; sound: whether the session has
@@ -127,7 +131,6 @@ export class PageRecorder {
     const [w, h] = videoSize(this.s.surface.width, this.s.surface.height);
     this.canvas = newCanvas(w, h);
     this.ctx2d = this.canvas.getContext('2d', { alpha: false });
-    drawPicture(this.ctx2d, this.s, this.s.mouseAt);
     const stream = this.stream = this.canvas.captureStream(0);   // a picture each time one is asked for (requestFrame)
     this.track = stream.getVideoTracks()[0];
     if (this.sound && this.actx.state !== 'running') {   // (not allowed to start yet: the picture alone)
@@ -150,6 +153,7 @@ export class PageRecorder {
     this.mr = new MediaRecorder(stream, { ...(this.mime ? { mimeType: this.mime } : {}), videoBitsPerSecond: pageBitrate(w, h),
       ...(this.sound ? { audioBitsPerSecond: 64000 } : {}), videoKeyFrameIntervalDuration: 5000 });
     this.info = { mime: this.mr.mimeType || this.mime || 'video/webm', w, h, sound: this.sound };
+    this.video = new WebmRemux(false);                   // (what is in the file already: see #behind)
     this.mr.ondataavailable = (e) => { if (e.data?.size) this.#piece(e.data, 0); };
     this.mr.onstop = () => this.#piece(null, this.failed ? REC_FAILED : REC_LAST);
     this.mr.onerror = () => { this.failed = true; this.#stopRecorder(); };
@@ -174,20 +178,26 @@ export class PageRecorder {
     }
   }
 
-  /** A new picture of the video when the desktop or the pointer changed, or a second went by. */
+  /** A new picture of the video when the desktop or the pointer changed, or a second went by; none while it is behind. */
   #tick() {
     const s = this.s, seen = this.seen, now = performance.now();
     if (s.counts.frames === seen.f && s.mouseAt === seen.at && s.ptr === seen.p && now - seen.t < 1000) return;
+    if (this.#behind() > LATE && now - seen.t < STUCK) return;
     Object.assign(seen, { f: s.counts.frames, at: s.mouseAt, p: s.ptr, t: now });
-    drawPicture(this.ctx2d, s, s.mouseAt);
     this.#picture();
   }
 
-  /** The picture drawn given to the video: asked of the track (Chrome, Safari) or of the stream (Firefox has it there). */
+  /** The screen as it is drawn and given to the video: asked of the track (Chrome, Safari) or of the stream (Firefox has it there). */
   #picture() {
+    drawPicture(this.ctx2d, this.s, this.s.mouseAt);
+    this.last = performance.now();
+    this.first ??= this.last;
     if (typeof this.track.requestFrame === 'function') this.track.requestFrame();
     else this.stream.requestFrame?.();
   }
+
+  /** The ms of video given and not in the file yet, as its own pieces say; 0 for a file that is not a WebM (Safari's MP4). */
+  #behind() { return this.video.bad ? 0 : this.last - this.first - this.video.videoEnd * this.video.scale / 1e6; }
 
   /** The session's sound (frame 7) and microphone (its format, frame 13; what the page sent, 16-bit PCM). */
   onSound(d) { if (d[0] === 70 || !this.done) this.player?.onMessage(d); }
@@ -203,18 +213,45 @@ export class PageRecorder {
     this.begin?.();                                      // (its audio context not running yet: what there is)
     if (this.done) return;                               // (it could not, and said it)
     this.done = true;
-    this.#stopRecorder();
+    clearInterval(this.timer);
+    this.player?.setMuted(true);
+    const wait = 1000 / FPS - (performance.now() - this.last);
+    if (wait > 0) this.timer = setTimeout(() => this.#lastPicture(), wait);
+    else this.#lastPicture();
+  }
+
+  /**
+   * The last picture, of the screen as it ends (a picture's time after the one before, which tells them apart); once it is in
+   * the file, or none came for a while, the recorder is stopped (each piece that comes looks too: in a page not seen the
+   * timers hardly run).
+   */
+  #lastPicture() {
+    if (this.mr.state !== 'inactive') this.#picture();
+    let left = Infinity, at = 0;
+    this.ending = () => {
+      const n = this.#behind(), now = performance.now();
+      if (n < left) [left, at] = [n, now];
+      if (this.mr.state === 'inactive' || n < 1000 / FPS || now - at > (n < 1000 ? LATE : STUCK)) this.#stopRecorder();   // (n < 1000: the two clocks may differ)
+    };
+    const ask = () => { this.ending?.(); if (this.ending) this.mr.requestData(); };
+    this.timer = setInterval(ask, 100);
+    ask();
   }
 
   #stopRecorder() {
     clearInterval(this.timer);
+    this.ending = null;
     try { if (this.mr?.state !== 'inactive') this.mr?.stop(); else this.#piece(null, this.failed ? REC_FAILED : REC_LAST); } catch { this.#piece(null, REC_FAILED); }
   }
 
   #piece(blob, flags) {
     if (flags) this.#release();
-    this.chain = this.chain.then(async () => this.#queue(blob ? new Uint8Array(await blob.arrayBuffer()) : new Uint8Array(0), flags))
-      .catch(() => this.#queue(new Uint8Array(0), REC_FAILED));
+    this.chain = this.chain.then(async () => {
+      const bytes = blob ? new Uint8Array(await blob.arrayBuffer()) : new Uint8Array(0);
+      this.video.push(bytes);
+      this.#queue(bytes, flags);
+      this.ending?.();
+    }).catch(() => this.#queue(new Uint8Array(0), REC_FAILED));
   }
 
   #queue(bytes, flags) {
@@ -237,6 +274,7 @@ export class PageRecorder {
   /** Its canvas, tracks and audio let go (the pieces still being read are sent). */
   #release() {
     clearInterval(this.timer);
+    this.ending = null;
     clearTimeout(this.starting);
     if (this.begin) this.begin = this.actx.onstatechange = null;
     this.track?.stop();

@@ -158,9 +158,10 @@ if ($shard) {
 // The memory all the connections of this process hold at once (what waits for a browser or for a session, what is being
 // read): never past BUFFERS, a third of what its memory_limit leaves (the copies made as the bytes move need the rest).
 // Past half of it, a connection holding more than its share is not read until it gave some away (the others go on); at it,
-// none is, and a read takes no more than is left. Before, many slow browsers at once could take the service past its
+// each one holds up to OWN only, which no other can take. Before, many slow browsers at once could take the service past its
 // memory_limit: a fatal error, which ended all its sessions at once.
 define('BUFFERS', WebSocket::buffers((string)ini_get('memory_limit'), memory_get_usage()));
+define('OWN', WebSocket::own(BUFFERS, MAX_CONNS));
 // Each session a copy of this process (pcntl_fork) where PHP has it: the code, compiled here once at the start, is shared
 // with every session (some 5 to 8 MB a session less than a PHP started for each, as Apache's processes share it through
 // OPcache); else tools/ws-session.php, a PHP started for it. Code changed since (an update without a restart): a PHP
@@ -475,6 +476,35 @@ function held(array $c): int
         + strlen((string)($c['frag'][1] ?? '')) + strlen($c['ibuf']) + strlen($c['rout']);
 }
 
+/** The bytes connection $c may take now, $most at most: the $room BUFFERS leaves, and no less than what is left of its own part (OWN). */
+function mayTake(array $c, int $room, int $most = READ_MAX): int
+{
+    return $room >= $most ? $most : min($most, max($room, OWN - held($c)));
+}
+
+/**
+ * The connections still sending the rest of a session or tunnel that ended CLOSE_TIME ago let go (all, or those from address
+ * $key: see RdGateway::addrKey), and which: called when others need their place or their memory, which such ones, no user's any more in
+ * any limit, would hold for as long as their browser takes it, or WRITE_STALL. Its end is its process's, or, not seen while
+ * what waits keeps that one's output unread, its registration's (made before it sends more than PRE_MAX bytes).
+ */
+function leaveEnded(array &$conns, int $now, ?string $key = null): array
+{
+    $left = [];
+    foreach ($conns as $id => &$c) {
+        if ($c['sock'] === null || ($key !== null && \MuDesk\RdGateway::addrKey($c['server']['REMOTE_ADDR'] ?? '') !== $key)) {
+            continue;
+        }
+        $ended      = $c['closing'] || (strlen($c['out']) > \MuDesk\RdGateway::PRE_MAX && Sessions::info($c['sid']) === null);
+        $c['endAt'] = $ended ? $c['endAt'] ?? $now : null;
+        if ($ended && $now - $c['endAt'] > WebSocket::CLOSE_TIME && ($c['closing'] || !Sessions::registered($c['sid']))) {
+            leave($c);
+            $left[$id] = true;
+        }
+    }
+    return $left;
+}
+
 /**
  * What connection $o, its opening request answered, has not brought yet: 'page' (its session's request), 'id' (a native
  * client's identifier, by either transport), 'in' (the older transport's next request, after its IN channel's sign-in), or
@@ -675,8 +705,9 @@ function startSession(array &$c, string $csrf, string &$body, string &$frame, ar
 function startGateway(array &$c): void
 {
     global $forking, $codeAt, $backPort;
+    $c['sid'] = bin2hex(random_bytes(16));           // (its registration's: see leaveEnded)
     $ctx = ['ip' => (string)($c['server']['REMOTE_ADDR'] ?? ''), 'agent' => (string)($c['server']['HTTP_USER_AGENT'] ?? ''),
-            'shook' => !empty($c['shook'])];         // (its handshake answered already: see gatewayOpening)
+            'shook' => !empty($c['shook']), 'sid' => $c['sid']];   // (its handshake answered already: see gatewayOpening)
     $mem = WebSocket::sessionMemory((string)ini_get('memory_limit'));
     [$c['toProc'], $c['rbuf'], $c['mode']] = [$c['rbuf'], '', $c['kind'] === 'rdg-out' ? 'rdg-http' : 'rdg'];
     if ($forking && codePrint() === $codeAt) {
@@ -1417,6 +1448,7 @@ function closeWith(array &$c, string $frames): void
     if (!$c['closing']) {
         $c['out']    .= $c['kind'] === 'rdg-out' ? "0\r\n\r\n" : $frames;   // (the older transport: no frames, the end of its chunks)
         $c['closing'] = true;
+        $c['endAt'] ??= time();
         // (what it sent is not read any more: before, kept until it left)
         [$c['buf'], $c['frag'], $c['ibuf'], $c['rbuf']] = ['', null, '', ''];
     }
@@ -1452,6 +1484,7 @@ $stopAt      = null;
 $freshSeen   = 0;                                   // (when config.php and the server key were last looked at: see freshFiles)
 $accepting   = true;                                // (false once stopping, or once the spawner ended: no session could start)
 $spawnerSeen = 0;
+$endedAt     = 0;                                   // when leaveEnded was last asked for the service's own needs
 for (;;) {
     $now = time();
     // config.php turning it off while it runs, looked at once a second (the first process: its workers are told by it)
@@ -1537,7 +1570,7 @@ for (;;) {
         $r[] = $ps;
     }
     foreach ($conns as $k => $c) {
-        $more = $room > 4096 && $holds[$k] < $share;   // (it may take more now)
+        $more = ($room > 4096 && $holds[$k] < $share) || $holds[$k] < OWN - 4096;   // (it may take more now)
         // (the gateway's older transport: its IN channel, read as its OUT's; one relayed to another process)
         // (not while its OUT closes, nor while chunks of it wait for the next turn: see legacyIn)
         if ($c['in'] !== null && $more && !$c['closing'] && !$c['imore'] && strlen($c['ibuf']) < IN_HIGH && strlen($c['toProc']) < IN_HIGH && strlen($c['out']) < OUT_HIGH) {
@@ -1578,6 +1611,11 @@ for (;;) {
     }
     [$busy, $starts] = [false, 0];
     $now  = time();
+    // (half of its memory or all its places taken: looked at each second)
+    if ($now !== $endedAt && ($total >= intdiv(BUFFERS, 2) || count($conns) >= MAX_CONNS)) {
+        $endedAt = $now;
+        leaveEnded($conns, $now);
+    }
     // the ready ones by their id (before, each connection looked itself up in them: the square of their number each round)
     $rs = $ws = [];
     foreach ($r as $s) {
@@ -1645,7 +1683,7 @@ for (;;) {
                 'shut' => false, 'drained' => 0, 'kind' => null, 'rbuf' => '', 'toProc' => '', 'toAt' => 0, 'pong' => null, 'stall' => null, 'took' => 0, 'pre' => 0, 'preBytes' => 0,
                 'cid' => '', 'in' => null, 'paired' => false, 'ibuf' => '', 'ichunked' => false, 'ileft' => 0, 'ichunk' => -1, 'iend' => false, 'imore' => false,
                 'inClosed' => false, 'pair' => '', 'psecret' => '', 'relay' => null, 'rout' => '', 'routAt' => 0, 'rounds' => 0, 'skip' => 0,
-                'held' => null, 'peekAt' => 0, 'peeked' => '', 'stillAt' => 0, 'wsa' => null];
+                'endAt' => null, 'held' => null, 'peekAt' => 0, 'peeked' => '', 'stillAt' => 0, 'wsa' => null];
         }
     }
     // (Windows) the sessions connecting back: each must say a session's token (32 hex and a new line) within BACK_SAY, or is
@@ -1717,7 +1755,7 @@ for (;;) {
     }
     foreach ($conns as $id => &$c) {
         // the browser's bytes: the opening request, then frames (no more than BUFFERS leaves: see above)
-        if ($c['sock'] !== null && isset($rs[get_resource_id($c['sock'])]) && ($len = $c['shut'] ? READ_MAX : min(READ_MAX, $room)) > 0) {
+        if ($c['sock'] !== null && isset($rs[get_resource_id($c['sock'])]) && ($len = $c['shut'] ? READ_MAX : mayTake($c, $room)) > 0) {
             $d = readUpTo($c['sock'], $len);
             if ($d === false) {
                 leave($c);
@@ -1767,6 +1805,9 @@ for (;;) {
                 $c['server'] = [];                    // (its sign-in, answered before this one: not counted against it)
                 $key  = \MuDesk\RdGateway::addrKey($server !== false ? ($server['REMOTE_ADDR'] ?? '') : '');
                 $from = array_filter($conns, static fn(array $o): bool => $o['server'] !== [] && \MuDesk\RdGateway::addrKey($o['server']['REMOTE_ADDR'] ?? '') === $key);
+                if (count($from) >= PER_IP) {         // (its ended ones' places first)
+                    $from = array_diff_key($from, leaveEnded($conns, $now, $key));
+                }
                 // pages not past their request yet: WAITING of the connections at most (before, a few addresses' idle ones,
                 // each held FIRST_TIME, could take them all); native clients not past their identifier, WAITING too (the older
                 // transport's OUT channel waits PAIR_TIME for its IN: those of many addresses could take them all)
@@ -1840,7 +1881,7 @@ for (;;) {
             }
         }
         // (the older transport's IN channel: what it brought, read as its OUT's connection's)
-        if ($c['in'] !== null && isset($rs[get_resource_id($c['in'])]) && ($len = min($c['proc'] === null ? 2 * \MuDesk\RdGateway::PRE_MAX : READ_MAX, $room)) > 0) {
+        if ($c['in'] !== null && isset($rs[get_resource_id($c['in'])]) && ($len = mayTake($c, $room, $c['proc'] === null ? 2 * \MuDesk\RdGateway::PRE_MAX : READ_MAX)) > 0) {
             $d = readUpTo($c['in'], $len);
             if ($d === false) {
                 @fclose($c['in']);
@@ -1945,7 +1986,7 @@ for (;;) {
         // the session's output: its frames as binary messages, or a refusal before them as one text message (a tunnel's: its
         // bytes as binary messages, always)
         if ($c['pipes'] !== null && is_resource($c['pipes'][1]) && isset($rs[get_resource_id($c['pipes'][1])])
-            && ($len = $c['sock'] === null ? READ_MAX : min(READ_MAX, $room)) > 0) {
+            && ($len = $c['sock'] === null ? READ_MAX : mayTake($c, $room)) > 0) {
             $d = readUpTo($c['pipes'][1], $len);
             if ($d !== '' && $d !== false) {
                 $room -= strlen($d) + 16;

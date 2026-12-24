@@ -965,7 +965,7 @@ final class RdGateway
         $_SERVER['REMOTE_ADDR']     = Access::pton($ip) !== false ? $ip : '0.0.0.0';
         $_SERVER['HTTP_USER_AGENT'] = substr((string)($ctx['agent'] ?? ''), 0, 400);
         unset($_SERVER['HTTP_X_FORWARDED_FOR']);
-        $sid = bin2hex(random_bytes(16));
+        $sid = (string)($ctx['sid'] ?? bin2hex(random_bytes(16)));
         $buf = '';
         // (read as it comes: a socket stream gives 8 KB a read through its buffer, so each DATA packet carried 8 KB and every
         // message, select and write was doubled)

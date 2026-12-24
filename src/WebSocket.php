@@ -23,6 +23,7 @@ final class WebSocket
     public const CLOSE_TIME = 5;             // seconds a closing connection has to close its side, once its last bytes went
     public const DRAIN_MAX  = 16 << 20;      // bytes read and dropped from it meanwhile, at most
     private const WRITE_MAX = 1 << 20;       // bytes written at once
+    private const OWN_MAX   = 73728;         // a connection's own part (see own()): a native client's data packet, whole
     /** In a session's process: true once the service told it to end (see endOnStop); rdp.php's end then says 'stopped'. */
     public static bool $stopped = false;
 
@@ -203,6 +204,16 @@ final class WebSocket
         $l = trim($limit);
         $n = (int)$l * match (strtoupper(substr($l, -1))) { 'G' => 1 << 30, 'M' => 1 << 20, 'K' => 1 << 10, default => 1 };
         return $n <= 0 ? 1 << 30 : max(8 << 20, intdiv($n - $used - (16 << 20), 3));
+    }
+
+    /**
+     * The bytes each connection of a process of $max may hold whatever the others do, past the $buffers (see buffers()) all of
+     * them share: 72 KB, less where they would come to more than half as much again. Before, those whose client or browser took
+     * nothing (of sessions running, ended or replaced by another) could fill what all share, and no other was read meanwhile.
+     */
+    public static function own(int $buffers, int $max): int
+    {
+        return min(self::OWN_MAX, intdiv($buffers, 2 * $max));
     }
 
     /**

@@ -2226,6 +2226,10 @@ check('WebSocket service: the opening request as the web server gives it (the cl
     [['101', '203.0.113.9', 'on', '10.0.0.7', '/mudesk/public/rdp.php', '443'], ['101', '203.0.113.9', 'on', '', '/rdp.php', '443'],
      ['403'], ['101', '198.51.100.4', '', '127.0.0.1', '/mudesk/public/rdp.php', '80'], ['403'], ['403'], ['400'], ['400'], ['400']]);
 unset($wsOpenReq, $wsPick);
+// the part of its memory each connection has whatever the others hold (72 KB, a native client's data packet whole), those of
+// all of them half as much again as what they share at most
+check('WebSocket service: each connection\'s own part of its memory', array_map(static fn(array $a): int => MuDesk\WebSocket::own(...$a),
+    [[1 << 30, 240], [36 << 20, 110], [36 << 20, 240], [8 << 20, 240]]), [73728, 73728, 73728, 17476]);
 // its sessions' memory_limit: the service's own, or 256M (as over HTTP in the Docker image) when the command line's PHP has
 // none (its default: a session through the service had no limit, against 256M through Apache)
 check('WebSocket service: its sessions\' memory limit, the service\'s own or 256M when it has none', array_map([MuDesk\WebSocket::class, 'sessionMemory'], ['-1', '', '512M', ' 1G ']),
@@ -9589,6 +9593,39 @@ MuDesk\Store::update('auditlimit', static function (array &$a) use ($gdAl): void
 check('gateway through the WebSocket service: its refusals audited within the limit of refusals of someone not signed in from an address',
     [$gwSeen, array_values(array_map(static fn($r) => [$r['ip'] ?? null, $r['reason'] ?? null], $gwRows))],
     [[['00000000', '800759F8'], ['00000000', '800759F8']], [['203.0.113.85', 'identifier_unknown']]]);
+// the connections let go when others need their place or their memory: those of a session or tunnel that ended CLOSE_TIME ago
+// (its process, or its registration: ended by someone, replaced by another), of all addresses or one's; never one that goes on
+preg_match('/^function leaveEnded\(.*?^\}/ms', (string)file_get_contents("$app/tools/ws-server.php"), $leS);
+eval('namespace LeaveEndedTest; use MuDesk\{Sessions, WebSocket}; function leave(array &$c): void { $c["sock"] = null; } ' . $leS[0]);
+$leSid = bin2hex(random_bytes(16));
+$leOn  = MuDesk\Sessions::register($leSid, ['uid' => 'u-leave', 'user' => 'q', 'token' => 't']);
+$leC   = static fn(bool $closing, int $out, string $sid, ?int $endAt, string $ip = '203.0.113.90'): array
+    => ['sock' => 1, 'closing' => $closing, 'out' => str_repeat('x', $out), 'sid' => $sid, 'endAt' => $endAt, 'server' => ['REMOTE_ADDR' => $ip]];
+$leAll = ['closed' => $leC(true, 9, '', 1000), 'closing' => $leC(true, 9, '', 1003), 'elsewhere' => $leC(true, 9, '', 1000, '203.0.113.91'),
+    'running' => $leC(false, 9000, $leSid, null), 'replaced' => $leC(false, 9000, bin2hex(random_bytes(16)), null),
+    'starting' => $leC(false, 40, bin2hex(random_bytes(16)), null), 'opening' => $leC(false, 0, '', null)];
+$leGot = [];
+foreach ([[1006, '203.0.113.90'], [1006, null], [1012, null]] as $leAsk) {
+    \LeaveEndedTest\leaveEnded($leAll, ...$leAsk);
+    $leGot[] = array_keys(array_filter($leAll, static fn(array $c): bool => $c['sock'] === null));
+}
+$leOn->close();
+check('WebSocket service: whose place and memory others take when they need them, the ended ones\' only', $leGot,
+    [['closed'], ['closed', 'elsewhere'], ['closed', 'closing', 'elsewhere', 'replaced']]);
+// ... and at the gateway's own HTTPS port, full: one closed waiting for its client to close too, or still taking the rest
+// CLOSE_TIME after its service ended; then one that may be no tunnel, then one that never had all taken for WRITE_STALL,
+// both of the address that has the most clients (two at least); nobody else
+preg_match('/^function leaving\(.*?^\}/ms', (string)file_get_contents("$app/tools/ws-tls.php"), $lvS);
+eval('namespace LeavingTest; use MuDesk\{RdGateway, WebSocket}; ' . $lvS[0]);
+$lvC = static fn(string $ip, array $as = []): array => $as + ['ip' => $ip, 'st' => 'relay', 'toC' => 'x', 'endAt' => 0.0, 'behind' => INF, 'doubt' => 0.0];
+$lvT = microtime(true);
+$lvL = [$lvC('203.0.113.1'), $lvC('203.0.113.2', ['behind' => $lvT - 60]), $lvC('203.0.113.3', ['behind' => $lvT - 50]),
+    $lvC('203.0.113.3', ['behind' => $lvT - 60]), $lvC('203.0.113.3', ['behind' => $lvT - 60]), $lvC('203.0.113.1', ['behind' => $lvT - 20]), $lvC('203.0.113.1')];
+check('gateway over HTTPS of its own, full: whose place a new one takes', array_map('LeavingTest\leaving', [
+    $lvL, array_slice($lvL, 0, 4), $lvL + [7 => $lvC('203.0.113.4', ['st' => 'closing', 'endAt' => $lvT - 3])], $lvL + [7 => $lvC('203.0.113.4', ['st' => 'closing', 'endAt' => $lvT - 6])],
+    $lvL + [7 => $lvC('203.0.113.4', ['st' => 'closing', 'toC' => '', 'endAt' => $lvT])],
+    $lvL + [7 => $lvC('203.0.113.5', ['doubt' => $lvT + 9]), 8 => $lvC('203.0.113.5', ['doubt' => $lvT + 9]), 9 => $lvC('203.0.113.5', ['doubt' => $lvT + 9])]]),
+    [2, null, 2, 7, 7, 7]);
 // ... and a tunnel refused for what its identifier is for (here its client's network not allowed): its process marks the
 // identifier, and the service asks that itself before it starts another process for its next tries: refused the same, with
 // no process (the mark as the first one left it); once allowed, its tunnel opens and the mark goes. Before (1.5.0), a process
@@ -10680,16 +10717,16 @@ if (here($wsWin, $noWin)) {
 // 8 MB waiting for its client, and three of them took the service past its memory_limit: a fatal error that ended every
 // session at once. Then one that takes nothing for WRITE_STALL seconds (here 2) is let go, its tunnel ended
 $gFlood = proc_open([PHP_BINARY, '-r', '$s = stream_socket_server("tcp://127.0.0.1:0"); echo substr(strrchr(stream_socket_get_name($s, false), ":"), 1), "\n";'
-    . ' stream_set_blocking($s, false); $c = []; $chunk = str_repeat("z", 65536); $t = microtime(true) + 40;'
+    . ' stream_set_blocking($s, false); $c = []; $chunk = str_repeat("z", 65536); $t = microtime(true) + 300;'
     . ' while (microtime(true) < $t) { while (($n = @stream_socket_accept($s, 0)) !== false) { stream_set_blocking($n, false); $c[] = $n; }'
     . ' $w = $c; $r = $e = null; if ($w && @stream_select($r, $w, $e, 0, 50000)) { foreach ($w as $x) { @fwrite($x, $chunk); } } else { usleep(20000); } }'],
     [1 => ['pipe', 'w'], 2 => ['file', $nul, 'w']], $gfp);
 $gFPort = (int)trim((string)fgets($gfp[1]));
 $gFM    = MuDesk\Connections::saveManaged(['name' => 'Flood', 'host' => '127.0.0.1', 'port' => $gFPort, 'rdg' => true], [$wu['id']]);
 $gFConn = MuDesk\Connections::get($wu['id'], $gFM['id']);
-$gFill  = static function (int $port) use ($gOpen, $gRead, $gPkt, $gU16, $wsSend, $gUser, $gFConn, $gFPort): object {   // a tunnel to it, then nothing read
+$gFill  = static function (int $port, ?string $from = null) use ($gOpen, $gRead, $gPkt, $gU16, $wsSend, $gUser, $gFConn, $gFPort): object {   // a tunnel to it, then nothing read
     $t = MuDesk\RdGateway::issue($gUser, $gFConn, 'wid-flood', '198.51.100.8');
-    $c = $gOpen($port, $t['token'], '203.0.113.' . random_int(100, 200));
+    $c = $gOpen($port, $t['token'], $from ?? '203.0.113.' . random_int(100, 200));
     $gRead($c, 2);
     $wsSend($c->s, 2, $gPkt(6, pack('vv', 0, 0)));
     $gRead($c);
@@ -10727,16 +10764,76 @@ $wsEnd($gmP, $gmPipes);
 check('WebSocket service with clients reading nothing of computers that send without pause (memory_limit 40M): still running and answering, no fatal error',
     [$gmAlive, $gmProbeStatus, preg_grep('/Allowed memory size|Fatal error/', explode("\n", $gmSaid))], [true, 101, []]);
 
-[$gsP, $gsPipes, $gsPort] = $wsStart([], ['WRITE_STALL' => '2']);
+[$gsP, $gsPipes, $gsPort] = $wsStart([], ['\MuDesk\RdGateway::WRITE_STALL' => '2']);
 $gs  = $gFill($gsPort);
 $gsT = microtime(true);
 sleep(7);
 stream_set_timeout($gs->s, 3);
-while (($d = @fread($gs->s, 1 << 20)) !== false && $d !== '') {            // (what came before it was let go: then its end)
+while (($d = @fread($gs->s, 1 << 20)) !== false && $d !== '' && microtime(true) - $gsT < 30) {   // (what came before it was let go: then its end)
 }
 $gsEnded = $d === false || feof($gs->s);
 fclose($gs->s);
 $wsEnd($gsP, $gsPipes);
+// ... and two that take nothing fill what all may hold (3 MB here): a third one's computer reaches it all the same, and nobody
+// is let go. Their tunnels ended, they count in no limit: let go CLOSE_TIME later, not at WRITE_STALL, their memory and places
+// given to the others (their last bytes, a close, not sent). Before, no other was read for as long as they held it
+[$goP, $goPipes, $goPort] = $wsStart([], ['MAX_CONNS' => '20', "WebSocket::buffers((string)ini_get('memory_limit'), memory_get_usage())" => '3 << 20']);
+$goAll = static fn(): array => array_column(array_filter(MuDesk\Sessions::active($wu['id']), static fn(array $s): bool => ($s['via'] ?? '') === 'rdg'), 'sid');
+$goOld = $goAll();
+$go    = [$gFill($goPort)];
+usleep(1500000);
+$go[]  = $gFill($goPort);
+usleep(1500000);
+$goHeld = array_diff($goAll(), $goOld);
+$goGood = $gFill($goPort);
+stream_set_blocking($goGood->s, false);
+for ([$goN, $goT] = [0, microtime(true)]; $goN < 1 << 20 && microtime(true) - $goT < 20;) {
+    $d = @fread($goGood->s, 65536);
+    $d === '' || $d === false ? usleep(2000) : $goN += strlen($d);
+}
+$goSeen = [count($goHeld), $goN >= 1 << 20, array_diff($goHeld, $goAll()) === []];
+foreach ($goHeld as $goSid) {
+    MuDesk\Sessions::kill($goSid);
+}
+for ($goT = microtime(true); array_intersect($goHeld, $goAll()) !== [] && microtime(true) - $goT < 20; usleep(100000)) {
+}
+$goSeen[] = array_intersect($goHeld, $goAll()) === [];
+sleep(8);
+foreach ($go as $c) {
+    stream_set_timeout($c->s, 5);
+    for ($goEnd = ''; ($d = @fread($c->s, 1 << 20)) !== false && $d !== '';) {
+        $goEnd = substr($goEnd . $d, -4);
+    }
+    $goSeen[] = [$d === false || feof($c->s), $goEnd === "\x88\x02" . pack('n', 1000)];
+    fclose($c->s);
+}
+fclose($goGood->s);
+$wsEnd($goP, $goPipes);
+check('WebSocket service: clients that take nothing leave the others their part of its memory, nobody let go; those whose tunnels ended let go in seconds when it is short', $goSeen,
+    [2, true, true, true, [true, false], [true, false]]);
+// ... and the same with the places of an address (one here), memory to spare: its next one refused while the tunnel goes on and
+// in the CLOSE_TIME after its end is seen, then taken. Before, not until WRITE_STALL
+[$goP, $goPipes, $goPort] = $wsStart([], ['PER_IP' => '1']);
+$goAsk  = static function () use ($wsOpen, $goPort): int {
+    [$s, $status] = $wsOpen($goPort, "https://mudesk.test\r\nX-Forwarded-For: 203.0.113.99");
+    fclose($s);
+    return $status;
+};
+$goC    = $gFill($goPort, '203.0.113.99');
+usleep(1500000);
+$goHeld = array_diff($goAll(), $goOld);
+$goSeen = [count($goHeld), $goAsk()];
+foreach ($goHeld as $goSid) {
+    MuDesk\Sessions::kill($goSid);
+}
+for ($goT = microtime(true); array_intersect($goHeld, $goAll()) !== [] && microtime(true) - $goT < 20; usleep(100000)) {
+}
+$goSeen[] = $goAsk();
+sleep(MuDesk\WebSocket::CLOSE_TIME + 2);
+$goSeen[] = $goAsk();
+fclose($goC->s);
+$wsEnd($goP, $goPipes);
+check('WebSocket service: an address with all its places taken, one by a tunnel that ended with its client taking nothing: given to its next in seconds', $goSeen, [1, 503, 503, 101]);
 proc_terminate($gFlood);
 proc_close($gFlood);
 check('WebSocket service: a client that takes nothing for WRITE_STALL seconds while its frames wait is let go (its connection closed)', [$gsEnded], [true]);
@@ -11362,6 +11459,34 @@ if (here(!$wsWin, 'not on Windows: the service starts it on Linux and macOS')) {
         fclose($h);
         fclose($hb);
     }
+    // ... and one after another, each one's tunnel ended once it was sent 2 MB: they fill BUFFERS, and another still goes both
+    // ways. Before 1.6.0 was released, nothing reached it for as long as those clients were there
+    $hogs = [];
+    for ($i = 0; $i < 12; $i++) {
+        $h = stream_socket_client("tls://127.0.0.1:$tlsPort", $en, $es, 5, STREAM_CLIENT_CONNECT, $tlsCtx());
+        fwrite($h, "RDG_OUT_DATA /remoteDesktopGateway/ HTTP/1.1\r\nHost: gw.test\r\n\r\n");
+        if (($hb = stream_socket_accept($fb, 5)) === false) {
+            break;
+        }
+        $fbRead($hb, strlen($fbHead), 3.0);
+        stream_set_blocking($hb, false);
+        for ([$sent, $moved] = [0, microtime(true)]; $sent < 2 << 20 && microtime(true) - $moved < 0.4; usleep(2000)) {
+            ($n = (int)@fwrite($hb, $fill)) > 0 && [$sent, $moved] = [$sent + $n, microtime(true)];
+        }
+        fclose($hb);
+        $hogs[] = $h;
+    }
+    $cl = stream_socket_client("tls://127.0.0.1:$tlsPort", $en, $es, 5, STREAM_CLIENT_CONNECT, $tlsCtx());
+    fwrite($cl, "RDG_OUT_DATA /remoteDesktopGateway/ HTTP/1.1\r\nHost: gw.test\r\n\r\n");
+    $bk = stream_socket_accept($fb, 5);
+    $bk !== false && $fbRead($bk, strlen($fbHead), 3.0);
+    fwrite($cl, 'ping');
+    $toB = $bk === false ? '' : $fbRead($bk, 4, 3.0);
+    $bk !== false && fwrite($bk, substr($fill, 0, 100000));
+    $fr['filled'] = [count($hogs), $toB, $fbRead($cl, 100000, 5.0) === substr($fill, 0, 100000)];
+    fclose($cl);
+    $bk !== false && fclose($bk);
+    array_map('fclose', $hogs);
     // (Linux: other loopback addresses) refused after their sign-in, their next request's head too long: what each had sent,
     // up to READ_MAX, let go at once. Before 1.6.0 was released, held for CLOSE_TIME: these forty filled BUFFERS, and a
     // tunnel was not read meanwhile
@@ -11403,7 +11528,7 @@ if (here(!$wsWin, 'not on Windows: the service starts it on Linux and macOS')) {
     // a client still taking the service's last bytes once this closed (15 MB: more than the systems between them hold), slower
     // than they come: all of them; the time a closing one has (none here) counts
     // once they went. Before, it counted from the service's close: a slow client's were cut
-    file_put_contents("$app/tools/ws-tls.php", str_replace('WebSocket::CLOSE_TIME', '0', $tlsSrc));
+    file_put_contents("$app/tools/ws-tls.php", str_replace(['WebSocket::CLOSE_TIME', 'RdGateway::WRITE_STALL'], ['0', '6'], $tlsSrc));
     $fp = proc_open([PHP_BINARY, "$app/tools/ws-tls.php", '--parent'], [0 => ['pipe', 'r'], 1 => ['file', $nul, 'w'], 2 => ['file', "$tmp/ws-tls.log", 'a']], $fpp);
     $fb = stream_socket_server("tcp://127.0.0.1:$fbPort");
     $tlsWait(static fn(): bool => $tlsUp($tlsPort), 10);
@@ -11420,16 +11545,36 @@ if (here(!$wsWin, 'not on Windows: the service starts it on Linux and macOS')) {
     }
     $fr['slow'] = strlen($lot) === 15 << 20 && $got === $lot;
     fclose($cl);
+    // one that takes nothing of it for WRITE_STALL (6 s here), its service having ended or not: let go, the rest never sent.
+    // Before 1.6.0 was released, held for as long as the client was there
+    $cl = stream_socket_client("tls://127.0.0.1:$tlsPort", $en, $es, 5, STREAM_CLIENT_CONNECT, $tlsCtx());
+    fwrite($cl, "RDG_OUT_DATA /remoteDesktopGateway/ HTTP/1.1\r\nHost: gw.test\r\n\r\n");
+    $bk = stream_socket_accept($fb, 5);
+    $fbRead($bk, strlen($fbHead), 3.0);
+    stream_set_blocking($bk, false);
+    stream_set_blocking($cl, false);
+    for ([$sent, $gone, $t0] = [0, false, microtime(true)]; !$gone && microtime(true) - $t0 < 30; usleep(20000)) {
+        $n     = $sent < strlen($lot) ? @fwrite($bk, substr($lot, $sent, 1 << 20)) : 0;
+        $sent += (int)$n;
+        $gone  = $n === false || (@fread($bk, 1) === '' && feof($bk));
+    }
+    for ([$n, $t0] = [0, microtime(true)]; !feof($cl) && microtime(true) - $t0 < 20;) {
+        $n += strlen($fbRead($cl, 1 << 20, 0.2));
+    }
+    $fr['stalled'] = [$gone, feof($cl), $n < $sent];
+    fclose($cl);
+    fclose($bk);
     fclose($fb);
     fclose($fpp[0]);
     proc_close($fp);
     file_put_contents("$app/tools/ws-tls.php", $tlsSrc);
     file_put_contents("$app/config.php", $tlsKeep);
-    check('gateway over HTTPS of its own, before a server that plays the service: the head as the service takes it and the bytes of its record past 8 KB at once; 3 MB read late; each side\'s last bytes and close; a closing client\'s bytes dropped up to DRAIN_MAX; after the older transport\'s sign-in, its next request\'s head passed on as the first\'s (another path 404, a second sign-in 400); each tunnel read up to its share; what refused ones sent let go; 503 without the service; it ends with its parent',
+    check('gateway over HTTPS of its own, before a server that plays the service: the head as the service takes it and the bytes of its record past 8 KB at once; 3 MB read late; each side\'s last bytes and close; a closing client\'s bytes dropped up to DRAIN_MAX; after the older transport\'s sign-in, its next request\'s head passed on as the first\'s (another path 404, a second sign-in 400); each tunnel read up to its share, its own part when the others take all there is; one whose client takes nothing let go; what refused ones sent let go; 503 without the service; it ends with its parent',
         $fr, ['up' => true, 'passed' => true, 'late' => [3 << 20, true], 'last' => 'bye', 'closed' => true, 'client_last' => [true, true], 'drained' => [true, true],
             'drain_max' => [true, true], 'office' => [40], 'gone' => $frGone, 'sign_in' => [true, $sOk, true, true, [$fbNo('404 Not Found'), ''], [$fbNo('400 Bad Request'), '']],
-            'shares' => [10, 'ping', 'pong'], 'refused_held' => $tlsLinux ? 'ping' : 'no other loopback addresses here', 'no_service' => 'HTTP/1.1 503',
-            'ended' => true, 'slow' => true], (string)@file_get_contents("$tmp/ws-tls.log"));
+            'shares' => [10, 'ping', 'pong'], 'filled' => [12, 'ping', true],
+            'refused_held' => $tlsLinux ? 'ping' : 'no other loopback addresses here', 'no_service' => 'HTTP/1.1 503',
+            'ended' => true, 'slow' => true, 'stalled' => [true, true, true]], (string)@file_get_contents("$tmp/ws-tls.log"));
     @unlink("$tmp/ws-tls.log");
     // websocket_listen not on this computer: the front does not start (the service would believe no address it passed)
     $tlsKeep = (string)file_get_contents("$app/config.php");
@@ -16659,6 +16804,7 @@ check('session with a hostile computer that copies over and over and ends the se
 // session, waiting to write, stays registered, one's that takes nothing does not (it gives its place back in a minute); an
 // administrator ends either at once (audited as that, the browser taking nothing then); one that then takes what waited gets
 // all of it and is told so, a slow one too (700 KB/s; the time a closing one has, a second here: before, cut by it with 2 MB left).
+// One whose page connects again in its place: ended as replaced (before 1.6.0 was released, as stale, a failure).
 // Before, held in the write: its registration not touched, a minute later it counted in no limit and its files were removed, a slow
 // network's session too, and no end reached it for as long as its browser took a little now and then
 $slRun = static function (bool $takes, bool $again = false) use ($hsPem, $nul, $tmp, $wu, $wcsrf, $wsStart, $wsEnd, $wsOpen, $wsSend): array {
@@ -16683,6 +16829,15 @@ $slRun = static function (bool $takes, bool $again = false) use ($hsPem, $nul, $
         }
     }
     @touch($reg);
+    if ($again) {                                     // (its token, among the first bytes it was sent)
+        stream_set_timeout($s, 5);
+        while (!preg_match('/"token":"([^"]+)"/', $raw, $tok) && strlen($raw) < 65536 && ($d = fread($s, 1024)) !== false && $d !== '') {
+            $raw .= $d;
+        }
+        $next = $wsOpen($port);
+        $wsSend($next[0], 1, json_encode(['csrf' => $wcsrf, 'body' => ['c' => $conn['id'], 'sid' => bin2hex(random_bytes(16)), 'w' => 800, 'h' => 600,
+            'replaces' => $sid, 'rtoken' => $tok[1] ?? '']]));
+    }
     $t    = microtime(true);
     $done = $again ? $next[1] === 101 : MuDesk\Sessions::kill($sid);
     $told = null;
@@ -16874,7 +17029,6 @@ $reset();
 $u = Users::create('stale', 'Vieja-clave-11', 'user', false);
 $out['stale'] = [Users::setPassword($u['id'], 'Admin-clave-22', null, true), Users::setPassword($u['id'], 'Otra-clave-333', random_bytes(32), false, true, $u),
     password_verify('Admin-clave-22', Users::get($u['id'])['pass'])];
-// One whose page connects again in its place: ended as replaced (before 1.6.0 was released, as stale, a failure).
 // a folder deleted: its room given back, nothing left behind; a user deleted: what goes with it runs before its files go
 Settings::save(['files_quota_mb' => 50]);
 $r = Files::root($u['id']);
@@ -16899,15 +17053,6 @@ $out['folder going'] = [Files::quotaLeft($u['id']) === $left];
 Maintenance::run(); clearstatcache(); $out['folder going'][] = is_dir($gone);
 touch($gone, time() - 4000); clearstatcache(); Files::remove($gone, true, microtime(true) - 1); clearstatcache(); $out['folder going'][] = is_file("$gone/d") || is_file("$gone/2");
 Maintenance::run(); clearstatcache(); $out['folder going'][] = is_dir($gone);
-    if ($again) {                                     // (its token, among the first bytes it was sent)
-        stream_set_timeout($s, 5);
-        while (!preg_match('/"token":"([^"]+)"/', $raw, $tok) && strlen($raw) < 65536 && ($d = fread($s, 1024)) !== false && $d !== '') {
-            $raw .= $d;
-        }
-        $next = $wsOpen($port);
-        $wsSend($next[0], 1, json_encode(['csrf' => $wcsrf, 'body' => ['c' => $conn['id'], 'sid' => bin2hex(random_bytes(16)), 'w' => 800, 'h' => 600,
-            'replaces' => $sid, 'rtoken' => $tok[1] ?? '']]));
-    }
 Files::usage($u['id'], true); $out['folder going'][] = Files::quotaLeft($u['id']) === $kept;
 file_put_contents("$r/last", 'x');
 Users::create('jefe', 'Jefe-clave-1111', 'admin', false);

@@ -34,10 +34,10 @@ const READ_MAX = 262144;        // bytes read from one side in one turn
 const HIGH = 1 << 20;           // bytes waiting for one side past which the other is not read
 const DROP_MAX = 262144;        // bytes a closing client may still send, read and dropped (see 'closing')
 // the bytes all connections hold at once: 64 MB, less when its memory_limit leaves less (WebSocket::buffers). Past half of
-// it, a connection holding more than its share is not read until it gave some away, the others go on; at it, none is (as
-// the service: see ws-server.php BUFFERS). A client that takes nothing is the service's to let go (WRITE_STALL): it
-// is the one the bytes wait for, here as there
+// it, a connection holding more than its share is not read until it gave some away, the others go on; at it, each one up to
+// OWN only (as the service: see ws-server.php BUFFERS)
 define('BUFFERS', min(64 << 20, WebSocket::buffers((string)ini_get('memory_limit'), memory_get_usage())));
+define('OWN', WebSocket::own(BUFFERS, MAX_CONNS));
 
 $tls = RdGateway::tls();
 if ($tls === null) {
@@ -176,27 +176,32 @@ function refuse(array &$c, string $status): void
  */
 function closing(array &$c): void
 {
-    [$c['st'], $c['closeAt'], $c['toB'], $c['buf']] = ['closing', microtime(true), '', ''];
+    [$c['st'], $c['toB'], $c['buf']] = ['closing', '', ''];
+    $c['endAt'] = $c['tookAt'] = microtime(true);
     is_resource($c['b']) && @fclose($c['b']);
     $c['b'] = null;
 }
 
 /**
  * The connection whose place a new one takes when full; null: none. The oldest that only waits for its client to close it
- * (what it was sent last went); else, of those that may be no tunnel ('doubt'), the oldest of the address that has the most
- * clients, two or more (three connections: one client of the older transport has two). Past their head they are the service's
+ * (what it was sent last went), or whose service ended CLOSE_TIME ago with its client still taking the rest; else, of those
+ * that may be no tunnel ('doubt'), the oldest of the address that has the most clients, two or more (three connections: one
+ * client of the older transport has two); else so of those that never had all taken for WRITE_STALL ('behind': their
+ * tunnels may have ended, which is not seen until the client takes what comes before). Past their head they are the service's
  * to count, each of its processes on its own: before 1.6.0 was released, one address's, held there without an identifier,
- * could take every place here, and nobody else came in
+ * or with its tunnels ended and what they were sent taken little by little, could take every place here, and nobody else
+ * came in
  */
 function leaving(array $conns): ?int
 {
+    $now = microtime(true);
     foreach ($conns as $k => $c) {
-        if ($c['st'] === 'closing' && $c['toC'] === '') {
+        if ($c['st'] === 'closing' && ($c['toC'] === '' || $now - $c['endAt'] > WebSocket::CLOSE_TIME)) {
             return $k;
         }
     }
-    $now = microtime(true);
-    return RdGateway::crowding(array_map(static fn(array $o): string => $o['ip'], array_filter($conns, static fn(array $o): bool => $o['doubt'] > $now)), 2, 2);
+    $of = static fn(callable $which): ?int => RdGateway::crowding(array_map(static fn(array $o): string => $o['ip'], array_filter($conns, $which)), 2, 2);
+    return $of(static fn(array $o): bool => $o['doubt'] > $now) ?? $of(static fn(array $o): bool => $now - $o['behind'] > RdGateway::WRITE_STALL);
 }
 
 while (!$stop || $conns !== []) {
@@ -213,7 +218,7 @@ while (!$stop || $conns !== []) {
     $share = $total < intdiv(BUFFERS, 2) ? PHP_INT_MAX : intdiv(BUFFERS, 2 * max(1, count($conns)));
     $may   = [];                                      // (the connections that may be read this turn)
     foreach ($conns as $k => $c) {
-        $may[$k] = $total < BUFFERS && $holds[$k] < $share;
+        $may[$k] = ($total < BUFFERS && $holds[$k] < $share) || $holds[$k] < OWN;
         $room    = $may[$k];
         switch ($c['st']) {
             case 'shake':
@@ -266,11 +271,12 @@ while (!$stop || $conns !== []) {
             stream_set_blocking($s, false);
             stream_set_read_buffer($s, 0);
             $conns[get_resource_id($s)] = ['c' => $s, 'b' => null, 'st' => 'shake', 'ip' => $ip, 'since' => $now, 'past' => false, 'buf' => '',
-                'toB' => '', 'toC' => '', 'closeAt' => 0.0, 'took' => 0, 'drained' => 0, 'again' => null, 'in' => false, 'doubt' => INF, 'told' => 0];
+                'toB' => '', 'toC' => '', 'endAt' => 0.0, 'tookAt' => 0.0, 'took' => 0, 'behind' => INF, 'drained' => 0, 'again' => null, 'in' => false, 'doubt' => INF, 'told' => 0];
         }
     }
     foreach ($conns as $id => &$c) {
-        $room = ($may[$id] ?? false) && $total < BUFFERS;
+        // (what it may take now: what all of them leave, and no less than what is left of its own part)
+        $room = ($may[$id] ?? false) ? max(BUFFERS - $total, OWN - strlen($c['toB']) - strlen($c['toC']) - strlen($c['buf'])) : 0;
         if ($c['st'] === 'shake' && isset($rs[get_resource_id($c['c'])])) {
             $ok = @stream_socket_enable_crypto($c['c'], true, STREAM_CRYPTO_METHOD_TLSv1_2_SERVER | STREAM_CRYPTO_METHOD_TLSv1_3_SERVER);
             if ($ok === false) {
@@ -318,9 +324,9 @@ while (!$stop || $conns !== []) {
         if ($c['st'] === 'relay') {
             // the client's bytes (TLS: each read one record at most. What OpenSSL still holds of it, and of the head's,
             // select() sees: PHP moves it to the stream's buffer and counts it as ready, from PHP 8.1 to 8.6)
-            if ($room && strlen($c['toB']) < HIGH && isset($rs[get_resource_id($c['c'])])) {
+            if ($room > 0 && strlen($c['toB']) < HIGH && isset($rs[get_resource_id($c['c'])])) {
                 $got = 0;
-                while ($got < READ_MAX && strlen($c['toB']) < HIGH && $total < BUFFERS && ($d = take($c['c'], 65536)) !== false && $d !== '') {
+                while ($got < READ_MAX && strlen($c['toB']) < HIGH && $room > 0 && ($d = take($c['c'], min(65536, $room))) !== false && $d !== '') {
                     if ($c['again'] === null) {
                         $c['toB'] .= $d;
                     } else {
@@ -328,10 +334,11 @@ while (!$stop || $conns !== []) {
                     }
                     $got   += strlen($d);
                     $total += strlen($d);
+                    $room  -= strlen($d);
                 }
                 $c['again'] !== null && pass($c);
                 if ($d === false && $c['st'] === 'relay') {   // (nobody to send the rest to)
-                    [$c['st'], $c['closeAt'], $c['toC'], $c['buf']] = ['flushB', $now, '', ''];
+                    [$c['st'], $c['endAt'], $c['toC'], $c['buf']] = ['flushB', $now, '', ''];
                 }
             }
             // past its head (the one after its sign-in, if it signed in): the rest is its tunnel's
@@ -340,8 +347,8 @@ while (!$stop || $conns !== []) {
             if (!$c['past'] && $c['again'] === null) {
                 [$c['past'], $c['doubt']] = [true, $now + RdGateway::PRE_TIME + ($c['in'] ? 0 : RdGateway::PAIR_TIME)];
             }
-            if ($c['st'] === 'relay' && $room && strlen($c['toC']) < HIGH && $total < BUFFERS && isset($rs[get_resource_id($c['b'])])) {
-                $d = take($c['b'], min(READ_MAX, BUFFERS - $total));
+            if ($c['st'] === 'relay' && $room > 0 && strlen($c['toC']) < HIGH && isset($rs[get_resource_id($c['b'])])) {
+                $d = take($c['b'], min(READ_MAX, $room));
                 if ($d === false) {
                     closing($c);
                 } else {
@@ -356,7 +363,7 @@ while (!$stop || $conns !== []) {
             $n = @fwrite($c['b'], $c['toB']);
             $n === false ? drop($c) : $c['toB'] = (string)substr($c['toB'], $n);
         }
-        if ($c['st'] === 'flushB' && ($c['toB'] === '' || $c['b'] === null || $now - $c['closeAt'] > WebSocket::CLOSE_TIME)) {
+        if ($c['st'] === 'flushB' && ($c['toB'] === '' || $c['b'] === null || $now - $c['endAt'] > WebSocket::CLOSE_TIME)) {
             drop($c);                                 // (the client ended: the service is told by the close)
         }
         if (($c['st'] === 'relay' || $c['st'] === 'closing') && $c['toC'] !== '' && is_resource($c['c'])) {
@@ -365,7 +372,18 @@ while (!$stop || $conns !== []) {
                 drop($c);
             } else {
                 $c['toC'] = (string)substr($c['toC'], $n);
-                WebSocket::took($n, $c['toC'] === '', $now, $c['closeAt'], $c['took']);   // (its time, if it is closing)
+                WebSocket::took($n, $c['toC'] === '', $now, $c['tookAt'], $c['took']);
+            }
+        }
+        // a client that takes nothing for WRITE_STALL while its service is not read for what waits for it: gone, as in the
+        // service, whose end is not seen before. Before 1.6.0 was released, held for as long as the client was there, its
+        // tunnel ended and counted no more
+        if ($c['st'] === 'relay') {
+            $c['behind'] = $c['toC'] === '' ? INF : min($c['behind'], $now);
+            if ($c['toC'] === '' || (strlen($c['toC']) < HIGH && ($may[$id] ?? true))) {
+                [$c['tookAt'], $c['took']] = [$now, 0];
+            } elseif ($now - $c['tookAt'] > RdGateway::WRITE_STALL) {
+                drop($c);
             }
         }
         // a closing connection: its last bytes sent, what the client still sends is read and dropped until it closes too
@@ -376,7 +394,7 @@ while (!$stop || $conns !== []) {
             $d = take($c['c'], 65536);
             ($d === false || ($c['drained'] += strlen($d)) > DROP_MAX) && drop($c);
         }
-        if ($c['st'] === 'closing' && $now - $c['closeAt'] > ($c['toC'] === '' ? WebSocket::CLOSE_TIME : RdGateway::WRITE_STALL)) {
+        if ($c['st'] === 'closing' && $now - $c['tookAt'] > ($c['toC'] === '' ? WebSocket::CLOSE_TIME : RdGateway::WRITE_STALL)) {
             drop($c);
         }
         if ($c['st'] === 'gone') {

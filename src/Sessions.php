@@ -313,17 +313,19 @@ final class Sessions
 
     /**
      * The native clients' tunnels that run, each by the connection the WebSocket service was given it on (that one's address
-     * and port, as the service sees them): how the gateway's own HTTPS port tells its live ones (tools/ws-tls.php).
+     * and port, as the service sees them): how the gateway's own HTTPS port tells its live ones (tools/ws-tls.php). It only
+     * reads: that port's tunnels all wait for it, and a stale session's removal waits for locks and may fail.
      * @return array<string, true>
      */
     public static function tunnelsFrom(): array
     {
-        return array_fill_keys(array_column(self::running(), 'from'), true);
+        return array_fill_keys(array_column(self::running(bury: false), 'from'), true);
     }
 
-    /** The running sessions as registered (their token and web session too); stale ones removed. */
-    private static function running(?string $uid = null): array
+    /** The running sessions as registered (their token and web session too); stale ones removed, or left out only ($bury false). */
+    private static function running(?string $uid = null, bool $bury = true): array
     {
+        clearstatcache();                        // (a service that lives on: the time of a file looked at before, touched since)
         $out = [];
         foreach (glob(Config::dir('run/*.json')) ?: [] as $f) {
             if (!self::validSid(basename($f, '.json'))) {
@@ -335,7 +337,7 @@ final class Sessions
             $s     = json_decode((string)@file_get_contents($f), true);
             $mtime = @filemtime($f);
             if ($mtime !== false && $mtime < time() - self::STALE) {
-                self::bury(basename($f, '.json'));
+                $bury && self::bury(basename($f, '.json'));
                 continue;
             }
             if (!is_array($s)) {
@@ -352,10 +354,14 @@ final class Sessions
      * Removes a dead session (its process killed by the hosting, say): what its clipboard files and print jobs took of its
      * user's quota goes back with them, as its own end would have given it back. Under the registry's lock, and only while
      * its file is still there and untouched: two requests listing the sessions at once each gave it back (twice the room).
+     * That lock impossible to take, left for later: no session starts meanwhile either. Before, removed all the same.
      */
     private static function bury(string $sid): void
     {
         $lock = self::$registering ? null : self::registry();   // (register() holds it already)
+        if ($lock === false) {
+            return;
+        }
         try {
             $f = self::file($sid, 'json');
             clearstatcache(true, $f);
@@ -369,10 +375,7 @@ final class Sessions
             }
             self::cleanup($sid);
         } finally {
-            if ($lock) {
-                flock($lock, LOCK_UN);
-                fclose($lock);
-            }
+            $lock && fclose($lock);
         }
     }
 

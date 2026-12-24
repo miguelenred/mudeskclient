@@ -1915,6 +1915,41 @@ $hbA->close();
 check('sessions: one whose registration is being written anew by another process at its heartbeat is alive; gone, it is not, nor with that lock impossible to open, when none is started or changed', $hbR,
     ['away', true, true, false, false, 'register_failed', 'register_failed', false]);
 unset($hbDo, $hbS, $hbA, $hbP, $hbPipes, $hbR);
+// a dead session whose user's quota counter cannot be opened (here a folder in its place): the tunnels that run are told all the
+// same, only read (the gateway's own HTTPS port, full, asks for them: before 1.6.0 was released it ended there, with all its
+// tunnels). And with the registry's lock impossible to open a dead session is left for later, not removed without it: before
+// (1.5.0 too), two requests at once could each give its files' room back
+[$dsA, $dsD] = [bin2hex(random_bytes(16)), bin2hex(random_bytes(16))];
+$dsS = MuDesk\Sessions::register($dsA, ['uid' => 'u-live', 'user' => 'q', 'token' => 't', 'via' => 'rdg', 'from' => '127.0.0.1:50001']);
+file_put_contents("$tmp/data/run/$dsD.json", json_encode(['uid' => 'u-dead', 'user' => 'd', 'sid' => $dsD, 'token' => 't', 'via' => 'rdg', 'from' => '127.0.0.1:50002']));
+touch("$tmp/data/run/$dsD.json", time() - 600);
+@mkdir("$tmp/data/tmp/$dsD", 0700, true);
+file_put_contents("$tmp/data/tmp/$dsD/0", str_repeat('x', 1000));
+$dsQ = "$tmp/data/files/u-dead.quota";
+@mkdir($dsQ, 0700, true);
+$dsSee = static function () use ($tmp, $dsD, $dsQ): array {
+    try {
+        $n = array_keys(@MuDesk\Sessions::tunnelsFrom());
+    } catch (RuntimeException $e) {
+        $n = $e->getMessage();
+    }
+    clearstatcache();
+    return [$n, is_file("$tmp/data/run/$dsD.json"), is_file($dsQ) ? (string)file_get_contents($dsQ) : null];
+};
+$dsR = [$dsSee()];
+rmdir($dsQ);
+file_put_contents($dsQ, 'f9000');
+@unlink("$tmp/data/run/register.lock");
+mkdir("$tmp/data/run/register.lock");
+$dsR[] = [count(@MuDesk\Sessions::active('u-dead')), ...$dsSee()];
+rmdir("$tmp/data/run/register.lock");
+$dsR[] = [count(MuDesk\Sessions::active('u-dead')), ...$dsSee()];
+$dsS->close();
+MuDesk\Files::closeCounters('');
+unlink($dsQ);
+check('sessions: the tunnels that run told without touching the dead ones; one of those not removed while the registry\'s lock cannot be opened, and its room given back once', $dsR,
+    [[['127.0.0.1:50001'], true, null], [0, ['127.0.0.1:50001'], true, 'f9000'], [0, ['127.0.0.1:50001'], false, 'f8000']]);
+unset($dsA, $dsD, $dsS, $dsQ, $dsSee, $dsR);
 // a session id that is a path: nothing written or removed out of the folder of the sessions
 file_put_contents("$tmp/data/decoy.json", '{}');
 file_put_contents("$tmp/data/decoy.mode", 'file');

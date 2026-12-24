@@ -4789,6 +4789,34 @@ $q->release();
 MuDesk\Files::removeAll('costtest');
 check('drive quota: two files that two sessions of someone above the quota save over at the same moment both kept; no more room by it, and none left kept by a session cut off', $fcSeen,
     [...array_fill(0, 3, [0, 0, 0, 0xC000007F, -1, 0, 0, [0, 0]]), [0, 0xC000007F, [804096, 804096]], [[301 * 4096 + 100000, 0], 0, [0, 0]]]);
+// a replacement come in one piece, not yet in its file's place, is no room there was already for a session that empties a file
+// then: what it fills again is no more than the quota. Before, with the room taken by another file meanwhile, past it, each time more
+$fcMade(0, 900000);
+file_put_contents(MuDesk\Files::root('costtest') . '/doc2', str_repeat('o', 100000));
+MuDesk\Files::quotaLeft('costtest');
+$fcIn = static function (int $n) {
+    $h = fopen('php://temp', 'w+b');
+    fwrite($h, str_repeat('n', $n));
+    rewind($h);
+    return $h;
+};
+$fcPast   = 0;
+$fcRoom   = static function () use (&$fcPast): void {
+    $fcPast++;
+    MuDesk\Files::notePart('costtest', 'doc');
+};
+$q        = new Rdpdr($client, 'costtest', true, false, $dir);
+$fcPart   = MuDesk\Files::partOf(MuDesk\Files::root('costtest') . '/doc');
+$fcSeen   = [MuDesk\Files::append('costtest', $fcPart, $fcIn(4000), 0, 4000, 900000, 0, $fcRoom), $fcPast];                 // (one that fits: not said)
+$fcSeen[] = MuDesk\Files::append('costtest', $fcPart, $fcIn(796000), 4000, 796000, 900000, 0, $fcRoom);
+$fcA      = $fcOpen($q, '\doc2', 0x40000000, 5);
+MuDesk\Files::drop('costtest', $fcPart);
+$fcSeen[] = MuDesk\Files::append('costtest', MuDesk\Files::root('costtest') . '/new', $fcIn(100000), 0, 100000);
+$fcSeen[] = $fcOn($q, $fcA, $fcWrite(0, 100000));
+$q->closeAll();
+$q->release();
+check('drive quota: a replacement come in one piece gives a session that empties a file meanwhile no room past the quota', [...$fcSeen, $fcPast, $fcUsed()],
+    [null, 0, null, null, 0xC000007F, 1, [1004096, 1004096]]);
 // a folder deleted is set aside under the counter's lock, as it is moved: here another request that finds that lock free moves
 // it first, and both are told that they did, as Windows does. Before, its 4 KB came back with the folder still there
 final class MovedByAnother
@@ -12996,6 +13024,15 @@ $rq[] = [$rqLeft, $rqLeft2, MuDesk\Files::quotaLeft($wu['id'])];                
 $files('delete', 'rq.bin');
 check('file manager: a replacement started and dropped again and again gives no room past the quota; a new version that fits once the old one is gone taken',
     $rq, [200, [200, 0, 400], [200, 200, 400], [200, 0, 400], [200, 700 * 1024, []], [1048576 - 900 * 1024 - MuDesk\Files::ENTRY, 1048576 - 1000 * 1024, 1048576 - 1000 * 1024]]);
+// ... one come in one piece noted while it passes the quota, and no longer once in its place (halfSent(): a session took it for room
+// there was already); one that fits, never
+@unlink($hwNotes);
+$op = [$files('upload', 'op.bin', '&o=0&last=1', str_repeat('a', 400 * 1024)), $files('upload', 'op.bin', '&o=0&last=1', str_repeat('b', 200 * 1024)), is_file($hwNotes),
+    $files('upload', 'op.bin', '&o=0&last=1', str_repeat('c', 700 * 1024)), $files('upload', 'op.bin', '&o=0&last=1', str_repeat('d', 700 * 1024)), $parts()];
+clearstatcache();
+$op[] = [is_file($hwNotes), MuDesk\Files::notedParts($wu['id']), (int)@filesize("$wroot/op.bin")];
+$files('delete', 'op.bin');
+check('file manager: a replacement come in one piece noted only while it passes the quota', $op, [200, 200, false, 200, 200, [], [true, [], 700 * 1024]]);
 // a replacement whose old file is moved away before its last chunk: refused at that chunk, its part dropped, when the
 // quota without the room the old file gave back would stay passed. Before, the part took the old name all the same, the
 // old file's room never given back: two files of near the quota kept for good (here 300 KB used of 1 MB: 600 KB more,

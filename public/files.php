@@ -248,7 +248,13 @@ switch ($a) {
         }
         // (a session may have taken the room meanwhile, or changed the file: nothing written then, or taken back)
         $new = Files::cost($offset + $n);
-        $err = $n > $room ? 'quota' : Files::append($u['id'], $dest, $in, $offset, $n, $old, $same && $new <= $old ? PHP_INT_MAX : 0);
+        // a replacement come in one piece noted too when it passes the quota (halfSent()): a session that emptied a file before it
+        // was in its place took its bytes for room there was already, to be filled again: past the quota, more each time
+        $noted = false;
+        $past  = $over && $offset === 0 && $last ? static function () use ($u, $rel, &$noted): void {
+            $noted = Files::notePart($u['id'], $rel) || $noted;
+        } : null;
+        $err = $n > $room ? 'quota' : Files::append($u['id'], $dest, $in, $offset, $n, $old, $same && $new <= $old ? PHP_INT_MAX : 0, $past);
         if ($err !== null) {
             $err === 'quota' ? $full() : Http::fail($err);
         }
@@ -264,6 +270,7 @@ switch ($a) {
                 }
                 usleep(10000);
             }
+            $noted && Files::unnotePart($u['id'], $rel);
         }
         if ($last) {
             Audit::log('file_upload', ['path' => $p, 'size' => $offset + $n], null, true);

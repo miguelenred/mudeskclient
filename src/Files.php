@@ -150,12 +150,21 @@ final class Files
     /**
      * The part of an upload started for the user's file $rel, noted (tmp/upload-<uid>.parts, a path of the folder a line) so
      * that one left half way (the browser closed, the network gone) is found by the housekeeping without walking the user's
-     * folder (Maintenance::run). Under the user's upload lock.
+     * folder (Maintenance::run). Under the user's upload lock. False: it was noted already.
      */
-    public static function notePart(string $uid, string $rel): void
+    public static function notePart(string $uid, string $rel): bool
     {
-        if (!in_array($rel, self::notedParts($uid), true)) {
-            file_put_contents(Config::dir("tmp/upload-$uid.parts"), "$rel\n", FILE_APPEND);
+        return !in_array($rel, self::notedParts($uid), true)
+            && file_put_contents(Config::dir("tmp/upload-$uid.parts"), "$rel\n", FILE_APPEND) !== false;
+    }
+
+    /** The last one notePart() noted, $rel, no longer: in its place already. Cut off the end, so that nobody reads the others half written. */
+    public static function unnotePart(string $uid, string $rel): void
+    {
+        $h = @fopen(Config::dir("tmp/upload-$uid.parts"), 'r+');
+        if ($h !== false) {                                  // (gone with its user, deleted meanwhile)
+            ftruncate($h, fstat($h)['size'] - strlen("$rel\n"));
+            fclose($h);
         }
     }
 
@@ -580,11 +589,12 @@ final class Files
      * session emptied or wrote the file meanwhile ('offset'): what it has then is its own, and counted. Before, a piece was
      * written as it came and charged once whole: emptied by a session meanwhile, its room given back, and the connection cut, the
      * file was made as long as before the piece, and nothing of it counted: past the quota, a file each time, without end.
+     * $past: called before it takes room that only $old or $top gives it, under the same lock.
      */
-    public static function append(string $uid, string $path, $in, int $at, int $bytes, int $old = 0, int $top = 0): ?string
+    public static function append(string $uid, string $path, $in, int $at, int $bytes, int $old = 0, int $top = 0, ?callable $past = null): ?string
     {
         [$n, $end, $out, $made] = [$at, $at + $bytes, null, false];
-        $piece = static function () use ($uid, $path, $in, $at, $end, $old, $top, &$n, &$out, &$made): ?string {
+        $piece = static function () use ($uid, $path, $in, $at, $end, $old, $top, $past, &$n, &$out, &$made): ?string {
             clearstatcache(true, $path);
             $there = is_file($path);
             if (($there ? filesize($path) : 0) !== $n || ($out !== null && fstat($out)['size'] !== $n)) {
@@ -592,7 +602,11 @@ final class Files
             }
             $more = min($end - $n, self::PIECE);
             $cost = self::cost($n + $more) - ($there ? self::cost($n) : 0);
-            $paid = self::charge($uid, $cost, $old, $top);
+            $paid = $past !== null && self::charge($uid, $cost);
+            if (!$paid) {
+                $past !== null && $past();
+                $paid = self::charge($uid, $cost, $old, $top);
+            }
             if ($paid && $out === null) {
                 $out = @fopen($path, 'cb') ?: null;
                 if ($out === null) {                               // a name the file system refuses

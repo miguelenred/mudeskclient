@@ -2206,6 +2206,26 @@ check('sessions: a message of 4 MB put together as it comes, not copied whole wi
 fclose($bigIn);
 fclose($bigOut);
 unset($bigMsg, $bigGot, $bigCopy);
+// ... and nothing read past what a message can be, nor past 32 bytes that are not the session's secret (TCP: any process of this
+// computer can connect): one that sends without pause. Before, read for as long as it sent: the session's input held (1.5.0),
+// and its memory taken until it died (1.6.0, not released)
+final class SkEndless
+{
+    public $context;
+    private int $left = 16 << 20;
+    public function stream_open(string $path, string $mode, int $options, ?string &$opened): bool { return true; }
+    public function stream_read(int $n): string { $this->left -= $n = min($n, $this->left); return str_repeat('x', $n); }
+    public function stream_eof(): bool { return $this->left === 0; }
+}
+stream_wrapper_register('skendless', SkEndless::class);
+$skGot = [];
+foreach ([null, 'x', 'y'] as $i => $c) {
+    $skp('secret')->setValue($sk, $c === null ? null : str_repeat($c, 32));
+    $skGot[] = strlen($skPart->invoke($sk, 80 + $i, fopen('skendless://', 'rb')));
+}
+$skp('secret')->setValue($sk, null);
+check('sessions: one that sends without pause read no further than a message can be, and dropped at once without the session\'s secret',
+    [$skGot[0] > 4 << 20 && $skGot[0] <= (4 << 20) + 65536 + 64, $skGot[1] === $skGot[0], $skGot[2] <= 65536], [true, true, true], implode(', ', $skGot));
 // input sent again by the page (refused by the hosting, or its answer lost: see session.js #send): a copy of one already
 // taken is left out; one waited for (those after it held, under 0.5 s) taken in its place and in order, once; one given up
 // (0.5 s with those after it waiting) left out when it comes late

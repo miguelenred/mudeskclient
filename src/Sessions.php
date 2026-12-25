@@ -27,6 +27,7 @@ final class Sessions
     private array $parts = [];
     /** TCP mode (Windows): what each connection must start with, as only this computer's processes can reach the port */
     private ?string $secret = null;
+    private const MESSAGE_MAX = 4 * 1048576 + 64;   // bytes a connection may bring: a message, its length and the session's secret
     /** Shared session: the guests watching it (see watch()): [stream, share id, what waits to be written] */
     private array $viewers = [];
     /** Guests that just came: they are sent the session from the reconnection their arrival brings (admitViewers) */
@@ -652,9 +653,9 @@ final class Sessions
                 // (the 10 s only for one not yet at its end: one whole by now, its last part come while the loop was held, a
                 // reconnection, a redirect, was dropped with it)
                 // (TCP: one that has not shown the secret within 2 s, as a sender does at once, no longer kept for 10 s)
-                if (strlen($b) > 4 * 1048576 + 64 || isset($this->since[$i]) && !feof($c)
+                if (strlen($b) > self::MESSAGE_MAX || isset($this->since[$i]) && !feof($c)
                         && microtime(true) - $this->since[$i] > ($this->secret !== null && strlen($b) < 32 ? 2 : 10)
-                    || $this->secret !== null && strlen($b) >= 32 && !hash_equals($this->secret, substr($b, 0, 32))) {
+                    || $this->stranger($b)) {
                     fclose($c);
                     unset($this->conns[$i], $this->parts[$i], $this->since[$i]);
                     continue;
@@ -715,7 +716,7 @@ final class Sessions
                 }
             }
             // (one longer than a message can be: what follows cannot be told apart, so it is all left out)
-            Http::$serviceInput = strlen($b) - $at >= 4 && unpack('V', $b, $at)[1] > 4 * 1048576 + 64 ? '' : (string)substr($b, $at);
+            Http::$serviceInput = strlen($b) - $at >= 4 && unpack('V', $b, $at)[1] > self::MESSAGE_MAX ? '' : (string)substr($b, $at);
         }
         // (walked with an offset, what is left cut once: before, the rest was copied after every message, and a burst of
         // small ones took the square of their number)
@@ -1178,14 +1179,24 @@ final class Sessions
         return true;
     }
 
-    /** What connection $c, the one numbered $i, has brought so far, with what has just come. */
+    /**
+     * What connection $c, the one numbered $i, has brought so far, with what has just come. Nothing more read once it is more
+     * than a message can be, or it does not start with the session's secret (read() drops it then): before, a process of this
+     * computer that sent without pause, with no secret, held the session for as long as it did.
+     */
     private function part(int $i, $c): string
     {
         $this->parts[$i] ??= '';
-        while (($d = fread($c, 65536)) !== false && $d !== '') {
+        while (strlen($this->parts[$i]) <= self::MESSAGE_MAX && !$this->stranger($this->parts[$i]) && ($d = fread($c, 65536)) !== false && $d !== '') {
             $this->parts[$i] .= $d;                          // (added to it where it is: 8 KB come at a time, and a copy of all
         }                                                    // so far for each held the session 0.4 to 1.5 s with 4 MB)
         return $this->parts[$i];
+    }
+
+    /** (TCP) Whether what a connection has brought starts with something else than the session's secret. */
+    private function stranger(string $b): bool
+    {
+        return $this->secret !== null && strlen($b) >= 32 && !hash_equals($this->secret, substr($b, 0, 32));
     }
 
     /**
@@ -1197,7 +1208,7 @@ final class Sessions
     {
         foreach ($this->conns as $i => $c) {
             $b = $this->part($i, $c);
-            if ($this->secret !== null && (strlen($b) < 32 || !hash_equals($this->secret, substr($b, 0, 32)))) {
+            if ($this->secret !== null && strlen($b) < 32 || $this->stranger($b)) {
                 fclose($c);
                 unset($this->conns[$i], $this->parts[$i], $this->since[$i]);
                 return true;

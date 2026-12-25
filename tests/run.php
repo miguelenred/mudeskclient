@@ -12577,16 +12577,16 @@ if (here(!$wsWin, 'not on Windows: the service starts it on Linux and macOS')) {
     $taken = stream_socket_server("tcp://127.0.0.1:$scFree");
     $scTwo = @stream_socket_server("tcp://127.0.0.1:$scFree");                       // (WSL 1 lets two programs listen on one port, as Windows does)
     $scTwo !== false && fclose($scTwo);
-    file_put_contents($scNote, 'app.example.com');
+    MuDesk\Exposure::put($scNote, 'app.example.com');
     $scRes = ['busy' => !here($scTwo === false, 'not in WSL 1: two programs may listen on one port', 'gateway\'s own port by itself: a busy one')
         || $tlsWait(static fn(): bool => $scState() === ['state' => 'busy', 'port' => $scFree], 10)];
     fclose($taken);
     $scRes['open'] = [$tlsWait($scGives($scSite), 15), $tlsWait(static fn(): bool => $scState() === ['state' => 'on', 'port' => $scFree, 'name' => 'app.example.com',
         'until' => MuDesk\Certificate::read($scSite)['end'], 'trusted' => false], 3)];
     $scPid = $tlsPid();
-    file_put_contents($scNote, "other.example.com\napp.example.com");
+    MuDesk\Exposure::put($scNote, "other.example.com\napp.example.com");
     $scRes['new_name'] = [$tlsWait($scGives($scSite2), 6), $tlsPid() === $scPid];
-    file_put_contents($scNote, "none.example.com\nother.example.com\napp.example.com");
+    MuDesk\Exposure::put($scNote, "none.example.com\nother.example.com\napp.example.com");
     sleep(3);
     $scRes['no_certificate_of_it'] = [$scGives($scSite2)(), $tlsPid() === $scPid];
     MuDesk\Settings::save(['rdg_enabled' => false]);
@@ -12689,23 +12689,23 @@ unlink($scPem);
 $scCopy($scFree, 'file_put_contents(' . var_export("$tmp/sc-seeks", true) . ', "x", FILE_APPEND); sleep(2);');
 $scPut($scPems(['app' => $scSite . $scP, 'other' => $scOther . $scP]));
 @unlink("$tmp/sc-seeks");
-file_put_contents($scNote, 'app.example.com');
+MuDesk\Exposure::put($scNote, 'app.example.com');        // (as the application writes it: read empty for a moment, what was looked for was forgotten)
 $scIni  = "$tmp/sc-php.ini";
 file_put_contents($scIni, (($f = php_ini_loaded_file()) !== false ? file_get_contents($f) : '') . "\n[PHP]\ndisplay_errors=1\ndisplay_startup_errors=1\nextension=no-such-one\n");
 $scProc = $scRun([], ['-c', $scIni]);
 $scGot  = ['open' => $scWait(static fn(): bool => $scMeet()[0] === $scIs($scSite), 20)];
 $scMost = 0.0;
 foreach (["192.0.2.5\napp.example.com", "app.example.com\n192.0.2.5", "192.0.2.5\napp.example.com", "app.example.com\n192.0.2.5", "192.0.2.5\napp.example.com"] as $i => $names) {
-    file_put_contents($scNote, $names);
+    MuDesk\Exposure::put($scNote, $names);
     for ($end = microtime(true) + ($i === 0 ? 4 : 1.2); microtime(true) < $end; usleep(100000)) {
         [$c, $secs] = $scMeet();
         $scMost     = max($scMost, $c === $scIs($scSite) ? $secs : 99.0);
     }
 }
 $scGot += ['nobody waits' => $scMost < 1.5, 'looked for' => (int)@filesize("$tmp/sc-seeks")];
-file_put_contents($scNote, "other.example.com\napp.example.com\n192.0.2.5");
+MuDesk\Exposure::put($scNote, "other.example.com\napp.example.com\n192.0.2.5");
 $scGot['another name'] = $scWait(static fn(): bool => $scMeet()[0] === $scIs($scOther), 12);
-file_put_contents($scNote, "app.example.com\nother.example.com\n192.0.2.5");
+MuDesk\Exposure::put($scNote, "app.example.com\nother.example.com\n192.0.2.5");
 $scGot['the first again'] = $scWait(static fn(): bool => $scMeet()[0] === $scIs($scSite), 12);
 $scGot['said'] = [$scTold()['state'] ?? '', substr_count($scStop($scProc), 'MuDeskClient gateway: ')];
 $scCopy(0);
@@ -16451,7 +16451,8 @@ $wf9New();
 $wf9Hold = static fn(string $old, bool $on): bool => PHP_OS_FAMILY === 'Windows' ? @chmod("$old/users.json", $on ? 0444 : 0666) : @chmod($old, $on ? 0500 : 0700);
 MuDesk\Backup::$move = static fn(string $a, string $b): bool => str_contains($b, '/restore-done-') ? $wf9Hold($a, true) && false : @rename($a, $b);
 $wf9Got  = [$wf9Restore()];
-$wf9Left = static fn(): array => array_map(static fn(string $f): string => (string)preg_replace('~[0-9a-f]{12}~', '', basename($f)), glob("$wf9/data/tmp/restore-old-*{,/*}", GLOB_BRACE) ?: []);
+$wf9Left = static fn(): array => array_values(array_intersect(array_map(static fn(string $f): string => (string)preg_replace('~[0-9a-f]{12}~', '', basename($f)),
+    glob("$wf9/data/tmp/restore-old-*{,/*}", GLOB_BRACE) ?: []), ['restore-old-', 'restore-old-.spent', 'users.json']));   // (not Windows: with it, all the others there)
 $wf9Got[] = $wf9Left();
 MuDesk\Maintenance::run();
 $wf9Got[] = $wf9Left();

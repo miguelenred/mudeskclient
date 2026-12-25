@@ -9,7 +9,7 @@ Gracias por ayudar. Respeta estas normas:
 3. **Código pequeño y limpio.** Sin variables, funciones ni archivos sin usar; sin archivos temporales olvidados.
 4. **Nunca más lento.** Mide antes y después de cualquier cambio que toque la pantalla, la entrada o el transporte, y pon las cifras en la pull request.
 5. **Pruebas.** Cada cambio crítico llega con una prueba que falla sin él (`tests/`).
-6. **Documentación.** Actualiza `README.md`, `README.es.md` y `docs/`, en inglés y en español, en la misma pull request.
+6. **Documentación.** Actualiza el `README`, el `CHANGELOG`, `docs/` y, si le afecta, `SECURITY`, en inglés y en español, en la misma pull request; cada documento tiene las mismas líneas que su par.
 7. **Seguridad.** Nunca subas secretos, nombres de equipos reales ni datos personales.
 8. **Cabecera de los archivos.** Todo archivo de código (PHP, JavaScript, CSS, Python, C#, PowerShell, scripts de shell, YAML, el Dockerfile) empieza con la línea `MuDeskClient - https://miguelenred.es/mudeskclient - Apache License 2.0` como comentario. También los archivos de configuración del servidor web y de git (`.htaccess`, `web.config` tras su declaración XML, `.gitignore`, `.gitattributes`, `.dockerignore`), y cada documento lleva `miguelenred.es/mudeskclient` junto a su enlace de idioma; `tests/run.php` lo comprueba.
 

@@ -9,7 +9,7 @@ Thank you for helping. Please keep these rules:
 3. **Small, clean code.** No unused variables, functions or files; no temporary files left behind.
 4. **Never slower.** Measure before and after any change that touches the screen, input or transport paths, and include the numbers in the pull request.
 5. **Tests.** Every critical change comes with a test that fails without it (`tests/`).
-6. **Documentation.** Update `README.md`, `README.es.md` and `docs/`, in English and in Spanish, in the same pull request.
+6. **Documentation.** Update the `README`, the `CHANGELOG`, `docs/` and, when it concerns it, `SECURITY`, in English and in Spanish, in the same pull request; each document keeps the same lines as its pair.
 7. **Security.** Never commit secrets, real host names or personal data.
 8. **File header.** Every code file (PHP, JavaScript, CSS, Python, C#, PowerShell, shell scripts, YAML, the Dockerfile) starts with the line `MuDeskClient - https://miguelenred.es/mudeskclient - Apache License 2.0` as a comment. So do the configuration files of the web server and git (`.htaccess`, `web.config` after its XML declaration, `.gitignore`, `.gitattributes`, `.dockerignore`), and every document carries `miguelenred.es/mudeskclient` next to its language link; `tests/run.php` checks it.
 

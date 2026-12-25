@@ -16366,8 +16366,8 @@ check('backup: a restore cut off at any of its moves, and its putting right cut 
     'restored: true, 5 backup, audit of before with its key']);
 // one killed for real half way: nobody touches it while it lives, and of several requests at once after that one puts it right
 $wf9New();
-$wf9Php = static fn(string $code): array => [proc_open([PHP_BINARY, '-r', 'require $argv[1]; use MuDesk\Backup; MuDesk\Config::load($argv[2]); ini_set("error_log", $argv[2] . ".log"); '
-    . 'Backup::$waitSessions = 0; Backup::$waitRequests = 0.0; ' . $code, __DIR__ . '/../src/bootstrap.php', "$wf9/config.php", $wf9], [1 => ['pipe', 'w']], $p, null, null,
+$wf9Php = static fn(string $code, array $more = []): array => [proc_open([PHP_BINARY, '-r', 'require $argv[1]; use MuDesk\Backup; MuDesk\Config::load($argv[2]); ini_set("error_log", $argv[2] . ".log"); '
+    . 'Backup::$waitSessions = 0; Backup::$waitRequests = 0.0; ' . $code, __DIR__ . '/../src/bootstrap.php', "$wf9/config.php", $wf9], [1 => ['pipe', 'w']] + $more, $p, null, null,
     PHP_OS_FAMILY === 'Windows' ? ['bypass_shell' => true] : []), $p[1]];
 [$p, $out] = $wf9Php('$n = 0; Backup::$move = static function ($a, $b) use (&$n) { if (++$n === 5) { echo "here\n"; sleep(120); } return rename($a, $b); };'
     . ' Backup::restore($argv[3] . "/data/tmp/restore-new", ["files"], ["restored_by" => "ana"]);');
@@ -16471,9 +16471,9 @@ MuDesk\Backup::$waitRequests = 0.0;
 check('backup: a restore cut off put right at once, a download from before it still going on', $wf9Got, [[true, true], [true, true]]);
 // the request that puts one right goes on (Http::guard) with what is there after, nothing read before: an address the settings
 // do not allow stays out also while they are set aside. One the WebSocket service runs is refused, and moves nothing
-$wf9Guard = static function (string $ip, string $more = '') use ($wf9Php): string {
+$wf9Guard = static function (string $ip, string $more = '') use ($wf9Php, $nul): string {
     [$p, $out] = $wf9Php('$_SERVER = ["REMOTE_ADDR" => "' . $ip . '", "HTTPS" => "on"] + $_SERVER; ' . $more
-        . ' fclose(STDERR); MuDesk\Http::guard(); echo json_encode([MuDesk\Settings::get("clients")["mode"], is_dir($argv[3] . "/data/hosts")]);');
+        . ' MuDesk\Http::guard(); echo json_encode([MuDesk\Settings::get("clients")["mode"], is_dir($argv[3] . "/data/hosts")]);', [2 => ['file', $nul, 'w']]);
     $said = trim((string)stream_get_contents($out));
     fclose($out);
     proc_close($p);

@@ -2,7 +2,7 @@
 
 [Español](es/RD-GATEWAY.md) · [miguelenred.es/mudeskclient](https://miguelenred.es/mudeskclient)
 
-MuDeskClient can also be the Remote Desktop Gateway of the Remote Desktop client installed on each computer: a user signs in to MuDeskClient as always (with its second factor, passkeys or the company account), and the button of a connection downloads an .rdp file of one use (one tunnel at a time; after it, only the client's own automatic reconnection, from the same address) that goes through MuDeskClient to that connection's computer, without its port 3389 open to the Internet. What the user gains and loses against the browser is in the **ⓘ** of that button and in [USAGE](USAGE.md#remote-desktop-connection-through-mudeskclient). It is off by default.
+MuDeskClient can also be the Remote Desktop Gateway of the Remote Desktop client installed on each computer: a user signs in to MuDeskClient as always (with their second factor, passkeys or company account), and the button of a connection downloads an .rdp file of one use (one tunnel at a time; after it, only the client's own automatic reconnection, from the same address) that goes through MuDeskClient to that connection's computer, without its port 3389 open to the Internet. What the user gains and loses against the browser is in the **ⓘ** of that button and in [USAGE](USAGE.md#remote-desktop-connection-through-mudeskclient). It is off by default.
 
 ## What it needs
 

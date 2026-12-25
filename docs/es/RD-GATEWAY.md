@@ -2,7 +2,7 @@
 
 [English](../RD-GATEWAY.md) · [miguelenred.es/mudeskclient](https://miguelenred.es/mudeskclient)
 
-MuDeskClient también puede ser la puerta de enlace de Escritorio remoto del cliente de Escritorio remoto instalado en cada equipo: el usuario entra en MuDeskClient como siempre (con su segundo factor, sus llaves de acceso o la cuenta de empresa), y el botón de una conexión descarga un archivo .rdp de un solo uso (un túnel cada vez; después, solo la reconexión automática del propio cliente, desde la misma dirección) que pasa por MuDeskClient hasta el equipo de esa conexión, sin que su puerto 3389 esté abierto a Internet. Lo que el usuario gana y pierde frente al navegador está en la **ⓘ** de ese botón y en [USO](USO.md#conexión-a-escritorio-remoto-a-través-de-mudeskclient). Viene desactivada.
+MuDeskClient también puede ser la puerta de enlace de Escritorio remoto del cliente de Escritorio remoto instalado en cada equipo: el usuario entra en MuDeskClient como siempre (con su segundo factor, sus passkeys o la cuenta de empresa), y el botón de una conexión descarga un archivo .rdp de un solo uso (un túnel cada vez; después, solo la reconexión automática del propio cliente, desde la misma dirección) que pasa por MuDeskClient hasta el equipo de esa conexión, sin que su puerto 3389 esté abierto a Internet. Lo que el usuario gana y pierde frente al navegador está en la **ⓘ** de ese botón y en [USO](USO.md#conexión-a-escritorio-remoto-a-través-de-mudeskclient). Viene desactivada.
 
 ## Qué necesita
 

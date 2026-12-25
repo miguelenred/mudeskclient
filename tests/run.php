@@ -11799,7 +11799,7 @@ $scSite = $scMade('DNS:App.example.com', 30);                              // th
     $scMade('DNS:app.example.com', 10, $scCa, $scCaK)];
 file_put_contents("$tmp/sc-ca.pem", $scCa);
 $scRoot  = "$tmp/srv";
-$scPut   = static function (array $files) use ($scRoot): void {            // $files (path => text) under $scRoot, and nothing else
+$scPut   = static function (array $files) use ($scRoot, $wsWin): void {    // $files (path => text; null: there, but not to be read) under $scRoot, and nothing else
     if (is_dir($scRoot)) {
         foreach (new RecursiveIteratorIterator(new RecursiveDirectoryIterator($scRoot, FilesystemIterator::SKIP_DOTS), RecursiveIteratorIterator::CHILD_FIRST) as $f) {
             $f->isDir() && !$f->isLink() ? rmdir($f->getPathname()) : unlink($f->getPathname());
@@ -11807,7 +11807,7 @@ $scPut   = static function (array $files) use ($scRoot): void {            // $f
     }
     foreach ($files as $f => $text) {
         is_dir(dirname($scRoot . $f)) || mkdir(dirname($scRoot . $f), 0700, true);
-        file_put_contents($scRoot . $f, $text);
+        $text === null ? $wsWin || symlink("$scRoot/none", $scRoot . $f) : file_put_contents($scRoot . $f, $text);
     }
 };
 $scFind  = static function (array $files, array $names = ['app.example.com'], array $trusted = []) use ($scRoot, $scPut, $tmp): array {
@@ -11908,6 +11908,76 @@ check('gateway\'s own port: the site\'s trusted certificate with a key that cann
     [['none', ['/srv/site.key']], ['none', ['/srv/site.key']], ['none', ['/srv/site.key']], ['/etc/mudesk-gateway/gateway.pem', '/etc/mudesk-gateway/gateway.pem', ['/srv/site.key']],
         ['/srv/site.crt', '/srv/site.key', []], ['/home/b/b.pem', '/home/b/b.pem', ['/srv/site.key']], ['/home/b/b.pem', '/home/b/b.pem', []],
         ['none', ['/srv/site.key']], ['/srv/site.crt', '/srv/site.key', []]]);
+// ... nor with the site's own certificate itself not to be read, told by its path: Let's Encrypt's, whose folder certbot shuts,
+// and cPanel's, with its key in the same file (before 1.6.0 was released, the other customer's was served); also for the
+// site's name with www. when the path has none, and the other way round
+$scB    = ['/home/b/b.pem' => $scLate . $scP];
+$scWww  = ['/home/b/b.pem' => $scMade('DNS:example.com,DNS:www.example.com', 400) . $scP];
+$scConf = static fn(string $cert, string $key = ''): array => ['/etc/apache2/conf/httpd.conf' => $scHost('SSLCertificateFile /home/b/b.pem')
+    . $scHost("SSLCertificateFile $cert" . ($key !== '' ? "\n  SSLCertificateKeyFile $key" : ''))];
+$scNo   = static fn(string $cert, array $names = ['app.example.com'], array $more = []): array => $scFind($more + [$cert => null] + $scConf($cert) + ($names[0] === 'app.example.com' ? $scB : $scWww), $names);
+$scLive = '/etc/letsencrypt/live/app.example.com';
+$scCp   = '/var/cpanel/ssl/apache_tls';
+check('gateway\'s own port: the site\'s certificate there, but not to be read, with its name in its path (Let\'s Encrypt\'s, also a second one of the name; cPanel\'s; with or without www.), or its self-signed one\'s key: that said, and another customer\'s of that name never taken',
+    [$scNo("$scLive/fullchain.pem"), $scNo("$scLive-0001/fullchain.pem"), $scNo("$scCp/app.example.com/combined"), $scNo('/etc/ssl/App.example.com.crt'),
+        $scNo("$scCp/example.com/combined", ['www.example.com']), $scNo("$scCp/www.example.com/combined", ['example.com']), $scNo("$scCp/example.com/combined", ['WWW.example.com.']),
+        $scFind($scConf('/etc/ssl/app.example.com.crt', '/etc/ssl/app.example.com.key') + ['/etc/ssl/app.example.com.crt' => $scSite, '/etc/ssl/app.example.com.key' => null] + $scB)],
+    [['none', ["$scLive/fullchain.pem"]], ['none', ["$scLive-0001/fullchain.pem"]], ['none', ["$scCp/app.example.com/combined"]], ['none', ['/etc/ssl/App.example.com.crt']],
+        ['none', ["$scCp/example.com/combined"]], ['none', ["$scCp/www.example.com/combined"]], ['none', ["$scCp/example.com/combined"]], ['none', ['/etc/ssl/app.example.com.key']]]);
+$scCopy = '/etc/mudesk-gateway/gateway.pem';
+check('gateway\'s own port: with the site\'s certificate not to be read, the guide\'s own copy taken, self-signed too, and a trusted one that can be read; with nothing shut, or in a path without its name (the guide says so), as before',
+    [$scNo("$scCp/app.example.com/combined", more: [$scCopy => $scSite . $scP]), $scNo("$scCp/app.example.com/combined", more: [$scCopy => $scOwn . $scP]),
+        $scNo("$scCp/app.example.com/combined", more: ['/etc/apache2/apache2.conf' => $scHost('SSLCertificateFile /srv/site.pem'), '/srv/site.pem' => $scOwn . $scP]),
+        $scFind($scConf('/srv/site.pem') + ['/srv/site.pem' => $scSite . $scP, '/home/b/b.pem' => $scOther . $scP]),
+        $scFind($scConf("$scCp/app.example.com/combined") + ["$scCp/app.example.com/combined" => $scOwn . $scP] + $scB), $scNo('/etc/ssl/private/site.pem'),
+        // (one that a configuration still names, but is no longer there; Windows does not tell it from a shut one)
+        $wsWin ? null : $scFind($scConf("$scCp/app.example.com/combined") + ["$scCp/other/combined" => ''] + ['/home/b/b.pem' => $scSite . $scP])],
+    [[$scCopy, $scCopy, ["$scCp/app.example.com/combined"]], [$scCopy, $scCopy, ["$scCp/app.example.com/combined"]], ['/srv/site.pem', '/srv/site.pem', ["$scCp/app.example.com/combined"]],
+        ['/srv/site.pem', '/srv/site.pem', []], ["$scCp/app.example.com/combined", "$scCp/app.example.com/combined", []],
+        ['/home/b/b.pem', '/home/b/b.pem', ['/etc/ssl/private/site.pem']],
+        $wsWin ? null : ['/home/b/b.pem', '/home/b/b.pem', ["$scCp/app.example.com/combined"]]]);
+// attacked: the certificates that another customer cannot let be read, for sites whose name only looks like this one's
+$scLike = ['notapp.example.com', 'evil-app.example.com', 'app.example.com.evil.test', 'app.example.com-evil.test', 'app.example.com.ca', 'app.example.com.key.evil.test', 'x.app.example.com',
+    'www.x.app.example.com', 'example.com', 'appxexample.com', 'app.example.comm'];
+check('gateway\'s own port, attacked: a certificate not to be read of a site whose name only looks like this one\'s (longer, with it at its start or its end) does not keep this one from its own',
+    array_filter(array_map(static fn(string $n): array => $scFind([...$scConf("$scCp/$n/combined"), "$scCp/$n/combined" => null, '/home/b/b.pem' => $scSite . $scP]), array_combine($scLike, $scLike)),
+        static fn(array $got): bool => $got[0] !== '/home/b/b.pem'), []);
+if (here(!$wsWin && posix_geteuid() === 0, 'only on Linux or macOS as root: files of another user of the server')) {
+    // attacked by another customer of the server ($scB: what is under /home/b, theirs), against a site whose own certificate is
+    // a self-signed one: an own configuration, a file or a link of theirs that cannot be read with this site's name, a copy of
+    // its trusted one (anybody's to read: each connection gives it) without its key, the paths of the server's configuration
+    // changed, more files than are read. The site's own one taken always, also when theirs ends later
+    $scSrv = static fn(string $theirs, string $at = '/home/b/vhost.conf'): array => $scOls("listener Site {\n  certFile conf/site.pem\n}\nvirtualhost B {\n  vhRoot /home/b\n  configFile $at\n}\nvirtualhost Site {\n  vhRoot /srv\n  configFile conf/site.conf\n}")
+        + ['/usr/local/lsws/conf/site.pem' => $scSite . $scP, '/usr/local/lsws/conf/site.conf' => "vhssl {\n  certFile conf/site.pem\n}\n", '/home/b/vhost.conf' => $theirs] + $scB;
+    $scSsl2 = static fn(string $cert, string $key = ''): string => "vhssl {\n  certFile $cert\n" . ($key !== '' ? "  keyFile $key\n" : '') . "}\n";
+    $scTry  = [
+        'theirs ends later'            => $scSrv($scSsl2('/home/b/b.pem')),
+        'theirs, in the server\'s'     => $scSrv('') + ['/etc/apache2/apache2.conf' => $scHost('SSLCertificateFile /home/b/b.pem')],
+        'a file of theirs'             => $scSrv($scSsl2('/home/b/app.example.com/combined') . "certFile /home/b/app.example.com/combined\n") + ['/home/b/app.example.com/combined' => null],
+        '... named by the server\'s'   => $scSrv('') + ['/etc/apache2/apache2.conf' => $scHost('SSLCertificateFile /home/b/app.example.com/combined'), '/home/b/app.example.com/combined' => null],
+        '... through a link of theirs' => $scSrv('') + ['/etc/apache2/apache2.conf' => $scHost('SSLCertificateFile /home/b/ssl/app.example.com/combined'), '/srv/ssl/app.example.com/combined' => null],
+        'a path of root\'s'            => $scSrv($scSsl2('/etc/ssl/app.example.com.pem')) + ['/etc/ssl/app.example.com.pem' => null],
+        'its trusted one, no key'      => $scSrv($scSsl2('/home/b/app.example.com.crt', '/home/b/app.example.com.key')) + ['/home/b/app.example.com.crt' => $scOwn, '/home/b/app.example.com.key' => null],
+        'other paths'                  => $scSrv("serverRoot /home/b\nDefine SERVER_ROOT /home/b\nvhRoot /home/b\n") + ['/home/b/conf/site.pem' => $scLate . $scP, '/home/b/conf/site.conf' => $scSsl2('conf/site.pem')],
+        'files without end'            => $scSrv("include /home/b/many\nvirtualhost x {\n  vhRoot /home/b\n  configFile /home/b/more.conf\n}\n") + ['/home/b/more.conf' => $scSsl2('/etc/ssl/app.example.com.pem'), '/etc/ssl/app.example.com.pem' => null]
+            + array_fill_keys(array_map(static fn(int $i): string => "/home/b/many/$i.conf", range(1, 300)), "include /home/b/many\n"),
+        'a link to the site\'s'        => $scSrv('') + ['/etc/apache2/apache2.conf' => $scHost('SSLCertificateFile /home/b/link.pem')],
+    ];
+    $scT   = microtime(true);
+    $scGot = [];
+    foreach ($scTry as $n => $files) {
+        $scPut($files);
+        symlink("$scRoot/srv/ssl", "$scRoot/home/b/ssl");
+        symlink("$scRoot/etc/shadow", "$scRoot/home/b/link.pem");
+        foreach (new RecursiveIteratorIterator(new RecursiveDirectoryIterator("$scRoot/home/b", FilesystemIterator::SKIP_DOTS), RecursiveIteratorIterator::SELF_FIRST) as $f) {
+            lchown($f->getPathname(), 54321);
+        }
+        chown("$scRoot/home/b", 54321);
+        $scGot[$n] = str_replace($scRoot, '', MuDesk\SiteCertificate::find(['app.example.com'], $scRoot, ["$tmp/sc-ca.pem"])[0][0] ?? 'none');
+    }
+    check('gateway\'s own port, attacked by another user of the server: neither a configuration, a file, a link nor a longer-lived certificate of theirs with this site\'s name keeps it from its own certificate, in no time',
+        [array_filter($scGot, static fn(string $f): bool => $f !== '/usr/local/lsws/conf/site.pem'), count($scGot), microtime(true) - $scT < 10], [[], 10, true]);
+}
 if (here(!$wsWin && posix_geteuid() !== 0, 'not on Windows nor as root: a folder that this user cannot read')) {
     // ($program: OpenLiteSpeed's, a file with that text, or a link to that path; null: none, as with LiteSpeed Enterprise)
     $scShut = static function (array $files, ?string $program = null, bool $link = false) use ($scRoot, $scPut, $tmp): array {
@@ -11923,6 +11993,17 @@ if (here(!$wsWin && posix_geteuid() !== 0, 'not on Windows nor as root: a folder
     check('gateway\'s own port: the folders of certificates that the service cannot read said too; of LiteSpeed\'s own, only OpenLiteSpeed\'s (with LiteSpeed Enterprise, whose folder is always shut, Apache\'s configuration is what is looked at: a site without a certificate is told that)',
         [$scShut($scLets, 'x'), $scShut($scLets), $scShut([], 'x'), $scShut([])],
         [['none', '/usr/local/lsws/conf', '/etc/letsencrypt/live'], ['none', '/etc/letsencrypt/live'], ['none', '/usr/local/lsws/conf'], ['none']]);
+    // (as the servers have them: Let's Encrypt's folder shut whole, as certbot makes it; cPanel's file, its folders open)
+    $scReal = static function (string $cert, string $shut) use ($scPut, $scConf, $scB, $scOwn, $scP, $scRoot, $tmp): array {
+        $scPut($scConf($cert) + [$cert => $scOwn . $scP] + $scB);
+        chmod($scRoot . $shut, 0);
+        [$pair, $said] = MuDesk\SiteCertificate::find(['app.example.com'], $scRoot, ["$tmp/sc-ca.pem"]);
+        chmod($scRoot . $shut, 0700);
+        return str_replace($scRoot, '', [$pair[0] ?? 'none', ...$said]);
+    };
+    check('gateway\'s own port: the site\'s certificate in a folder, or a file, shut to this user: said, and another customer\'s never taken',
+        [$scReal("$scLive/fullchain.pem", '/etc/letsencrypt/live'), $scReal("$scCp/app.example.com/combined", "$scCp/app.example.com/combined")],
+        [['none', "$scLive/fullchain.pem", '/etc/letsencrypt/live'], ['none', "$scCp/app.example.com/combined"]]);
     // attacked: what is in the place of that program (a link to nothing, to a folder, to a device, to itself, to a file) changes
     // only what is said, never the certificate taken: another customer's, self-signed, neither
     $scBin  = "$scRoot/usr/local/lsws/bin/openlitespeed";

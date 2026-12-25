@@ -92,7 +92,13 @@ jobs:
           for i in $(seq 1 60); do test "$(docker inspect -f '{{.State.Health.Status}}' mudesk)" = healthy && break; sleep 2; done
           test "$(docker inspect -f '{{.State.Health.Status}}' mudesk)" = healthy
           n="$(docker logs mudesk 2>&1 | sed -n 's/.*up to \([0-9]*\) Apache processes at once.*/\1/p')"
-          test "$n" -ge 256
+          # (without a limit of its own, by the memory of this computer, 1024 at most: the count of docs/HOSTING.md)
+          mb=$(($(sed -n 's/^MemTotal: *\([0-9]*\) kB$/\1/p' /proc/meminfo) / 1024))
+          want=$(((mb * 4 / 5 - 300) * 7 / 50))
+          [ "$want" -le 1024 ] || want=1024
+          [ "$want" -ge 256 ] || want=256
+          echo "$mb MB, a container without a limit: up to $n Apache processes at once, $want wanted"
+          test "$n" = "$want"
           docker run -d --name mudesk-w300 -e MUDESK_WORKERS=300 -e MUDESK_GATEWAY_OLDER_TRANSPORT=1 -p 8444:443 mudesk
           # a body that stops coming: Apache ends it 10 s on and closes the connection; with the older transport on, still
           # waited for. Counted: the seconds until the connection closes (the client's own limit, 2 s past its sleep, when it

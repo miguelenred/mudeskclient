@@ -9953,7 +9953,8 @@ foreach (['203.0.113.84', '203.0.113.85'] as $gwIp) {
     fclose($gw->s);
 }
 $wsEnd($gwP, $gwPipes);
-$gwRows = array_filter(MuDesk\Audit::search(['event' => 'rdg_denied'], 0, 1000)['rows'], static fn($r) => strtotime((string)($r['t'] ?? 'now')) >= $gwFrom);
+$gwRows = array_filter(MuDesk\Audit::search(['event' => 'rdg_denied'], 0, 1000)['rows'], static fn($r) => in_array($r['ip'] ?? '', ['203.0.113.84', '203.0.113.85'], true)
+    && strtotime((string)($r['t'] ?? 'now')) >= $gwFrom);                    // (not the ones of the check before, of this same second)
 MuDesk\Store::update('auditlimit', static function (array &$a) use ($gdAl): void { $a = $gdAl; });
 check('gateway through the WebSocket service: its refusals audited within the limit of refusals of someone not signed in from an address',
     [$gwSeen, array_values(array_map(static fn($r) => [$r['ip'] ?? null, $r['reason'] ?? null, $r['ua'] ?? null], $gwRows))],
@@ -10771,10 +10772,12 @@ $tmOut = static function (string $ip) use ($tmPort): array {
 [$to1, $to1s] = $tmOut('198.51.100.1');
 [$to2, $to2s] = $tmOut('198.51.100.2');
 [$to4, $to4s] = $tmOut('198.51.100.2');
+fclose($to4);                                                            // (refused; until it is let go it counts, and at 4 the service on Linux
+usleep(300000);                                                          // stops listening: with no other process of its own here, nobody would)
 [$to3, $to3s] = $tmOut('198.51.100.3');
 [$tw5, $tw5s] = $wsOpen($tmPort);
 $tmSaid[] = [$to1s, $to2s, $to4s, $to3s, $tmGone($to1), $tw5s];
-foreach ([$to1, $to2, $to3, $to4, $tw5] as $tmS) {
+foreach ([$to1, $to2, $to3, $tw5] as $tmS) {
     fclose($tmS);
 }
 $wsEnd($tmP, $tmPipes);

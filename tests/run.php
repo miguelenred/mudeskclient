@@ -3513,16 +3513,16 @@ try {
 }
 fclose($stPipes[1]);
 proc_close($stp);
-$stp = proc_open([PHP_BINARY, '-r', '$l = fopen($argv[1], "c"); flock($l, LOCK_EX); echo "held\n"; usleep(400000); flock($l, LOCK_UN);', "$tmp/data/users.json.lock"],
+$stp = proc_open([PHP_BINARY, '-r', '$l = fopen($argv[1], "c"); flock($l, LOCK_EX); echo "held\n"; usleep(400000); echo microtime(true), "\n"; flock($l, LOCK_UN);', "$tmp/data/users.json.lock"],
     [1 => ['pipe', 'w']], $stPipes);
 fgets($stPipes[1]);
-$t       = microtime(true);
 $stProb  = MuDesk\Status::problem();
-$stWait  = microtime(true) - $t;
+$stEnd   = microtime(true);                                                  // (not before the other let it go: its clock, whatever the load)
+$stWait  = $stEnd >= (float)fgets($stPipes[1]);
 fclose($stPipes[1]);
 proc_close($stp);
 check('data files: a store replaced while another process has it open (Windows: tried again); the monitor reads them under their lock',
-    [$stR, MuDesk\Store::read('storetest'), $stProb, $stWait > 0.25], ['written', ['a' => 2], null, true]);
+    [$stR, MuDesk\Store::read('storetest'), $stProb, $stWait], ['written', ['a' => 2], null, true]);
 MuDesk\Store::delete('storetest');
 
 // a file this process asked about, removed since by another process: PHP 8.1 and 8.2 answered is_file() from what they had
@@ -3595,6 +3595,7 @@ $pvSeen = [$try('totpuser', $pt), MuDesk\Auth::pending() !== null];
 MuDesk\Users::update($ut['id'], static function (array &$x): void { $x['sv'] = ($x['sv'] ?? 1) + 1; });
 $pvSeen[] = [MuDesk\Auth::pending(), isset($_SESSION['pending']), $try('totpuser', '', Totp::code($sec, $now + 2)), $_SESSION['uid'] ?? null];
 check('TOTP: the password step\'s second one void once the password changed meanwhile', $pvSeen, ['second', true, [null, false, 'invalid', null]]);
+MuDesk\Auth::reload();                                                        // (nobody signed in here from now on: the audit named them)
 $_SERVER['REMOTE_ADDR'] = '127.0.0.1';
 
 // RDP targets: with all allowed, never the gateway itself, link-local (cloud metadata) or unspecified addresses, also
@@ -10942,8 +10943,8 @@ foreach (['ones' => [['a', 'OUT', 31, 1], ['b', 'OUT', 32, 2], ['out', 'OUT', 33
     'three' => [['out', 'OUT', 33, 6], ['in', 'IN', 33, 6], ['a', 'IN', 31, 7], ['b', 'IN', 31, 7], ['c', 'OUT', 31, 7], ['d', 'OUT', 32, 8]]] as $siCase => $siList) {
     [$siP, $siPipes, $siPort] = $wsStart([], ['MAX_CONNS' => $siCase === 'ones' ? '8' : '10']);
     $si = [];
-    foreach ($siList as [$k, $verb, $host, $n]) {
-        $si[$k] = $siGo("RDG_{$verb}_DATA", "203.0.113.$host", $siId($n));
+    foreach ($siList as [$k, $verb, $siHost, $n]) {
+        $si[$k] = $siGo("RDG_{$verb}_DATA", "203.0.113.$siHost", $siId($n));
         usleep(100000);
     }
     usleep(200000);

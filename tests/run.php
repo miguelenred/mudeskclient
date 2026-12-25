@@ -18039,6 +18039,73 @@ $slRun = static function (bool $takes, bool $again = false) use ($hsPem, $nul, $
 check('session through the WebSocket service whose browser takes little or nothing of what its computer draws: kept registered while it takes some, ended at once by an administrator or its page\'s next one, audited as that; all that waited for it, then why, if it takes it',
     [$slRun(false, true), $slRun(false), $slRun(true)], [[101, ['activated', 'full'], false, true, null, true, 'replaced'], [101, ['activated', 'full'], false, true, null, true, 'killed'], [101, ['activated', 'full'], true, true, [true, true, 8], true, 'killed']]);
 
+// a session open for longer than its process's heartbeat (15 s), ended by an administrator, by its computer and by its user,
+// over HTTP and through the WebSocket service: why, the same in the audit and in what its page is told. Before (1.6.0, not
+// released), the heartbeat gave a list of its own the name of what carries out a session's end: every such end died of a fatal
+// error, audited as that, and its page, told nothing, could take it for a cut and connect again by itself
+$agMax = MuDesk\Settings::get('max_sessions_per_user');
+MuDesk\Settings::save(['max_sessions_per_user' => 10]);
+[$agSvc, $agSvcP, $agPort] = $wsStart();
+$agRun = [];                                       // (all six at once: one web server each over HTTP, PHP's takes one request at a time)
+foreach (['http', 'ws'] as $agWay) {
+    foreach (['admin', 'computer', 'user'] as $agWho) {
+        $agSrv  = proc_open([PHP_BINARY, __DIR__ . '/fixtures/hostile_server.php', 'quiet', $hsPem, $agWho === 'computer' ? '18' : '90'], [1 => ['pipe', 'w'], 2 => ['file', $nul, 'w']], $agPipes);
+        $agConn = MuDesk\Connections::save($wu['id'], ['host' => '127.0.0.1', 'port' => (int)trim((string)fgets($agPipes[1])), 'security' => 'tls', 'user' => 'ana',
+            'clipboard' => false, 'drive' => false, 'printer' => false, 'audio' => false], null);
+        $agBody = ['c' => $agConn['id'], 'sid' => $agSid = bin2hex(random_bytes(16)), 'w' => 800, 'h' => 600, 'trust' => openssl_x509_fingerprint((string)file_get_contents($hsPem), 'sha256')];
+        $agWeb  = null;
+        if ($agWay === 'ws') {
+            [$agS] = $wsOpen($agPort);
+            $wsSend($agS, 1, json_encode(['csrf' => $wcsrf, 'body' => $agBody]));
+        } else {
+            [$agWeb, $agWebPort] = webServer(['-t', "$app/public"]);
+            $agS    = fsockopen('127.0.0.1', $agWebPort, $en, $es, 5);
+            $agBody = json_encode($agBody);
+            fwrite($agS, "POST /rdp.php?a=stream HTTP/1.0\r\nHost: 127.0.0.1\r\nUser-Agent: test\r\nCookie: MUDESKSID=$wsid\r\nX-CSRF: $wcsrf\r\n"
+                . "Content-Type: application/json\r\nContent-Length: " . strlen($agBody) . "\r\n\r\n$agBody");
+        }
+        stream_set_blocking($agS, false);
+        $agRun["$agWay $agWho"] = ['s' => $agS, 'sid' => $agSid, 'conn' => $agConn['id'], 'srv' => $agSrv, 'pipe' => $agPipes[1], 'web' => $agWeb, 'got' => '', 'on' => null, 'told' => false];
+    }
+}
+for ($agEnd = microtime(true) + 90; microtime(true) < $agEnd && array_filter($agRun, static fn(array $r): bool => !feof($r['s']) && !str_contains($r['got'], '"end":')) !== []; usleep(20000)) {
+    foreach ($agRun as $agK => &$agR) {
+        $agR['got'] .= (string)fread($agR['s'], 65536);
+        str_contains($agR['got'], '"connected":true') && $agR['on'] ??= microtime(true);
+        if (!$agR['told'] && $agR['on'] !== null && microtime(true) - $agR['on'] > 18) {   // (its computer goes by itself)
+            $agR['told'] = true;
+            match ($agK) {
+                'http admin', 'ws admin' => MuDesk\Sessions::kill($agR['sid']),
+                'http user' => MuDesk\Sessions::send($agR['sid'], pack('V', 0) . "\x05"),
+                'ws user'   => [$wsSend($agR['s'], 1, json_encode(['token' => preg_match('/"token":"([^"]+)"/', $agR['got'], $m) ? $m[1] : ''])), $wsSend($agR['s'], 2, pack('V', 0) . "\x05")],
+                default     => null,
+            };
+        }
+    }
+    unset($agR);
+}
+$agSeen = [];
+foreach ($agRun as $agK => $agR) {
+    for ($agT = microtime(true); MuDesk\Sessions::info($agR['sid']) !== null && microtime(true) - $agT < 10; usleep(100000)) {
+    }
+    $agSeen[$agK] = [array_map(static fn(array $r): array => [$r['reason'], $r['ok']], MuDesk\Audit::search(['event' => 'rdp_end', 'q' => $agR['sid']], 0, 5)['rows']),
+        preg_match_all('/"end":"([^"]+)"/', $agR['got'], $m) ? $m[1] : bin2hex(substr($agR['got'], -100))];
+    fclose($agR['s']);
+    proc_terminate($agR['srv']);
+    fclose($agR['pipe']);
+    proc_close($agR['srv']);
+    if ($agR['web'] !== null) {
+        proc_terminate($agR['web']);
+        proc_close($agR['web']);
+    }
+    MuDesk\Connections::delete($wu['id'], $agR['conn']);
+}
+$wsEnd($agSvc, $agSvcP);
+MuDesk\Settings::save(['max_sessions_per_user' => $agMax]);
+$agAll = ['admin' => [[['killed', false]], ['killed']], 'computer' => [[['disconnected', true]], ['disconnected']], 'user' => [[['user', true]], ['user']]];
+check('session open for longer than its heartbeat, ended by an administrator, by its computer and by its user, over HTTP and through the WebSocket service: why, once in the audit and told to its page',
+    $agSeen, array_combine(array_keys($agRun), [...array_values($agAll), ...array_values($agAll)]), json_encode($agSeen));
+
 // an upload's last piece that came cut short (the network gone, the web server handing over what it had): dropped, the file it
 // was to replace stays as it was (before, the cut one took its place). Here the server says 500 bytes more than it got
 file_put_contents("$tmp/cut.php", '<?php $_SERVER["CONTENT_LENGTH"] = (string)((int)($_SERVER["CONTENT_LENGTH"] ?? 0) + (int)($_GET["cut"] ?? 0)); '

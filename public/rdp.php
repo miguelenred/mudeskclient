@@ -1416,13 +1416,13 @@ try {
                 }
             }
             $ctlIdle = (int)Settings::get('share_control_idle_minutes') * 60;
-            $ended   = $sess->endIdleControls($sid, $controlAt, $now, $ctlIdle, static function () use ($sid): string {
+            $lost    = $sess->endIdleControls($sid, $controlAt, $now, $ctlIdle, static function () use ($sid): string {
                 $i  = Sessions::info($sid) ?? [];
                 $st = (string)json_encode(['watch' => 'view', 'owner' => $i['user'] ?? '', 'conn' => $i['conn'] ?? '', 'sid' => $sid,
                     'recording' => !empty($i['record']), 'control_ended' => 'idle']);
                 return pack('CV', Client::F_STATUS, strlen($st)) . $st;
             });
-            foreach ($ended as $id) {
+            foreach ($lost as $id) {
                 $guestUsed && $client->releaseModifiers();   // (a key it held stays pressed otherwise)
                 Audit::log('share_control_end', $audit + ['share' => $id, 'reason' => 'idle', 'minutes' => intdiv($ctlIdle, 60)], null, true);
             }

@@ -11,6 +11,7 @@
  *         (here a number of copies, not seconds), the client asking for each, then ends the session.
  *   draw: once the session is open, draws without end, as fast as the client takes it, for <seconds>; says 'full' once it
  *         has taken nothing for two.
+ *   quiet: once the session is open, sends nothing for <seconds>, then ends it.
  */
 declare(strict_types=1);
 
@@ -126,6 +127,11 @@ for ($k = 0; $k < ($mode === 'pre' ? 2 : ($mode === 'clip' ? 100 : 1)); $k++) {
             usleep($sent < strlen($batch) ? 200 : 20000);
         }
         $say(feof($c) ? 'the client left' : 'the client still there');
+    }
+    if ($mode === 'quiet') {
+        for ($end = microtime(true) + (int)$secs; microtime(true) < $end && !feof($c); fread($c, 8192)) {
+            stream_set_timeout($c, 1);
+        }
     }
     if ($mode === 'draw') {
         // (64 x 64 pixels of 16 bits, not compressed: each a TS_UPDATE_BITMAP of 8 KB)

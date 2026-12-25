@@ -89,6 +89,8 @@ function notRun(array $src, array $ran, array $notHere): array
     $of     = static fn(int $line): ?int => array_reduce($checks, static fn(?int $was, int $c): ?int => $c < $line ? $c : $was);
     $why    = [];
     foreach (array_filter($notHere, static fn(array $n): bool => $n[2] === '') as [$line, $said]) {
+        for (; $line > 1 && !str_contains($src[$line - 1], 'here('); $line--) {     // (PHP 8.1: the last line of its call)
+        }
         $end = str_repeat(' ', strspn($src[$line - 1], ' ')) . '}';
         for ($i = $line; isset($src[$i]) && !str_starts_with($src[$i], $end); $i++) {
             $why[$i] = $said;
@@ -14586,7 +14588,10 @@ $rlSeen = array_map(static function (int $len): array {
     } catch (MuDesk\Rdp\ProtocolException $e) {
         $r = $e->key;
     }
-    return [$r, (string)fread($b, 8192) !== ''];
+    // (all it sent, up to its end: read at once, on a Mac nothing had arrived yet at times)
+    stream_socket_shutdown($a, STREAM_SHUT_WR);
+    stream_set_blocking($b, true);
+    return [$r, strlen((string)stream_get_contents($b)) > $len];
 }, [30000, 65536]);
 check('RDSTLS: a credential whose length does not fit in its field refused, nothing sent', $rlSeen, [['sent', true], ['protocol', false]]);
 // ... a computer named by its address and its name (TargetFQDN): the name taken for it (Kerberos, TLS, its certificate's
@@ -20428,6 +20433,9 @@ $nrSrc = ['check' . "('one',", '    1, 1);', "if (here(false, 'no x')) {", '    
     '}', 'if ($z) {', '    check' . "('four', 1, 1);", '}'];
 check('the tests that did not run told with why, one left out in silence told apart', [notRun($nrSrc, [2 => true], [[3, 'no x', ''], [1, 'no y', 'a part']]), notRun($nrSrc, [1 => true, 4 => true, 6 => true, 11 => true], [])],
     [[[4, 'two', 'no x'], [6, "it's three", 'no x'], [11, 'four', null]], []]);
+$nrSrc = ['if (here($a &&', "    \$b, 'no z')) {", '    if ($c) {', '    }', '    check' . "('five', 1, 1);", '}'];
+check('one that did not run for a reason of several lines told with it, whichever of them PHP says (8.1 the last one)',
+    [notRun($nrSrc, [], [[1, 'no z', '']]), notRun($nrSrc, [], [[2, 'no z', '']])], [[[5, 'five', 'no z']], [[5, 'five', 'no z']]]);
 $left = notRun(array_slice((array)file(__FILE__), 0, __LINE__ - 1), $ran, $notHere);
 check('every check of these tests ran, or said why not', array_values(array_filter($left, static fn(array $l): bool => $l[2] === null)), []);
 $whys = [];

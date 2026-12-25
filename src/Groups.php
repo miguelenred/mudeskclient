@@ -41,10 +41,13 @@ final class Groups
         return $out;
     }
 
-    /** Whether user $uid, of the provider groups $ext, is in group $g: one of its members, or of a provider group it lists. */
-    private static function has(array $g, string $uid, array $ext): bool
+    /**
+     * Whether user $uid, of the provider groups $ext, is in group $g: one of its members, or of a provider group it lists.
+     * Nobody is in one that is no list (the store edited by hand): the others count as they are.
+     */
+    private static function has(mixed $g, string $uid, array $ext): bool
     {
-        return in_array($uid, (array)($g['members'] ?? []), true) || ($ext !== [] && array_intersect($ext, (array)($g['oidc'] ?? [])) !== []);
+        return is_array($g) && (in_array($uid, (array)($g['members'] ?? []), true) || ($ext !== [] && array_intersect($ext, (array)($g['oidc'] ?? [])) !== []));
     }
 
     /** The same by the user's id (none for one that does not exist). */

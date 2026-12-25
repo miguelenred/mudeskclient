@@ -2966,8 +2966,6 @@ async function viewSession(id) {
   // a computer that sends its data unsigned gets only what the user ticked for it (see onState): the page offers that only
   s.onSharing = (only) => { if (String(only) !== String(sharing)) setup(chosen, only); };
   forgetRdp = () => { extra = {}; s.extra = {}; savePw = null; };
-  // the password typed for the session, sealed with the web session's key (see sealPassword): {password_sealed}, or as it
-  // was where the page has no WebCrypto (not on HTTPS); whichever it is replaces the other in extra
   /** The gateway's own password, as typed, for the next start: sealed as the computer's. */
   const giveGwPw = async (typed) => {
     const g = await sealPassword(typed, s.csrf).catch(() => null);
@@ -2975,6 +2973,8 @@ async function viewSession(id) {
     delete extra.gw_password_sealed;
     extra = { ...extra, ...(g ? { gw_password_sealed: g } : { gw_password: typed }) };
   };
+  // the password typed for the session, sealed with the web session's key (see sealPassword): {password_sealed}, or as it
+  // was where the page has no WebCrypto (not on HTTPS); whichever it is replaces the other in extra
   const sealedPw = async (pw) => { delete extra.password; delete extra.password_sealed; const x = await sealPassword(pw ?? '', s.csrf).catch(() => null); return x ? { password_sealed: x } : { password: pw ?? '' }; };
   const popups = screenWindows = [], clipHistory = [];  // the clipboard history lives as long as this window
   let osk = null;                                        // the on-screen keyboard, while it is shown

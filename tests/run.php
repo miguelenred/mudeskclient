@@ -4203,6 +4203,22 @@ $g4    = MuDesk\Groups::save(['name' => 'Contables 2', 'oidc' => ['Contabilidad'
 $gAt   = static fn(int $at, string $iss = 'https://idp.test') => MuDesk\Users::update($gC['id'], static function (array &$x) use ($at, $iss): void {
     [$x['oidc'], $x['oidc_groups'], $x['oidc_groups_at']] = [['iss' => $iss, 'sub' => 'cai-1'], ['Contabilidad'], $at];
 });
+// ... a group that is no list (groups.json edited by hand, or an old copy put back): nobody is in it, and the others count
+$g5  = MuDesk\Groups::save(['name' => 'Taller', 'members' => [$gA['id']]]);
+$gBm = MuDesk\Connections::saveManaged(['name' => 'Del taller', 'host' => 'pc-taller'], ['g:' . $g5['id']]);
+MuDesk\Store::update('groups', static function (array &$d): void { $d = ['gnull' => null, 'gtext' => 'members', 'gnum' => 7, 'gbad' => ['members' => 'x', 'oidc' => 7]] + $d; });
+$gBroken = [];
+foreach ([$gA, $gB, $gC] as $u) {
+    try {
+        $gBroken[] = [isset(MuDesk\Connections::all($u['id'])[$gBm['id']]), MuDesk\Connections::get($u['id'], $gBm['id'])['host'] ?? null];
+    } catch (Throwable $e) {
+        $gBroken[] = get_class($e);
+    }
+}
+MuDesk\Store::update('groups', static function (array &$d): void { unset($d['gnull'], $d['gtext'], $d['gnum'], $d['gbad']); });
+MuDesk\Connections::deleteManaged($gBm['id']);
+MuDesk\Groups::delete($g5['id']);
+check('groups of users: one that is no list has nobody in it, and leaves no user without the connections of theirs', $gBroken, [[true, 'pc-taller'], [false, null], [false, null]]);
 $gOf   = static fn(): array => MuDesk\Groups::of(MuDesk\Users::get($gC['id']));
 $gTm   = MuDesk\Connections::saveManaged(['name' => 'Del grupo', 'host' => '10.9.8.7'], ['g:' . $g4['id']]);
 $gAt(time() - 43190);

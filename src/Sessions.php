@@ -850,7 +850,7 @@ final class Sessions
         if (!self::validSid($sid)) {            // nothing removed out of the folder of the sessions
             return;
         }
-        foreach (['mode', 'json', 'q'] as $ext) {        // (the mode file first: see rewrite)
+        foreach (['mode', 'json', 'q'] as $ext) {        // (the mode file first: see putRunning)
             @unlink(self::file($sid, $ext));
         }
         @unlink(self::sockPath($sid));

@@ -414,6 +414,7 @@ function avcChunk(nal, timestamp, own) {
     else if (t >= 1 && t <= 5) { type = t; break; }
     i += 2;
   }
+  own.picture = type > 0;
   return new EncodedVideoChunk({ type: type === 5 ? 'key' : 'delta', timestamp, data: sps ? fixColour(nal, own) : nal });
 }
 
@@ -727,6 +728,8 @@ export class GfxPipeline {
     this.watchdog = 0;                              // timer of #unstall, while pictures are owed (started at watched)
     this.watched = 0;
     this.refreshed = -Infinity;                     // when a full picture was last asked for (#refresh)
+    this.again = 0;                                 // timer of the one put off, if any
+    this.offs = 0;                                  // those put off in a row
     this.stats = null;                              // diagnostic mode: message and codec counts
     this.spent = 0;                                 // pixels the message being read drew so far, and its most (see MSG_SCREENS)
     this.budget = 0;
@@ -1099,14 +1102,15 @@ export class GfxPipeline {
     v.set(id, true);
   }
 
-  /** An access unit of surface id for its decoder d, once its picture's own size is within AVC_OVER and counted. */
-  #decode(d, id, nal) {
+  /** An access unit of surface id for its decoder d, once its picture's own size is within AVC_OVER and counted (owed: its place among d's). */
+  #decode(d, id, nal, owed) {
     const own = {}, chunk = avcChunk(nal, this.ts++, own), room = this.#avcRoom(id), px = own.px ?? d.px ?? 0;   // (none: the SPS before goes on)
     const [w, h] = this.sizes.get(id) || [0, 0], most = Math.max(AVC_OVER * w * h, AVC_SMALL);
     if (this.lied || px > most) throw new Error('a picture far larger than its surface');
     d.px = px;
     d.most = Math.max(d.most ?? 0, most);            // (an id used again for a smaller one: its last pictures still to come)
     this.#spend(Math.max(0, px - room));
+    owed.picture = own.picture;
     d.dec.decode(chunk);
     this.#watch();
   }
@@ -1115,6 +1119,20 @@ export class GfxPipeline {
   #avcRoom(id) {
     const [w, h] = this.sizes.get(id) || [0, 0];
     return Math.max(w * h, AVC_PX);
+  }
+
+  /**
+   * The places owed by d before the picture of time ts, which its decoder dropped: each to gone(). A full picture asked for: what
+   * they drew is missing on the screen, and the server sends it again only when it changes (before, it stayed so).
+   */
+  #dropped(d, ts, gone) {
+    let lost = false;
+    while (d.pending.length && d.pending[0].ts < ts) {
+      const owed = d.pending.shift();
+      lost ||= owed.picture;                         // (an access unit without a picture gives none: nothing lost)
+      gone(owed);
+    }
+    if (lost) this.#refresh();
   }
 
   /** Whether a picture out is past AVC_OVER all the same (its SPS put where none goes, after a slice): no more are decoded then. */
@@ -1141,7 +1159,7 @@ export class GfxPipeline {
           d.last = performance.now();
           // pictures come out in the order given (the SPS says no reordering): the chunks before this one's, which the
           // decoder dropped, go out without theirs; a picture whose entry was given up on (#unstall) is freed
-          while (d.pending.length && d.pending[0].ts < frame.timestamp) d.pending.shift().ready = true;
+          this.#dropped(d, frame.timestamp, (e) => { e.ready = true; });
           const entry = d.pending[0]?.ts > frame.timestamp ? null : d.pending.shift();
           if (!entry || this.#over(d, frame)) {
             frame.close();
@@ -1172,7 +1190,7 @@ export class GfxPipeline {
     d.pending.push(entry);
     try {
       if (nal.length) {
-        this.#decode(d, id, nal);
+        this.#decode(d, id, nal, entry);
         return;
       }
     } catch (e) {                                     // e.g. a delta frame first: nothing will come out for this entry
@@ -1236,7 +1254,7 @@ export class GfxPipeline {
       if (!d.pending.length) d.last = performance.now();
       d.pending.push(p);
       try {
-        this.#decode(d, id, nal);
+        this.#decode(d, id, nal, p);
       } catch (e) {                                   // e.g. a delta frame first: nothing will come out for it
         this.emit({ op: 'log', msg: 'H.264: ' + e.message });
         const i = d.pending.indexOf(p);
@@ -1253,7 +1271,7 @@ export class GfxPipeline {
       output: (frame) => {
         d.last = performance.now();
         // (in the order given, as #avc's: the jobs of chunks the decoder dropped go without this stream's picture)
-        while (d.pending.length && d.pending[0].ts < frame.timestamp) d.pending.shift().job.need--;
+        this.#dropped(d, frame.timestamp, (p) => { p.job.need--; });
         const job = d.pending[0]?.ts > frame.timestamp ? null : d.pending.shift()?.job;
         if (!job || this.#over(d, frame)) {
           frame.close();
@@ -1381,11 +1399,20 @@ export class GfxPipeline {
 
   /**
    * Asks the page for a full picture from the server (Refresh Rect): a decoder failed or lost pictures, and the next one
-   * starts at a key frame, which may not come otherwise. Once in REFRESH_GAP ms at most (a broken stream errs on every frame).
+   * starts at a key frame, which may not come otherwise. Once in REFRESH_GAP ms at most (a broken stream errs on every frame):
+   * sooner, put off until then, each one in a row twice as far as the one before, a minute at most (a decoder that fails with
+   * every full picture would have one sent each time, for good). Before, it was not asked for at all: what was lost just after
+   * the last one (two failures as a session starts) stayed unpainted until the server drew there again.
    */
-  #refresh() {
-    const now = performance.now();
-    if (now - this.refreshed < REFRESH_GAP) return;
+  #refresh(late = false) {
+    const now = performance.now(), wait = this.refreshed + REFRESH_GAP - now;
+    if (wait > 0 && !late) {
+      this.again ||= setTimeout(() => { this.again = 0; this.#refresh(true); }, wait + REFRESH_GAP * (2 ** Math.min(this.offs++, 5) - 1));
+      return;
+    }
+    if (!late) this.offs = 0;
+    clearTimeout(this.again);
+    this.again = 0;
     this.refreshed = now;
     this.emit({ op: 'refresh' });
   }
@@ -1397,6 +1424,7 @@ export class GfxPipeline {
   dispose() {
     this.emit = () => {};
     clearTimeout(this.watchdog);
+    clearTimeout(this.again);
     for (const d of this.decoders.values()) try { d.dec.close(); } catch { /* already closed */ }
     for (const st of this.yuv.values()) {
       for (const d of [st.luma, st.chroma]) try { d?.dec.close(); } catch { /* already closed */ }

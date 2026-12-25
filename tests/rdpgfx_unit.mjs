@@ -899,7 +899,7 @@ check('ZGFX: match beyond the history refused', attempt(() => new Zgfx().decompr
   };
   const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
   let ops = [], g;
-  const start = () => { ops = []; decs.length = 0; g = new GfxPipeline((o) => ops.push(o)); };
+  const start = () => { g?.dispose(); ops = []; decs.length = 0; g = new GfxPipeline((o) => ops.push(o)); };
   const ends = () => ops.filter((o) => o.op === 'end').map((o) => o.frame).join();
   const avc444 = (id, ...streams) => {            // LC 0: [rectangles, access unit] of the luma stream, then of the chroma one
     const parts = streams.map(([rects, au]) => {
@@ -958,6 +958,80 @@ check('ZGFX: match beyond the history refused', attempt(() => new Zgfx().decompr
   await sleep(1300);
   const gone = decs[0].out(0);
   check('H.264: a decoder silent for a second is given up on', waited && ends() === '1,2' && ops.filter((o) => o.op === 'refresh').length === 1 && gone.closed, `${waited} ${ends()}`);
+
+  // what a decoder drops is missing on the screen, and the server sends it again only when it changes there: a full picture asked
+  // for, in either codec (never before); not for an access unit that has no picture. And a full picture needed again before
+  // REFRESH_GAP is asked for once it is over, one for all of them, none after dispose() (it was let go: two failures as a session
+  // starts left the second one's piece unpainted for good); a server whose every picture fails, one each REFRESH_GAP at most,
+  // and one that only answers each request, whose picture fails, further and further apart
+  const refreshes = () => ops.filter((o) => o.op === 'refresh').length, sei = hex('0000000106 0501aa80'), asks = [];
+  start();
+  g.onData(msg(create(1), avc(1, key(100)), avc(1, delta), avc(1, delta), end(1)));
+  decs[0].out(0);
+  asks.push(refreshes());
+  decs[0].out(2);
+  asks.push(refreshes());
+  start();
+  g.onData(msg(create(1), both(1), both(1), both(1), end(1)));
+  decs[1].out(0);
+  decs[1].out(2);
+  asks.push(refreshes());
+  start();
+  g.onData(msg(create(1), avc(1, key(100)), avc(1, sei), avc(1, delta), end(1)));
+  decs[0].out(0);
+  decs[0].out(2);
+  asks.push(refreshes(), ends());
+  // (a clock of its own, set forward by hand: how busy this computer is changes nothing)
+  const real = [globalThis.setTimeout, globalThis.clearTimeout], timers = new Map();
+  let clock = 1e6, made = 0;
+  Object.defineProperty(performance, 'now', { value: () => clock, configurable: true });
+  globalThis.setTimeout = (f, ms = 0) => { timers.set(++made, [clock + ms, f]); return made; };
+  globalThis.clearTimeout = (id) => timers.delete(id);
+  const forward = (ms, each = () => {}) => {              // each millisecond's timers, then what is done each of them
+    for (const to = clock + ms; clock < to;) {
+      clock++;
+      for (const [id, [at, f]] of [...timers]) if (at <= clock && timers.delete(id)) f();
+      each();
+    }
+  };
+  // when a full picture is asked for, in [ms] from now, by a stream whose every picture fails: sent each 50 ms, or only as the
+  // answer to a request, 100 ms after it
+  const asked = (ms, answers) => {
+    start();
+    g.onData(msg(create(1), avc(1, key(100)), end(1)));
+    const t0 = clock, at = [], fail = () => { decs.at(-1).o.error(new Error('broken')); while (at.length < refreshes()) at.push(clock - t0); };
+    fail();
+    forward(ms, () => {
+      while (at.length < refreshes()) at.push(clock - t0);
+      if (answers ? clock - t0 === at.at(-1) + 100 : (clock - t0) % 50 === 0) { g.onData(msg(avc(1, key(100)), end(clock))); fail(); }
+    });
+    return at.join();
+  };
+  asks.push(asked(4500, false), asked(40000, true));
+  start();
+  g.onData(msg(create(1), avc(1, key(100)), avc(1, delta), end(1)));
+  decs[0].o.error(new Error('broken'));
+  g.onData(msg(avc(1, key(100)), end(2)));
+  decs[1].o.error(new Error('broken'));
+  asks.push(refreshes());
+  forward(2100);
+  asks.push(refreshes());
+  forward(10000);
+  for (let i = 2; i < 4; i++) {                           // (long after: as at first)
+    g.onData(msg(avc(1, key(100)), end(i + 1)));
+    decs[i].o.error(new Error('broken'));
+  }
+  forward(2100);
+  asks.push(refreshes());
+  g.onData(msg(avc(1, key(100)), end(5)));
+  decs[4].o.error(new Error('broken'));
+  const put = timers.size;
+  g.dispose();
+  asks.push(put > 0 && timers.size === 0);
+  [globalThis.setTimeout, globalThis.clearTimeout] = real;
+  delete performance.now;
+  check('H.264: a picture lost asks for a full one, also just after another; one each 2 s at most, further apart when none helps, and none once over',
+    asks.join(' | ') === '0 | 1 | 1 | 0 | 1 | 0,2000,4000 | 0,2000,6000,14000,30000 | 1 | 2 | 4 | true', asks.join(' | '));
 
   // AVC444: a picture held for the other stream's is freed with its surface (DeleteSurface)...
   start();

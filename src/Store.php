@@ -24,12 +24,13 @@ final class Store
     }
 
     /**
-     * Opens lock file $path ($mode 'c+': one read and written too, a quota's counter), made this account's only (umask) when it is not there yet. Before, it was made with the server's
-     * umask (0644): another account of a shared server could open it and hold its lock, and every request that needed that
-     * store (the users', on each sign-in) waited for as long as it held it.
+     * Opens file $path (fopen's $mode; 'c', a lock file), made this account's only (umask) when it is not there yet. Before,
+     * it was made with the server's umask (0644): another account of a shared server could open a lock file and hold its lock,
+     * and every request that needed that store (the users', on each sign-in) waited for as long as it held it; or one made
+     * 0600 only once open (a recording, a trace), in the moment between, and read on all that was written after.
      * @return resource|false
      */
-    public static function lockFile(string $path, string $mode = 'c')
+    public static function open(string $path, string $mode = 'c')
     {
         $old = umask(0077);
         try {
@@ -40,14 +41,14 @@ final class Store
     }
 
     /**
-     * Lock file $path (lockFile()) held as $lock says (LOCK_EX, LOCK_SH; with LOCK_NB, not waited for) until the handle given
+     * Lock file $path (open()) held as $lock says (LOCK_EX, LOCK_SH; with LOCK_NB, not waited for) until the handle given
      * is closed; false when it cannot be, or another has it ($busy 1 then).
      * @return resource|false
      */
     public static function hold(string $path, int $lock = LOCK_EX, ?int &$busy = null)
     {
         $busy = 0;
-        $h    = self::lockFile($path);
+        $h    = self::open($path);
         if ($h !== false && !flock($h, $lock, $busy)) {
             fclose($h);
             return false;

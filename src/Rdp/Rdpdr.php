@@ -4,7 +4,7 @@ declare(strict_types=1);
 
 namespace MuDesk\Rdp;
 
-use MuDesk\{Audit, Files, Settings, Text};
+use MuDesk\{Audit, Files, Settings, Store, Text};
 
 /**
  * Device redirection (MS-RDPEFS / MS-RDPEPC):
@@ -1277,7 +1277,7 @@ final class Rdpdr implements Channel
                 if (!is_dir($this->printDir)) {
                     @mkdir($this->printDir, 0700, true);
                 }
-                if (@file_put_contents($path, '') === false) {
+                if (@Store::open($path, 'wb') === false) {
                     $this->reply($cid, self::ACCESS_DENIED, pack('VC', 0, 0));
                     break;
                 }

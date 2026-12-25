@@ -1879,7 +1879,7 @@ for (;;) {
                     } else {
                         $c['psecret'] = bin2hex(random_bytes(32));
                         $tmp = "$f." . bin2hex(random_bytes(4));
-                        if (@file_put_contents($tmp, json_encode(['port' => $port, 'pid' => getmypid(), 'secret' => $c['psecret'], 'until' => $now + \MuDesk\RdGateway::PAIR_TIME])) === false
+                        if (!\MuDesk\Store::writeNew($tmp, (string)json_encode(['port' => $port, 'pid' => getmypid(), 'secret' => $c['psecret'], 'until' => $now + \MuDesk\RdGateway::PAIR_TIME]), false)
                             || !@rename($tmp, $f)) {
                             @unlink($tmp);
                             [$server, $answer] = [false, "HTTP/1.1 503 Service Unavailable\r\nConnection: close\r\nContent-Length: 0\r\n\r\n"];

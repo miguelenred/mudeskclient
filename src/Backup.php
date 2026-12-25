@@ -403,7 +403,7 @@ final class Backup
                             return $fail('backup_damaged');
                         }
                         @mkdir(dirname("$dir/$name"), 0700, true);
-                        $out = @fopen("$dir/$name", 'xb');
+                        $out = @Store::open("$dir/$name", 'xb');
                         if ($out === false) {
                             return $fail('backup_restore');   // (not to be written here: twice the same name, or two that differ
                         }                                     // only in case where the file system does not tell them apart)

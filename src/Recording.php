@@ -150,7 +150,7 @@ final class Recording
                 return null;
             }
         }
-        $fh = @fopen(self::path($sid, 'rec'), 'xb');
+        $fh = @Store::open(self::path($sid, 'rec'), 'xb');
         if ($fh === false) {
             return null;
         }
@@ -352,15 +352,10 @@ final class Recording
     private function meta(): void
     {
         $tmp = self::path($this->sid, 'json') . '.' . bin2hex(random_bytes(4)) . '.tmp';
-        $j = (string)json_encode($this->meta, JSON_INVALID_UTF8_SUBSTITUTE);
-        $h = @fopen($tmp, 'xb');                    // (on the disk before it takes the place of the one there, as the stores)
-        $w = $h !== false && fwrite($h, $j) === strlen($j) && fflush($h) && fsync($h);
-        $h && fclose($h);
-        if (!$w) {
+        if (!Store::writeNew($tmp, (string)json_encode($this->meta, JSON_INVALID_UTF8_SUBSTITUTE))) {
             @unlink($tmp);
             return;
         }
-        @chmod($tmp, 0600);
         for ($i = 0; !@rename($tmp, self::path($this->sid, 'json')); $i++) {   // (Windows: an auditor reading it at that moment)
             if ($i >= 50) {
                 @unlink($tmp);

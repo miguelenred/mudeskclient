@@ -11,7 +11,7 @@ declare(strict_types=1);
  *  POST ?a=replay JSON {sid}   -> a session's recording, for an administrator or an auditor, or for its user one they started (see Recording)
  */
 
-use MuDesk\{Access, Audit, Auth, Config, Connections, Files, Http, Recording, Secret, Sessions, Settings, Users, WakeOnLan, WebSocket};
+use MuDesk\{Access, Audit, Auth, Config, Connections, Files, Http, Recording, Secret, Sessions, Settings, Store, Users, WakeOnLan, WebSocket};
 use MuDesk\Rdp\{Bulk, Client, Cliprdr, Counted, Drdynvc, Gateway, ProtocolException, Rail, Rdpdr, Rdpsnd, Redirection, Trace, Transport};
 
 require_once __DIR__ . '/../src/bootstrap.php';   // PHP's messages to the log only: a warning printed into the binary stream broke it
@@ -174,7 +174,7 @@ if ($a === 'clipfile') { // chunked upload of clipboard files/images: ?sid=&n=<i
     if ($n < (int)($_SERVER['CONTENT_LENGTH'] ?? 0)) {
         Http::fail('offset');
     }
-    $out  = @fopen($path, 'ab');
+    $out  = @Store::open($path, 'ab');
     if ($out === false) {                     // (before, a TypeError: an error 500 with a warning in the log)
         $ended();                             // (its folder gone with the session)
         $drop();                              // its folder cannot be written: what came of the file before goes

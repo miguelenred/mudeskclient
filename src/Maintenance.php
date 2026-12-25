@@ -194,7 +194,7 @@ final class Maintenance
             }
         }
         // the lock files made readable by others (the server's umask, 0644) before they were made this account's only
-        // (Store::lockFile): another account of a shared server could open one and hold its lock, and every request that
+        // (Store::open): another account of a shared server could open one and hold its lock, and every request that
         // needed it waited. Not on Windows, where a file's mode is only whether it can be written
         if (DIRECTORY_SEPARATOR === '/') {
             foreach (['', 'connections', 'hosts', 'run', 'tmp'] as $dir) {

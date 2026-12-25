@@ -155,7 +155,7 @@ final class Files
     public static function notePart(string $uid, string $rel): bool
     {
         return !in_array($rel, self::notedParts($uid), true)
-            && file_put_contents(Config::dir("tmp/upload-$uid.parts"), "$rel\n", FILE_APPEND) !== false;
+            && ($h = Store::open(Config::dir("tmp/upload-$uid.parts"), 'ab')) && fwrite($h, "$rel\n") === strlen("$rel\n");
     }
 
     /** The last one notePart() noted, $rel, no longer: in its place already. Cut off the end, so that nobody reads the others half written. */
@@ -1022,7 +1022,7 @@ final class Files
                 return $fn(null);
             }
             self::closeCounters('');                 // one kept: a request works for one user (tests go through many)
-            self::$counters[$file] = Store::lockFile($file, 'c+');   // (this account's only: its lock held by another, every write waited)
+            self::$counters[$file] = Store::open($file, 'c+');   // (this account's only: its lock held by another, every write waited)
         }
         $h = self::$counters[$file];
         if ($h === false || !flock($h, LOCK_EX)) {

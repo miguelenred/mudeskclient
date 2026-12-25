@@ -5,6 +5,7 @@ declare(strict_types=1);
 namespace MuDesk\Rdp;
 
 use MuDesk\Audit;
+use MuDesk\Store;
 
 /**
  * What a session's channels count against its limits: the files and folders its shared folder made ('drive_made', see
@@ -109,9 +110,7 @@ final class Counted
         $of = '';
         if ($this->h === null) {
             $of      = (string)json_encode($this->of);
-            $mask    = umask(0077);                // (this account's only, as the session's other files)
-            $this->h = @fopen($this->file, 'wb') ?: null;
-            umask($mask);
+            $this->h = @Store::open($this->file, 'wb') ?: null;
         }
         $b = pack('J*', ...array_values($this->n)) . $of;
         if ($this->h !== null && (fseek($this->h, 0) !== 0 || @fwrite($this->h, $b) !== strlen($b))) {

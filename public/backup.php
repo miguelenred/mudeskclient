@@ -2,7 +2,7 @@
 // MuDeskClient - https://miguelenred.es/mudeskclient - Apache License 2.0
 declare(strict_types=1);
 
-use MuDesk\{Audit, Auth, Backup, Config, ErrorPage, Http};
+use MuDesk\{Audit, Auth, Backup, Config, ErrorPage, Http, Store};
 
 require __DIR__ . '/../src/bootstrap.php';
 
@@ -72,7 +72,7 @@ if ($q('a') === 'upload' && ($_SERVER['REQUEST_METHOD'] ?? '') === 'POST') {
     if ($at < 0 || ($at > 0 && (!is_file($file) || filesize($file) !== $at))) {
         Http::fail('offset');
     }
-    $out = @fopen($file, $at === 0 ? 'wb' : 'ab');
+    $out = @Store::open($file, $at === 0 ? 'wb' : 'ab');
     if ($out === false) {
         Http::fail('internal', 500);
     }

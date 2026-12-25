@@ -198,9 +198,7 @@ final class Audit
             return;
         }
         // counted (without writing the store again, nor taking its lock): whose it was, and past OMITTED bytes a byte each
-        $mask = umask(0077);
-        $f    = @fopen(Config::dir("run/omitted-$hour-$event-" . preg_replace('/\W/', '_', $data['reason'] ?? '')), 'ab');
-        umask($mask);
+        $f = @Store::open(Config::dir("run/omitted-$hour-$event-" . preg_replace('/\W/', '_', $data['reason'] ?? '')), 'ab');
         if ($f !== false) {
             $size = (int)(fstat($f)['size'] ?? 0);
             $n    = $data['count'] ?? 1;

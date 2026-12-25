@@ -5,6 +5,7 @@ declare(strict_types=1);
 namespace MuDesk\Rdp;
 
 use MuDesk\Config;
+use MuDesk\Store;
 
 /**
  * Diagnostic trace of one RDP session (data/trace/<sid>.log): connection sequence, capabilities, channels, message
@@ -31,7 +32,7 @@ final class Trace
         if (!is_dir($dir)) {
             @mkdir($dir, 0700, true);
         }
-        $this->fh   = @fopen("$dir/$sid.log", 'xb') ?: null;
+        $this->fh   = @Store::open("$dir/$sid.log", 'xb') ?: null;
         @chmod("$dir/$sid.log", 0600);
         $this->t0   = microtime(true);
         $this->next = $this->t0 + self::EVERY;

@@ -4203,22 +4203,6 @@ check('groups of users: connections given to a group reach its members and the p
     [false, false, true, true, [$gB['id']], null],
     [[], true],
     [['a', 'b', '7'], ['Admins'], [], [], 200, 'groups', 'invalid_input', 'roles']]);
-// ... the account's link to the provider's undone (by an administrator, or a password reset): the provider groups of its last
-// sign-in no longer count. Before, they did: the user kept the connections of an account no longer theirs
-$g3     = MuDesk\Groups::save(['name' => 'Contables', 'oidc' => ['Contabilidad']]);
-$gLinks = [[MuDesk\Groups::of(MuDesk\Users::get($gC['id'])), MuDesk\Groups::users($g3, MuDesk\Users::all())]];
-MuDesk\Users::update($gC['id'], static function (array &$x): void {
-    unset($x['oidc']);
-});
-$gLinks[] = [MuDesk\Groups::of(MuDesk\Users::get($gC['id'])), MuDesk\Groups::users($g3, MuDesk\Users::all())];
-MuDesk\Groups::delete($g3['id']);
-check('groups of users: the provider\'s groups count only while the account is linked to the provider\'s', $gLinks, [[[$g3['id']], [$gC['id']]], [[], []]]);
-// ... and only 12 hours after the provider's sign-in that gave them, while the provider is on and the same (before, for good:
-// groups the provider took the user out of long ago, or another provider's, still gave connections)
-$g4    = MuDesk\Groups::save(['name' => 'Contables 2', 'oidc' => ['Contabilidad']]);
-$gAt   = static fn(int $at, string $iss = 'https://idp.test') => MuDesk\Users::update($gC['id'], static function (array &$x) use ($at, $iss): void {
-    [$x['oidc'], $x['oidc_groups'], $x['oidc_groups_at']] = [['iss' => $iss, 'sub' => 'cai-1'], ['Contabilidad'], $at];
-});
 // ... a group that is no list (groups.json edited by hand, or an old copy put back): nobody is in it, and the others count
 $g5  = MuDesk\Groups::save(['name' => 'Taller', 'members' => [$gA['id']]]);
 $gBm = MuDesk\Connections::saveManaged(['name' => 'Del taller', 'host' => 'pc-taller'], ['g:' . $g5['id']]);
@@ -4235,6 +4219,22 @@ MuDesk\Store::update('groups', static function (array &$d): void { unset($d['gnu
 MuDesk\Connections::deleteManaged($gBm['id']);
 MuDesk\Groups::delete($g5['id']);
 check('groups of users: one that is no list has nobody in it, and leaves no user without the connections of theirs', $gBroken, [[true, 'pc-taller'], [false, null], [false, null]]);
+// ... the account's link to the provider's undone (by an administrator, or a password reset): the provider groups of its last
+// sign-in no longer count. Before, they did: the user kept the connections of an account no longer theirs
+$g3     = MuDesk\Groups::save(['name' => 'Contables', 'oidc' => ['Contabilidad']]);
+$gLinks = [[MuDesk\Groups::of(MuDesk\Users::get($gC['id'])), MuDesk\Groups::users($g3, MuDesk\Users::all())]];
+MuDesk\Users::update($gC['id'], static function (array &$x): void {
+    unset($x['oidc']);
+});
+$gLinks[] = [MuDesk\Groups::of(MuDesk\Users::get($gC['id'])), MuDesk\Groups::users($g3, MuDesk\Users::all())];
+MuDesk\Groups::delete($g3['id']);
+check('groups of users: the provider\'s groups count only while the account is linked to the provider\'s', $gLinks, [[[$g3['id']], [$gC['id']]], [[], []]]);
+// ... and only 12 hours after the provider's sign-in that gave them, while the provider is on and the same (before, for good:
+// groups the provider took the user out of long ago, or another provider's, still gave connections)
+$g4    = MuDesk\Groups::save(['name' => 'Contables 2', 'oidc' => ['Contabilidad']]);
+$gAt   = static fn(int $at, string $iss = 'https://idp.test') => MuDesk\Users::update($gC['id'], static function (array &$x) use ($at, $iss): void {
+    [$x['oidc'], $x['oidc_groups'], $x['oidc_groups_at']] = [['iss' => $iss, 'sub' => 'cai-1'], ['Contabilidad'], $at];
+});
 $gOf   = static fn(): array => MuDesk\Groups::of(MuDesk\Users::get($gC['id']));
 $gTm   = MuDesk\Connections::saveManaged(['name' => 'Del grupo', 'host' => '10.9.8.7'], ['g:' . $g4['id']]);
 $gAt(time() - 43190);
@@ -4320,7 +4320,8 @@ $half = str_repeat('x', 600 * 1024);
 $pqs  = [$st($pdev, $irp(1, 7, 0x04, pack('VP', strlen($half), 0) . str_repeat("\0", 20) . $half)),
     $st($pdev, $irp(1, 8, 0x04, pack('VP', strlen($half), 0) . str_repeat("\0", 20) . $half))];
 $pdev->release();
-check('print jobs: counted in the quota', [$pqs, MuDesk\Files::quotaLeft($pq) <= 1048576 - 600 * 1024, filesize("$dir/print-1")], [[0, 0xC000007F], true, 600 * 1024]);
+check('print jobs: counted in the quota, and readable by this account only', [$pqs, MuDesk\Files::quotaLeft($pq) <= 1048576 - 600 * 1024, filesize("$dir/print-1"),
+    !here(PHP_OS_FAMILY !== 'Windows', 'Windows has no such file permissions', 'print jobs: readable by this account only') || (fileperms("$dir/print-1") & 0777) === 0600], [[0, 0xC000007F], true, 600 * 1024, true]);
 MuDesk\Files::charge($pq, -600 * 1024);
 MuDesk\Settings::save(['files_quota_mb' => $q0]);
 MuDesk\Files::remove($dir);
@@ -7741,6 +7742,48 @@ if (here($fmodes, $noMode)) {
     @unlink("$tmp/keywatch.php");
     check('key files: the new one never readable by others, not even before its permissions are set (the umask put back)', $kwOut, '[["600"],"22"]');
 }
+// ... and the others of the data folder: a recording, its details (who, which computer, when) and a trace, before their
+// permissions are set too
+if (here($fmodes, $noMode)) {
+    @mkdir("$tmp/fw/data", 0700, true);
+    file_put_contents("$tmp/fw/config.php", '<?php return ["data_dir" => ' . var_export("$tmp/fw/data", true) . ', "allow_loopback" => false];');
+    $fwSee = ' { function chmod(string $f, int $m): bool { $GLOBALS["seen"][substr((string)strrchr(preg_replace("/\.[0-9a-f]{8}\.tmp$/", "", $f), "."), 1)] = decoct(fileperms($f) & 0777); return \chmod($f, $m); } }';
+    file_put_contents("$tmp/fw/watch.php", "<?php namespace MuDesk$fwSee namespace MuDesk\\Rdp$fwSee" . ' namespace { require $argv[1]; umask(0022); MuDesk\Config::load($argv[2]); $s = str_repeat("a", 32);'
+        . ' $r = MuDesk\Recording::start($s, ["uid" => "u1", "host" => "192.0.2.7"]); $t = new MuDesk\Rdp\Trace($s, []); $at = $GLOBALS["seen"];'
+        . ' $c = new MuDesk\Rdp\Counted(MuDesk\Config::dir("run/$s.counts"), ["uid" => "u1"], []); MuDesk\Files::notePart("u1", "a/b.part"); ksort($at);'
+        . ' foreach (["recordings/$s.rec", "recordings/$s.json", "trace/$s.log", "run/$s.counts", "tmp/upload-u1.parts"] as $f) {'
+        . ' $m[] = decoct((int)@fileperms(MuDesk\Config::dir($f)) & 0777); } echo json_encode([$at, $m, decoct(umask())]); }');
+    $fwP = proc_open([PHP_BINARY, "$tmp/fw/watch.php", __DIR__ . '/../src/bootstrap.php', "$tmp/fw/config.php"], [1 => ['pipe', 'w'], 2 => ['pipe', 'w']], $fwPipes);
+    $fwOut = stream_get_contents($fwPipes[1]) . stream_get_contents($fwPipes[2]);
+    proc_close($fwP);
+    MuDesk\Files::remove("$tmp/fw");
+    check('data files: a recording, its details, a trace, a session\'s counts and an upload\'s notes never readable by others, from the moment they are made',
+        json_decode($fwOut, true) ?? $fwOut, [['json' => '600', 'log' => '600', 'rec' => '600'], array_fill(0, 5, '600'), '22']);
+}
+// what makes a file by itself in the application's code, without Store::open() or Store::writeNew(): each of these with its
+// reason. A new one here is either one of them or a file of data/ that others may read
+$dfOwn = [];
+foreach ([...glob(__DIR__ . '/../src/*.php'), ...glob(__DIR__ . '/../src/Rdp/*.php'), ...glob(__DIR__ . '/../public/*.php'), ...glob(__DIR__ . '/../tools/*.php')] as $dfF) {
+    $dfN = preg_match_all('/(?<!::|function )\b(?:file_put_contents\(|fopen\((?!\'php:|"php:)[^;]*?, \'[waxc])/', (string)preg_replace('~^\s*(?://|\*|/\*).*$~m', '', (string)file_get_contents($dfF)));
+    $dfN > 0 && $dfOwn[basename($dfF)] = $dfN;
+}
+ksort($dfOwn);
+check('data files: every one made this account\'s only, but for those listed', $dfOwn, [
+    'Access.php'      => 1,          // the server's own addresses, read by the web and by the service: its account may be another
+    'Audit.php'       => 4,          // under the umask of log() and purge()
+    'Auth.php'        => 1,          // under its umask
+    'Backup.php'      => 1,          // run/restored: a number that says nothing
+    'Config.php'      => 1,          // what the web server reads
+    'Exposure.php'    => 2,          // the web check's, and what the web and the service say to each other: nothing of anybody's
+    'Files.php'       => 2,          // a user's own file, in a folder of this account's only; a counter that is there already
+    'Maintenance.php' => 1,          // an upload's notes, there already
+    'RdpSign.php'     => 2,          // under its umask
+    'Rdpdr.php'       => 3,          // a user's own files; a print job that is there already
+    'Sessions.php'    => 7,          // under its umask; a mark with nothing in it; a queue that is there already
+    'Store.php'       => 1,          // writeNew() itself
+    'WindowsLogin.php' => 1,         // when the domain did not answer: as the server's own addresses
+    'check.php'       => 1,          // read back through the web server, and removed
+]);
 touch("$tmp/data/trace/fedcba9876543210fedcba9876543210.log", time() - 8 * 86400);
 // (one gone between its listing and its date, removed by another request's cleanup: here a link that leads nowhere, where
 // links can be made; it gave a PHP warning)
@@ -14691,8 +14734,9 @@ flock($ulock, LOCK_UN);
 fclose($ulock);
 $late[] = $wres($cfs)[0];
 clearstatcache();
-check('shared folder: a move and a clipboard file wait for the uploads of the user', [$early, $late, filesize($cpath)],
-    [['a', 400000], [400, 'a', 'uploaded', 200], 1000]);
+check('shared folder: a move and a clipboard file wait for the uploads of the user', [$early, $late, filesize($cpath),
+    !here(PHP_OS_FAMILY !== 'Windows', 'Windows has no such file permissions', 'clipboard files: readable by this account only') || (fileperms($cpath) & 0777) === 0600],
+    [['a', 400000], [400, 'a', 'uploaded', 200], 1000, true]);
 // ... and nothing of theirs goes on without that lock when it cannot be taken (here a folder where it goes): an error, and
 // everything as it was (before 1.6.0 was released, an upload, a move and a delete went on at the same time as any other)
 $ulock = MuDesk\Config::dir('tmp/upload-' . $wu['id'] . '.lock');
@@ -16663,9 +16707,10 @@ $chUp = static function (int $at, int $mb, string $more) use ($baPort, $baA, $ba
 $baSeen[] = [$chUp(0, 0, 'begins'), $chUp(6, 8, 'x'), $chUp(6, 8, ''), $chUp(0, 9, '')];
 @unlink("$ba/data/tmp/restore-$chId.mudeskbackup");
 $baSeen[] = $up;
+$baMode = !here(PHP_OS_FAMILY !== 'Windows', 'Windows has no such file permissions', 'backup: one uploaded readable by this account only') || (fileperms("$ba/data/tmp/restore-$upId.mudeskbackup") & 0777) === 0600;
 $wrongPw = $baApi($baA, ['action' => 'admin.backup.restore', 'id' => $upId, 'password' => 'Otra-clave-99']);
 // (another administrator's restore, still reading its backup: this one refused before it touches anything)
-$baHold = MuDesk\Store::lockFile("$ba/data/run/restore.lock");
+$baHold = MuDesk\Store::open("$ba/data/run/restore.lock");
 flock($baHold, LOCK_EX);
 $second = [array_slice($baApi($baA, ['action' => 'admin.backup.restore', 'id' => $upId, 'password' => 'Clave-de-copia-1']), 0, 2), is_file("$ba/data/tmp/restore-$upId.mudeskbackup")];
 file_put_contents("$ba/data/run/restoring.json", '{"old":"tmp/restore-old-0123456789ab","new":"tmp/restore-0","items":[],"about":[]}');   // it puts it in place: the gateway waits
@@ -16692,9 +16737,9 @@ proc_close($baWeb);
 MuDesk\Files::remove($ba);
 MuDesk\Files::remove($bk);
 check('backup over the web: prepared with a password of 10 characters at least (a file the server cannot read said then), downloaded once, by an administrator only; sent in pieces in order, restored with its password (a wrong one keeps it), one at a time, every session ended; "restoring" meanwhile, the page asking again by itself, and the next request puts right one cut off and goes on',
-    $baSeen, [['backup_weak', 403, 'backup_unreadable'], [200, true, 404, 403, [true, 404]],
+    [...$baSeen, $baMode], [['backup_weak', 403, 'backup_unreadable'], [200, true, 404, 403, [true, 404]],
     [[200, 6], [413, 6], [200, 6 + (8 << 20)], [413, 6 + (8 << 20)]], [200, 'offset', 200, 403, 'backup_piece'],
-    ['backup_password', [[503, ['error' => 'restoring']], true], [503, ['error' => 'restoring'], true, 4], [200, 200], [200, ['ok' => true]], 'signed out', 9, null, [], ['backup_restore']]]);
+    ['backup_password', [[503, ['error' => 'restoring']], true], [503, ['error' => 'restoring'], true, 4], [200, 200], [200, ['ok' => true]], 'signed out', 9, null, [], ['backup_restore']], true]);
 
 // users who are not administrators make no connections unless the administrator allows it (off by default): no new one, no
 // .rdp import (the same request), and their own keep their target (options and name may change); administrators always can
@@ -18201,7 +18246,7 @@ foreach ([[0, 1000, 0], [1000, 700, 500], [1000, 700, 0], [0, 300, 500]] as [$cu
 $cuSess->close();
 // ... and one whose session ends while it waits for the user's other uploads, whole or only its registration gone: 404, and
 // nothing of it left, nor counted
-$cuLock = MuDesk\Store::lockFile(MuDesk\Config::dir('tmp/upload-' . $wu['id'] . '.lock'));
+$cuLock = MuDesk\Store::open(MuDesk\Config::dir('tmp/upload-' . $wu['id'] . '.lock'));
 $cuEnd  = [];
 foreach ([true, false] as $cuWhole) {
     $cuSess = MuDesk\Sessions::register($cuSid = bin2hex(random_bytes(16)), ['uid' => $wu['id'], 'token' => 't']);

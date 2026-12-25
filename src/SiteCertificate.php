@@ -52,7 +52,10 @@ final class SiteCertificate
             $s['pairs'][] = [$f, [dirname($f) . '/privkey.pem']];
         }
         [$best, $rank, $shutOut] = [null, [], false];         // ($shutOut: a trusted one there, its key not read)
-        $shut = array_fill_keys(array_filter([$root . self::OLS . '/conf', $root . dirname(self::LETS, 2)], static fn(string $d): bool => @is_dir($d) && !@is_readable($d)), 0);
+        // (LiteSpeed's folder when it is OpenLiteSpeed's, told by its program: LiteSpeed Enterprise's is always shut, but it is
+        // Apache's configuration that is looked at there: a site without a certificate was told that it could not be read)
+        $dirs = [@is_file($root . self::OLS . '/bin/openlitespeed') ? $root . self::OLS . '/conf' : '', $root . dirname(self::LETS, 2)];
+        $shut = array_fill_keys(array_filter($dirs, static fn(string $d): bool => @is_dir($d) && !@is_readable($d)), 0);
         foreach ($s['pairs'] as [$cert, $keys]) {
             $pem = self::pem($cert, $shut);
             $x   = $pem === null ? [] : Certificate::read($pem);

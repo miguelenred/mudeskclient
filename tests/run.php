@@ -11909,13 +11909,30 @@ check('gateway\'s own port: the site\'s trusted certificate with a key that cann
         ['/srv/site.crt', '/srv/site.key', []], ['/home/b/b.pem', '/home/b/b.pem', ['/srv/site.key']], ['/home/b/b.pem', '/home/b/b.pem', []],
         ['none', ['/srv/site.key']], ['/srv/site.crt', '/srv/site.key', []]]);
 if (here(!$wsWin && posix_geteuid() !== 0, 'not on Windows nor as root: a folder that this user cannot read')) {
-    $scPut(['/etc/letsencrypt/live/app.example.com/fullchain.pem' => $scSite, '/usr/local/lsws/conf/httpd_config.conf' => '']);
-    chmod("$scRoot/etc/letsencrypt/live", 0);
-    chmod("$scRoot/usr/local/lsws/conf", 0);
-    $scGot = MuDesk\SiteCertificate::find(['app.example.com'], $scRoot);
-    chmod("$scRoot/etc/letsencrypt/live", 0700);
-    chmod("$scRoot/usr/local/lsws/conf", 0700);
-    check('gateway\'s own port: the folders of certificates that the service cannot read said too', $scGot, [null, ["$scRoot/usr/local/lsws/conf", "$scRoot/etc/letsencrypt/live"]]);
+    // ($program: OpenLiteSpeed's, a file with that text, or a link to that path; null: none, as with LiteSpeed Enterprise)
+    $scShut = static function (array $files, ?string $program = null, bool $link = false) use ($scRoot, $scPut, $tmp): array {
+        $scPut($files + ['/usr/local/lsws/conf/httpd_config.conf' => '', '/usr/local/lsws/bin/lshttpd' => 'x'] + ($program !== null && !$link ? ['/usr/local/lsws/bin/openlitespeed' => $program] : []));
+        $link && symlink($program, "$scRoot/usr/local/lsws/bin/openlitespeed");
+        $dirs = array_filter(["$scRoot/usr/local/lsws/conf", "$scRoot/etc/letsencrypt/live"], is_dir(...));
+        array_map(static fn(string $d): bool => chmod($d, 0), $dirs);
+        [$pair, $shut] = MuDesk\SiteCertificate::find(['app.example.com'], $scRoot, ["$tmp/sc-ca.pem"]);
+        array_map(static fn(string $d): bool => chmod($d, 0700), $dirs);
+        return str_replace($scRoot, '', [...$pair ?? ['none'], ...$shut]);
+    };
+    $scLets = ['/etc/letsencrypt/live/app.example.com/fullchain.pem' => $scSite];
+    check('gateway\'s own port: the folders of certificates that the service cannot read said too; of LiteSpeed\'s own, only OpenLiteSpeed\'s (with LiteSpeed Enterprise, whose folder is always shut, Apache\'s configuration is what is looked at: a site without a certificate is told that)',
+        [$scShut($scLets, 'x'), $scShut($scLets), $scShut([], 'x'), $scShut([])],
+        [['none', '/usr/local/lsws/conf', '/etc/letsencrypt/live'], ['none', '/etc/letsencrypt/live'], ['none', '/usr/local/lsws/conf'], ['none']]);
+    // attacked: what is in the place of that program (a link to nothing, to a folder, to a device, to itself, to a file) changes
+    // only what is said, never the certificate taken: another customer's, self-signed, neither
+    $scBin  = "$scRoot/usr/local/lsws/bin/openlitespeed";
+    $scOdd  = [[null, false], ['x', false], ["$scRoot/none", true], [$scRoot, true], ['/dev/zero', true], [$scBin, true], ["$scRoot/home/b/b.pem", true]];
+    $scMine = ['/etc/apache2/conf/httpd.conf' => $scHost('SSLCertificateFile /home/b/b.pem') . $scHost("SSLCertificateFile /srv/site.crt\n  SSLCertificateKeyFile /srv/site.key"),
+        '/srv/site.crt' => $scOwn, '/home/b/b.pem' => $scLate . $scP];
+    check('gateway\'s own port, attacked: whatever is in the place of OpenLiteSpeed\'s program, the same certificate taken, and none in its place while its key cannot be read',
+        array_map(static fn(array $o): array => [$scShut($scMine + ['/srv/site.key' => $scP], ...$o), $scShut($scMine, ...$o)], $scOdd),
+        array_map(static fn(array $also): array => [['/srv/site.crt', '/srv/site.key', ...$also], ['none', '/srv/site.key', ...$also]],
+            [[], ['/usr/local/lsws/conf'], [], [], [], [], ['/usr/local/lsws/conf']]));
 }
 
 // when that port opens: only what an administrator's visit says, over HTTPS straight to LiteSpeed, with the gateway on; never

@@ -99,7 +99,7 @@ $sdrq = static function (string $p): array {
 $sdin = static fn(int $ch, string $d): string => $tpkt("\x02\xf0\x80\x68\x00\x01" . pack('n', $ch) . "\x70" . $perLen(strlen($d)) . $d);
 
 for ($conn = 0; $conn < $most && ($c = @stream_socket_accept($srv, 30)); $conn++) {   // (tlsfail: TLS 1.2, TLS 1.0, then without TLS)
-    stream_set_timeout($c, $twice ? 60 : 10);              // (twice: the test acts in the session meanwhile, on a busy computer too)
+    stream_set_timeout($c, $twice ? 300 : 10);             // (twice: the test acts in the session meanwhile, minutes on a busy computer)
     try {
         // X.224 Connection Request: its RDP_NEG_REQ, if any
         $cr  = $pdu($c);

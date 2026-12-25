@@ -8711,8 +8711,10 @@ Config::load(__DIR__ . '/../config.php');
 PHP;
 file_put_contents("$app/src/bootstrap.php", str_replace('SRC', var_export(realpath(__DIR__ . '/../src'), true), $stub));
 // (a computer never seen trusted at once, as before 1.2, but where its confirmation is the point: see $askCerts)
+// (as many sessions a minute as the checks need: all of one user, and a fast computer passed that limit's 60 between one and
+// the next, which had none then: half an hour of waits. The limit has its own check, with its own file)
 $askCerts = static function (bool $on) use ($app, $tmp): void {
-    file_put_contents("$app/config.php", '<?php return ["data_dir" => ' . var_export("$tmp/data", true) . ', "confirm_new_certificates" => ' . var_export($on, true) . '];');
+    file_put_contents("$app/config.php", '<?php return ["data_dir" => ' . var_export("$tmp/data", true) . ', "session_starts_per_minute" => 0, "confirm_new_certificates" => ' . var_export($on, true) . '];');
 };
 $askCerts(false);
 $tsid = str_repeat('ab', 16);
@@ -9303,7 +9305,8 @@ MuDesk\Connections::delete($wu['id'], $vc['id']);
         $port = (int)substr((string)strrchr((string)stream_socket_get_name($free, false), ':'), 1);
         fclose($free);
         $cfg0 = (string)file_get_contents("$app/config.php");
-        file_put_contents("$app/config.php", '<?php return ' . var_export(['data_dir' => "$tmp/data", 'confirm_new_certificates' => false, 'websocket_listen' => "127.0.0.1:$port"] + $conf, true) . ';');
+        file_put_contents("$app/config.php", '<?php return ' . var_export(['data_dir' => "$tmp/data", 'confirm_new_certificates' => false, 'session_starts_per_minute' => 0,
+            'websocket_listen' => "127.0.0.1:$port"] + $conf, true) . ';');
         $p = proc_open([PHP_BINARY, ...$php, $script, ...$args], [0 => ['pipe', 'r'], 1 => ['file', $nul, 'w'], 2 => ['pipe', 'w']], $pp,
             null, null, $wsWin ? ['bypass_shell' => true, 'create_process_group' => true] : []);
         $stdin !== null && fwrite($pp[0], $stdin);
@@ -18661,7 +18664,8 @@ if (here(PHP_OS_FAMILY === 'Linux' && function_exists('pcntl_fork') && extension
                     $looked[$k][$i] = '.';
                 }
             }
-            file_put_contents(__DIR__ . '/scan.' . getmypid(), $n - 2);     // (its own ones)
+            file_put_contents($to = __DIR__ . '/scan-' . getmypid(), $n - 2);     // (its own ones; there once it is written)
+            rename($to, __DIR__ . '/scan.' . getmypid());
         })();
         PHP);
     $bzTheirs = bin2hex(random_bytes(16));
@@ -18671,11 +18675,11 @@ if (here(PHP_OS_FAMILY === 'Linux' && function_exists('pcntl_fork') && extension
     file_put_contents(MuDesk\Config::dir('sessions') . "/sess_$bzTheirs", file_get_contents(MuDesk\Config::dir('sessions') . "/sess_$wsid") . 'note|' . serialize(str_repeat('.', 30000) . 'SENTI' . 'NEL-A-x9Qw7'));
     $bzHas  = static function (?string $cookie, array $more = [], ?string $then = null, bool $wait = false) use ($bzAsk, $tmp): ?string {     // ($cookie null: the service, or with $wait whichever comes)
         $s = $wait ? null : ($cookie === null ? touch("$tmp/scan.ask") : $bzAsk($cookie, $more, $then));
-        for ($i = 0; $i < 200 && ($f = glob("$tmp/scan.[0-9]*")) === []; $i++) {
+        for ($i = 0; $i < 600 && ($f = glob("$tmp/scan.[0-9]*")) === []; $i++) {
             usleep(50000);
         }
         usleep(100000);
-        $n = $f === [] ? null : (string)file_get_contents($f[0]);
+        $n = $f === [] ? '-' : (string)file_get_contents($f[0]);        // ('-': none in 30 s)
         array_map('unlink', $f);
         is_resource($s) && fclose($s);
         return $n;
@@ -18698,7 +18702,7 @@ if (here(PHP_OS_FAMILY === 'Linux' && function_exists('pcntl_fork') && extension
         $bzWait = $bzAsk(null);
         usleep(300000);
         $bzOther = $bzAsk($bzTheirs, $bzPw);
-        for ($i = 0; $i < 200 && ($f = glob("$tmp/scan.[0-9]*")) === []; $i++) {
+        for ($i = 0; $i < 600 && ($f = glob("$tmp/scan.[0-9]*")) === []; $i++) {
             usleep(50000);
         }
         usleep(100000);
@@ -19139,11 +19143,13 @@ $rsLine = static function (string $want) use ($rsPipes): array {          // the
     return $seen;
 };
 $rsWait = static function (callable $until): bool {                       // (the session's own loop acts within a second; 30 s on a busy computer)
-    for ($end = microtime(true) + 30; microtime(true) < $end; usleep(50000)) {
+    static $most = 30;                                                   // (once it did not, 1 s for the rest: before, half an hour without a session)
+    for ($end = microtime(true) + $most; microtime(true) < $end; usleep(50000)) {
         if ($until()) {
             return true;
         }
     }
+    $most = 1;
     return false;
 };
 $rsFrames   = static fn(string $id): array => $recFrames($recRead($id)[1]);
@@ -20029,6 +20035,8 @@ for ($i = 0; $i < 300; $i++) {
 }
 fclose($cb);
 check('hosting diagnostics: a computer that says nothing is never one that closed, 300 times', [array_keys($cends), $canswer($ca, microtime(true) + 5)], [['rdp_slow'], 'rdp_closed']);
+fclose($ca);
+fclose($cl);                                                                // (half a second on Windows: not in the middle of what is timed below)
 $csaid = static fn(): array => array_values(preg_grep('/\bPHP (Notice|Warning|Deprecated|Fatal error|Parse error)\b/', (array)@file("$cdir/php.log")));
 check('hosting diagnostics: a computer that says nothing is a slow one, one that closes before the end of its answer (or of TLS) or resets the connection is told as such, without PHP\'s notice, one with classic security only at once, and a web server is no RDP', [$ckinds, $clate, $csaid()],
     [['silent' => ['The remote computer did not give its whole answer within 10 s', true], 'half' => ['The connection was closed before the whole answer came', true],

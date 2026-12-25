@@ -3830,10 +3830,11 @@ check('manual connections: the web session\'s and its user\'s, never among the s
     [$occLookup, count(MuDesk\Connections::occasionals($ua)), isset(MuDesk\Connections::occasionals($ua)[$occMine['id']])], [['pc.mio', null, false], 20, false]);
 $_SESSION = [];
 // the gateway needs only PHP with OpenSSL and sessions: no function of another extension a hosting may lack (mbstring, ctype,
-// iconv, intl, gmp, bcmath, sodium, zlib, curl...) in its code (one slipped into the CSV import)
+// iconv, intl, gmp, bcmath, sodium, zlib, curl...) in its code (one slipped into the CSV import; ctype's in the WebSocket
+// service, which without it started no session), but sodium_memzero() where it asks first whether it is there
 $extCalls = [];
-foreach (array_merge(glob(__DIR__ . '/../src/*.php'), glob(__DIR__ . '/../src/Rdp/*.php'), glob(__DIR__ . '/../public/*.php')) as $f) {
-    if (preg_match_all('/(?<![\w$>:])(mb_\w+|ctype_\w+|iconv\w*|grapheme_\w+|idn_\w+|normalizer_\w+|gmp_\w+|bc(?:add|sub|mul|div|mod|pow|comp)|sodium_\w+|gz\w+|zlib_\w+|curl_\w+)\s*\(/', (string)file_get_contents($f), $m)) {
+foreach (array_merge(glob(__DIR__ . '/../src/*.php'), glob(__DIR__ . '/../src/Rdp/*.php'), glob(__DIR__ . '/../public/*.php'), glob(__DIR__ . '/../tools/*.php')) as $f) {
+    if (preg_match_all('/(?<![\w$>:])(mb_\w+|ctype_\w+|iconv\w*|grapheme_\w+|idn_\w+|normalizer_\w+|gmp_\w+|bc(?:add|sub|mul|div|mod|pow|comp)|sodium_\w+|gz\w+|zlib_\w+|curl_\w+)\s*\(/', str_replace('sodium_memzero(', '', (string)file_get_contents($f)), $m)) {
         $extCalls[basename($f)] = array_values(array_unique($m[1]));
     }
 }

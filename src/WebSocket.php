@@ -221,8 +221,8 @@ final class WebSocket
         $fds  = is_dir('/proc/self/fd') ? '/proc/self/fd' : '/dev/fd';
         clearstatcache();
         foreach ($null === null ? [] : (scandir($fds) ?: []) as $n) {
-            // (a pipe, by its kind: left, see above)
-            if (ctype_digit($n) && (int)$n > 2 && ((int)(@stat("$fds/$n")['mode'] ?? 0) & 0170000) !== 0010000) {
+            // (a pipe, by its kind: left, see above; not PHP's ctype, an extension a server may lack: no session started)
+            if ((int)$n > 2 && ((int)(@stat("$fds/$n")['mode'] ?? 0) & 0170000) !== 0010000) {
                 $spec[(int)$n] = $null;
             }
         }

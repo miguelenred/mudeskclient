@@ -1257,7 +1257,7 @@ function takeStdout(mixed $out): void
     $ino = (int)(fstat($out)['ino'] ?? 0);
     fclose(STDOUT);                                   // (fd 1 free: the next opened takes it)
     foreach (scandir('/proc/self/fd') ?: [] as $fd) {
-        if (ctype_digit($fd) && (int)(@stat("/proc/self/fd/$fd")['ino'] ?? -1) === $ino && $ino > 0) {
+        if ((string)(int)$fd === $fd && (int)(@stat("/proc/self/fd/$fd")['ino'] ?? -1) === $ino && $ino > 0) {
             $one = fopen("php://fd/$fd", 'w');        // (a copy of the output's descriptor: number 1, the standard output)
             break;
         }

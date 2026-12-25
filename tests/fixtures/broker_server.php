@@ -194,5 +194,8 @@ for ($n = 0, $max = $mode === 'rejoin' ? 3 : ($loop ? 6 : ($mode === 'count' || 
     }
     fclose($c);
 }
+// (its addresses stay as they are while the client tries them: gone with this process, they refused at once; and where a full
+// queue takes one more, WSL 1, that connection was closed, the session's end before the one asked for)
+$dead !== [] && sleep(3);
 echo "done\n";
 @unlink($pem);

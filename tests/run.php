@@ -33,6 +33,11 @@ require __DIR__ . '/fixtures/krb_fixture.php';
 use MuDesk\Rdp\{Client, Counted, Ntlm, Rc4, Der, Rdpdr, Transport};
 use MuDesk\{Text, Totp, Access};
 
+// all of these tests in one process no longer fit in PHP's own 128M: this process's limit raised when it is lower. Not that of
+// the PHPs it starts, which is their php.ini's: what they say about the application's memory stays true
+$ownLimit = MuDesk\Config::bytes((string)ini_get('memory_limit'));                // (0: none)
+$ownLimit > 0 && $ownLimit < 512 << 20 && ini_set('memory_limit', '512M');
+
 // the PHPs these tests start (the web server, the WebSocket service and its sessions, fixtures) are given no -d options: they
 // load what their php.ini says. Run with one this run lacks, or the other way round (php -d extension=sockets), and what is
 // tested here is not what runs there: a session in another mode than the one expected, failures that mean nothing

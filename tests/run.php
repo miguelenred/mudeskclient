@@ -136,6 +136,27 @@ function webServer(array $args, ?string $log = null, ?string $dir = null, ?calla
     echo "FAIL a web server for the tests, which end here: none in three tries\n$said";
     exit(1);
 }
+/**
+ * How this PHP ends when it runs out of its memory_limit, with nothing of the application: '' when it goes on to its shutdown
+ * functions, as it has to; else what it did, with its php.ini (that of the PHPs these tests start) and without one. GitHub's
+ * 8.1 was seen to end there and then, with exit code 1 and its message on stderr: a session's process that ends so is one
+ * killed, and nothing runs that could say it
+ */
+function memoryEnds(): string
+{
+    static $how = null;
+    if ($how === null) {
+        $said = [];
+        foreach ([[], ['-n']] as $ini) {
+            $p = proc_open([PHP_BINARY, ...$ini, '-d', 'memory_limit=8M', '-r', 'register_shutdown_function(static function () { echo "its end"; }); str_repeat("x", 1 << 30);'],
+                [1 => ['pipe', 'w'], 2 => ['pipe', 'w']], $pipes);
+            [$o, $e] = [trim((string)stream_get_contents($pipes[1])), trim((string)stream_get_contents($pipes[2]))];
+            $said[]  = str_contains($o, 'its end') ? '' : 'exit code ' . proc_close($p) . ($e === '' ? '' : ', "' . substr($e, 0, 40) . '..." on stderr');
+        }
+        $how = $said[0] === '' ? '' : "without its shutdown functions ($said[0]; without a php.ini, " . ($said[1] === '' ? 'with them' : $said[1]) . ')';
+    }
+    return $how;
+}
 /** How a web server of these tests is, and the last it said */
 function webState(int $port, $p, string $log): string
 {
@@ -2327,7 +2348,7 @@ unset($hhP, $hhPipes, $hhGot);
 // ... and what is looked at each second then (rdp.php's own $over, with a clock and stores of its own): told to end, at once;
 // its account and its connection, four files, every 15 s, as in the session's loop, which always looks at them. Before 1.6.0
 // was released, each second as well
-preg_match('/^\$endOf +=.*?;\n/ms', $hoSrc = (string)file_get_contents(__DIR__ . '/../public/rdp.php'), $hoEnd);
+preg_match('/^\$endOf +=.*?;\R/ms', $hoSrc = (string)file_get_contents(__DIR__ . '/../public/rdp.php'), $hoEnd);
 preg_match('/^Http::\$over = \$over = .*?^};/ms', $hoSrc, $hoOver);
 $hoGot = eval(<<<'HO'
     namespace MuDeskTestOver;
@@ -2400,19 +2421,19 @@ check('WebSocket service: each connection\'s own part of its memory', array_map(
 // a php.ini size read as PHP reads it, against the limit PHP itself says it has: "0x10000000" is 256 MB and "0256M" 174 MB
 // (octal). Before, the first was read as no limit at all: the messages a computer sends in pieces had none either (a fatal
 // error, the session ended), and the WebSocket service held up to 1 GB
-$mlSeen = $mlWant = [];
+$mlSeen = $mlWant = $mlSaid = [];
 foreach (['128M', '0x10000000', '0256M', '1.5G', '-1'] as $mlV) {
     $mlP = proc_open([PHP_BINARY, '-n', '-d', 'memory_limit=' . $mlV, '-d', 'display_errors=1', '-r', 'require $argv[1] . "/Config.php"; require $argv[1] . "/WebSocket.php"; require $argv[1] . "/Rdp/Client.php";'
         . ' $v = ini_get("memory_limit"); echo json_encode([MuDesk\Config::bytes($v), MuDesk\Rdp\Client::memoryRoom() < 1 << 30, MuDesk\WebSocket::buffers($v, 0)]), "\n"; str_repeat("x", PHP_INT_MAX >> 1);', __DIR__ . '/../src'],
-        [1 => ['pipe', 'w'], 2 => ['file', "$tmp/ml.txt", 'w']], $mlPipes);
-    $mlOut = (string)stream_get_contents($mlPipes[1]);
+        [1 => ['pipe', 'w'], 2 => ['redirect', 1]], $mlPipes);                     // (GitHub's PHP 8.1 says it on stderr: see memoryEnds)
+    $mlOut = $mlSaid[] = (string)stream_get_contents($mlPipes[1]);
     proc_close($mlP);
     $mlMax = preg_match('/Allowed memory size of (\d+) bytes/', $mlOut, $m) ? (int)$m[1] : 0;
     $mlSeen[] = json_decode(preg_match('/^\[.*\]$/m', $mlOut, $m) ? $m[0] : '', true) ?? $mlOut;   // (after PHP's notice of "1.5G")
     $mlWant[] = [$mlMax, $mlMax > 0, $mlMax > 0 ? intdiv($mlMax - (16 << 20), 3) : 1 << 30];
 }
-@unlink("$tmp/ml.txt");
-check('php.ini sizes: read as PHP reads them, hexadecimal and octal ones too', [$mlSeen, array_column($mlWant, 0)], [$mlWant, [128 << 20, 256 << 20, 174 << 20, 1 << 30, 0]]);
+check('php.ini sizes: read as PHP reads them, hexadecimal and octal ones too', [$mlSeen, array_column($mlWant, 0)], [$mlWant, [128 << 20, 256 << 20, 174 << 20, 1 << 30, 0]],
+    json_encode($mlSaid));
 // its sessions' memory_limit: the service's own, or 256M (as over HTTP in the Docker image) when the command line's PHP has
 // none (its default: a session through the service had no limit, against 256M through Apache)
 check('WebSocket service: its sessions\' memory limit, the service\'s own or 256M when it has none', array_map([MuDesk\WebSocket::class, 'sessionMemory'], ['-1', '', '512M', ' 1G ']),
@@ -11976,7 +11997,8 @@ if (here(!$wsWin, 'not on Windows: the service starts it on Linux and macOS')) {
         && count(array_filter(glob("/proc/$tlsFront/fd/*") ?: [], static fn(string $f): bool => str_starts_with((string)@readlink($f), 'socket:'))) === 1, 3);
     // a whole tunnel; 2 MB from the computer while its client reads nothing for a second, then all of it, in order (its
     // user and connection as they are now: tests above changed the user's password)
-    $tlsFrom = time();
+    $tlsRows = static fn(): array => MuDesk\Audit::search(['event' => 'rdg_'], 0, 1000)['rows'];
+    $tlsHad  = array_column($tlsRows(), 'h');         // (those there already, by their own hash: the checks before can be of this same second)
     $tlsM = MuDesk\Connections::saveManaged(['name' => 'Puesto TLS', 'host' => '127.0.0.1', 'port' => $gEPort, 'rdg' => true, 'clipboard' => false, 'drive' => false,
         'printer' => false], [$wu['id']]);
     $t = MuDesk\RdGateway::issue(MuDesk\Users::get($wu['id']), MuDesk\Connections::get($wu['id'], $tlsM['id']), 'wid-tls', '198.51.100.7');
@@ -12044,7 +12066,7 @@ if (here(!$wsWin, 'not on Windows: the service starts it on Linux and macOS')) {
     file_put_contents("$tmp/gw-tls.key", $tlsKey2);
     $tlsRes['renewed'] = [$tlsWas === openssl_x509_fingerprint($tlsCrt, 'sha256'), $tlsCert($tlsPort) === openssl_x509_fingerprint($tlsCrt2, 'sha256'), $tlsPid() === $tlsFront];
     usleep(500000);
-    $rows = array_filter(MuDesk\Audit::search(['event' => 'rdg_'], 0, 1000)['rows'], static fn($r) => strtotime((string)($r['t'] ?? 'now')) >= $tlsFrom);
+    $rows = array_filter($tlsRows(), static fn(array $r): bool => !in_array($r['h'], $tlsHad, true));
     $tlsRes['audited'] = [array_values(array_unique(array_column($rows, 'ip'))), in_array('rdg_start', array_column($rows, 'event'), true),
         in_array('identifier_unknown', array_column($rows, 'reason'), true)];
     // the limits (Linux: 127.0.0.2 and 127.0.0.3 are this computer's too)
@@ -12212,13 +12234,18 @@ if (here(!$wsWin, 'not on Windows: the service starts it on Linux and macOS')) {
     $fbRead($cl, 1, 8.0);
     $fr['closed'] = feof($cl) && microtime(true) - $t0 < 8.0;
     fclose($cl);
-    $cl   = stream_socket_client("tls://127.0.0.1:$tlsPort", $en, $es, 5, STREAM_CLIENT_CONNECT, $tlsCtx());
+    // (over TLS 1.2: in 1.3 the front sends its session's tickets after the handshake, and a client that closes without having
+    // read them, as this one, has its connection reset by its own system, with what it had not sent yet lost)
+    $cl12 = $tlsCtx();
+    stream_context_set_option($cl12, 'ssl', 'crypto_method', STREAM_CRYPTO_METHOD_TLSv1_2_CLIENT);
+    $cl   = stream_socket_client("tls://127.0.0.1:$tlsPort", $en, $es, 5, STREAM_CLIENT_CONNECT, $cl12);
     $tail = random_bytes(200000);
     fwrite($cl, "RDG_IN_DATA /remoteDesktopGateway/ HTTP/1.1\r\nHost: gw.test\r\n\r\n$tail");
     fclose($cl);
     $bk   = stream_socket_accept($fb, 5);
     $got  = $bk === false ? '' : $fbRead($bk, PHP_INT_MAX, 8.0);
     $fr['client_last'] = [str_ends_with($got, $tail), $bk !== false && feof($bk)];
+    $frLast = strlen($got) . ' bytes of a closing client, its last ' . strlen($tail) . " sent after its head\n";
     $bk !== false && fclose($bk);
     // the service's last bytes and its close, the client reading nothing yet; it sends 10 bytes: read and dropped, not taken
     // for its end (closed with bytes unread, the system resets the connection, and the client can lose what it was sent
@@ -12516,7 +12543,7 @@ if (here(!$wsWin, 'not on Windows: the service starts it on Linux and macOS')) {
             'drain_max' => [true, true], 'office' => [40], 'gone' => $frGone, 'sign_in' => [true, $sOk, true, true, [$fbNo('404 Not Found'), ''], [$fbNo('400 Bad Request'), '']],
             'shares' => [10, 'ping', 'pong'], 'filled' => [12, 'ping', true],
             'refused_held' => $tlsLinux ? 'ping' : 'no other loopback addresses here', 'no_service' => 'HTTP/1.1 503',
-            'ended' => true, 'slow' => true, 'stalled' => [true, true, true], 'full' => [[true, true, false], [true, true, false, false]]], (string)@file_get_contents("$tmp/ws-tls.log"));
+            'ended' => true, 'slow' => true, 'stalled' => [true, true, true], 'full' => [[true, true, false], [true, true, false, false]]], $frLast . @file_get_contents("$tmp/ws-tls.log"));
     @unlink("$tmp/ws-tls.log");
     // websocket_listen not on this computer: the front does not start (the service would believe no address it passed)
     $tlsKeep = (string)file_get_contents("$app/config.php");
@@ -14163,7 +14190,9 @@ check('connection broker: a connection whose security is NLA takes RDSTLS at the
 // ... a credential of 64 KB or more, whose length does not fit in its 16 bits: refused, nothing sent (before, the length cut:
 // the rest of it read as the next ones)
 $rlSeen = array_map(static function (int $len): array {
-    [$a, $b] = stream_socket_pair(PHP_OS_FAMILY === 'Windows' ? STREAM_PF_INET : STREAM_PF_UNIX, STREAM_SOCK_STREAM, 0);
+    $l = stream_socket_server('tcp://127.0.0.1:0');  // (TCP, as the computer's: a Mac's pair of sockets holds 8 KB, and nobody reads here meanwhile)
+    $a = stream_socket_client('tcp://' . stream_socket_get_name($l, false));
+    $b = stream_socket_accept($l);
     stream_set_blocking($a, false);
     stream_set_blocking($b, false);
     fwrite($b, pack('v4', 1, 1, 1, 1) . pack('vvvV', 1, 4, 1, 0));
@@ -18010,17 +18039,19 @@ check('session with a hostile computer that takes the answers of the shared fold
     [$hsHold[0], $hsHold[1]], [true, true], json_encode($hsHold));
 // one whose process dies of a fatal error (here its memory run out once connected, in a copy of rdp.php, with a limit: the
 // system's own refusal, without one, ends the whole test web server): its end audited all the same, said as that, with how many lines were left out, and nothing of it stays registered
-$hourLeft(60);
-$hsDead = str_replace('        $due = $client->sendInput();', '        $sess->counted = new Counted("", [], ["clip_hour" => intdiv(time(), 3600), "clip_lines" => 2000, "clip_cut" => 1]);'
-    . ' $sess->counted->audit("clip", "clip_late", ["sid" => $sid], []); ini_set("memory_limit", "256M"); $full = str_repeat("x", 1 << 30);' . "\n"
-    . '        $due = $client->sendInput();', (string)file_get_contents("$app/public/rdp.php"), $hsDeadN);
-file_put_contents("$app/public/rdp-fatal.php", $hsDead);
-$hsDead = $hsRun('hold', null, 'rdp-fatal.php');
-unlink("$app/public/rdp-fatal.php");
-check('session whose process dies of a fatal error: its end audited as that, with the lines left out, and nothing of it left',
-    [$hsDeadN, $hsDead[0], array_map(static fn(array $r): array => [$r['reason'], $r['ok'], $r['clip_missed'] ?? null],
-        MuDesk\Audit::search(['event' => 'rdp_end', 'q' => $hsDead[3]], 0, 5)['rows']), MuDesk\Sessions::info($hsDead[3])],
-    [1, true, [['fatal', false, 1]], null], json_encode($hsDead));
+if (here(memoryEnds() === '', 'PHP ' . PHP_VERSION . ', which ends at its memory limit ' . memoryEnds())) {
+    $hourLeft(60);
+    $hsDead = str_replace('        $due = $client->sendInput();', '        $sess->counted = new Counted("", [], ["clip_hour" => intdiv(time(), 3600), "clip_lines" => 2000, "clip_cut" => 1]);'
+        . ' $sess->counted->audit("clip", "clip_late", ["sid" => $sid], []); ini_set("memory_limit", "256M"); $full = str_repeat("x", 1 << 30);' . "\n"
+        . '        $due = $client->sendInput();', (string)file_get_contents("$app/public/rdp.php"), $hsDeadN);
+    file_put_contents("$app/public/rdp-fatal.php", $hsDead);
+    $hsDead = $hsRun('hold', null, 'rdp-fatal.php');
+    unlink("$app/public/rdp-fatal.php");
+    check('session whose process dies of a fatal error: its end audited as that, with the lines left out, and nothing of it left',
+        [$hsDeadN, $hsDead[0], array_map(static fn(array $r): array => [$r['reason'], $r['ok'], $r['clip_missed'] ?? null],
+            MuDesk\Audit::search(['event' => 'rdp_end', 'q' => $hsDead[3]], 0, 5)['rows']), MuDesk\Sessions::info($hsDead[3])],
+        [1, true, [['fatal', false, 1]], null], json_encode($hsDead));
+}
 // ... and one told to end by the WebSocket service stopping between its end's line and the rest of its end (here it tells
 // itself, in a copy of rdp.php): said once, as why it ended, and nothing of it left. Before (1.5.0 too), said twice
 if (here(function_exists('posix_kill') && function_exists('pcntl_async_signals'), 'PHP without posix and pcntl')) {
@@ -19204,15 +19235,13 @@ check('page: scripts and styles addressed with the fingerprint of their files, t
     (json_decode($j1, true)['build'] ?? null) === $fp($h1), $fp($h2) !== $fp($h1), $fp($h3) === $fp($h2), str_contains($h1, MuDesk\VERSION)], [true, true, true, true, true, true, false]);
 check('housekeeping: started by the interface\'s requests (its hourly mark made by the first one)', is_file("$papp/ok/data/run/maintenance"), true);
 check('state: which version runs not told before signing in', array_key_exists('version', (array)json_decode($j1, true)) && json_decode($j1, true)['version'] === null, true);
-// out of memory last: on PHP 8.1 at GitHub the built-in server stopped there, and the checks after it failed with it
+// out of memory last: a PHP that ends there and then (see memoryEnds) takes its web server with it, and the checks after it
 [$s5, $b5] = $page('GET', 'ok/public/oom.php', 'text/html', 'en');
 proc_terminate($pweb);
 proc_close($pweb);
 $log = (string)file_get_contents("$papp/server.log");
-// (PHP 8.1's built-in server at GitHub, Ubuntu and Windows, stops on running out of memory before any page is sent, also
-// without exit() in the shutdown function; it is a development server only. There the out-of-memory page is said not
-// checkable instead of failing: it is checked with PHP 8.1 elsewhere and with 8.2 to 8.6 everywhere)
-$oomHere = here(!($s5 === 0 && PHP_VERSION_ID < 80200), 'PHP ' . PHP_VERSION . '\'s built-in server stopped on it', 'error page: that of a PHP out of memory');
+// (there is no page then, nor could there be: said not checkable, instead of failing. Any other PHP has to give it)
+$oomHere = here(memoryEnds() === '', 'PHP ' . PHP_VERSION . ', which ends at its memory limit ' . memoryEnds(), 'error page: that of a PHP out of memory');
 check('error page: an exception or a fatal error (out of memory) gives our page, never the trace (logged)', [
     $s4, str_contains($b4, '<h1>Algo ha fallado</h1>'), $leaks($b4), $oomHere ? $s5 : 500, !$oomHere || str_contains($b5, '<h1>Something went wrong</h1>'), $oomHere && $leaks($b5),
     $s6, $b6, str_contains($log, 'secret detail'), str_contains($log, 'Allowed memory size')],

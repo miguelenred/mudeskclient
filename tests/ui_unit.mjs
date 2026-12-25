@@ -3724,7 +3724,7 @@ await settle();
   const page = fs.readFileSync(new URL('../tools/check.php', import.meta.url), 'utf8');
   // (its script: after its tag's line, whatever PHP is in it. Before, after the first ">", since the nonce the end of PHP's
   // own tag: this and all the checks after it did not run)
-  const script = /<script nonce="[^\n]*">\n([\s\S]*)<\/script>/.exec(page)?.[1];
+  const script = /<script nonce="[^\n]*">\r?\n([\s\S]*)<\/script>/.exec(page)?.[1];
   if (!script) throw new Error('tools/check.php: its script was not found (<script nonce="...">)');
   const code = script + '\nglobalThis.checks = tests;';
   const texts = (lang) => JSON.stringify(Object.fromEntries([...page.matchAll(/'js_(\w+)'\s*=>\s*\['en'\s*=>\s*'((?:[^'\\]|\\.)*)',\s*'es'\s*=>\s*'((?:[^'\\]|\\.)*)'\]/g)]

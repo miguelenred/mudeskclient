@@ -1896,7 +1896,7 @@ MuDesk\Sessions::cleanup($qeS);
 check('sessions: ended also when the message that says so cannot reach it (its queue full), in its next heartbeat', $qeR,
     [true, null, [], true, [true, false], [true, "\x09signed_out", ["\x09signed_out"], ["\x09signed_out"]], [false, null, false]]);
 // ... and its next heartbeat reads its registration only when its size says that an end is in it: odd with one, even without,
-// however long its texts are and whatever changes it. Before (1.6.0 not released yet), read whole each 15 s
+// however long its texts are and whatever changes it. Before (while 1.6.0 was being made), read whole each 15 s
 $szR = [];
 foreach (['', 'a', 'ab', 'ñ'] as $szI => $szName) {
     $szS = bin2hex(random_bytes(16));
@@ -17472,7 +17472,7 @@ $wf4Cfg->setValue(null, $wf4Cfg0);
 check('recording made in the page: stopped once its user\'s reach what they may take together (said in its details); none more for that user',
     $wf4Seen, [true, true, [true, true], null]);
 // ... and counted over all those of its session: sixteen of them open, stopped ones whose rest is still coming, that take a
-// piece each, by turns: all of them stop, looked at after every ten pieces of them all. Before (1.6.0, not released), each
+// piece each, by turns: all of them stop, looked at after every ten pieces of them all. Before (while 1.6.0 was being made), each
 // looked at it on its own: sixteen times ten pieces. With room again (one deleted), the next one of that session goes on
 $wf5Ses = bin2hex(random_bytes(16));
 $wf5Dir = MuDesk\Recording::dir();

@@ -2,7 +2,7 @@
 
 [Español](CHANGELOG.es.md) · [miguelenred.es/mudeskclient](https://miguelenred.es/mudeskclient)
 
-## 1.6.0 — unreleased
+## 1.6.0 — 2026-12-25
 
 - **What it gains:**
   - fewer things to set up: the gateway's address, the text that identifies the proxies, how many Apache processes there are and the domain of the Windows accounts come by themselves;

@@ -2,7 +2,7 @@
 
 [English](CHANGELOG.md) · [miguelenred.es/mudeskclient](https://miguelenred.es/mudeskclient)
 
-## 1.6.0 — sin publicar
+## 1.6.0 — 2026-12-25
 
 - **Qué gana:**
   - menos cosas que configurar: la dirección de la puerta de enlace, el texto que identifica a los proxies, cuántos procesos de Apache hay y el dominio de las cuentas de Windows salen solos;

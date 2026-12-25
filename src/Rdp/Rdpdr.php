@@ -705,10 +705,10 @@ final class Rdpdr implements Channel
             $this->reply($cid, self::ACCESS_DENIED, $fail);
             return;
         }
-        $exists = file_exists($p);
-        $isDir  = is_dir($p);
+        $isDir   = is_dir($p);                               // (first: file_exists() then has nothing to ask the disk)
+        $exists  = $isDir || file_exists($p);
         $wantDir = (bool)($options & 0x1) || (!$exists && ($attrs & 0x10));
-        if (!is_dir(dirname($p))) {
+        if (!$exists && !is_dir(dirname($p))) {
             $this->reply($cid, self::PATH_NOT_FOUND, $fail);
             return;
         }
@@ -1080,8 +1080,8 @@ final class Rdpdr implements Channel
      */
     private function isRoot(string $path): bool
     {
-        $real = realpath($path);
-        return $real !== false && $real === realpath($this->root);
+        $real = Files::real($path);
+        return $real !== false && $real === Files::real($this->root);
     }
 
     private function volumeInfo(Reader $r, int $cid): void

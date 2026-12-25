@@ -123,7 +123,7 @@ final class Exposure
      */
     public static function ownPath(array $srv): ?string
     {
-        $real = static fn(string $p): string => $p === '' ? '' : rtrim(str_replace('\\', '/', (string)@realpath($p)), '/');
+        $real = static fn(string $p): string => $p === '' ? '' : rtrim(str_replace('\\', '/', (string)@Files::real($p)), '/');
         $root = $real((string)($srv['DOCUMENT_ROOT'] ?? ''));
         $data = $real(Config::dir(''));
         $win  = DIRECTORY_SEPARATOR === '\\';                // (Windows: a name in any case is the same)

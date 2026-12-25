@@ -81,7 +81,7 @@ final class Files
     /** Whether $path is the part of an upload (by its name on the disk: a short name of Windows, or another case, too). */
     public static function isPart(string $path): bool
     {
-        return preg_match('~^\.mudesk-upload-[0-9a-f]{16}$~Di', basename((string)(realpath($path) ?: $path))) === 1;
+        return preg_match('~^\.mudesk-upload-[0-9a-f]{16}$~Di', basename((string)(self::real($path) ?: $path))) === 1;
     }
 
     /**
@@ -123,11 +123,11 @@ final class Files
     private static function partsIn(string $uid, string $dir, array $but = []): array
     {
         $in   = [];
-        $real = is_dir($dir) ? (string)realpath($dir) . DIRECTORY_SEPARATOR : null;
+        $real = is_dir($dir) ? (string)self::real($dir) . DIRECTORY_SEPARATOR : null;
         foreach ($real === null ? [] : self::notedParts($uid) as $rel) {
             if (!array_key_exists($rel, $but)) {
                 $part     = self::partOf(self::root($uid) . "/$rel");
-                $at       = (string)realpath(dirname($part)) . DIRECTORY_SEPARATOR;
+                $at       = (string)self::real(dirname($part)) . DIRECTORY_SEPARATOR;
                 $in[$rel] = str_starts_with($at, $real) ? substr($at, strlen($real)) . basename($part) : null;
             }
         }
@@ -201,6 +201,22 @@ final class Files
     }
 
     /**
+     * The real path of $p, its links followed to their end; false when nothing is there. Windows' realpath() follows one link
+     * and gives what that one leads to as it was written when it was made: through another link, in another case or by a short
+     * 8.3 name. Before, a link to another that led out of the user's folder passed for one inside it, and one to a file
+     * inside it, written so, for one that led out. Asked again until it says what it was asked (links in a circle: false, or
+     * one of them). A junction that it does not follow stays in it: see confined().
+     */
+    public static function real(string $p): string|false
+    {
+        $real = realpath($p);
+        for ($n = 0; DIRECTORY_SEPARATOR === '\\' && $real !== false && $real !== strtr($p, '/', '\\'); $n++) {
+            [$p, $real] = [$real, $n < 40 ? realpath($real) : false];
+        }
+        return $real;
+    }
+
+    /**
      * Whether $path, inside $root by its name, stays inside it once links are followed (symbolic links, Windows junctions).
      * Nothing of MuDeskClient makes one, but one put into a user's folder by something else (a restored backup, a program
      * on the server) must not lead out of it. The deepest part of $path that exists is resolved; a link that leads nowhere
@@ -209,24 +225,49 @@ final class Files
      */
     public static function confined(string $root, string $path): bool
     {
-        $base = realpath($root);
+        $base = self::real($root);
         if ($base === false) {
             return false;
         }
         // (something there that does not resolve is a link that leads nowhere: lstat() sees a Windows junction to a target
         // that is gone, which is_link() does not; before, such a junction was walked past, and a write created its target)
-        for ($p = $path, $up = 0; ($real = realpath($p)) === false; $p = dirname($p)) {
+        for ($p = $path, $up = 0; ($real = self::real($p)) === false; $p = dirname($p)) {
             if (is_link($p) || @lstat($p) !== false || $p === dirname($p) || strlen($p) < strlen($root) || ++$up > 64) {
                 return false;
             }
         }
-        return $real === $base || str_starts_with($real, rtrim($base, '/\\') . DIRECTORY_SEPARATOR);
+        $in = static fn(string|false $real, string|false $base): bool => $real !== false && $base !== false
+            && ($real === $base || str_starts_with($real, rtrim($base, '/\\') . DIRECTORY_SEPARATOR));
+        if (DIRECTORY_SEPARATOR !== '\\' || $real === $base || !$in($real, $base)) {
+            return $in($real, $base);
+        }
+        // (Windows: realpath() follows no junction written with its disk's volume name, nor any on a network share: one left in
+        // it, asked of Windows. Before, what such a junction led to was read, written and deleted as the user's. The folders
+        // seen to be none are not looked at again in that second: a session opens many files of one)
+        static $at = 0, $plain = [];
+        [$at, $plain] = $at === time() ? [$at, $plain] : [time(), []];
+        clearstatcache();
+        if (self::isLink($real)) {
+            return $in(@readlink($real), @readlink($base));
+        }
+        $seen = [];
+        for ($p = dirname($real); strlen($p) > strlen($base) && !isset($plain[$base][$p]); $p = dirname($p)) {
+            if (self::isLink($p)) {
+                return $in(@readlink($real), @readlink($base));
+            }
+            $seen[$p] = true;
+        }
+        $plain[$base] = ($plain[$base] ?? []) + $seen;
+        return true;
     }
 
     /**
      * Whether $p is a link: a symbolic link, or a Windows junction, which is_link() does not tell (and is_dir() neither,
-     * depending on the PHP version): an entry whose real path is not its parent's followed by its name. Walks of a folder
-     * never go into one: deleting a folder must not delete what a link inside it leads to, nor a ZIP or the quota take it.
+     * depending on the PHP version): lstat() sees no kind of file in it, and Windows says it is another entry than itself (a
+     * disk mounted on that folder alone, or a file that the disk keeps in a way of its own, is itself). Walks of a folder never
+     * go into one: deleting a folder must not delete what a link inside it leads to, nor a ZIP or the quota take it. Before,
+     * one written with its disk's volume name, or on a network share, was walked into; and a file by its short 8.3 name was
+     * taken for a link (deleted or replaced, it did not give its room back). Nothing there: true, for its caller to remove it.
      */
     public static function isLink(string $p): bool
     {
@@ -236,8 +277,8 @@ final class Files
         if (PHP_OS_FAMILY !== 'Windows') {
             return false;
         }
-        [$real, $parent] = [realpath($p), realpath(dirname($p))];
-        return $real === false || $parent === false || strcasecmp($real, rtrim($parent, '\\') . '\\' . basename($p)) !== 0;
+        $s = @lstat($p);
+        return $s === false || (($s['mode'] & 0170000) === 0 && (($to = @readlink($p)) === false || self::oneEntry($p, $to) === null));
     }
 
     public static function list(string $uid, string $rel): ?array
@@ -306,8 +347,8 @@ final class Files
         if ($from === $to) {
             return null;
         }
-        $parent = realpath(dirname($dst));
-        $real   = realpath($src);
+        $parent = self::real(dirname($dst));
+        $real   = self::real($src);
         if ($parent === false || !is_dir($parent)) {
             return 'not_found';
         }
@@ -329,12 +370,18 @@ final class Files
      */
     public static function sameEntry(string $a, string $b): bool
     {
-        if (($r = realpath($a)) !== false && $r === realpath($b)) {
+        if (($r = self::real($a)) !== false && $r === self::real($b)) {
             return true;
         }
+        $s = self::oneEntry($a, $b);
+        return $s !== null && (($s['mode'] & 0170000) === 0040000 || $s['nlink'] === 1);
+    }
+
+    /** lstat() of $a when $b is the same file or folder by its number on the disk, no link followed (hard links are the same); else null. */
+    private static function oneEntry(string $a, string $b): ?array
+    {
         [$x, $y] = [@lstat($a), @lstat($b)];
-        return $x !== false && $y !== false && $x['ino'] !== 0 && $x['ino'] === $y['ino'] && $x['dev'] === $y['dev']
-            && (($x['mode'] & 0170000) === 0040000 || $x['nlink'] === 1);
+        return $x !== false && $y !== false && !in_array($x['ino'], [0, -1], true) && $x['ino'] === $y['ino'] && $x['dev'] === $y['dev'] ? $x : null;
     }
 
     /**

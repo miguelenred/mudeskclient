@@ -293,13 +293,23 @@ function env(): void
     ]);
 }
 
+/** The real path of $p, its links followed to their end, or false: a copy of the application's own (Files::real(), src/Files.php). */
+function real(string $p)
+{
+    $real = realpath($p);
+    for ($n = 0; DIRECTORY_SEPARATOR === '\\' && $real !== false && $real !== strtr($p, '/', '\\'); $n++) {
+        [$p, $real] = [$real, $n < 40 ? realpath($real) : false];
+    }
+    return $real;
+}
+
 /** The application's data folder: config.php's data_dir, or data/ next to public/; null while it does not exist. */
 function dataDir(): ?string
 {
     $root = dirname(__DIR__);
     $cfg  = is_file("$root/config.php") ? (array)(include "$root/config.php") : [];
     $dir  = (string)($cfg['data_dir'] ?? "$root/data");
-    return is_dir($dir) ? (realpath($dir) ?: $dir) : null;
+    return is_dir($dir) ? (real($dir) ?: $dir) : null;
 }
 
 /** Leaves a test file with random content in the data folder: the browser tries to download it. */
@@ -319,7 +329,7 @@ function data(): void
         json(['folder' => $dir, 'error' => t('data_unwritable')]);
         return;
     }
-    $doc    = realpath((string)($_SERVER['DOCUMENT_ROOT'] ?? '')) ?: '';
+    $doc    = real((string)($_SERVER['DOCUMENT_ROOT'] ?? '')) ?: '';
     $inside = $doc !== '' && strpos(normDir($dir), normDir($doc)) === 0;
     json(['folder' => $dir, 'inside_web_root' => $inside, 'file' => $name, 'content' => $token,
           'url' => $inside ? substr(normDir($dir), strlen(normDir($doc)) - 1) . $name : null]);

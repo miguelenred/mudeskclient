@@ -5343,7 +5343,8 @@ MuDesk\Files::removeAll('costtest');
 // a link in the folder (the server's administrator made it: nothing of MuDeskClient does), hard or symbolic, deleted or with a
 // file put in its place, from the session or on the page, goes alone: the file it leads to keeps what it has, and counts as
 // before (it was emptied, as the bytes of a deleted file are freed for whoever has it open still, and given back)
-$fcLinks = static function (callable $link) use (&$q, $client, $dir, $fcMade, $fcDo, $fcTo): array {
+$fcSaid  = [];                                                                 // (what the drive answered to each)
+$fcLinks = static function (callable $link) use (&$q, &$fcSaid, $client, $dir, $fcMade, $fcDo, $fcTo): array {
     $seen = [];
     foreach (['drive, deleted', 'drive, replaced', 'page, deleted', 'page, replaced'] as $how) {
         $fcMade(0, 5000);
@@ -5354,7 +5355,7 @@ $fcLinks = static function (callable $link) use (&$q, $client, $dir, $fcMade, $f
         }
         $size = MuDesk\Files::usage('costtest', true);
         $q    = new Rdpdr($client, 'costtest', true, false, $dir);
-        match ($how) {
+        $fcSaid[$how] = match ($how) {
             'drive, deleted'  => $fcDo('\link', 0x10000, 1, 0x1040),
             'drive, replaced' => $fcDo('\x', 0x10000, 1, 0x40, $fcTo('\link', 1)),
             'page, deleted'   => MuDesk\Files::delete('costtest', "$root/link"),
@@ -5392,8 +5393,45 @@ $fcOne = static function (callable $link) use (&$q, $client, $dir, $fcMade, $fcD
 if (here(($fcSeen = $fcOne('link')) !== [], 'no hard link can be made here')) {
     check('shared folder: a file renamed over another name of its own (a hard link) counts as before', $fcSeen, [0, 0, 0]);
 }
+// ... and a file or a folder deleted or replaced by its short 8.3 name (Windows) gives its room back, as by its own (before, 1.5.0
+// too, taken for a link, which counts nothing, it stayed counted); a junction by its short name still goes alone
+$fcShort = static function (string $p): ?string {
+    $s = PHP_OS_FAMILY === 'Windows' ? basename(trim((string)shell_exec('cmd /c for %A in ("' . strtr($p, '/', '\\') . '") do @echo %~sA'))) : '';
+    return $s === '' || $s === basename($p) ? null : $s;
+};
+$fcMade(0, 10);
+$fcRoot = MuDesk\Files::root('costtest');
+file_put_contents("$fcRoot/un nombre largo.txt", 'x');
+if (here($fcShort("$fcRoot/un nombre largo.txt") !== null, 'no short 8.3 names here')) {
+    $fcSeen = [];
+    foreach (['drive, deleted', 'drive, replaced', 'page, deleted', 'page, replaced', 'page, folder deleted', 'page, junction deleted'] as $how) {
+        $fcMade(0, 10);
+        file_put_contents("$fcRoot/x", 'x');
+        file_put_contents("$fcRoot/un nombre largo.txt", str_repeat('y', 300000));
+        @mkdir("$fcRoot/una carpeta larga");
+        file_put_contents("$fcRoot/una carpeta larga/a", str_repeat('z', 100000));
+        exec('cmd /c mklink /J ' . escapeshellarg(strtr("$fcRoot/junta con otra", '/', '\\')) . ' ' . escapeshellarg(strtr("$fcRoot/una carpeta larga", '/', '\\')) . ' 2>NUL');
+        MuDesk\Files::usage('costtest', true);
+        $q = new Rdpdr($client, 'costtest', true, false, $dir);
+        $s = (string)$fcShort("$fcRoot/" . (['page, folder deleted' => 'una carpeta larga', 'page, junction deleted' => 'junta con otra'][$how] ?? 'un nombre largo.txt'));
+        match ($how) {
+            'drive, deleted'  => $fcDo("\\$s", 0x10000, 1, 0x1040),
+            'drive, replaced' => $fcDo('\x', 0x10000, 1, 0x40, $fcTo("\\$s", 1)),
+            'page, replaced'  => MuDesk\Files::rename('costtest', "$fcRoot/x", "$fcRoot/$s"),
+            default           => MuDesk\Files::delete('costtest', "$fcRoot/$s"),
+        };
+        $q->release();
+        clearstatcache();
+        $fcSeen[$how] = [is_file("$fcRoot/un nombre largo.txt"), is_file("$fcRoot/una carpeta larga/a"), @lstat("$fcRoot/junta con otra") !== false,
+            1048576 - MuDesk\Files::quotaLeft('costtest') === MuDesk\Files::usage('costtest', true)];
+        MuDesk\Files::remove("$fcRoot/junta con otra");
+    }
+    check('shared folder: a file or a folder deleted or replaced by its short 8.3 name gives its room back; a junction by its own goes alone', $fcSeen,
+        ['drive, deleted' => [false, true, true, true], 'drive, replaced' => [false, true, true, true], 'page, deleted' => [false, true, true, true],
+         'page, replaced' => [false, true, true, true], 'page, folder deleted' => [true, false, true, true], 'page, junction deleted' => [true, true, false, true]]);
+}
 if (here(($fcSeen = $fcLinks('symlink')) !== [], 'no symbolic link can be made here')) {
-    check('shared folder: a symbolic link deleted or replaced goes alone, the file it leads to stays as it was', $fcSeen, $fcWant);
+    check('shared folder: a symbolic link deleted or replaced goes alone, the file it leads to stays as it was', $fcSeen, $fcWant, json_encode($fcSaid));
 }
 MuDesk\Files::removeAll('costtest');
 MuDesk\Settings::save(['files_quota_mb' => 500]);
@@ -5825,16 +5863,14 @@ $lout  = "$tmp/outside";
 file_put_contents("$lout/secret.txt", 'outside');
 file_put_contents("$lroot/own.txt", 'own');
 @mkdir("$lroot/box");
-$link = static function (string $at) use ($lout): bool {
-    if (@symlink($lout, $at)) {
-        return true;
-    }
+$ljoin = static function (string $at, string $to): bool {
     if (PHP_OS_FAMILY !== 'Windows') {
         return false;
     }
-    exec('cmd /c mklink /J ' . escapeshellarg(strtr($at, '/', '\\')) . ' ' . escapeshellarg(strtr($lout, '/', '\\')) . ' 2>NUL', $o, $rc);
+    exec('cmd /c mklink /J ' . escapeshellarg(strtr($at, '/', '\\')) . ' ' . escapeshellarg(strtr($to, '/', '\\')) . ' 2>NUL', $o, $rc);
     return $rc === 0;
 };
+$link  = static fn(string $at, ?string $to = null): bool => @symlink($to ?? $lout, $at) || $ljoin($at, $to ?? $lout);
 $made = $link("$lroot/lnk") && $link("$lroot/box/in");
 $noLink = 'no link can be made here';
 $lk   = new Rdpdr($client, 'linktest', true, false, $dir);
@@ -5851,17 +5887,67 @@ if (here($made, $noLink)) {
     check('shared folder: a link out of it never followed (web, remote drive, delete, ZIP, quota), the rest as before', $lgot,
         [null, null, null, 'invalid_path', 'invalid_name', [0xC0000022, 0xC0000022, 0], false, ['box/'], true, true, [false, 'outside']]);
 }
+// ... nor one that leads to another link that leads out of it, or to something past it; one to a folder of its own is followed,
+// also written in another case (on Windows). Windows' realpath() follows one link, and gives what it leads to as written
+@mkdir("$lout/deep");
+file_put_contents("$lout/deep/secret.txt", 'outside');
+@mkdir("$lroot/in");
+file_put_contents("$lroot/in/own.txt", 'own');
+$lmade = $link("$lroot/two", "$lroot/lnk") && $link("$lroot/past", "$lroot/lnk/deep") && $link("$lroot/three", "$lroot/past")
+    && $link("$lroot/again", PHP_OS_FAMILY === 'Windows' ? strtoupper("$lroot/in") : "$lroot/in");
+if (here($lmade, $noLink)) {
+    $lseen = [];
+    foreach (['two/secret.txt', 'past/secret.txt', 'past', 'three/secret.txt', 'two/new.txt', 'three/new.txt', 'again/own.txt', 'again/new.txt'] as $i => $p) {
+        $lseen[$p] = [MuDesk\Files::path('linktest', $p) !== null, $st($lk, $dirp(0, 60 + $i, 0x00, $open('\\' . strtr($p, '/', '\\'), 0x1, 1, 0)))];
+    }
+    $lseen['made'] = [$st($lk, $dirp(0, 70, 0x00, $open('\past\new.txt', 0x2, 2, 0x40))), is_file("$lout/deep/new.txt"), MuDesk\Files::move('linktest', 'own.txt', 'three/own.txt'),
+        MuDesk\Files::move('linktest', 'own.txt', 'again/moved.txt'), is_file("$lroot/in/moved.txt")];
+    check('shared folder: a link to another that leads out of it, or through one, never followed; one to a folder of its own is, however it is written', $lseen,
+        ['two/secret.txt' => [false, 0xC0000022], 'past/secret.txt' => [false, 0xC0000022], 'past' => [false, 0xC0000022], 'three/secret.txt' => [false, 0xC0000022],
+         'two/new.txt' => [false, 0xC0000022], 'three/new.txt' => [false, 0xC0000022], 'again/own.txt' => [true, 0], 'again/new.txt' => [true, 0xC000000F],
+         'made' => [0xC0000022, false, 'invalid_path', null, true]]);
+    $ckReal = static fn(string $file, string $name): string => preg_match('/function ' . $name . '\(string \$p\)[^{]*(\{.+?\n *\}\n) *\n/s', (string)file_get_contents(__DIR__ . "/../$file"), $m)
+        ? (string)preg_replace('/\s+/', ' ', $m[1]) : $file;
+    check('real path: the copy of tools/check.php (used on its own, without src/) as the application\'s', $ckReal('tools/check.php', 'real'), $ckReal('src/Files.php', 'real'));
+}
 // ... nor one that leads nowhere (its target gone): a Windows junction is no link to is_link(), and the walk up went past it
 // (an upload through it created its target, out of the folder)
 @mkdir("$lout/gone");
-$lgone = @symlink("$lout/gone", "$lroot/dangling");
-if (!$lgone && PHP_OS_FAMILY === 'Windows') {                                   // (no right to make a symbolic link: a junction)
-    exec('cmd /c mklink /J ' . escapeshellarg(strtr("$lroot/dangling", '/', '\\')) . ' ' . escapeshellarg(strtr("$lout/gone", '/', '\\')) . ' 2>NUL', $o, $rc);
-    $lgone = $rc === 0;
-}
-$lgone = $lgone && @rmdir("$lout/gone");                                         // (its target removed: it leads nowhere)
+$lgone = $link("$lroot/dangling", "$lout/gone") && @rmdir("$lout/gone");         // (its target removed: it leads nowhere)
 if (here($lgone, $noLink)) {
     check('shared folder: a link that leads nowhere refused too', [MuDesk\Files::confined($lroot, "$lroot/dangling/new.txt"), MuDesk\Files::path('linktest', 'dangling/new.txt')], [false, null]);
+}
+// ... nor a Windows junction that realpath() does not follow: one written with its disk's volume name, or any when the data folder
+// is on a network share. Before (1.5.0 too), it was no link: what it led to was read, counted and deleted with the folder that held
+// it (here only asked about: nothing is deleted through one). One to a folder of the user's own is still followed
+$lvol = PHP_OS_FAMILY === 'Windows' ? trim((string)shell_exec('mountvol ' . substr((string)realpath($tmp), 0, 2) . ' /L')) : '';
+if (here(str_starts_with($lvol, '\\\\?\\Volume{'), 'no junction can be made with a volume name here')) {
+    $lby  = static fn(string $p): string => $lvol . substr((string)realpath($p), 3);
+    $lnet = '\\\\127.0.0.1\\' . substr((string)realpath($lroot), 0, 1) . '$' . substr((string)realpath($lroot), 2);
+    @mkdir("$lroot/keep/sub", 0700, true);
+    file_put_contents("$lroot/keep/own.txt", 'own');
+    $lsay = static function (string $root, string $out, string $in) use ($ljoin, $lroot): array {
+        $made = [$ljoin("$lroot/keep/out", $out), $ljoin("$lroot/keep/sub/in", $in)];
+        clearstatcache(true);
+        $links = array_map(static fn(string $p): bool => MuDesk\Files::isLink("$root/keep/$p"), ['out', 'sub/in', 'sub', 'own.txt']);
+        $in    = [];
+        foreach (['out', 'out/secret.txt', 'out/deep/new.txt', 'sub/in/own.txt', 'sub/in/new.txt', 'own.txt', 'new/new.txt'] as $p) {
+            MuDesk\Files::confined($root, "$root/keep/$p") && $in[] = $p;
+        }
+        $size = MuDesk\Files::size("$root/keep") === 2 * MuDesk\Files::ENTRY;                              // (own.txt and sub)
+        rmdir("$lroot/keep/out");                                                                          // (the junctions themselves)
+        rmdir("$lroot/keep/sub/in");
+        return [$made, $links, $in, $size];
+    };
+    $lwant = [[true, true], [true, true, false, false], ['sub/in/own.txt', 'sub/in/new.txt', 'own.txt', 'new/new.txt'], true];
+    check('shared folder: a junction by its volume\'s name is a link, never followed out of it; one to a folder of its own is followed',
+        $lsay($lroot, $lby($lout), $lby("$lroot/in")), $lwant);
+    if (here(@is_dir($lnet), 'this computer\'s disk cannot be read as a network share here')) {
+        // (there, where one written with a path leads is told as its own computer sees it: it may be refused though it stays inside)
+        $lsaid    = $lsay($lnet, $lout, "$lroot/in");
+        $lsaid[2] = array_values(array_unique([...preg_grep('~^sub/in/~', $lwant[2]), ...$lsaid[2]]));
+        check('shared folder: the same on a network share, whatever the junction', [$lsaid, $lsay($lnet, $lby($lout), $lby("$lroot/in"))], [$lwant, $lwant]);
+    }
 }
 MuDesk\Files::removeAll('readtest');
 

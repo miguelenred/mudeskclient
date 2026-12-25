@@ -17382,6 +17382,38 @@ $wf4Cfg->setValue(null, $wf4Cfg0);
 @unlink("$tmp/data/recordings/$wf4Id.json");
 check('recording made in the page: stopped once its user\'s reach what they may take together (said in its details); none more for that user',
     $wf4Seen, [true, true, [true, true], null]);
+// ... and counted over all those of its session: sixteen of them open, stopped ones whose rest is still coming, that take a
+// piece each, by turns: all of them stop, looked at after every ten pieces of them all. Before (1.6.0, not released), each
+// looked at it on its own: sixteen times ten pieces. With room again (one deleted), the next one of that session goes on
+$wf5Ses = bin2hex(random_bytes(16));
+$wf5Dir = MuDesk\Recording::dir();
+$wf5Cfg = static fn(int $mb) => $wf4Cfg->setValue(null, ['record_user_max_mb' => $mb] + $wf4Cfg0);
+$wf5Cfg(20);
+$wf5 = [];
+for ($i = 0; $i < 16; $i++) {
+    $wf5[$i] = MuDesk\Recording::start(MuDesk\Recording::newId(), ['kind' => 'video', 'uid' => 'wf5-cap', 'sid' => $wf5Ses]);
+    $wf5[$i]->frame(MuDesk\Recording::VIDEO, 'x');
+    (new ReflectionMethod($wf5[$i], 'write'))->invoke($wf5[$i]);            // (its first piece, as its session writes it a second later)
+}
+for ($i = 0; $i < 16 * 9; $i++) {
+    $wf5[$i % 16]->frame(MuDesk\Recording::VIDEO, str_repeat('v', 1 << 20));
+}
+array_walk($wf5, static fn(MuDesk\Recording $r) => $r->close());
+clearstatcache();
+$wf5Size = array_sum(array_map(static fn(MuDesk\Recording $r): int => (int)filesize("$wf5Dir/$r->sid.rec"), $wf5));
+$wf5Seen = [$wf5Size >= 20 << 20 && $wf5Size <= 30 << 20 ? 'within' : $wf5Size, array_unique(array_map(static fn(MuDesk\Recording $r): array => [$r->failed, MuDesk\Recording::info($r->sid)['truncated'] ?? null], $wf5), SORT_REGULAR)];
+$wf5Cfg(1000);
+$wf5[] = $wf5New = MuDesk\Recording::start(MuDesk\Recording::newId(), ['kind' => 'video', 'uid' => 'wf5-cap', 'sid' => $wf5Ses]);
+$wf5New->frame(MuDesk\Recording::VIDEO, str_repeat('v', 2 << 20));
+$wf5New->close();
+$wf5Seen[] = [$wf5New->failed, MuDesk\Recording::info($wf5New->sid)['bytes'] > 2 << 20];
+$wf4Cfg->setValue(null, $wf4Cfg0);
+foreach ($wf5 as $r) {
+    @unlink("$wf5Dir/$r->sid.rec");
+    @unlink("$wf5Dir/$r->sid.json");
+}
+check('recordings made in the page, sixteen of a session at once: all stopped once their user\'s reach what they may take together, ten pieces past it at most; the next one, with room again, goes on',
+    $wf5Seen, ['within', [[true, true]], [false, true]]);
 // recordings made in the page started and stopped in a loop: the session's user starts the next one only GAP seconds (5)
 // after the last one they started there (another session's, or an administrator's, not held back); one of which no video
 // came is removed when it closes (its start and stop stay in the audit). Before, each was a recording more, without end

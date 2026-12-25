@@ -49,15 +49,16 @@ final class Recording
      * in a loop (the page's own requests), each was a recording more, its files and audit lines (before, without end)
      */
     public const GAP = 5;
-    /** Pieces after which a recording made in the browser looks again at what its user's take together (record_user_max_mb) */
+    /** Pieces after which the recordings made in the browser in a session look again at what its user's take together (record_user_max_mb) */
     private const CAP_EVERY = 10;
 
     /**
      * Of each session (its sid), when its first recording made in the browser started and the bytes written of them all: the
      * rate a page may send is counted over all its recordings of that session, also two at once (one stopped that sends its
      * rest while the next one is made). Before, each new one could send 10 s more at once, and stopping and starting again
-     * without end went past PAGE_RATE
-     * @var array<string, array{float, int}>
+     * without end went past PAGE_RATE. Then the pieces written of them all since what its user's take together was looked at
+     * (CAP_EVERY), and whether that was too much: none of them writes more then
+     * @var array<string, array{float, int, int, bool}>
      */
     private static array $pages = [];
     /**
@@ -74,6 +75,8 @@ final class Recording
     private float $t0;
     private float $last;
     private bool $full = false;
+    /** Its session's sid (its own, $sid, is another when it was started in a session) */
+    private readonly string $ses;
     /** A piece could not be written (disk full...): the session ends, as without a recording */
     public bool $failed = false;
     /** Made in the browser (its video file), not of the stream's frames */
@@ -84,8 +87,10 @@ final class Recording
         $this->t0     = $this->last = microtime(true);
         $this->size   = strlen(self::MAGIC);
         $this->video  = ($meta['kind'] ?? '') === 'video';
+        $this->ses    = (string)($meta['sid'] ?? '');
         if ($this->video) {
-            self::$pages[(string)($meta['sid'] ?? '')] ??= [$this->t0, 0];
+            [$t0, $bytes] = self::$pages[$this->ses] ?? [$this->t0, 0];
+            self::$pages[$this->ses] = [$t0, $bytes, self::CAP_EVERY - 1, false];   // (looked at after its first piece; with room, as it could start)
         }
     }
 
@@ -221,7 +226,7 @@ final class Recording
      */
     public function overRate(): bool
     {
-        [$t0, $bytes] = self::$pages[(string)($this->meta['sid'] ?? '')] ?? [0.0, 0];
+        [$t0, $bytes] = self::$pages[$this->ses] ?? [0.0, 0];
         return $this->video && $bytes + strlen($this->buf) > (microtime(true) - $t0 + 10) * self::PAGE_RATE;
     }
 
@@ -265,6 +270,10 @@ final class Recording
         if ($this->fh === null || $this->buf === '') {
             return;
         }
+        if ($this->video && self::$pages[$this->ses][3]) {
+            $this->noRoom(true);
+            return;
+        }
         $iv = random_bytes(12);
         $ct = openssl_encrypt($this->buf, 'aes-256-gcm', self::key(), OPENSSL_RAW_DATA, $iv, $tag, $this->sid . ':' . $this->piece, 16);
         $this->buf = '';
@@ -278,10 +287,7 @@ final class Recording
         // (a connection's own too, whose session ends then: before, they took the disk whole, and nothing could be written)
         $low = self::lowDisk(strlen($rec));
         if ($low || $this->size + strlen($rec) > $this->max) {
-            $this->full = true;
-            $this->failed = $this->failed || $low;
-            $this->meta['truncated'] = true;
-            $this->meta();
+            $this->noRoom($low);
             return;
         }
         if (@fwrite($this->fh, $rec) !== strlen($rec)) {
@@ -292,17 +298,32 @@ final class Recording
         }
         $this->size += strlen($rec);
         $this->piece++;
-        if ($this->video) {
-            self::$pages[(string)($this->meta['sid'] ?? '')][1] += strlen($rec);
+        if (!$this->video) {
+            return;
         }
-        // one made in the browser, once its user's take together what they may (userFull, looked at after its first piece
-        // and then each CAP_EVERY): it stops there, whole up to it (failed: rdp.php stops it, the session goes on). Before,
-        // only when one started: one already running went on past it for as long as its session lasted
-        if ($this->video && $this->piece % self::CAP_EVERY === 1 && self::userFull((string)($this->meta['uid'] ?? ''))) {
-            $this->full = $this->failed = true;
-            $this->meta['truncated'] = true;
-            $this->meta();
+        // one made in the browser, once its user's take together what they may (userFull, looked at after its first piece and
+        // then each CAP_EVERY of its session's, whichever of its recordings writes them): it stops there, whole up to it, and
+        // with it the others of its session, stopped ones whose rest is still coming (failed: rdp.php stops the one being
+        // made, the session goes on). Before, only when one started: one already running went on past it for as long as its
+        // session lasted
+        $of     = &self::$pages[$this->ses];
+        $of[1] += strlen($rec);
+        if (++$of[2] >= self::CAP_EVERY) {
+            $of[2] = 0;
+            if ($of[3] = self::userFull((string)($this->meta['uid'] ?? ''))) {
+                $this->noRoom(true);
+            }
         }
+    }
+
+    /** Nothing more of it is kept, said in its details ($failed: it cannot go on either, see $failed). */
+    private function noRoom(bool $failed): void
+    {
+        $this->buf    = '';
+        $this->full   = true;
+        $this->failed = $this->failed || $failed;
+        $this->meta['truncated'] = true;
+        $this->meta();
     }
 
     /**

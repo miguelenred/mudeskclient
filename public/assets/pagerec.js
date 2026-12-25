@@ -11,6 +11,7 @@ const FPS = 15;                                          // pictures a second at
 const SLICE = 1000;                                      // ms of video in each piece sent
 const LATE = 3000;                                       // ms of video the browser may have still to encode, at most (see #behind)
 const STUCK = 10000;                                     // ... and how long none of it comes before it is waited for no more
+const LAST = 1000 / FPS + 5;                             // ms the last picture comes after the one before, at least (see #lastPicture)
 const CTX_WAIT = 300;                                    // ms an audio context of its own is given to start (never, on a page not used yet)
 const MAX_W = 3840, MAX_H = 2160;                        // a larger desktop is scaled into it
 export const REC = 22;                                   // the page's message with a piece of its recording (rdp.php)
@@ -215,15 +216,15 @@ export class PageRecorder {
     this.done = true;
     clearInterval(this.timer);
     this.player?.setMuted(true);
-    const wait = 1000 / FPS - (performance.now() - this.last);
-    if (wait > 0) this.timer = setTimeout(() => this.#lastPicture(), wait);
+    const wait = LAST - (performance.now() - this.last);
+    if (wait > 0) this.timer = setTimeout(() => this.#lastPicture(), Math.ceil(wait));
     else this.#lastPicture();
   }
 
   /**
-   * The last picture, of the screen as it ends (a picture's time after the one before, which tells them apart); once it is in
-   * the file, or none came for a while, the recorder is stopped (each piece that comes looks too: in a page not seen the
-   * timers hardly run).
+   * The last picture, of the screen as it ends (a picture's time after the one before, which tells them apart, and a little
+   * more: a timer may fire early, and the file's times are whole milliseconds); once it is in the file, or none came for a
+   * while, the recorder is stopped (each piece that comes looks too: in a page not seen the timers hardly run).
    */
   #lastPicture() {
     if (this.mr.state !== 'inactive') this.#picture();

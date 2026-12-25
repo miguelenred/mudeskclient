@@ -9,7 +9,7 @@ const check = (name, ok, detail = '') => {
   if (!ok) failures++;
 };
 const settle = async () => { for (let i = 0; i < 20; i++) await new Promise((r) => setImmediate(r)); };
-// a recording stopped: its last picture 67 ms after the one before, then the rest
+// a recording stopped: its last picture 72 ms after the one before, then the rest
 const ended = async () => { await new Promise((r) => setTimeout(r, 100)); await settle(); };
 
 // ------------------------------------------------------------ browser doubles
@@ -235,7 +235,7 @@ const read = (m) => {
     const at = now - t0;
     r.stop();
     const silent = contexts.at(-1).stopped > 0;
-    await new Promise((f) => setTimeout(f, 100));        // (its last picture: a real timer, 67 ms at most after the one before)
+    await new Promise((f) => setTimeout(f, 100));        // (its last picture: a real timer, 72 ms at most after the one before)
     const last = r.last - r.first;
     for (let i = 0; i < stopAfter * 15 && !mr.stopped; i++) await step();
     await settle();
@@ -252,6 +252,32 @@ const read = (m) => {
       && [well, slow, busy].every((x) => Math.abs(x.coded) < 67) && stuck.pictures <= 16 + 45 + 2 && stuck.by.split(',').slice(6, 16).join('') === '0000000010' && stuck.after > 9900 && stuck.after < 10500
       && [[well, 90], [slow, 150], [busy, 120], [stuck, 240]].every(([x, n]) => x.played === n && x.end === REC_LAST && x.asked && x.last === 0 && x.silent && x.extra === 0),
     JSON.stringify({ well, slow, busy, stuck }));
+}
+
+{
+  // stopped a moment after a picture, with a timer that fires up to a millisecond early (Node on Linux does; browsers count
+  // whole ones): the last picture is still told from the one before, and waited for. Before, it could be taken as in the
+  // file already, and the recorder was stopped without it
+  const [now0, timer0] = [performance.now, globalThis.setTimeout];
+  const got = [];
+  for (const early of [0, 0.5, 0.99]) {
+    let now = 5000, due = null, asked = 0;
+    performance.now = () => now;
+    globalThis.setTimeout = (f, ms) => { due = { f, ms }; return 0; };
+    const r = new PageRecorder({ session: shows({ name: 'desktop', width: 640, height: 480 }), gen: 3, send() {} });
+    r.start();
+    const mr = recorders.at(-1);
+    mr.requestData = () => { asked++; };
+    now += 0.3;
+    r.stop();
+    now += Math.trunc(due.ms) - early;
+    due.f();
+    got.push([r.track.frames, asked, mr.state].join());
+    r.dispose();
+  }
+  [performance.now, globalThis.setTimeout] = [now0, timer0];
+  check('page recording: stopped just after a picture, its last one waited for also where a timer fires a little early',
+    got.every((x) => x === '2,1,recording'), JSON.stringify(got));
 }
 
 {

@@ -5906,7 +5906,7 @@ if (here($lmade, $noLink)) {
         ['two/secret.txt' => [false, 0xC0000022], 'past/secret.txt' => [false, 0xC0000022], 'past' => [false, 0xC0000022], 'three/secret.txt' => [false, 0xC0000022],
          'two/new.txt' => [false, 0xC0000022], 'three/new.txt' => [false, 0xC0000022], 'again/own.txt' => [true, 0], 'again/new.txt' => [true, 0xC000000F],
          'made' => [0xC0000022, false, 'invalid_path', null, true]]);
-    $ckReal = static fn(string $file, string $name): string => preg_match('/function ' . $name . '\(string \$p\)[^{]*(\{.+?\n *\}\n) *\n/s', (string)file_get_contents(__DIR__ . "/../$file"), $m)
+    $ckReal = static fn(string $file, string $name): string => preg_match('/function ' . $name . '\(string \$p\)[^{]*(\{.+?\n *\}\n) *\n/s', str_replace("\r", '', (string)file_get_contents(__DIR__ . "/../$file")), $m)
         ? (string)preg_replace('/\s+/', ' ', $m[1]) : $file;
     check('real path: the copy of tools/check.php (used on its own, without src/) as the application\'s', $ckReal('tools/check.php', 'real'), $ckReal('src/Files.php', 'real'));
 }
@@ -5935,20 +5935,137 @@ if (here(str_starts_with($lvol, '\\\\?\\Volume{'), 'no junction can be made with
             MuDesk\Files::confined($root, "$root/keep/$p") && $in[] = $p;
         }
         $size = MuDesk\Files::size("$root/keep") === 2 * MuDesk\Files::ENTRY;                              // (own.txt and sub)
+        // (the data folder written in another case)
+        $case = array_map(static fn(string $p): bool => MuDesk\Files::confined(strtoupper($root), strtoupper($root) . "/keep/$p"), ['out/secret.txt', 'sub/in/own.txt', 'sub/in/new.txt']);
         rmdir("$lroot/keep/out");                                                                          // (the junctions themselves)
         rmdir("$lroot/keep/sub/in");
-        return [$made, $links, $in, $size];
+        return [$made, $links, $in, $size, $case];
     };
-    $lwant = [[true, true], [true, true, false, false], ['sub/in/own.txt', 'sub/in/new.txt', 'own.txt', 'new/new.txt'], true];
+    $lwant = [[true, true], [true, true, false, false], ['sub/in/own.txt', 'sub/in/new.txt', 'own.txt', 'new/new.txt'], true, [false, true, true]];
     check('shared folder: a junction by its volume\'s name is a link, never followed out of it; one to a folder of its own is followed',
         $lsay($lroot, $lby($lout), $lby("$lroot/in")), $lwant);
     if (here(@is_dir($lnet), 'this computer\'s disk cannot be read as a network share here')) {
         // (there, where one written with a path leads is told as its own computer sees it: it may be refused though it stays inside)
         $lsaid    = $lsay($lnet, $lout, "$lroot/in");
         $lsaid[2] = array_values(array_unique([...preg_grep('~^sub/in/~', $lwant[2]), ...$lsaid[2]]));
+        $lsaid[4] = [$lsaid[4][0], true, true];
         check('shared folder: the same on a network share, whatever the junction', [$lsaid, $lsay($lnet, $lby($lout), $lby("$lroot/in"))], [$lwant, $lwant]);
     }
+    // (nor once its folder is moved, though Windows tells where it leads by the path that is the disk's now; and one that leads
+    // nowhere goes with the folder that holds it: before 1.6.0 was released, it stayed)
+    @mkdir("$lroot/keep/nowhere");
+    @mkdir("$lout/nowhere");
+    $lmove = [$ljoin("$lroot/keep/out", $lby($lout)), rmdir("$lroot/keep/nowhere") && $ljoin("$lroot/keep/nowhere", $lby("$lout/nowhere")) && rmdir("$lout/nowhere"),
+        MuDesk\Files::move('linktest', 'keep', 'kept')];
+    clearstatcache(true);
+    $lmove[] = [MuDesk\Files::isLink("$lroot/kept/out"), MuDesk\Files::path('linktest', 'kept/out/secret.txt'), MuDesk\Files::path('linktest', 'kept/own.txt') !== null];
+    MuDesk\Files::delete('linktest', "$lroot/kept");
+    clearstatcache(true);
+    $lmove[] = [is_dir("$lroot/kept"), glob("$tmp/data/tmp/gone-linktest-*"), (string)@file_get_contents("$lout/secret.txt")];
+    check('shared folder: a junction by its volume\'s name is still a link once its folder is moved; deleted with it, also one that leads nowhere, what it leads to stays',
+        $lmove, [true, true, null, [true, null, true], [false, [], 'outside']]);
 }
+// ... but a disk of the server's mounted on a folder of the user's (an administrator's, to give them room) is no link (Windows):
+// entered, written, moved with the folder that holds it and emptied with it, by the page and by a session. One that has a
+// letter too leads to that letter: refused, and what it holds stays when the folder that holds it is deleted (before, 1.5.0
+// too, it went). And the data folder, or the users' files, on another disk, mounted or linked to: as always, with a letter or
+// not. On a small virtual disk made here, and taken away whatever happens: for an administrator only (diskpart, started
+// without a shell: with one, Windows would ask for permission on the screen)
+$dvAt  = PHP_OS_FAMILY === 'Windows' && @mkdir("$tmp-disk/mnt", 0700, true) ? (string)realpath("$tmp-disk") : '';
+$dvRun = static function (string ...$do) use ($dvAt): bool {
+    file_put_contents("$dvAt/do.txt", implode("\r\n", [...$do, '']));
+    $p = @proc_open(['diskpart', '/s', "$dvAt\\do.txt"], [['file', 'NUL', 'r'], ['file', 'NUL', 'w'], ['file', 'NUL', 'w']], $pp, null, null, ['bypass_shell' => true]);
+    return $p !== false && proc_close($p) === 0;
+};
+$dvOn  = static fn(string ...$do): bool => $dvRun("select vdisk file=\"$dvAt\\dv.vhd\"", 'select partition 1', ...$do);
+$dvOff = static function () use ($dvAt, $dvRun, $dvOn): void {
+    if ($dvAt !== '' && is_dir($dvAt)) {
+        if (is_file("$dvAt/dv.vhd")) {
+            $dvOn('remove all dismount noerr');
+            $dvRun("select vdisk file=\"$dvAt\\dv.vhd\"", 'detach vdisk');
+        }
+        MuDesk\Files::remove($dvAt);
+    }
+};
+register_shutdown_function($dvOff);
+$dvRoot = MuDesk\Files::root('disktest');
+@mkdir("$dvRoot/box/disk", 0700, true);
+$dvDisk = $dvAt === '' ? '' : realpath("$dvRoot/box/disk");
+if (here($dvAt !== '' && $dvRun("create vdisk file=\"$dvAt\\dv.vhd\" maximum=48 type=expandable", 'attach vdisk', 'create partition primary', 'format fs=ntfs quick',
+    'remove all noerr', "assign mount=\"$dvDisk\""), 'no virtual disk can be made here (only an administrator of Windows may)')) {
+    // what a user does in the folder $in of theirs: made, written by the page and by a session, listed, renamed, read, counted
+    $dvUse = static function (string $in = '') use ($client, $dir, $dirp, $open, $st, $fid): array {
+        $f = fopen('php://memory', 'w+');
+        fwrite($f, 'hello');
+        rewind($f);
+        clearstatcache(true);
+        $seen   = [MuDesk\Files::mkdirs('disktest', $in, ['sub'])];
+        $path   = MuDesk\Files::path('disktest', "{$in}sub/page.txt");
+        $seen[] = $path === null ? 'refused' : MuDesk\Files::append('disktest', $path, $f, 0, 5);
+        $d      = new Rdpdr($client, 'disktest', true, false, $dir);
+        $seen[] = $st($d, $dirp(0, 90, 0x00, $open(strtr("/{$in}sub/session.txt", '/', '\\'), 0x2, 2, 0x40)));
+        $seen[] = $seen[2] === 0 ? $st($d, $dirp($fid(), 91, 0x04, pack('VP', 3, 0) . str_repeat("\0", 20) . 'far')) : null;
+        $d->release();
+        $seen[] = MuDesk\Files::move('disktest', "{$in}sub/page.txt", "{$in}sub/moved.txt");
+        $seen[] = array_column(MuDesk\Files::list('disktest', "{$in}sub") ?? [], 'name');
+        $path   = MuDesk\Files::path('disktest', "{$in}sub");
+        return [...$seen, $path === null ? null : [file_get_contents("$path/moved.txt"), file_get_contents("$path/session.txt"), MuDesk\Files::size($path) === 2 * MuDesk\Files::ENTRY]];
+    };
+    $dvAll  = [null, null, 0, 0, null, ['moved.txt', 'session.txt'], ['hello', 'far', true]];
+    // (what the disk holds, Windows' own folder there aside: mounted where no user is, and then taken from there)
+    $dvHas  = static function () use ($dvAt, $dvOn): array {
+        $dvOn("assign mount=\"$dvAt\\mnt\"");
+        $in = array_values(array_diff(scandir("$dvAt/mnt") ?: ['none'], ['.', '..', '', 'System Volume Information']));
+        $dvOn("remove mount=\"$dvAt\\mnt\"");
+        return $in;
+    };
+    // (what is left for the user, and of what was set aside to be deleted)
+    $dvLeft = static fn(): array => [array_values(array_diff(scandir(MuDesk\Files::root('disktest')) ?: [], ['.', '..'])), glob("$tmp/data/tmp/gone-disktest-*")];
+    $dvSeen = [$dvUse('box/disk/') === $dvAll, in_array('box/disk/sub/moved.txt', array_column(MuDesk\Files::zipEntries('disktest', '', ['box']) ?: [], 0), true),
+        MuDesk\Files::move('disktest', 'box', 'moved'), @file_get_contents(MuDesk\Files::path('disktest', 'moved/disk/sub/moved.txt') ?? '')];
+    MuDesk\Files::delete('disktest', "$dvRoot/moved");
+    array_push($dvSeen, $dvLeft(), $dvHas());
+    check('shared folder: a disk mounted on a folder of it, with no letter, entered, written, zipped and moved with its folder as any other; deleted with it, nothing left in it',
+        $dvSeen, [true, true, null, 'hello', [[], []], []]);
+    mkdir($dvDisk, 0700, true);
+    $dvOn("assign mount=\"$dvDisk\"");
+    $dvSeen = [$dvUse('box/disk/') === $dvAll];
+    MuDesk\Files::removeAll('disktest');
+    array_push($dvSeen, $dvLeft(), $dvHas());
+    check('shared folder: the same disk emptied when its user is deleted', $dvSeen, [true, [[], []], []]);
+    $dvZ = (string)array_values(array_filter(range('Z', 'E'), static fn(string $l): bool => !is_dir("$l:\\")))[0];
+    mkdir($dvDisk, 0700, true);
+    $dvOn("assign mount=\"$dvDisk\"", "assign letter=$dvZ");
+    file_put_contents("$dvZ:/kept.txt", 'kept');
+    clearstatcache(true);
+    $dvSeen = [$dvUse('box/disk/'), MuDesk\Files::size($dvRoot) === MuDesk\Files::ENTRY, MuDesk\Files::isLink("$dvRoot/box/disk")];
+    MuDesk\Files::delete('disktest', "$dvRoot/box");
+    array_push($dvSeen, $dvLeft(), $dvHas());
+    check('shared folder: a disk with a letter mounted on a folder of it refused, not counted, and what it holds stays when that folder is deleted', $dvSeen,
+        [['invalid_path', 'refused', 0xC0000022, null, 'invalid_path', [], null], true, true, [[], []], ['kept.txt']]);
+    // (with that letter first, then without it)
+    $dvConf = new ReflectionProperty(MuDesk\Config::class, 'c');
+    $dvWas  = $dvConf->getValue();
+    $dvSeen = [];
+    $dvOn("assign mount=\"$dvAt\\mnt\"");
+    foreach (["$dvZ:", ''] as $dvN => $dvBy) {
+        $dvBy === '' && $dvOn("remove letter=$dvZ");
+        foreach (array_unique([null, "$dvAt\\mnt", $dvBy ?: null]) as $dvTo) {
+            $dvK = "$dvN" . count($dvSeen);
+            $dvD = $dvTo === null ? "$dvAt/mnt/data$dvK" : "$dvAt/data$dvK";
+            mkdir($dvD);
+            file_put_contents("$dvAt/config.php", '<?php return ["data_dir" => ' . var_export($dvD, true) . '];');
+            MuDesk\Config::load("$dvAt/config.php");
+            $dvIn     = $dvTo === null || (mkdir("$dvAt/mnt/files$dvK") && rmdir("$dvD/files") && $ljoin("$dvD/files", "$dvTo\\files$dvK"));
+            $dvSeen[] = [$dvIn, $dvUse() === $dvAll, MuDesk\Files::usage('disktest', true) === 3 * MuDesk\Files::ENTRY, MuDesk\Files::removeAll('disktest'), is_dir("$dvD/files/disktest")];
+        }
+    }
+    $dvConf->setValue(null, $dvWas);
+    check('data folder on another disk, mounted, or its files linked to it by its path or its letter; with a letter and without: as on its own', $dvSeen,
+        array_fill(0, 5, [true, true, true, null, false]));
+}
+$dvOff();
+MuDesk\Files::removeAll('disktest');
 MuDesk\Files::removeAll('readtest');
 
 // audio formats answered in the server's order (Windows 11 never sent audio when the client moved IMA ADPCM before PCM)

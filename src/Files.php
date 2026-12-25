@@ -229,10 +229,14 @@ final class Files
         if ($base === false) {
             return false;
         }
+        // ($root's own real path from here on: Windows' realpath() gives a path through a junction it does not follow, or a
+        // mounted disk, as it was asked for. With data_dir in another case or by a short name (RUNNER~1), a link to a folder of
+        // the user's own, or their disk, passed for one that led out)
+        $path = $base . substr($path, strlen($root));
         // (something there that does not resolve is a link that leads nowhere: lstat() sees a Windows junction to a target
         // that is gone, which is_link() does not; before, such a junction was walked past, and a write created its target)
         for ($p = $path, $up = 0; ($real = self::real($p)) === false; $p = dirname($p)) {
-            if (is_link($p) || @lstat($p) !== false || $p === dirname($p) || strlen($p) < strlen($root) || ++$up > 64) {
+            if (is_link($p) || @lstat($p) !== false || $p === dirname($p) || strlen($p) < strlen($base) || ++$up > 64) {
                 return false;
             }
         }
@@ -268,6 +272,7 @@ final class Files
      * go into one: deleting a folder must not delete what a link inside it leads to, nor a ZIP or the quota take it. Before,
      * one written with its disk's volume name, or on a network share, was walked into; and a file by its short 8.3 name was
      * taken for a link (deleted or replaced, it did not give its room back). Nothing there: true, for its caller to remove it.
+     * A disk's folder that has been moved (or one above it) is still itself, though Windows goes on telling the path it had.
      */
     public static function isLink(string $p): bool
     {
@@ -278,7 +283,28 @@ final class Files
             return false;
         }
         $s = @lstat($p);
-        return $s === false || (($s['mode'] & 0170000) === 0 && (($to = @readlink($p)) === false || self::oneEntry($p, $to) === null));
+        if ($s === false || ($s['mode'] & 0170000) !== 0) {
+            return $s === false;
+        }
+        $to   = @readlink($p);
+        $link = $to === false || (self::oneEntry($p, $to) === null && !(strlen($to) > 3 && str_ends_with($to, '\\') && self::gone($to)));
+        clearstatcache();                      // (else PHP answers is_dir() with what lstat() said: no folder)
+        return $link;
+    }
+
+    /**
+     * Whether nothing is at the Windows path $p, as the deepest folder over it that can be read says (a name told apart by what
+     * does not depend on its case, a short 8.3 one never): what is only not to be looked at is there.
+     */
+    private static function gone(string $p): bool
+    {
+        $key = static fn(string $n): string => strtolower((string)preg_replace('/[^\x21-\x7e]+/', '', $n));
+        for ($p = rtrim($p, '\\'); @lstat($p) === false && ($up = dirname($p)) !== $p; $p = $up) {
+            if (($in = @scandir($up)) !== false) {
+                return !str_contains($p, '~') && !in_array($key(basename($p)), array_map($key, $in), true);
+            }
+        }
+        return false;
     }
 
     public static function list(string $uid, string $rel): ?array
@@ -944,7 +970,8 @@ final class Files
         self::freed($uid, static function () use ($path, &$ok): int {
             $n    = self::counts($path);
             $keep = $n > 0 ? self::keep($path) : null;
-            $ok   = is_dir($path) ? @rmdir($path) || ($n === 0 && @unlink($path)) : @unlink($path);   // (on Linux a link to a folder is a file)
+            // (a link: on Linux one to a folder is a file; on Windows a junction is a folder, also one that leads nowhere)
+            $ok   = $n === 0 ? @unlink($path) || @rmdir($path) : (is_dir($path) ? @rmdir($path) : @unlink($path));
             self::emptied($keep, $ok);
             return $ok ? $n : 0;
         });

@@ -19780,6 +19780,18 @@ if (here(is_file(__DIR__ . '/../docker/workers.sh') && $wkSh && proc_close($wkSh
 MuDesk\Files::remove(MuDesk\Config::dir('tmp/restore-old-0123456789ab'));
 @unlink(MuDesk\Config::dir("run/$liveS.json"));
 @unlink(MuDesk\Config::dir("run/$liveS.mode"));
+// ... and a silent one never taken for one that closed, wherever the last moment before its time falls: on Linux and macOS PHP
+// answers a read that is given no time at all as a closed connection's, with nothing and no timeout (before, one in ten)
+$canswer = preg_match('/^function answer(\(\$s, float \$until\): string\s*\{.+?^\})/ms', $csrc, $m) ? eval('return static function ' . $m[1] . ';') : static fn(): string => 'answer() not found';
+$cl    = stream_socket_server('tcp://127.0.0.1:0');
+$ca    = stream_socket_client('tcp://' . stream_socket_get_name($cl, false));
+$cb    = stream_socket_accept($cl);
+$cends = [];
+for ($i = 0; $i < 300; $i++) {
+    $cends[$canswer($ca, microtime(true) + 0.001)] = true;
+}
+fclose($cb);
+check('hosting diagnostics: a computer that says nothing is never one that closed, 300 times', [array_keys($cends), $canswer($ca, microtime(true) + 5)], [['rdp_slow'], 'rdp_closed']);
 MuDesk\Users::delete($keepU);
 unlink($cnf);
 MuDesk\Files::remove($tmp);

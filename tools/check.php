@@ -361,7 +361,7 @@ function answer($s, float $until): string
         }
         stream_set_timeout($s, (int)$left, (int)(($left - (int)$left) * 1000000));
         $c = (string)@fread($s, $need - strlen($b));
-        if ($c === '' && !stream_get_meta_data($s)['timed_out']) {
+        if ($c === '' && stream_get_meta_data($s)['eof']) {   // (not "no timeout": Linux says none of a read with 0 us left)
             return 'rdp_closed';
         }
         $b .= $c;

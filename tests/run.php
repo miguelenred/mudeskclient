@@ -17992,6 +17992,7 @@ $hsRun = static function (string $mode, ?callable $then, string $page = 'rdp.php
     $said = array_values(array_filter(explode("\n", trim((string)stream_get_contents($pipes[1]))), 'strlen'));
     proc_close($srv);
     MuDesk\Connections::delete($wu['id'], $conn['id']);
+    MuDesk\Files::delete($wu['id'], MuDesk\Files::root($wu['id']) . '/hostile.bin');   // (1 MB each time: the quota of a later check)
     return [$on !== null, $got, $said, $sid, substr($buf, -300)];
 };
 $hsHold = $hsRun('hold', static function (string $sid): bool {
@@ -18005,7 +18006,6 @@ $hsHold = $hsRun('hold', static function (string $sid): bool {
     }
     return false;
 });
-MuDesk\Files::delete($wu['id'], MuDesk\Files::root($wu['id']) . '/hostile.bin');
 check('session with a hostile computer that takes the answers of the shared folder slowly: it ends within 30 s of being ended',
     [$hsHold[0], $hsHold[1]], [true, true], json_encode($hsHold));
 // one whose process dies of a fatal error (here its memory run out once connected, in a copy of rdp.php, with a limit: the

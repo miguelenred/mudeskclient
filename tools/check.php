@@ -222,16 +222,11 @@ function arg(string $k): string
     return isset($_GET[$k]) && is_string($_GET[$k]) ? $_GET[$k] : '';
 }
 
-/** A php.ini size ('128M', '1G', '-1'...) in bytes; -1 for no limit (as src/Setup.php bytes()). */
+/** The bytes a php.ini size ('128M', '1G', '0x10000000'...) means, as PHP itself reads it; 0: no limit (as src/Config.php bytes()). */
 function bytes(string $v): int
 {
-    $v = trim($v);
-    if ($v === '' || $v === '-1') {
-        return -1;
-    }
-    $n = (int)$v;
-    $u = strtolower(substr($v, -1));
-    return $u === 'g' ? $n << 30 : ($u === 'm' ? $n << 20 : ($u === 'k' ? $n << 10 : $n));
+    $u = ['k' => 10, 'm' => 20, 'g' => 30];
+    return max(0, function_exists('ini_parse_quantity') ? @ini_parse_quantity($v) : intval($v, 0) << ($u[strtolower(substr($v, -1))] ?? 0));
 }
 
 /** A path with forward slashes and a trailing one (lower case on Windows), to compare folders. */
@@ -252,7 +247,7 @@ function warnings(): array
         $w[] = t('warn_display_errors');
     }
     $mem = bytes((string)ini_get('memory_limit'));
-    if ($mem !== -1 && $mem < MIN_MEMORY) {
+    if ($mem !== 0 && $mem < MIN_MEMORY) {
         $w[] = t('warn_memory', ['value' => ini_get('memory_limit')]);
     }
     return $w;

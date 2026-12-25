@@ -4,7 +4,7 @@ declare(strict_types=1);
 
 namespace MuDesk\Rdp;
 
-use MuDesk\{Certificate, Secret, Text};
+use MuDesk\{Certificate, Config, Secret, Text};
 
 /**
  * RDP client core (MS-RDPBCGR): connection sequence, capabilities, fast-path I/O and static virtual channels.
@@ -178,9 +178,8 @@ final class Client
      */
     public static function memoryRoom(): int
     {
-        $l = trim((string)ini_get('memory_limit'));
-        $n = (int)$l * (['k' => 1024, 'm' => 1048576, 'g' => 1073741824][strtolower(substr($l, -1))] ?? 1);
-        return $n <= 0 ? PHP_INT_MAX : intdiv(max(0, $n - memory_get_usage()), 6);
+        $n = Config::bytes((string)ini_get('memory_limit'));
+        return $n === 0 ? PHP_INT_MAX : intdiv(max(0, $n - memory_get_usage()), 6);
     }
 
     /**

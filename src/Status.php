@@ -29,7 +29,7 @@ final class Status
             'recording'  => count(array_filter($sessions, static fn(array $s): bool => !empty($s['record']))),
             // each session holds a PHP process while it lasts, each guest watching one more
             'processes'  => count($sessions) + $guests,
-            'memory'     => ['sessions' => array_sum($mem), 'largest' => $peaks === [] ? 0 : max($peaks), 'limit' => self::bytes((string)ini_get('memory_limit'))],
+            'memory'     => ['sessions' => array_sum($mem), 'largest' => $peaks === [] ? 0 : max($peaks), 'limit' => Config::bytes((string)ini_get('memory_limit'))],
             'disk'       => ['free' => self::space('disk_free_space'), 'total' => self::space('disk_total_space'),
                              'recordings' => array_sum(array_map(static fn(string $f): int => (int)@filesize($f), $recs)), 'recordings_count' => count($recs)],
             'housekeeping' => $stamp === false ? null : date('c', $stamp),
@@ -133,19 +133,6 @@ final class Status
             }
         }
         return null;
-    }
-
-    /** A php.ini size ("128M", "1G", "-1") in bytes; 0 for no limit. */
-    public static function bytes(string $v): int
-    {
-        $v = trim($v);
-        if ($v === '' || $v === '-1') {
-            return 0;
-        }
-        $n = (int)$v;
-        return match (strtolower(substr($v, -1))) {
-            'g' => $n << 30, 'm' => $n << 20, 'k' => $n << 10, default => $n,
-        };
     }
 
     private static function space(string $fn): ?int

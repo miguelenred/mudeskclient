@@ -37,8 +37,8 @@ final class Setup
         $add('php', self::phpTested(PHP_VERSION_ID) ? 'ok' : 'warn', PHP_VERSION);
         $missing = array_values(array_filter(self::FUNCTIONS, static fn(string $f): bool => !function_exists($f)));
         $add('functions', $missing === [] ? 'ok' : 'fail', implode(', ', $missing));
-        $mem = self::bytes((string)ini_get('memory_limit'));
-        $add('memory', $mem < 0 || $mem >= 256 << 20 ? 'ok' : ($mem >= 128 << 20 ? 'warn' : 'fail'), (string)ini_get('memory_limit'));
+        $mem = Config::bytes((string)ini_get('memory_limit'));
+        $add('memory', $mem === 0 || $mem >= 256 << 20 ? 'ok' : ($mem >= 128 << 20 ? 'warn' : 'fail'), (string)ini_get('memory_limit'));
         $add('time_limit', function_exists('set_time_limit') && @set_time_limit(0) ? 'ok' : 'fail', (string)ini_get('max_execution_time'));
         $shown = !in_array(strtolower(trim((string)ini_get('display_errors'))), ['', '0', 'off', 'false', 'no', 'none', 'stderr'], true);
         $add('display_errors', $shown ? 'warn' : 'ok', (string)ini_get('display_errors'));
@@ -170,15 +170,5 @@ final class Setup
             usleep((int)ceil($left * 1e6));
         }
         Http::json(['start' => $t, 'end' => microtime(true)]);
-    }
-
-    private static function bytes(string $v): int
-    {
-        $v = trim($v);
-        if ($v === '' || $v === '-1') {
-            return -1;
-        }
-        $n = (int)$v;
-        return match (strtolower(substr($v, -1))) { 'g' => $n << 30, 'm' => $n << 20, 'k' => $n << 10, default => $n };
     }
 }

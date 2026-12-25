@@ -203,9 +203,8 @@ final class WebSocket
      */
     public static function buffers(string $limit, int $used): int
     {
-        $l = trim($limit);
-        $n = (int)$l * match (strtoupper(substr($l, -1))) { 'G' => 1 << 30, 'M' => 1 << 20, 'K' => 1 << 10, default => 1 };
-        return $n <= 0 ? 1 << 30 : max(8 << 20, intdiv($n - $used - (16 << 20), 3));
+        $n = Config::bytes($limit);
+        return $n === 0 ? 1 << 30 : max(8 << 20, intdiv($n - $used - (16 << 20), 3));
     }
 
     /**

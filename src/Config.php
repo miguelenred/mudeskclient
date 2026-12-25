@@ -136,6 +136,17 @@ final class Config
         return ['origin' => $p['scheme'] . '://' . $host, 'host' => strtolower($p['host']), 'path' => rtrim($p['path'] ?? '', '/')];
     }
 
+    /**
+     * The bytes a php.ini size ("128M", "1G", "0x10000000"...) means, as PHP itself reads it; 0: no limit ("-1"). Before, four
+     * copies read its digits as decimal ones: "0x10000000" (256 MB) was no limit, and "0256M" (174 MB, octal to PHP) 256 MB.
+     */
+    public static function bytes(string $size): int
+    {
+        // (PHP 8.1 has no function for it: it takes its number as C does, then the letter at its end)
+        return max(0, function_exists('ini_parse_quantity') ? @ini_parse_quantity($size)
+            : intval($size, 0) << (['k' => 10, 'm' => 20, 'g' => 30][strtolower(substr($size, -1))] ?? 0));
+    }
+
     public static function dir(string $sub = ''): string
     {
         return self::$c['data_dir'] . ($sub === '' ? '' : '/' . $sub);

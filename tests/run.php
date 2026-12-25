@@ -2392,6 +2392,22 @@ unset($wsOpenReq, $wsPick);
 // all of them half as much again as what they share at most
 check('WebSocket service: each connection\'s own part of its memory', array_map(static fn(array $a): int => MuDesk\WebSocket::own(...$a),
     [[1 << 30, 240], [36 << 20, 110], [36 << 20, 240], [8 << 20, 240]]), [73728, 73728, 73728, 17476]);
+// a php.ini size read as PHP reads it, against the limit PHP itself says it has: "0x10000000" is 256 MB and "0256M" 174 MB
+// (octal). Before, the first was read as no limit at all: the messages a computer sends in pieces had none either (a fatal
+// error, the session ended), and the WebSocket service held up to 1 GB
+$mlSeen = $mlWant = [];
+foreach (['128M', '0x10000000', '0256M', '1.5G', '-1'] as $mlV) {
+    $mlP = proc_open([PHP_BINARY, '-n', '-d', 'memory_limit=' . $mlV, '-d', 'display_errors=1', '-r', 'require $argv[1] . "/Config.php"; require $argv[1] . "/WebSocket.php"; require $argv[1] . "/Rdp/Client.php";'
+        . ' $v = ini_get("memory_limit"); echo json_encode([MuDesk\Config::bytes($v), MuDesk\Rdp\Client::memoryRoom() < 1 << 30, MuDesk\WebSocket::buffers($v, 0)]), "\n"; str_repeat("x", PHP_INT_MAX >> 1);', __DIR__ . '/../src'],
+        [1 => ['pipe', 'w'], 2 => ['file', "$tmp/ml.txt", 'w']], $mlPipes);
+    $mlOut = (string)stream_get_contents($mlPipes[1]);
+    proc_close($mlP);
+    $mlMax = preg_match('/Allowed memory size of (\d+) bytes/', $mlOut, $m) ? (int)$m[1] : 0;
+    $mlSeen[] = json_decode(preg_match('/^\[.*\]$/m', $mlOut, $m) ? $m[0] : '', true) ?? $mlOut;   // (after PHP's notice of "1.5G")
+    $mlWant[] = [$mlMax, $mlMax > 0, $mlMax > 0 ? intdiv($mlMax - (16 << 20), 3) : 1 << 30];
+}
+@unlink("$tmp/ml.txt");
+check('php.ini sizes: read as PHP reads them, hexadecimal and octal ones too', [$mlSeen, array_column($mlWant, 0)], [$mlWant, [128 << 20, 256 << 20, 174 << 20, 1 << 30, 0]]);
 // its sessions' memory_limit: the service's own, or 256M (as over HTTP in the Docker image) when the command line's PHP has
 // none (its default: a session through the service had no limit, against 256M through Apache)
 check('WebSocket service: its sessions\' memory limit, the service\'s own or 256M when it has none', array_map([MuDesk\WebSocket::class, 'sessionMemory'], ['-1', '', '512M', ' 1G ']),
@@ -11449,7 +11465,7 @@ mt_srand();
 [MuDesk\Access::$ownAddresses, $_SERVER['SERVER_ADDR']] = [null, '192.0.2.77'];
 @unlink(MuDesk\Config::dir('run/own-addresses.json'));
 $ckApp  = static fn(string $ip): bool => MuDesk\Access::unsafe($ip) || MuDesk\Access::own($ip);
-$ckRes  = ['bytes' => $ckDiff(['128M', '1G', '512K', '64m', '2g', '9k', ' 128M ', '1048576', '0', '-1', ' -1 ', '', 'x', '1.5G', '-5M', "64M\n"], 'CheckCopies\bytes', \Closure::bind(static fn(string $v): int => self::bytes($v), null, MuDesk\Setup::class)),
+$ckRes  = ['bytes' => $ckDiff(['128M', '1G', '512K', '64m', '2g', '9k', ' 128M ', '1048576', '0', '-1', ' -1 ', '', 'x', '1.5G', '-5M', "64M\n", '0x10000000', '0256M'], 'CheckCopies\bytes', MuDesk\Config::bytes(...)),
     'lang' => $ckDiff(['', 'es', 'en', 'es-ES,es;q=0.9,en;q=0.8', 'en-GB,en;q=0.9,es;q=0.8', 'fr-FR,fr;q=0.9', 'fr, es;q=0.5', 'ES-mx', ' en', 'xx,,es', 'e', 'english', "\0es,es", str_repeat('x,', 5000) . 'es'],
         $ckLang, MuDesk\I18n::accept(...)),
     'addresses' => $ckDiff(['v4.test', 'v6.test', 'both.test', 'none.test', '', 'a b', "v4.test\n", 'V4.test', 'v4.test/x', 'v4_test', '../v4.test'], 'CheckCopies\addresses', CheckCopies\App::resolve(...)),
@@ -15358,7 +15374,7 @@ check('status: now (sessions, guests, processes, memory, disk, problems, server)
     [$byDay[$day20] ?? null, $byDay[$day19] ?? null, count($use['days']), $useH, $reported, [$stMine['viewers'] ?? null, $stNow['processes'] - $stNow['sessions'] >= 2,
      $stNow['memory']['largest'] >= 9000000, $stNow['memory']['sessions'] >= 5000000, is_int($stNow['problems']['login_fail']), $stNow['server']['php'] === PHP_VERSION],
      [$stA, isset($stJ['status']['disk']['recordings']), $usA, count($usJ['days'] ?? []), $asUser(['action' => 'admin.status'])[0], $asUser(['action' => 'admin.usage'])[0]],
-     $health, $hp, [MuDesk\Status::bytes('128M'), MuDesk\Status::bytes('1G'), MuDesk\Status::bytes('512k'), MuDesk\Status::bytes('-1'), MuDesk\Status::bytes('2048')]],
+     $health, $hp, array_map([MuDesk\Config::class, 'bytes'], ['128M', '1G', '512k', '-1', '2048'])],
     [['day' => $day20, 'sessions' => 3, 'hours' => 3.5, 'peak' => 2], ['day' => $day19, 'sessions' => 0, 'hours' => 1.0, 'peak' => 1], 30,
      [['hours' => 4.0, 'host' => 'grafico-a.test', 'sessions' => 2], ['hours' => 0.5, 'host' => 'grafico-b.test', 'sessions' => 1]],
      [true, ['uid' => 'u1', 'token' => 'x', 'mem' => 5000000, 'mem_peak' => 9000000, 'viewers' => 2], false], [2, true, true, true, true, true],

@@ -159,9 +159,17 @@ final class WebSocket
         // cookie of everyone who had started a session was in each new one)
         stream_set_read_buffer($h, 0);
         $says = static function () use ($h): bool {
-            $data = (string)@stream_get_contents($h, 1 << 20);
-            $in   = self::signedIn($data);
-            Secret::wipe($data);
+            // (its user is among the first it says. The rest, which a user can make large, only when it is not there: before
+            // (1.6.0, not released), all of it read and overwritten at each connection, and 50 of them held the service)
+            foreach ([Secret::SAID_MAX, 1 << 20] as $most) {
+                $data = (string)@stream_get_contents($h, $most, 0);
+                $all  = strlen($data) < $most;
+                $in   = self::signedIn($data);
+                Secret::wipe($data, Secret::SAID_MAX);
+                if ($in || $all) {
+                    break;
+                }
+            }
             return $in;
         };
         $in = $says();
@@ -169,10 +177,11 @@ final class WebSocket
             // (null: not to be told now, another request of its user's has it: PHP locks it meanwhile, and Windows then refuses
             // to read it, and one being written is empty for a moment. Before, that was no session, and its page went over HTTP)
             $free = flock($h, LOCK_SH | LOCK_NB, $held);
-            $in   = $free || !$held ? rewind($h) && $says() : null;
+            $in   = $free || !$held ? $says() : null;
         }
         fclose($h);
         clearstatcache(true, $f);
+        Secret::wipe($f);
         return $in;
     }
 
@@ -476,7 +485,8 @@ final class WebSocket
      * @param ?array{0:int,1:string} $frag the message whose fragments are being joined
      * @param int $max the largest message taken (MAX_MESSAGE; less before a session is open, whose request is small)
      * @param int $frames frames read at most (the rest left in $buf for the next call)
-     * @param bool $toText none read past the first text message (a page's request: what follows it is its session's own)
+     * @param bool $toText none read past the first text message (a page's request: what follows it is its session's own); and
+     *        no copy of what it says left behind (see Secret::wipe)
      * @return list<array{0:int,1:string}>
      */
     public static function read(string &$buf, ?array &$frag, int $max = self::MAX_MESSAGE, int $frames = PHP_INT_MAX, bool $toText = false): array
@@ -487,7 +497,7 @@ final class WebSocket
         $len = strlen($buf);
         try {
             for ($at = 0, $n = 0; $len - $at >= 2 && $n++ < $frames;) {
-                $at = self::frameAt($buf, $at, $len, $frag, $max, $out);
+                $at = self::frameAt($buf, $at, $len, $frag, $max, $out, $toText);
                 if ($at < 0) {
                     $at = -$at - 1;                           // (the rest of the frame still to come)
                     break;
@@ -508,7 +518,7 @@ final class WebSocket
      * @param ?array{0:int,1:string} $frag
      * @param list<array{0:int,1:string}> $out
      */
-    private static function frameAt(string $buf, int $at, int $len, ?array &$frag, int $max, array &$out): int
+    private static function frameAt(string $buf, int $at, int $len, ?array &$frag, int $max, array &$out, bool $once): int
     {
         [$b0, $b1] = [ord($buf[$at]), ord($buf[$at + 1])];
         $fin = ($b0 & 0x80) !== 0;
@@ -545,7 +555,9 @@ final class WebSocket
             return -$at - 1;                              // (the rest of the frame still to come)
         }
         $mask = substr($buf, $at + $p, 4);
-        $data = $n === 0 ? '' : substr($buf, $at + $p + 4, $n) ^ substr(str_repeat($mask, intdiv($n + 3, 4)), 0, $n);
+        $said = (string)substr($buf, $at + $p + 4, $n);
+        $data = $said ^ substr(str_repeat($mask, intdiv($n + 3, 4)), 0, $n);
+        $once && Secret::wipe($said, Secret::SAID_MAX);
         $next = $at + $p + 4 + $n;
         if ($op >= 8) {
             $out[] = [$op, $data];
@@ -553,7 +565,11 @@ final class WebSocket
             if ($frag === null) {
                 throw new \RuntimeException('WebSocket: continuation with no message begun');
             }
-            $frag[1] .= $data;
+            if ($once) {
+                Secret::append($frag[1], $data, Secret::SAID_MAX);
+            } else {
+                $frag[1] .= $data;
+            }
             if ($fin) {
                 $out[] = $frag;
                 $frag  = null;

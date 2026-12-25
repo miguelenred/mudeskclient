@@ -2532,7 +2532,27 @@ check('WebSocket service: over HTTPS, the web session of the "__Host-" cookie on
     MuDesk\WebSocket::hasSession("MUDESKSID=$wsHas", true), MuDesk\WebSocket::hasSession(MuDesk\Auth::cookie('MUDESKSID', true) . "=$wsAnon; MUDESKSID=$wsHas", true),
     MuDesk\WebSocket::hasSession(MuDesk\Auth::cookie('MUDESKSID', true) . "=$wsHas", false)],
     [true, false, false, false, false]);
-foreach ([$wsHas, $wsAnon, $wsFake] as $f) {
+// one its user made large (the names of a ZIP): told by its first bytes, for less than what going over a megabyte byte by byte
+// takes here, as overwriting it does without the sodium extension (1.6.0, not released: 50 connections of such a user held the
+// only loop of the service, everybody else's sessions with it, for up to 1.1 s). One whose user comes far into it, found too
+$wsBig  = bin2hex(random_bytes(16));
+$wsFar  = bin2hex(random_bytes(16));
+$wsLong = $wsSer('zip', array_fill(0, 7000, str_repeat('n', 120)));
+file_put_contents(MuDesk\Config::dir('sessions') . "/sess_$wsBig", $wsSer('csrf', 'c') . $wsSer('uid', '6528d7c57c0e5813') . $wsLong);
+file_put_contents(MuDesk\Config::dir('sessions') . "/sess_$wsFar", $wsSer('csrf', 'c') . $wsLong . $wsSer('uid', '6528d7c57c0e5813'));
+for ($n = 0, $wsTook = $wsOver = 9.0; $n < 5; $n++) {                    // (the best of 5, both)
+    $t0     = microtime(true);
+    $wsTold = MuDesk\WebSocket::hasSession("MUDESKSID=$wsBig");
+    $wsTook = min($wsTook, microtime(true) - $t0);
+    for ($t0 = microtime(true), $d = str_repeat('.', 1 << 20), $i = strlen($d) - 1; $i >= 0; $i--) {
+        $d[$i] = "\0";
+    }
+    $wsOver = min($wsOver, microtime(true) - $t0);
+}
+check('WebSocket service: a web session its user made large told at once', [$wsTold, MuDesk\WebSocket::hasSession("MUDESKSID=$wsFar"), $wsTook < $wsOver / 4],
+    [true, true, true], sprintf('%.1f ms; a megabyte byte by byte, %.1f ms', 1000 * $wsTook, 1000 * $wsOver));
+unset($wsLong, $d);
+foreach ([$wsHas, $wsAnon, $wsFake, $wsBig, $wsFar] as $f) {
     @unlink(MuDesk\Config::dir('sessions') . "/sess_$f");
 }
 
@@ -18740,6 +18760,21 @@ if (here(PHP_OS_FAMILY === 'Linux' && function_exists('pcntl_fork') && extension
         array_map('fclose', [$bzWait, $bzOther, ...$bzGone]);
         usleep(1500000);
         $bzSeen[$bzK][] = $bzHas($bzId);
+        // (one that comes in two parts, its password whole in the first, refused; and a message begun and never ended)
+        [$bzHalf, $bzLeft] = [[], []];
+        foreach ([[100, 100], [100, 1300], [700, 700], [900, 900], [200, 3000], [1500, 2000]] as [$n, $m]) {
+            foreach ([0x81, 0x01] as $b0) {
+                $bzHalf[] = $s = $wsOpen($bzPort, 'https://mudesk.test', bin2hex(random_bytes(16)))[0];
+                $d        = json_encode(['csrf' => $wcsrf, 'body' => ['x' => str_repeat('.', $n), 'password' => 'SENTI' . 'NEL-A-x9Qw7', 'y' => str_repeat('.', $m)]]);
+                fwrite($s, chr($b0) . "\xFE" . pack('n', strlen($d)) . "\0\0\0\0" . substr($d, 0, $n + 100));
+                usleep(60000);
+                fwrite($s, substr($d, $n + 100));
+                usleep(60000);
+                $bzLeft[] = $bzHas($bzId);
+            }
+        }
+        array_map('fclose', $bzHalf);
+        $bzSeen[$bzK][] = implode($bzLeft);
         // (3 MB of others' waiting in the service: without sodium, a PHP of its own, not a copy that would overwrite all that)
         $bzFull = array_map(static function () use ($wsOpen, &$bzPort) {
             fwrite($s = $wsOpen($bzPort)[0], "\x82\xFE" . pack('n', 60000) . "\0\0\0\0" . str_repeat('.', 59000));
@@ -18761,8 +18796,8 @@ if (here(PHP_OS_FAMILY === 'Linux' && function_exists('pcntl_fork') && extension
         array_map('unlink', glob("$tmp/scan.[0-9]*") ?: []);
     }
     array_map(static fn(string $id): bool => unlink(MuDesk\Config::dir('sessions') . "/sess_$id"), [$bzId, $bzTheirs]);
-    check('WebSocket service: the password of a request that waits for its web session, or is refused, never in another\'s session, nor in the service once done with; nor the cookie of another browser\'s connection, nor the web session of another\'s session; the same without sodium, in a PHP of its own when the others have much there',
-        $bzSeen, array_map(static fn(string $own): array => [true, true, '0', '0', '0', '880203f0', '0', '0', '0', '0', str_repeat('0', 16), '0', [$own]], [function_exists('sodium_memzero') ? 'a copy' : 'its own', 'its own']));
+    check('WebSocket service: the password of a request that waits for its web session, is refused, comes in parts or never ends, never in another\'s session, nor in the service once done with; nor the cookie of another browser\'s connection, nor the web session of another\'s session; the same without sodium, in a PHP of its own when the others have much there',
+        $bzSeen, array_map(static fn(string $own): array => [true, true, '0', '0', '0', '880203f0', '0', '0', '0', '0', str_repeat('0', 16), '0', str_repeat('0', 12), [$own]], [function_exists('sodium_memzero') ? 'a copy' : 'its own', 'its own']));
 }
 proc_terminate($bzSrv);
 fclose($bzPipes[1]);

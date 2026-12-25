@@ -56,6 +56,9 @@ final class Secret
         return strlen($this->box) === 28;
     }
 
+    /** Bytes of what a browser says before its session overwritten once used where there is no sodium (a page's is some 2 KB). */
+    public const SAID_MAX = 4096;
+
     /**
      * $s overwritten with zeros, then emptied: in place when nothing else holds that text (PHP changes a string's bytes in
      * place then; one held elsewhere too is left as it is there). At once with the sodium extension; without it, which is not
@@ -73,6 +76,27 @@ final class Secret
             }
             $s = '';
         }
+    }
+
+    /**
+     * $more put after $s, with neither the text $s was nor $more left where they were (see wipe, $most too): with .= PHP
+     * moves a text that grows, and leaves the one it was as it is. As .= does once $s is over $most without sodium: going over
+     * that much again for each byte that comes would be a way for anybody to hold the service.
+     */
+    public static function append(#[\SensitiveParameter] string &$s, #[\SensitiveParameter] string &$more, int $most = PHP_INT_MAX): void
+    {
+        if ($s === '') {
+            [$s, $more] = [$more, ''];
+            return;
+        }
+        if (strlen($s) > $most && !function_exists('sodium_memzero')) {
+            $s .= $more;
+            return;
+        }
+        $was = $s;
+        $s   = $was . $more;
+        self::wipe($was, $most);
+        self::wipe($more, $most);
     }
 
     public function __debugInfo(): array

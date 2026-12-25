@@ -35,7 +35,6 @@ const FIRST_TIME = 10;               // seconds for the session's request after 
 const STARTS_TURN = 8;               // sessions started in one turn of the loop at most (each a process: the rest at the next)
 const SECRETS = ['password', 'password_sealed', 'gw_password', 'gw_password_sealed'];   // a session's request: overwritten once used
 const FIRST_MAX = 65536;             // bytes of a message before the session is open (its request is small)
-const SAID_MAX = 4096;               // and of it, those overwritten once used where there is no sodium (a page's is some 2 KB): see Secret::wipe
 const COPY_MAX = 2 << 20;            // bytes the others' connections may hold for a session to be a copy of this process there: see mayCopy
 // bytes waiting for the browser past which neither the session nor the browser is read: 2 MB (twice READ_MAX). Before, 8 MB:
 // a slow browser was kept up to seconds behind its desktop, and each megabyte sent copied the rest waiting
@@ -600,13 +599,13 @@ function codePrint(): string
  */
 function forgetRequest(string &$frame, array &$msg, string &$body): void
 {
-    Secret::wipe($frame, SAID_MAX);
+    Secret::wipe($frame, Secret::SAID_MAX);
     foreach (SECRETS as $k) {                           // (the gateway's own account's too: before, left as it was)
         if (is_string($msg['body'][$k] ?? null)) {
-            Secret::wipe($msg['body'][$k], SAID_MAX >> 2);
+            Secret::wipe($msg['body'][$k], Secret::SAID_MAX >> 2);
         }
     }
-    Secret::wipe($body, SAID_MAX);
+    Secret::wipe($body, Secret::SAID_MAX);
 }
 
 /**
@@ -1174,6 +1173,9 @@ function forgetService(mixed $keep = null): void
             foreach (['buf', 'first', 'req', 'token', 'psecret', 'rbuf', 'ibuf', 'text', 'toProc', 'back'] as $k) {
                 Secret::wipe($conns[$i][$k]);
             }
+            if ($conns[$i]['frag'] !== null) {
+                Secret::wipe($conns[$i]['frag'][1]);      // (a message begun and not ended)
+            }
             foreach (array_keys($conns[$i]['server']) as $h) {
                 Secret::wipe($conns[$i]['server'][$h]);
             }
@@ -1509,7 +1511,7 @@ function closeWith(array &$c, string $frames): void
         $c['endAt'] ??= time();
         // (what it sent is not read any more: before, kept until it left)
         [$c['buf'], $c['frag'], $c['ibuf'], $c['rbuf']] = ['', null, '', ''];
-        Secret::wipe($c['first'], SAID_MAX);
+        Secret::wipe($c['first'], Secret::SAID_MAX);
     }
 }
 
@@ -1535,7 +1537,7 @@ function leave(array &$c): void
         Secret::wipe($c['req']);                      // (not connected back yet: it is told the end when it does)
         $c['req'] = '';
     }
-    Secret::wipe($c['first'], SAID_MAX);
+    Secret::wipe($c['first'], Secret::SAID_MAX);
     $c['left'] ??= time();
 }
 
@@ -1823,8 +1825,12 @@ for (;;) {
             } elseif ($c['shut']) {
                 $c['drained'] += strlen($d);          // (closing: what still comes is read and dropped, see below)
             } else {
-                $c['buf'] .= $d;
-                $room     -= strlen($d);
+                $room -= strlen($d);
+                if ($c['proc'] === null && strlen($c['buf']) <= FIRST_MAX) {
+                    Secret::append($c['buf'], $d, Secret::SAID_MAX);   // (its cookie and its password: nothing of them left behind)
+                } else {
+                    $c['buf'] .= $d;
+                }
                 unset($d);                            // (held by 'buf' alone, which can then be overwritten in place: see Secret)
             }
         }
@@ -1995,7 +2001,7 @@ for (;;) {
                 strlen($c['buf']) >= 2 && !$first && (count($frames) >= FRAMES_TURN || ($pre && $frames !== [] && $frames[array_key_last($frames)][0] === WebSocket::TEXT))
                     && $busy = true;
                 if ($pre && !$first && $frames !== [] && $frames[array_key_last($frames)][0] === WebSocket::TEXT) {
-                    Secret::wipe($raw, SAID_MAX);      // (its request as it came, its mask beside it: see forgetRequest)
+                    Secret::wipe($raw, Secret::SAID_MAX);      // (its request as it came, its mask beside it: see forgetRequest)
                 }
                 unset($pre, $raw);
                 // (and all it sent before that request, 2 * FIRST_MAX at most, as a native client's: see gatewayFrames. Before,

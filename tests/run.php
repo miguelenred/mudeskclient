@@ -2184,6 +2184,28 @@ $got = array_merge($got, $sk->read());
 check('sessions: messages arriving in pieces at the same time are not mixed (socket mode)',
     [array_map(static fn(string $m): string => strlen($m) > 20 ? substr($m, 0, 2) . strlen($m) : $m, $got), strlen($skp('pending')->getValue($sk))],
     [["\x04A12001", "\x01mouse"], 0]);
+// ... and a large one takes no longer than its bytes: 4 MB as they come, against what a copy of all so far for each 8 KB of
+// them takes here (before, each one did: 0.4 to 1.5 s with the session held, and on macOS less than 1 MB a second)
+[$bigIn, $bigOut] = $pair();
+stream_set_blocking($bigOut, false);
+$skPart = new ReflectionMethod(MuDesk\Sessions::class, 'part');
+$bigMsg = str_repeat('A', 4 << 20);
+$bigGot = '';
+for ($sent = 0, $took = 0.0, $end = microtime(true) + 60; strlen($bigGot) < 4 << 20 && microtime(true) < $end; $took += microtime(true) - $t0) {
+    $sent  += (int)fwrite($bigOut, substr($bigMsg, $sent, 8192));
+    $bigGot = '';                                                        // (as in read(): only the session's own is kept)
+    $t0     = microtime(true);
+    $bigGot = $skPart->invoke($sk, 77, $bigIn);
+}
+for ($i = 0, $bigCopy = '', $t0 = microtime(true), $d = str_repeat('A', 8192); $i < 512; $i++) {
+    $bigCopy = ($bigCopy ?? '') . $d;
+}
+$copied = microtime(true) - $t0;
+check('sessions: a message of 4 MB put together as it comes, not copied whole with each piece', [$bigGot === $bigMsg, $took < $copied / 2], [true, true],
+    sprintf('%.0f ms; with a copy for each piece, %.0f ms', 1000 * $took, 1000 * $copied));
+fclose($bigIn);
+fclose($bigOut);
+unset($bigMsg, $bigGot, $bigCopy);
 // input sent again by the page (refused by the hosting, or its answer lost: see session.js #send): a copy of one already
 // taken is left out; one waited for (those after it held, under 0.5 s) taken in its place and in order, once; one given up
 // (0.5 s with those after it waiting) left out when it comes late

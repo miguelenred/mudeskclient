@@ -530,7 +530,8 @@ trait GatewayRpc
             }
             return false;                                    // (no call waits for it: nothing kept; before, any call's fragments were)
         }
-        $this->rpcParts[$call] = ($this->rpcParts[$call] ?? '') . $stub;
+        $this->rpcParts[$call] ??= '';
+        $this->rpcParts[$call] .= $stub;
         if (strlen($this->rpcParts[$call]) > 1 << 20) {
             throw new ProtocolException('Gateway: RPC answer too large', 'gateway');
         }

@@ -1181,10 +1181,11 @@ final class Sessions
     /** What connection $c, the one numbered $i, has brought so far, with what has just come. */
     private function part(int $i, $c): string
     {
+        $this->parts[$i] ??= '';
         while (($d = fread($c, 65536)) !== false && $d !== '') {
-            $this->parts[$i] = ($this->parts[$i] ?? '') . $d;
-        }
-        return $this->parts[$i] ?? '';
+            $this->parts[$i] .= $d;                          // (added to it where it is: 8 KB come at a time, and a copy of all
+        }                                                    // so far for each held the session 0.4 to 1.5 s with 4 MB)
+        return $this->parts[$i];
     }
 
     /**

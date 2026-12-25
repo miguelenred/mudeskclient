@@ -18099,7 +18099,8 @@ $hsCrt = openssl_csr_sign(openssl_csr_new(['CN' => 'hostile.test'], $hsKey, ['co
 openssl_x509_export($hsCrt, $hsC);
 openssl_pkey_export($hsKey, $hsK, null, ['config' => $cnf]);
 file_put_contents($hsPem, $hsC . $hsK);
-$hsRun = static function (string $mode, ?callable $then, string $page = 'rdp.php') use ($hsPem, $nul, $wu, $wport, $wsid, $wcsrf): array {   // [what the page was told, what $then gave, the server's lines]
+// ($there: its page still there when $then runs; else it has gone just before, a reason of its own to end)
+$hsRun = static function (string $mode, ?callable $then, string $page = 'rdp.php', bool $there = false) use ($hsPem, $nul, $wu, $wport, $wsid, $wcsrf): array {   // [what the page was told, what $then gave, the server's lines]
     $srv  = proc_open([PHP_BINARY, __DIR__ . '/fixtures/hostile_server.php', $mode, $hsPem, '90'], [1 => ['pipe', 'w'], 2 => ['file', $nul, 'w']], $pipes);
     $conn = MuDesk\Connections::save($wu['id'], ['host' => '127.0.0.1', 'port' => (int)trim((string)fgets($pipes[1])), 'security' => 'tls', 'user' => 'ana',
         'clipboard' => false, 'drive' => true, 'printer' => false, 'audio' => false], null);
@@ -18114,8 +18115,9 @@ $hsRun = static function (string $mode, ?callable $then, string $page = 'rdp.php
         $buf .= (string)fread($s, 65536);
         str_contains($buf, '"connected":true') && $on ??= microtime(true);
     }
-    fclose($s);
+    $there || fclose($s);
     $got = $then !== null ? $then($sid) : null;
+    $there && fclose($s);
     MuDesk\Sessions::kill($sid);
     proc_terminate($srv);
     $said = array_values(array_filter(explode("\n", trim((string)stream_get_contents($pipes[1]))), 'strlen'));
@@ -18163,7 +18165,7 @@ if (here(function_exists('posix_kill') && function_exists('pcntl_async_signals')
         }
         usleep(500000);
         return MuDesk\Sessions::info($sid) === null;
-    }, 'rdp-told.php');
+    }, 'rdp-told.php', true);
     unlink("$app/public/rdp-told.php");
     check('session told to end by its service stopping while its end is carried out: audited once, as why it ended',
         [$hsToldN, $hsTold[0], $hsTold[1], array_column(MuDesk\Audit::search(['event' => 'rdp_end', 'q' => $hsTold[3]], 0, 5)['rows'], 'reason')],
@@ -18291,8 +18293,6 @@ $slRun = static function (bool $takes, bool $again = false) use ($hsPem, $nul, $
 check('session through the WebSocket service whose browser takes little or nothing of what its computer draws: kept registered while it takes some, ended at once by an administrator or its page\'s next one, audited as that; all that waited for it, then why, if it takes it',
     [$slRun(false, true), $slRun(false), $slRun(true)], [[101, ['activated', 'full'], false, true, null, true, 'replaced'], [101, ['activated', 'full'], false, true, null, true, 'killed'], [101, ['activated', 'full'], true, true, [true, true, 8], true, 'killed']]);
 
-// a session open for longer than its process's heartbeat (15 s), ended by an administrator, by its computer and by its user,
-// over HTTP and through the WebSocket service: why, the same in the audit and in what its page is told. Before (1.6.0, not
 // a page's request through the service while another request of its user's has the web session: started once that one leaves it,
 // the others answered meanwhile. PHP locks its file, which Windows then refuses to read, and one being written is empty for a
 // moment: before (1.5.0), taken for no session, closed (1008), and its page went over HTTP. One that never leaves it: closed
@@ -18508,6 +18508,8 @@ fclose($bzPipes[1]);
 proc_close($bzSrv);
 MuDesk\Connections::delete($wu['id'], $bzConn['id']);
 
+// a session open for longer than its process's heartbeat (15 s), ended by an administrator, by its computer and by its user,
+// over HTTP and through the WebSocket service: why, the same in the audit and in what its page is told. Before (1.6.0, not
 // released), the heartbeat gave a list of its own the name of what carries out a session's end: every such end died of a fatal
 // error, audited as that, and its page, told nothing, could take it for a cut and connect again by itself
 $agMax = MuDesk\Settings::get('max_sessions_per_user');
@@ -18679,7 +18681,8 @@ stream_wrapper_register('php', 'CutIn');
 PHP);
 $cuQuota = MuDesk\Settings::get('files_quota_mb');
 MuDesk\Settings::save(['files_quota_mb' => 1]);
-[$cuP, $cuPt] = webServer(['-d', 'auto_prepend_file=' . "$tmp/cutin.php", '-t', "$app/public"]);
+// (the path quoted: "~", of a short Windows name like RUNNER~1, is an operator there)
+[$cuP, $cuPt] = webServer(['-d', "auto_prepend_file=\"$tmp/cutin.php\"", '-t', "$app/public"]);
 $cuSeen = [];
 foreach (['', '&uid=' . $wu['id']] as $cuI => $cuWho) {
     $s = fsockopen('127.0.0.1', $cuPt, $en, $es, 30);
@@ -19118,6 +19121,10 @@ $unGo = static function (array $srv, string $c, array $more, array $wait = ['dvc
             $buf .= (string)fread($s, 65536);
             fseek($srv[1], 0, SEEK_CUR);
             while (($l = fgets($srv[1])) !== false) {
+                if (!str_ends_with($l, "\n")) {             // (a line it is still writing: read whole the next time)
+                    fseek($srv[1], -strlen($l), SEEK_CUR);
+                    break;
+                }
                 $lines[] = trim($l);
             }
         }
@@ -19773,6 +19780,18 @@ foreach (['silent' => [9, 14], 'half' => [0, 4], 'classic' => [0, 4], 'http' => 
     [$cr, $csecs]   = $crdp($cmode === 'reset' ? 'late.php' : 'loop.php', $cmode);
     $ckinds[$cmode] = [$cmode === 'cut' ? preg_match('/^TLS failed: \S/', (string)($cr['error'] ?? '')) : $cr['error'] ?? '', $csecs > $cfrom && $csecs < $cto];
 }
+// ... and a silent one never taken for one that closed, wherever the last moment before its time falls: on Linux and macOS PHP
+// answers a read that is given no time at all as a closed connection's, with nothing and no timeout (before, one in ten)
+$canswer = preg_match('/^function answer(\(\$s, float \$until\): string\s*\{.+?^\})/ms', $csrc, $m) ? eval('return static function ' . $m[1] . ';') : static fn(): string => 'answer() not found';
+$cl    = stream_socket_server('tcp://127.0.0.1:0');
+$ca    = stream_socket_client('tcp://' . stream_socket_get_name($cl, false));
+$cb    = stream_socket_accept($cl);
+$cends = [];
+for ($i = 0; $i < 300; $i++) {
+    $cends[$canswer($ca, microtime(true) + 0.001)] = true;
+}
+fclose($cb);
+check('hosting diagnostics: a computer that says nothing is never one that closed, 300 times', [array_keys($cends), $canswer($ca, microtime(true) + 5)], [['rdp_slow'], 'rdp_closed']);
 $csaid = static fn(): array => array_values(preg_grep('/\bPHP (Notice|Warning|Deprecated|Fatal error|Parse error)\b/', (array)@file("$cdir/php.log")));
 check('hosting diagnostics: a computer that says nothing is a slow one, one that closes before the end of its answer (or of TLS) or resets the connection is told as such, without PHP\'s notice, one with classic security only at once, and a web server is no RDP', [$ckinds, $clate, $csaid()],
     [['silent' => ['The remote computer did not give its whole answer within 10 s', true], 'half' => ['The connection was closed before the whole answer came', true],
@@ -20095,18 +20114,6 @@ if (here(is_file(__DIR__ . '/../docker/workers.sh') && $wkSh && proc_close($wkSh
 MuDesk\Files::remove(MuDesk\Config::dir('tmp/restore-old-0123456789ab'));
 @unlink(MuDesk\Config::dir("run/$liveS.json"));
 @unlink(MuDesk\Config::dir("run/$liveS.mode"));
-// ... and a silent one never taken for one that closed, wherever the last moment before its time falls: on Linux and macOS PHP
-// answers a read that is given no time at all as a closed connection's, with nothing and no timeout (before, one in ten)
-$canswer = preg_match('/^function answer(\(\$s, float \$until\): string\s*\{.+?^\})/ms', $csrc, $m) ? eval('return static function ' . $m[1] . ';') : static fn(): string => 'answer() not found';
-$cl    = stream_socket_server('tcp://127.0.0.1:0');
-$ca    = stream_socket_client('tcp://' . stream_socket_get_name($cl, false));
-$cb    = stream_socket_accept($cl);
-$cends = [];
-for ($i = 0; $i < 300; $i++) {
-    $cends[$canswer($ca, microtime(true) + 0.001)] = true;
-}
-fclose($cb);
-check('hosting diagnostics: a computer that says nothing is never one that closed, 300 times', [array_keys($cends), $canswer($ca, microtime(true) + 5)], [['rdp_slow'], 'rdp_closed']);
 MuDesk\Users::delete($keepU);
 unlink($cnf);
 MuDesk\Files::remove($tmp);

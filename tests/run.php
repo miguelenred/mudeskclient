@@ -8664,6 +8664,21 @@ try {
 check('the RDP password sealed in memory: not in the clear in the client, NTLM or Kerberos; taken out of the request; the page\'s sealed one opened only with its CSRF token',
     [$pwSeen, $pwSecret->reveal(), $pwSecret->isEmpty(), MuDesk\Secret::from('')->isEmpty(), $pwShown($pwSecret), $pwSer, $pwOpened, $pwLeft, $pwOther, $pwClear],
     [[false, false, false], $pwPlain, false, true, false, 'refused', $pwPlain, [['c', 'w'], ''], '', [$pwPlain, ['c'], '']]);
+// what overwrites it, with the sodium extension and without it: the variable empty (a typed property's too), whatever shares its
+// text left as it is; and without it, only as many bytes gone over as asked for (some 10 to 20 ms a megabyte: see below)
+$wpCode = 'require $argv[1]; $o = new class { public string $p = ""; }; $o->p = str_repeat("x", 40); $a = str_repeat("y", 40); $b = $a; [$n, $l] = [null, "text"];'
+    . 'MuDesk\Secret::wipe($o->p); MuDesk\Secret::wipe($a); MuDesk\Secret::wipe($n); MuDesk\Secret::wipe($l);'
+    . 'foreach ([4096, PHP_INT_MAX] as $most) { $s = str_repeat("z", 8 << 20); $at = hrtime(true); MuDesk\Secret::wipe($s, $most); $t[] = hrtime(true) - $at; }'
+    . 'echo json_encode([$o->p, $a, $b, $n, $l, "text", $s, function_exists("sodium_memzero") || $t[0] * 5 < $t[1]]);';
+$wpSeen = [];
+foreach ([[], ['-d', 'disable_functions=sodium_memzero']] as $wpPhp) {
+    $wpP = proc_open([PHP_BINARY, ...$wpPhp, '-d', 'memory_limit=64M', '-r', $wpCode, __DIR__ . '/../src/Secret.php'], [1 => ['pipe', 'w'], 2 => ['file', $nul, 'w']], $wpPipes);
+    $wpSeen[] = stream_get_contents($wpPipes[1]);
+    fclose($wpPipes[1]);
+    proc_close($wpP);
+}
+check('a secret overwritten, with the sodium extension and without it: its variable empty, what shares its text as it was, no more gone over than asked for',
+    $wpSeen, array_fill(0, 2, json_encode(['', '', str_repeat('y', 40), null, '', 'text', '', true])));
 // ... and the same NTLMv2 answer from it sealed as from it in the clear (MS-NLMP's test vector, as above)
 // a browser signed in on the test copy (its session file, with the sign-in's wid that each sign-in sets: without it a remote
 // session is refused, see Auth::stillSignedIn); RDP hosts on this computer allowed
@@ -8862,8 +8877,8 @@ MuDesk\Connections::delete($wu['id'], $vc['id']);
     };
     // a browser's frame: masked. Its length in 64 bits past 65 535 bytes (RFC 6455 5.2: before, in 16, 70 000 bytes were
     // sent as 4 464, the rest read as frames of chance, and 1 time in 400 one waited for bytes that never came: 1008, not 1002)
-    $wsSend = static function ($s, int $op, string $p): void {
-        $mask = random_bytes(4);
+    $wsSend = static function ($s, int $op, string $p, ?string $mask = null): void {
+        $mask ??= random_bytes(4);
         $n    = strlen($p);
         fwrite($s, chr(0x80 | $op) . ($n < 126 ? chr(0x80 | $n) : ($n < 65536 ? chr(0xFE) . pack('n', $n) : chr(0xFF) . pack('J', $n))) . $mask . ($p ^ substr(str_repeat($mask, intdiv($n + 3, 4)), 0, $n)));
     };
@@ -9130,8 +9145,7 @@ MuDesk\Connections::delete($wu['id'], $vc['id']);
     }
 
     // the service on a port of its own, $args given ($patch: constants of a copy of it changed, to reach a limit at once, or
-    // the shared ones it uses, 'WebSocket::…';
-    // $stdin: what it reads first; $conf: more of config.php's, kept there until $wsEnd): [its process, its pipes, the port
+    // any text of it: a shared one it uses, 'WebSocket::…'; $stdin: what it reads first; $conf: more of config.php's, kept there until $wsEnd): [its process, its pipes, the port
     // of config.php, its first line]
     $wsKept  = null;                                                        // (config.php as it was, while $conf is there)
     $wsStart = static function (array $args = [], array $patch = [], ?string $stdin = null, array $php = ['-d', 'memory_limit=-1'], array $conf = []) use ($app, $nul, $tmp, $wsWin, &$wsKept): array {
@@ -9140,7 +9154,7 @@ MuDesk\Connections::delete($wu['id'], $vc['id']);
         if ($patch !== []) {
             $src = (string)file_get_contents($script);
             foreach ($patch as $const => $value) {
-                $src = str_contains($const, '::') ? str_replace($const, $value, $src, $n)
+                $src = preg_match('/^\w+$/D', $const) !== 1 ? str_replace($const, $value, $src, $n)
                     : (string)preg_replace('/^const ' . $const . ' = [^;]+;/m', "const $const = $value;", $src, 1, $n);
                 $n > 0 || throw new RuntimeException("no constant $const to change");
             }
@@ -18279,6 +18293,221 @@ check('session through the WebSocket service whose browser takes little or nothi
 
 // a session open for longer than its process's heartbeat (15 s), ended by an administrator, by its computer and by its user,
 // over HTTP and through the WebSocket service: why, the same in the audit and in what its page is told. Before (1.6.0, not
+// a page's request through the service while another request of its user's has the web session: started once that one leaves it,
+// the others answered meanwhile. PHP locks its file, which Windows then refuses to read, and one being written is empty for a
+// moment: before (1.5.0), taken for no session, closed (1008), and its page went over HTTP. One that never leaves it: closed
+[$bzSvc, $bzSvcP, $bzPort] = $wsStart([], ['FIRST_TIME' => '3']);
+$bzSrv  = proc_open([PHP_BINARY, __DIR__ . '/fixtures/hostile_server.php', 'quiet', $hsPem, '30'], [1 => ['pipe', 'w'], 2 => ['file', $nul, 'w']], $bzPipes);
+$bzConn = MuDesk\Connections::save($wu['id'], ['host' => '127.0.0.1', 'port' => (int)trim((string)fgets($bzPipes[1])), 'security' => 'tls', 'user' => 'ana',
+    'clipboard' => false, 'drive' => false, 'printer' => false, 'audio' => false], null);
+file_put_contents("$tmp/busy.php", '<?php $h = fopen($argv[1], "r+b"); flock($h, LOCK_EX); $d = stream_get_contents($h); ftruncate($h, 0); echo "in\n"; fgets(STDIN);'
+    . ' rewind($h); fwrite($h, $d); fflush($h); flock($h, LOCK_UN);');
+$bzHold = static function () use ($tmp, $wsid): array {
+    $p = proc_open([PHP_BINARY, "$tmp/busy.php", MuDesk\Config::dir('sessions') . "/sess_$wsid"], [['pipe', 'r'], ['pipe', 'w']], $pp);
+    return [$p, $pp, trim((string)fgets($pp[1]))];
+};
+$bzLeave = static function (array $held): void {
+    fwrite($held[1][0], "\n");
+    array_map('fclose', $held[1]);
+    proc_close($held[0]);
+};
+$bzAsk = static function (?string $cookie = null, array $more = [], ?string $then = null) use ($wsOpen, $wsSend, &$bzPort, $bzConn, $wcsrf, $hsPem) {
+    static $other = null;
+    [$s]     = $wsOpen($bzPort, 'https://mudesk.test', $cookie);
+    [$other] = $then === null ? [null] : $wsOpen($bzPort, 'https://mudesk.test', $then);     // (another browser's, open before its request)
+    $wsSend($s, 1, json_encode(['csrf' => $wcsrf, 'body' => ['c' => $bzConn['id'], 'sid' => bin2hex(random_bytes(16)), 'w' => 800, 'h' => 600,
+        'trust' => openssl_x509_fingerprint((string)file_get_contents($hsPem), 'sha256')] + $more]), "\0\0\0\0");     // (as it is under its mask too: see below)
+    return $s;
+};
+$bzGot = static function ($s, float $for): string {        // ('connected', its close's bytes, or nothing yet)
+    stream_set_blocking($s, false);
+    for ($t = microtime(true), $got = ''; microtime(true) - $t < $for && !str_contains($got, '"connected":true') && !str_starts_with($got, "\x88"); usleep(10000)) {
+        $got .= (string)fread($s, 65536);
+    }
+    return str_contains($got, '"connected":true') ? 'connected' : bin2hex(substr($got, 0, 4));
+};
+$bzHeld = $bzHold();
+$bzS    = $bzAsk();
+$bzSeen = [$bzHeld[2], $bzGot($bzS, 1)];
+$bzNone = $bzAsk(bin2hex(random_bytes(16)));
+$bzT    = microtime(true);
+$bzSeen = [...$bzSeen, $bzGot($bzNone, 5), microtime(true) - $bzT < 1];
+$bzLeave($bzHeld);
+$bzSeen[] = $bzGot($bzS, 20);
+$bzHeld   = $bzHold();
+$bzLate   = $bzAsk();
+$bzMuch   = $bzAsk();
+usleep(200000);
+$wsSend($bzMuch, 2, random_bytes(65000));
+$wsSend($bzMuch, 2, random_bytes(65000));
+$wsSend($bzMuch, 2, random_bytes(65000));
+$bzT      = microtime(true);
+$bzSeen   = [...$bzSeen, $bzGot($bzMuch, 15), microtime(true) - $bzT < 1.5, $bzGot($bzLate, 15)];
+$bzLeave($bzHeld);
+array_map('fclose', [$bzS, $bzNone, $bzLate, $bzMuch]);
+$wsEnd($bzSvc, $bzSvcP);
+check('WebSocket service: a web session another request of its user\'s has at that moment waited for, no connection held meanwhile; one never left, closed, and at once one that sends more than it may before its session',
+    $bzSeen, ['in', '', '880203f0', true, 'connected', '880203f0', true, '880203f0']);
+// what anybody sends behind an opening request is not gone over byte by byte, which without the sodium extension held the only
+// loop of the service, every session with it, over a second for 40 such at once (before 1.6.0 was released): somebody else's
+// request meanwhile answered in less than half of what that takes here (Linux: the service's own time then, told by the
+// system), the best of 5 times
+[$bzSvc, $bzSvcP, $bzPort] = $wsStart([], [], null, ['-d', 'memory_limit=-1', '-d', 'disable_functions=sodium_memzero']);
+$bzMb = str_repeat('x', 1 << 20);
+$bzT  = hrtime(true);
+for ($i = strlen($bzMb) - 1; $i >= 0; $i--) {
+    $bzMb[$i] = '.';
+}
+$bzT   = 40 * (hrtime(true) - $bzT) / 1e9;
+$bzReq = "GET /public/ws HTTP/1.1\r\nHost: mudesk.test\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Key: " . base64_encode(random_bytes(16))
+    . "\r\nSec-WebSocket-Version: 13\r\nOrigin: https://other.test\r\n\r\n";
+$bzTime = static fn(): float => PHP_OS_FAMILY === 'Linux' ? (float)explode(' ', (string)strrchr((string)file_get_contents('/proc/' . proc_get_status($bzSvc)['pid'] . '/stat'), ')'))[12] / 100 : microtime(true);
+$bzBest = INF;
+for ($bzK = 0; $bzK < 5 && $bzBest > $bzT / 2; $bzK++) {
+    $bzMany = [];
+    for ($i = 0; $i < 40; $i++) {
+        $bzMany[] = [$s = stream_socket_client("tcp://127.0.0.1:$bzPort", $en, $es, 5), $bzReq . $bzMb];
+        stream_set_blocking($s, false);
+    }
+    usleep(200000);
+    $bzFrom = $bzTime();
+    for ([$at, $one] = [microtime(true), null]; microtime(true) - $at < 10;) {
+        foreach ($bzMany as &$o) {
+            $o[1] = $o[1] === '' || ($n = @fwrite($o[0], $o[1])) === false ? '' : (string)substr($o[1], $n);
+        }
+        unset($o);
+        if ($one === null) {
+            [$one, $bzOne] = [stream_socket_client("tcp://127.0.0.1:$bzPort", $en, $es, 5), PHP_OS_FAMILY === 'Linux' ? $bzFrom : microtime(true)];
+            fwrite($one, $bzReq);
+            stream_set_blocking($one, false);
+        } elseif ((string)fread($one, 100) !== '') {
+            $bzBest = min($bzBest, $bzTime() - $bzOne);
+            break;
+        }
+    }
+    array_map('fclose', [...array_column($bzMany, 0), $one]);
+    usleep(300000);
+}
+$wsEnd($bzSvc, $bzSvcP);
+check('WebSocket service: 40 refused requests with a megabyte behind each do not hold it', $bzBest < $bzT / 2 ? true : [$bzBest, $bzT], true);
+unset($bzMb, $bzMany);
+if (here(PHP_OS_FAMILY === 'Linux' && function_exists('pcntl_fork') && extension_loaded('ffi'), 'only on Linux with pcntl and ffi: what a session has in its memory')) {
+    // the password in those requests (typed on a page without WebCrypto) is never in another user's session, a copy of the
+    // service: neither while they wait, nor once their browsers left, when the service has it no more either, nor that of one
+    // refused (which 1.5.0 kept too); neither is the cookie of the last browser that came, nor what PHP keeps of the web session
+    // of another user who has a session (its file's name, which is its cookie, and what it says). Each session counts them in
+    // its own memory as it begins, and the service when asked. The same without the sodium extension, which is not needed
+    file_put_contents("$tmp/scan.php", <<<'PHP'
+        <?php
+        (static function (): void {
+            // (looked for in place, and what is looked for overwritten: a copy of either would be found the next time)
+            $c = FFI::cdef('uintptr_t memmem(uintptr_t in, size_t bytes, const char *what, size_t size);');
+            // (and hardly any memory used meanwhile: it would be some of what is looked in, let go just before)
+            [$n, $looked] = [0, ['7wQ9x-A-LENITNES', 'THEIRS']];
+            foreach ($looked as &$what) {
+                $what = strrev($what);
+            }
+            unset($what);
+            $maps = fopen('/proc/self/maps', 'r');
+            while (($l = fgets($maps)) !== false) {
+                if (sscanf($l, '%x-%x rw', $a, $b) === 2 && str_contains($l, ' rw')) {
+                    foreach ($looked as $what) {
+                        for ($from = $a; ($at = $c->memmem($from, $b - $from, $what, strlen($what))) !== 0; $from = $at + 1) {
+                            $n++;
+                        }
+                    }
+                }
+            }
+            unset($what);
+            foreach ($looked as $k => $_) {
+                for ($i = strlen($looked[$k]) - 1; $i >= 0; $i--) {
+                    $looked[$k][$i] = '.';
+                }
+            }
+            file_put_contents(__DIR__ . '/scan.' . getmypid(), $n - 2);     // (its own ones)
+        })();
+        PHP);
+    $bzTheirs = bin2hex(random_bytes(16));
+    file_put_contents("$tmp/scan.php", str_replace('THEIRS', strrev($bzTheirs), (string)file_get_contents("$tmp/scan.php")));
+    $bzScan = 'require ' . var_export("$tmp/scan.php", true) . ';';
+    copy(MuDesk\Config::dir('sessions') . "/sess_$wsid", MuDesk\Config::dir('sessions') . '/sess_' . ($bzId = bin2hex(random_bytes(16))));
+    file_put_contents(MuDesk\Config::dir('sessions') . "/sess_$bzTheirs", file_get_contents(MuDesk\Config::dir('sessions') . "/sess_$wsid") . 'note|' . serialize(str_repeat('.', 30000) . 'SENTI' . 'NEL-A-x9Qw7'));
+    $bzHas  = static function (?string $cookie, array $more = [], ?string $then = null, bool $wait = false) use ($bzAsk, $tmp): ?string {     // ($cookie null: the service, or with $wait whichever comes)
+        $s = $wait ? null : ($cookie === null ? touch("$tmp/scan.ask") : $bzAsk($cookie, $more, $then));
+        for ($i = 0; $i < 200 && ($f = glob("$tmp/scan.[0-9]*")) === []; $i++) {
+            usleep(50000);
+        }
+        usleep(100000);
+        $n = $f === [] ? null : (string)file_get_contents($f[0]);
+        array_map('unlink', $f);
+        is_resource($s) && fclose($s);
+        return $n;
+    };
+    $bzPw   = ['password' => 'SENTI' . 'NEL-A-x9Qw7' . str_repeat('.', 5000)];   // (long: a short one's memory is soon used again)
+    $bzSeen = [];
+    foreach ([[], ['-d', 'disable_functions=sodium_memzero']] as $bzK => $bzPhp) {
+        [$bzSvc, $bzSvcP, $bzPort] = $wsStart([], ['WebSocket::endOnStop();' => "WebSocket::endOnStop();\n    $bzScan",
+            "        freshFiles();\n" => "        freshFiles();\n        if (@unlink('$tmp/scan.ask')) { $bzScan }\n"], null, ['-d', 'memory_limit=-1', ...$bzPhp]);
+        $bzSeen[$bzK] = [(int)$bzHas($bzId, $bzPw) > 0];             // (its own session: there as it begins, what is looked for)
+        $bzHeld = $bzHold();
+        $bzWait = array_map(static fn() => $bzAsk(null, $bzPw), range(1, 8));
+        usleep(300000);
+        array_push($bzSeen[$bzK], (int)$bzHas(null) > 0, $bzHas($bzId));
+        array_map('fclose', $bzWait);
+        usleep(1500000);
+        array_push($bzSeen[$bzK], $bzHas(null), $bzHas($bzId), $bzGot($bzNone = $bzAsk(bin2hex(random_bytes(16)), $bzPw), 5), $bzHas(null), $bzHas($bzId));
+        // (a request that waited, let go on: the session of the next to be told, begun with nothing read since another's request)
+        fclose($bzNone);
+        $bzWait = $bzAsk(null);
+        usleep(300000);
+        $bzOther = $bzAsk($bzTheirs, $bzPw);
+        for ($i = 0; $i < 200 && ($f = glob("$tmp/scan.[0-9]*")) === []; $i++) {
+            usleep(50000);
+        }
+        usleep(100000);
+        array_map('unlink', $f);
+        $bzLeave($bzHeld);
+        $bzSeen[$bzK][] = $bzHas(null, wait: true);
+        $bzSeen[$bzK][] = $bzHas($bzId, [], 'SENTI' . 'NEL-A-x9Qw7');
+        // (others' cookies of several lengths, a session begun after each: what is left of one goes with the next one as long)
+        [$bzGone, $bzLeft] = [[], []];
+        foreach ([1500, 0, 2200, 1900, 7000, 900, 2400, 100, 1300, 3500, 2000, 1700, 5000, 1100, 2300, 1400] as $n) {
+            $bzGone[] = $wsOpen($bzPort, 'https://mudesk.test', str_repeat('.', $n) . 'SENTI' . 'NEL-A-x9Qw7')[0];
+            $bzLeft[] = $bzHas($bzId);
+        }
+        $bzSeen[$bzK][] = implode($bzLeft);
+        array_map('fclose', [$bzWait, $bzOther, ...$bzGone]);
+        usleep(1500000);
+        $bzSeen[$bzK][] = $bzHas($bzId);
+        // (3 MB of others' waiting in the service: without sodium, a PHP of its own, not a copy that would overwrite all that)
+        $bzFull = array_map(static function () use ($wsOpen, &$bzPort) {
+            fwrite($s = $wsOpen($bzPort)[0], "\x82\xFE" . pack('n', 60000) . "\0\0\0\0" . str_repeat('.', 59000));
+            return $s;
+        }, range(1, 50));
+        usleep(500000);
+        $bzPid = proc_get_status($bzSvc)['pid'];
+        $bzOld = $wsKids($bzPid);
+        $bzS   = $bzAsk($bzId);
+        for ($i = 0; $i < 200 && ($bzNew = array_diff_key($wsKids($bzPid), $bzOld)) === []; $i++) {
+            usleep(20000);
+        }
+        for ($i = 0; $i < 100 && !str_contains($bzRun = (string)@file_get_contents('/proc/' . key($bzNew) . '/cmdline'), 'ws-session.php'); $i++) {
+            usleep(20000);                                            // (a copy of the service too until it runs its own program)
+        }
+        $bzSeen[$bzK][] = [str_contains($bzRun, 'ws-session.php') ? 'its own' : 'a copy'];
+        array_map('fclose', [...$bzFull, $bzS]);
+        $wsEnd($bzSvc, $bzSvcP);
+        array_map('unlink', glob("$tmp/scan.[0-9]*") ?: []);
+    }
+    array_map(static fn(string $id): bool => unlink(MuDesk\Config::dir('sessions') . "/sess_$id"), [$bzId, $bzTheirs]);
+    check('WebSocket service: the password of a request that waits for its web session, or is refused, never in another\'s session, nor in the service once done with; nor the cookie of another browser\'s connection, nor the web session of another\'s session; the same without sodium, in a PHP of its own when the others have much there',
+        $bzSeen, array_map(static fn(string $own): array => [true, true, '0', '0', '0', '880203f0', '0', '0', '0', '0', str_repeat('0', 16), '0', [$own]], [function_exists('sodium_memzero') ? 'a copy' : 'its own', 'its own']));
+}
+proc_terminate($bzSrv);
+fclose($bzPipes[1]);
+proc_close($bzSrv);
+MuDesk\Connections::delete($wu['id'], $bzConn['id']);
+
 // released), the heartbeat gave a list of its own the name of what carries out a session's end: every such end died of a fatal
 // error, audited as that, and its page, told nothing, could take it for a cut and connect again by itself
 $agMax = MuDesk\Settings::get('max_sessions_per_user');

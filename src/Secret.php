@@ -58,13 +58,18 @@ final class Secret
 
     /**
      * $s overwritten with zeros, then emptied: in place when nothing else holds that text (PHP changes a string's bytes in
-     * place then; one held elsewhere too is copied first, and that copy is what is overwritten). No extension needed.
+     * place then; one held elsewhere too is left as it is there). At once with the sodium extension; without it, which is not
+     * needed, byte by byte (some 10 to 20 ms a megabyte): its first $most bytes then, where what follows is no secret.
      */
-    public static function wipe(#[\SensitiveParameter] mixed &$s): void
+    public static function wipe(#[\SensitiveParameter] mixed &$s, int $most = PHP_INT_MAX): void
     {
         if (is_string($s)) {
-            for ($i = strlen($s) - 1; $i >= 0; $i--) {
-                $s[$i] = "\0";
+            if (function_exists('sodium_memzero')) {
+                sodium_memzero($s);
+            } else {
+                for ($i = min($most, strlen($s)) - 1; $i >= 0; $i--) {
+                    $s[$i] = "\0";
+                }
             }
             $s = '';
         }

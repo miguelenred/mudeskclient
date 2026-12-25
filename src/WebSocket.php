@@ -37,6 +37,28 @@ final class WebSocket
     }
 
     /**
+     * The head of a request (the first $end bytes of $buf, up to its blank line) without its Cookie, and that one: [head,
+     * cookie]. Read with the other headers, copies of it would stay in this process's memory, whose copies the sessions are
+     * (see Secret::wipe): the one given here is the only one.
+     *
+     * @return array{0:string,1:string}
+     */
+    public static function head(string $buf, int $end): array
+    {
+        [$head, $cookie] = ['', ''];
+        for ($at = 0; $at < $end; $at = $to + 2) {
+            $to = (int)strpos($buf, "\r\n", $at);
+            if (substr_compare($buf, 'cookie:', $at, 7, true) === 0) {
+                $at    += 7 + strspn($buf, " \t", $at + 7);
+                $cookie = rtrim(substr($buf, $at, max(0, $to - $at)));
+            } else {
+                $head .= ($at === 0 ? '' : "\r\n") . substr($buf, $at, $to - $at);
+            }
+        }
+        return [$head, $cookie];
+    }
+
+    /**
      * The answer to an opening request ($req: its head, without the blank line) from $peer (as stream_socket_accept gives
      * it: "address:port", "[IPv6]:port"): [the request's details as the web server would give them to rdp.php, 101] or
      * [false, an HTTP refusal]: 400 for what is not a WebSocket opening, 403 for a page of another site (its Origin is not
@@ -110,9 +132,10 @@ final class WebSocket
      * Whether $cookie (an opening request's Cookie header) names a web session that exists (its file in data/sessions): the
      * service starts a session's PHP only for one (before, the first message of any connection started a PHP, which rdp.php
      * then refused). rdp.php still checks the session itself, its CSRF token and its browser. $https: the request came over
-     * HTTPS (its "HTTPS" of server()): then the cookie is the "__Host-" one only (see Auth::cookie).
+     * HTTPS (its "HTTPS" of server()): then the cookie is the "__Host-" one only (see Auth::cookie). Null when it cannot be
+     * told now: ask again.
      */
-    public static function hasSession(string $cookie, bool $https = false): bool
+    public static function hasSession(string $cookie, bool $https = false): ?bool
     {
         $jar = [];                                    // (the first of each name, as PHP takes them)
         foreach (explode(';', $cookie) as $part) {
@@ -128,7 +151,29 @@ final class WebSocket
         $f = Config::dir('sessions') . '/sess_' . $sid;
         // (read, not asked about first: PHP 8.1/8.2 answered is_file() for this long-running process from what it had
         // seen of that file before, and one call less)
-        return self::signedIn((string)@file_get_contents($f, false, null, 0, 1 << 20));
+        if (($h = @fopen($f, 'rb')) === false) {
+            return false;
+        }
+        // (what it says, its CSRF token, and its name, which is the cookie, not left in this process, whose copies the others'
+        // sessions are: read without a buffer, overwritten, and out of what PHP remembers of the paths it opened. Before, the
+        // cookie of everyone who had started a session was in each new one)
+        stream_set_read_buffer($h, 0);
+        $says = static function () use ($h): bool {
+            $data = (string)@stream_get_contents($h, 1 << 20);
+            $in   = self::signedIn($data);
+            Secret::wipe($data);
+            return $in;
+        };
+        $in = $says();
+        if (!$in) {
+            // (null: not to be told now, another request of its user's has it: PHP locks it meanwhile, and Windows then refuses
+            // to read it, and one being written is empty for a moment. Before, that was no session, and its page went over HTTP)
+            $free = flock($h, LOCK_SH | LOCK_NB, $held);
+            $in   = $free || !$held ? rewind($h) && $says() : null;
+        }
+        fclose($h);
+        clearstatcache(true, $f);
+        return $in;
     }
 
     /**

@@ -35,6 +35,8 @@ const FIRST_TIME = 10;               // seconds for the session's request after 
 const STARTS_TURN = 8;               // sessions started in one turn of the loop at most (each a process: the rest at the next)
 const SECRETS = ['password', 'password_sealed', 'gw_password', 'gw_password_sealed'];   // a session's request: overwritten once used
 const FIRST_MAX = 65536;             // bytes of a message before the session is open (its request is small)
+const SAID_MAX = 4096;               // and of it, those overwritten once used where there is no sodium (a page's is some 2 KB): see Secret::wipe
+const COPY_MAX = 2 << 20;            // bytes the others' connections may hold for a session to be a copy of this process there: see mayCopy
 // bytes waiting for the browser past which neither the session nor the browser is read: 2 MB (twice READ_MAX). Before, 8 MB:
 // a slow browser was kept up to seconds behind its desktop, and each megabyte sent copied the rest waiting
 const OUT_HIGH = 2 << 20;
@@ -277,6 +279,7 @@ fwrite(STDERR, 'MuDeskClient WebSocket: listening on ' . ($shard ? '127.0.0.1:' 
 /** @var array<int, array> $conns by the id of their socket */
 $conns = [];
 $busy  = false;                     // (a connection has frames left to read: see FRAMES_TURN, STARTS_TURN)
+$again = INF;                       // (when a page's request that waits for its web session is next looked at: see 'first')
 $starts = 0;                        // (sessions started in this turn of the loop)
 // (the gateway's older transport, see legacyOut) this process's port for the IN channels another of the service's processes
 // relays here, made when first needed, and those relayed not yet identified: [socket, bytes, since]
@@ -423,11 +426,15 @@ function gatewayOn(): bool
  * socket gives 8 KB a read: before, that was all a connection got each turn of the loop, and every session's output was
  * paced by the turns.
  */
-function readUpTo(mixed $s, int $len): string|false
+function readUpTo(mixed $s, int $len, bool $once = false): string|false
 {
     $d = '';
     while (strlen($d) < $len) {
-        $x = @fread($s, $ask = min(65536, $len - strlen($d)));
+        // ($once: what a browser says before its session, its cookie and its password, in one place of this process's memory
+        // only, which is overwritten once used. fread() reads into a block as large as asked for, then copies what came to
+        // one of its size and leaves the first as it is; this reads the same way, and gives that block. The first 16 KB, where
+        // a page's requests fit: what comes after them, as ever)
+        $x = $once && $d === '' ? @stream_socket_recvfrom($s, $ask = min(16384, $len)) : @fread($s, $ask = min(65536, $len - strlen($d)));
         if ($x === false || $x === '') {
             return $d !== '' ? $d : ($x === false || feof($s) ? false : '');
         }
@@ -461,7 +468,7 @@ function memoryShort(int $now): bool
 function held(array $c): int
 {
     return strlen($c['out']) + strlen($c['buf']) + strlen($c['toProc']) + strlen($c['rbuf']) + strlen($c['text']) + strlen($c['req'])
-        + strlen((string)($c['frag'][1] ?? '')) + strlen($c['ibuf']) + strlen($c['rout']);
+        + strlen((string)($c['frag'][1] ?? '')) + strlen($c['first']) + strlen($c['ibuf']) + strlen($c['rout']);
 }
 
 /** The bytes connection $c may take now, $most at most: the $room BUFFERS leaves, and no less than what is left of its own part (OWN). */
@@ -593,20 +600,35 @@ function codePrint(): string
  */
 function forgetRequest(string &$frame, array &$msg, string &$body): void
 {
-    Secret::wipe($frame);
+    Secret::wipe($frame, SAID_MAX);
     foreach (SECRETS as $k) {                           // (the gateway's own account's too: before, left as it was)
         if (is_string($msg['body'][$k] ?? null)) {
-            Secret::wipe($msg['body'][$k]);
+            Secret::wipe($msg['body'][$k], SAID_MAX >> 2);
         }
     }
-    Secret::wipe($body);
+    Secret::wipe($body, SAID_MAX);
+}
+
+/**
+ * Whether a session or a tunnel can be a copy of this process: its code the same as when it started, and what the others'
+ * connections hold little enough to be overwritten there at once (see forgetService; at once always with sodium). Else a PHP
+ * started for it, which has nothing of theirs.
+ */
+function mayCopy(): bool
+{
+    global $forking, $codeAt, $conns;
+    static $told = false;
+    if ($forking && codePrint() !== $codeAt) {
+        $told || fwrite(STDERR, "MuDeskClient WebSocket: the code changed since it started: each session in a PHP of its own until it is restarted\n");
+        $told = true;
+        return false;
+    }
+    return $forking && (function_exists('sodium_memzero') || array_sum(array_map('held', $conns)) <= COPY_MAX);
 }
 
 /** A session's process for connection $c, given its request (see forgetRequest). */
 function startSession(array &$c, string $csrf, string &$body, string &$frame, array &$msg): void
 {
-    global $forking, $codeAt;
-    static $told = false;
     if (!mayStart($c, time())) {
         forgetRequest($frame, $msg, $body);
         return;
@@ -619,12 +641,7 @@ function startSession(array &$c, string $csrf, string &$body, string &$frame, ar
     unset($in);
     $mem    = WebSocket::sessionMemory((string)ini_get('memory_limit'));   // (the command line's PHP has no limit by default)
     $server = $c['server'] + ['HTTP_X_CSRF' => $csrf];
-    $copy   = $forking && codePrint() === $codeAt;
-    if ($forking && !$copy && !$told) {
-        $told = true;
-        fwrite(STDERR, "MuDeskClient WebSocket: the code changed since it started: each session in a PHP of its own until it is restarted\n");
-    }
-    if ($copy) {
+    if (mayCopy()) {
         // the session holds its browser's connection itself (WsDirect): its frames go straight to the browser, and the
         // browser's messages straight to it, with no turn of this process between them (before, each one crossed it: a
         // read, a copy and a write here, each time the system woke it). Only a pipe is kept between them, to see it end.
@@ -706,14 +723,13 @@ function startSession(array &$c, string $csrf, string &$body, string &$frame, ar
  */
 function startGateway(array &$c): void
 {
-    global $forking, $codeAt;
     $c['sid'] = bin2hex(random_bytes(16));           // (its registration's: see leaveEnded)
     $ctx = ['ip' => (string)($c['server']['REMOTE_ADDR'] ?? ''), 'agent' => (string)($c['server']['HTTP_USER_AGENT'] ?? ''),
             'shook' => !empty($c['shook']),            // (its handshake answered already: see gatewayOpening)
             'sid' => $c['sid'], 'from' => $c['peer']];   // (what connected to this service: see Sessions::tunnelsFrom)
     $mem = WebSocket::sessionMemory((string)ini_get('memory_limit'));
     [$c['toProc'], $c['rbuf'], $c['mode']] = [$c['rbuf'], '', $c['kind'] === 'rdg-out' ? 'rdg-http' : 'rdg'];
-    if ($forking && codePrint() === $codeAt) {
+    if (mayCopy()) {
         $pin  = stream_socket_pair(STREAM_PF_UNIX, STREAM_SOCK_STREAM, STREAM_IPPROTO_IP);   // the client's bytes (its end: the
         $pout = stream_socket_pair(STREAM_PF_UNIX, STREAM_SOCK_STREAM, STREAM_IPPROTO_IP);   // client left) and the tunnel's
         $pid  = $pin && $pout ? pcntl_fork() : -1;
@@ -1153,13 +1169,13 @@ function forgetService(mixed $keep = null): void
     is_resource($back) && fclose($back);
     // what the other connections said (their requests, cookies, tokens) zeroed where this process alone holds it, then let
     // go: a fork has a copy of the service's memory, and a session that went wrong had other users' cookies in it
-    foreach (array_keys(function_exists('sodium_memzero') ? $conns : []) as $i) {
+    foreach (array_keys($conns) as $i) {
         if ($keep === null || $conns[$i]['sock'] !== $keep) {
-            foreach (['buf', 'req', 'token', 'psecret', 'rbuf', 'ibuf', 'text', 'toProc', 'back'] as $k) {
-                is_string($conns[$i][$k] ?? null) && $conns[$i][$k] !== '' && sodium_memzero($conns[$i][$k]);
+            foreach (['buf', 'first', 'req', 'token', 'psecret', 'rbuf', 'ibuf', 'text', 'toProc', 'back'] as $k) {
+                Secret::wipe($conns[$i][$k]);
             }
-            foreach (array_keys(is_array($conns[$i]['server'] ?? null) ? $conns[$i]['server'] : []) as $h) {
-                is_string($conns[$i]['server'][$h]) && $conns[$i]['server'][$h] !== '' && sodium_memzero($conns[$i]['server'][$h]);
+            foreach (array_keys($conns[$i]['server']) as $h) {
+                Secret::wipe($conns[$i]['server'][$h]);
             }
         }
     }
@@ -1493,6 +1509,7 @@ function closeWith(array &$c, string $frames): void
         $c['endAt'] ??= time();
         // (what it sent is not read any more: before, kept until it left)
         [$c['buf'], $c['frag'], $c['ibuf'], $c['rbuf']] = ['', null, '', ''];
+        Secret::wipe($c['first'], SAID_MAX);
     }
 }
 
@@ -1518,6 +1535,7 @@ function leave(array &$c): void
         Secret::wipe($c['req']);                      // (not connected back yet: it is told the end when it does)
         $c['req'] = '';
     }
+    Secret::wipe($c['first'], SAID_MAX);
     $c['left'] ??= time();
 }
 
@@ -1648,11 +1666,11 @@ for (;;) {
     // (frames left from the last turn, see FRAMES_TURN: what is ready taken without waiting, then those frames)
     if ($r === [] && $w === []) {
         $busy || usleep(100000);                      // (nothing to wait on: the next round)
-    } elseif (@stream_select($r, $w, $e, $busy ? 0 : 1) === false) {
+    } elseif (@stream_select($r, $w, $e, 0, $busy ? 0 : (int)(1e6 * min(1, max(0, $again - microtime(true))))) === false) {
         usleep(100000);                               // (a signal came: the next round)
         $r = $w = [];
     }
-    [$busy, $starts] = [false, 0];
+    [$busy, $again, $starts] = [false, INF, 0];
     $now  = time();
     // (half of its memory or all its places taken: looked at each second)
     if ($now !== $endedAt && ($total >= intdiv(BUFFERS, 2) || count($conns) >= MAX_CONNS)) {
@@ -1723,7 +1741,7 @@ for (;;) {
             $conns[get_resource_id($s)] = ['sock' => $s, 'peer' => (string)$peer, 'buf' => '', 'up' => false, 'frag' => null, 'since' => $now,
                 'out' => '', 'outAt' => 0, 'proved' => !$shard, 'closing' => false, 'shutAt' => 0, 'server' => [], 'proc' => null, 'pid' => null, 'pipes' => null,
                 'mode' => null, 'text' => '', 'sid' => '', 'token' => '', 'verified' => false, 'left' => null, 'req' => '', 'back' => '', 'asked' => 0,
-                'shut' => false, 'drained' => 0, 'kind' => null, 'rbuf' => '', 'toProc' => '', 'toAt' => 0, 'pong' => null, 'stall' => null, 'took' => 0, 'pre' => 0, 'preBytes' => 0,
+                'shut' => false, 'drained' => 0, 'kind' => null, 'rbuf' => '', 'toProc' => '', 'toAt' => 0, 'pong' => null, 'stall' => null, 'took' => 0, 'pre' => 0, 'preBytes' => 0, 'first' => '', 'firstAt' => 0.0, 'tries' => 0,
                 'cid' => '', 'in' => null, 'paired' => false, 'ibuf' => '', 'ichunked' => false, 'ileft' => 0, 'ichunk' => -1, 'iend' => false, 'imore' => false,
                 'inClosed' => false, 'pair' => '', 'psecret' => '', 'relay' => null, 'rout' => '', 'routAt' => 0, 'rounds' => 0, 'skip' => 0,
                 'endAt' => null, 'held' => null, 'peekAt' => 0, 'peeked' => '', 'stillAt' => 0, 'wsa' => null];
@@ -1799,7 +1817,7 @@ for (;;) {
     foreach ($conns as $id => &$c) {
         // the browser's bytes: the opening request, then frames (no more than BUFFERS leaves: see above)
         if ($c['sock'] !== null && isset($rs[get_resource_id($c['sock'])]) && ($len = $c['shut'] ? READ_MAX : mayTake($c, $room)) > 0) {
-            $d = readUpTo($c['sock'], $len);
+            $d = readUpTo($c['sock'], $len, $c['proc'] === null && !$c['shut']);
             if ($d === false) {
                 leave($c);
             } elseif ($c['shut']) {
@@ -1807,6 +1825,7 @@ for (;;) {
             } else {
                 $c['buf'] .= $d;
                 $room     -= strlen($d);
+                unset($d);                            // (held by 'buf' alone, which can then be overwritten in place: see Secret)
             }
         }
         // (--shard) its service's challenge, before anything: answered (see $secret)
@@ -1830,7 +1849,9 @@ for (;;) {
                 leave($c);
             } elseif ($end !== false) {
                 // the gateway's path (native clients, or the page checking it reaches here: RdGateway::handshake), else a page's
-                $head = substr($c['buf'], 0, $end);
+                // (its cookie apart, nowhere but in its own 'server' then, which a copy of the service overwrites: see
+                // forgetService. Before, copies of the last ones' stayed in memory, and so in other users' sessions)
+                [$head, $cookie] = WebSocket::head($c['buf'], $end);
                 try {
                     $on = stripos($head, \MuDesk\RdGateway::PATH) !== false && gatewayOn();
                 } catch (Throwable) {
@@ -1838,6 +1859,9 @@ for (;;) {
                 }
                 $g    = \MuDesk\RdGateway::handshake($head, $c['peer'], $on);
                 [$server, $answer] = $g !== null ? [$g[0] === false ? false : $g[1], $g[2]] : WebSocket::handshake($head, $c['peer']);
+                if ($server !== false && $cookie !== '') {
+                    $server['HTTP_COOKIE'] = $cookie;
+                }
                 $c['kind'] = $g !== null && $g[0] !== false ? $g[0] : null;
                 // one client address takes PER_IP connections at most (before, one could take all MAX_CONNS: everybody else
                 // went over HTTP); refused as busy: its page goes over HTTP. Native clients not past their identifier yet:
@@ -1889,10 +1913,13 @@ for (;;) {
                     }
                 }
                 $server === false && $c['kind'] = null;   // (a refusal: an HTTP answer, whatever it was)
-                $c['buf']    = (string)substr($c['buf'], $end + 4);
+                $rest        = (string)substr($c['buf'], $end + 4);
+                Secret::wipe($c['buf'], $end);
+                $c['buf']    = $rest;
                 $c['up']     = $server !== false;
                 $c['server'] = $server ?: [];
                 if ($server === false) {
+                    Secret::wipe($cookie);
                     closeWith($c, $answer);
                 } else {
                     $c['out']  .= $answer;
@@ -1921,6 +1948,7 @@ for (;;) {
                         closeWith($c, "HTTP/1.1 400 Bad Request\r\nConnection: close\r\nContent-Length: 0\r\n\r\n");
                     }
                 }
+                unset($head, $cookie, $server, $answer, $g, $rest);
             }
         }
         // (the older transport's IN channel: what it brought, read as its OUT's connection's)
@@ -1953,14 +1981,27 @@ for (;;) {
                 // here, and the bytes after it are the session's own to read, see startSession; the rest in the next turn)
                 $pre    = $c['proc'] === null;
                 $had    = strlen($c['buf']);
-                $frames = WebSocket::read($c['buf'], $c['frag'], $pre ? FIRST_MAX : WebSocket::MAX_MESSAGE, FRAMES_TURN, $pre);
-                strlen($c['buf']) >= 2 && (count($frames) >= FRAMES_TURN || ($pre && $frames !== [] && $frames[array_key_last($frames)][0] === WebSocket::TEXT))
+                $raw    = $pre ? $c['buf'] : '';
+                // (its request, read already, while another request of its user's has the web session: looked at again 10 ms
+                // later, then twice as long each time, half a second at most, for the FIRST_TIME it has; the rest goes on)
+                $first  = $c['first'] !== '';
+                $frames = !$first ? WebSocket::read($c['buf'], $c['frag'], $pre ? FIRST_MAX : WebSocket::MAX_MESSAGE, FRAMES_TURN, $pre)
+                    : (microtime(true) >= $c['firstAt'] ? [[WebSocket::TEXT, $c['first']]] : []);
+                if ($frames !== []) {
+                    $c['first'] = '';                  // (no other copy of it left: see forgetRequest)
+                } elseif ($first) {
+                    $again = min($again, $c['firstAt']);
+                }
+                strlen($c['buf']) >= 2 && !$first && (count($frames) >= FRAMES_TURN || ($pre && $frames !== [] && $frames[array_key_last($frames)][0] === WebSocket::TEXT))
                     && $busy = true;
-                unset($pre);
+                if ($pre && !$first && $frames !== [] && $frames[array_key_last($frames)][0] === WebSocket::TEXT) {
+                    Secret::wipe($raw, SAID_MAX);      // (its request as it came, its mask beside it: see forgetRequest)
+                }
+                unset($pre, $raw);
                 // (and all it sent before that request, 2 * FIRST_MAX at most, as a native client's: see gatewayFrames. Before,
                 // the frames of a message never ended counted for nothing: an endless stream of them, by anyone, kept the
                 // service busy for the 10 s it waits)
-                if ($c['proc'] === null && (($c['pre'] += count($frames)) > PRE_FRAMES
+                if ($c['proc'] === null && ((!$first && ($c['pre'] += count($frames)) > PRE_FRAMES)
                     || ($c['preBytes'] += $had - strlen($c['buf'])) + strlen($c['buf']) > 2 * FIRST_MAX)) {
                     closeWith($c, WebSocket::frame(WebSocket::CLOSE, pack('n', 1008)));
                     $frames = [];
@@ -1986,13 +2027,23 @@ for (;;) {
                         }
                         $m = json_decode($data, true, 8);
                         if ($c['proc'] === null && is_array($m) && is_string($m['csrf'] ?? null) && is_array($m['body'] ?? null)) {
-                            if (!WebSocket::hasSession((string)($c['server']['HTTP_COOKIE'] ?? ''), ($c['server']['HTTPS'] ?? '') === 'on')) {
+                            $has = WebSocket::hasSession((string)($c['server']['HTTP_COOKIE'] ?? ''), ($c['server']['HTTPS'] ?? '') === 'on');
+                            $body = $has ? (string)json_encode($m['body']) : '';
+                            if ($has === null) {
+                                // (looked at again later: its text, kept alone, is overwritten when it is let go)
+                                [$c['first'], $frames[$fk][1]] = [$data, ''];
+                                $again = min($again, $c['firstAt'] = microtime(true) + min(0.5, 0.01 * 2 ** min(6, $c['tries']++)));
+                            } elseif (!$has) {
                                 // no web session for its cookie: nothing started (its page goes over HTTP, which says why)
                                 closeWith($c, WebSocket::frame(WebSocket::CLOSE, pack('n', 1008)));
+                            }
+                            unset($data);             // (the frame's text overwritten in place: see forgetRequest)
+                            if (!$has) {
+                                // (before, 1.5.0 too, left here, and so in the copy of the service another user's session is)
+                                forgetRequest($frames[$fk][1], $m, $body);
+                                unset($m, $body);
                                 break;
                             }
-                            $body = (string)json_encode($m['body']);
-                            unset($data);             // (the frame's text overwritten in place: see forgetRequest)
                             startSession($c, $m['csrf'], $body, $frames[$fk][1], $m);
                             $starts++;
                             unset($body);
@@ -2119,6 +2170,7 @@ for (;;) {
             stop($c);                                 // (its browser left 15 s ago and it did not end; the service stopping)
         }
         if ($c['sock'] === null && ($c['proc'] === null || $c['proc'] === false)) {
+            Secret::wipe($c['server']['HTTP_COOKIE']);
             unset($conns[$id]);
         }
     }

@@ -103,7 +103,7 @@ Las cargas no son exactamente repetibles (la consola lista a distinta velocidad 
 - **Calidad de color.** 16 bits es el mejor compromiso: 24 y 32 bits casi duplican el tráfico y la CPU de PHP con mapas de bits; 15 bits no ahorra de forma apreciable frente a 16. El canal gráfico siempre trabaja a 32 bits y aun así gasta menos.
 - **Compresión.** XCRUSH (la que se ofrece por defecto) da el menor tráfico con texto y ventanas; MPPC y NCRUSH gastan más CPU de PHP con menos ahorro.
 - **Órdenes de dibujo** (activadas por defecto): con XCRUSH, mover ventanas pasa de 150 a 60 KB/s y la CPU de PHP del 6,5 al 2,7 %. Sin restos: tras mover ventanas y desplazar texto, a 16 y 32 bits, la pantalla no cambia ni un píxel cuando se pide al servidor que la repinte entera (`REFRESH_CHECK=1`).
-- **H.264.** Con este Windows (sin tarjeta gráfica, compartiendo 2 núcleos con la propia prueba) Windows codifica H.264 por programa y da algo menos de fotogramas al mover ventanas o desplazar texto, aunque descarga al navegador. Con la animación da más fotogramas (22 frente a 17) con mucha menos CPU en el navegador. En un servidor con tarjeta gráfica o más núcleos se espera que gane en todos los casos.
+- **H.264.** Con este Windows (sin tarjeta gráfica, compartiendo 2 núcleos con la propia prueba) Windows codifica H.264 por programa y da menos fotogramas al mover ventanas o desplazar texto, aunque descarga al navegador. Con la animación da más fotogramas (22 frente a 17) con mucha menos CPU en el navegador. En un servidor con tarjeta gráfica o más núcleos se espera que gane en todos los casos.
 
 ## Recomendación según el servidor
 
@@ -126,8 +126,8 @@ La opción **Gráficos: Automático** (la predeterminada) elige así: canal grá
 | Lo mismo: consultas de espacio libre (PHP) | 213–233 ms | 0,1–0,4 ms |
 | Exportar 20 000 filas de la auditoría: memoria de PHP | unos 71 MB | unos 20 MB (fila a fila) |
 | Lo mismo, JSON: tiempo | 0,32–0,36 s (sin firmar) | 0,21–0,23 s (firmado) |
-| Árbol de carpetas del explorador, 1.000 carpetas y 20.000 archivos (Windows) | 2,4 s (todas) | 64 ms (solo las abiertas; listar una carpeta, 33 ms, como antes) |
-| Auditoría, un día de 60 MB (150.000 líneas): memoria de PHP de una búsqueda, el aviso al entrar y *Verificar integridad* | 128 MB | 3,7 MB (línea a línea) |
+| Árbol de carpetas del explorador, 1000 carpetas y 20 000 archivos (Windows) | 2,4 s (todas) | 64 ms (solo las abiertas; listar una carpeta, 33 ms, como antes) |
+| Auditoría, un día de 60 MB (150 000 líneas): memoria de PHP de una búsqueda, el aviso al entrar y *Verificar integridad* | 128 MB | 3,7 MB (línea a línea) |
 | Lo mismo: tiempo de una búsqueda / el aviso al entrar / *Verificar integridad* | 0,27–0,49 / 0,10–0,13 / 0,90–1,03 s | 0,31–0,41 / 0,002 / 0,95–1,47 s |
 
 Si los rectángulos cubren al menos la mitad de su caja, el progresivo se decodifica igual que antes (una sola caja). La unidad compartida lee el contador de cuota del usuario en vez de sumar la carpeta.
@@ -259,8 +259,8 @@ Medido de nuevo tras la revisión de velocidad y memoria (el mismo equipo; *Esta
 | El proceso PHP que mantiene una sesión por HTTP | sin cambios: 17,0 MB (12,8 MB propios), 0,1 % de un núcleo con el escritorio quieto |
 | La pasarela, con texto desplazándose sin parar (`tests/bench.mjs`, AVC444) | 2,8 % de un núcleo y 4 MB a 594 KB/s, 43 imágenes por segundo |
 | Una sesión del servicio WebSocket (Linux, PHP 8.3) | un PHP arrancado para ella: 15,9 MB residentes, 8,2 MB propios; una copia del servicio, que compiló el código una vez (lo que hace con `pcntl`): nada propio al crearse, su código compartido con el servicio y con las demás sesiones (unos 5 a 8 MB menos cada una, antes de lo que use la propia sesión) |
-| Los acuses de recibo de imagen del navegador con 60 y 120 ms de retraso (como por HTTP) | 24 y 22 imágenes por segundo frente a 14–28 en el acto (una animación a pantalla completa, H.264 codificado por el software de Windows): Windows mantiene varias imágenes en vuelo, así que la ida y vuelta HTTP de cada acuse no fija los fps |
-| Windows Server 2022 en una máquina virtual (canalización gráfica 8.1: ClearCodec y RemoteFX progresivo, sin H.264) | una animación a pantalla completa a 38–44 imágenes por segundo, 0,7–0,9 MB/s, la pasarela al 5–6 % de un núcleo y 4 MB |
+| Las confirmaciones de fotogramas del navegador con 60 y 120 ms de retraso (como por HTTP) | 24 y 22 imágenes por segundo frente a 14–28 en el acto (una animación a pantalla completa, H.264 codificado por el software de Windows): Windows mantiene varias imágenes en vuelo, así que la ida y vuelta HTTP de cada confirmación no fija las imágenes por segundo |
+| Windows Server 2022 en una máquina virtual (canal gráfico 8.1: ClearCodec y RemoteFX progresivo, sin H.264) | una animación a pantalla completa a 38–44 imágenes por segundo, 0,7–0,9 MB/s, la pasarela al 5–6 % de un núcleo y 4 MB |
 
 ## Quinta revisión: el servicio WebSocket, la puerta de enlace de Escritorio remoto y el navegador (1.5.0)
 
@@ -268,8 +268,8 @@ Medido en este equipo con las mismas cargas antes y después:
 
 | Qué | Medido |
 |---|---|
-| El túnel de la puerta de enlace de Escritorio remoto | 77 MB/s retransmitidos en vez de 38, con un 66 % menos de CPU (nada en búfer, varias lecturas por vuelta) |
-| El relevo del servicio de Windows entre el servidor web y el PHP de una sesión | 2,8 veces el rendimiento, un 41 % menos de CPU en ráfagas |
+| El túnel de la puerta de enlace de Escritorio remoto | 77 MB/s reenviados en vez de 38, con un 66 % menos de CPU (nada en búfer, varias lecturas por vuelta) |
+| El reenvío del servicio de Windows entre el servidor web y el PHP de una sesión | 2,8 veces el caudal, un 41 % menos de CPU en ráfagas |
 | El navegador | ClearCodec de 3 a 8 veces más rápido, la descompresión ZGFX un 40 % menos de tiempo, la transformada inversa de RemoteFX progresivo un 15 % menos; los mensajes del worker a la página, agrupados |
 
 Después, una sesión real, tres rondas antes y tres después (medianas, entre paréntesis las tres): el servidor web en WSL 1 de este equipo (Apache 2.4, PHP 8.3 y el servicio WebSocket), el escritorio este Windows 11, la página en Edge manejado por su protocolo de DevTools (teclas y clics de verdad), opciones por defecto:

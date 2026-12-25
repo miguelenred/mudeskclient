@@ -103,7 +103,7 @@ The workloads are not exactly repeatable (the console lists at a different speed
 - **Colour depth.** 16 bpp is the best trade-off: 24 and 32 bpp nearly double traffic and PHP CPU with bitmaps; 15 bpp does not save noticeably against 16. The graphics pipeline always works at 32 bpp and still uses less.
 - **Compression.** XCRUSH (offered by default) gives the least traffic with text and windows; MPPC and NCRUSH cost more PHP CPU for less saving.
 - **Drawing orders** (on by default): with XCRUSH, dragging a window goes from 150 to 60 KB/s and PHP CPU from 6.5 to 2.7 %. No leftovers: after dragging windows and scrolling text, at 16 and 32 bpp, the screen does not change a single pixel when the server is asked to repaint it all (`REFRESH_CHECK=1`).
-- **H.264.** With this Windows (no graphics card, sharing 2 cores with the test itself) Windows encodes H.264 in software and gives somewhat fewer frames when dragging windows or scrolling text, though it offloads the browser. With the animation it gives more frames (22 against 17) with much less browser CPU. On a server with a graphics card or more cores it is expected to win in every case.
+- **H.264.** With this Windows (no graphics card, sharing 2 cores with the test itself) Windows encodes H.264 in software and gives fewer frames when dragging windows or scrolling text, though it offloads the browser. With the animation it gives more frames (22 against 17) with much less browser CPU. On a server with a graphics card or more cores it is expected to win in every case.
 
 ## Recommendation by server
 
@@ -124,7 +124,7 @@ The **Graphics: Automatic** option (the default) chooses this way: graphics pipe
 | The same: worker / main thread in Chrome | 0.93 / 17.8 ms | 0.51 / 6.7 ms |
 | Shared drive with 3000 files: opening it (PHP) | 205–238 ms | 0.2–1.4 ms |
 | The same: free-space queries (PHP) | 213–233 ms | 0.1–0.4 ms |
-| Audit export of 20 000 rows: PHP memory | about 71 MB | about 20 MB (streamed row by row) |
+| Audit export of 20,000 rows: PHP memory | about 71 MB | about 20 MB (streamed row by row) |
 | The same, JSON: time | 0.32–0.36 s (unsigned) | 0.21–0.23 s (signed) |
 | Folder tree of the file explorer, 1,000 folders and 20,000 files (Windows) | 2.4 s (every folder) | 64 ms (open folders only; listing a folder 33 ms, as before) |
 | Audit, a day of 60 MB (150,000 lines): PHP memory of a search, the sign-in notice and *Verify integrity* | 128 MB | 3.7 MB (read a line at a time) |

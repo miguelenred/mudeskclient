@@ -40,7 +40,7 @@ Even so, no software is free of faults. MuDeskClient is provided "as is", withou
 
 ## Known vulnerabilities of RDP clients
 
-Every vulnerability of RDP clients that official sources list (INCIBE-CERT, CISA, CERT-UA, Microsoft, the NVD), the research behind them and each of FreeRDP's security advisories were looked for in MuDeskClient's code in November 2026, and in December those of Windows' Remote Desktop Gateway and of WebSocket servers in its gateway and its WebSocket service: what each was and how MuDeskClient stands is in [VULNERABILITIES](docs/VULNERABILITIES.md) ([Spanish](docs/es/VULNERABILIDADES.md)).
+Every vulnerability of RDP clients that official sources list (INCIBE-CERT, CISA, CERT-UA, Microsoft, the NVD), the research behind them and each of FreeRDP's security advisories were looked for in MuDeskClient's code in November 2026 (what they published after that, up to 26 December 2026, on that day), and in December those of Windows' Remote Desktop Gateway and of WebSocket servers in its gateway and its WebSocket service: what each was and how MuDeskClient stands is in [VULNERABILITIES](docs/VULNERABILITIES.md) ([Spanish](docs/es/VULNERABILIDADES.md)).
 
 ## Known limits: what MuDeskClient does not protect against
 

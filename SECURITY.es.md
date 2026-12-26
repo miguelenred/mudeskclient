@@ -40,7 +40,7 @@ Aun así, ningún software está libre de fallos. MuDeskClient se ofrece «tal c
 
 ## Vulnerabilidades conocidas de los clientes RDP
 
-En noviembre de 2026 se buscaron en el código de MuDeskClient todas las vulnerabilidades de clientes RDP que recogen las fuentes oficiales (INCIBE-CERT, CISA, CERT-UA, Microsoft, la NVD), la investigación que hay detrás y cada uno de los avisos de seguridad de FreeRDP, y en diciembre las de la puerta de enlace de Escritorio remoto de Windows y las de los servidores WebSocket en su puerta de enlace y su servicio WebSocket: qué era cada una y cómo queda MuDeskClient está en [VULNERABILIDADES](docs/es/VULNERABILIDADES.md) ([inglés](docs/VULNERABILITIES.md)).
+En noviembre de 2026 se buscaron en el código de MuDeskClient todas las vulnerabilidades de clientes RDP que recogen las fuentes oficiales (INCIBE-CERT, CISA, CERT-UA, Microsoft, la NVD), la investigación que hay detrás y cada uno de los avisos de seguridad de FreeRDP (lo que publicaron después, hasta el 26 de diciembre de 2026, ese mismo día), y en diciembre las de la puerta de enlace de Escritorio remoto de Windows y las de los servidores WebSocket en su puerta de enlace y su servicio WebSocket: qué era cada una y cómo queda MuDeskClient está en [VULNERABILIDADES](docs/es/VULNERABILIDADES.md) ([inglés](docs/VULNERABILITIES.md)).
 
 ## Límites conocidos: de qué no protege MuDeskClient
 

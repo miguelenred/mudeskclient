@@ -8760,6 +8760,14 @@ spl_autoload_register(static function (string $class): void {
 // (the tests rewrite config.php between requests: never an older copy from OPcache, on by itself in PHP's web server since 8.5)
 \function_exists('opcache_invalidate') && \opcache_invalidate(__DIR__ . '/../config.php', true);
 Config::load(__DIR__ . '/../config.php');
+// (names.json, when a check puts it there: names and their addresses in place of the DNS, each one asked for added to names.txt)
+if (\is_file(__DIR__ . '/../names.json')) {
+    Access::$a = static function (string $n): array {
+        \file_put_contents(__DIR__ . '/../names.txt', "$n\n", FILE_APPEND);
+        return \json_decode((string)\file_get_contents(__DIR__ . '/../names.json'), true)[$n] ?? [];
+    };
+    Access::$aaaa = static fn(string $n): array => [];
+}
 PHP;
 file_put_contents("$app/src/bootstrap.php", str_replace('SRC', var_export(realpath(__DIR__ . '/../src'), true), $stub));
 // (a computer never seen trusted at once, as before 1.2, but where its confirmation is the point: see $askCerts)
@@ -14542,9 +14550,19 @@ $lateLog = array_values(array_filter(MuDesk\Audit::search(['event' => 'rdp_redir
 $brokerRdstlsBad = $brokerRun('rdstlsbad');
 $brokerLoop = $brokerRun('loop');
 $brokerLateLoop = $brokerRun('lateloop');
+// (its name given an address of its own by the DNS, names.json: asked for only once the addresses the broker gave do not answer)
+file_put_contents("$app/names.json", '{"rdsh2.empresa.test": ["127.0.0.2"]}');
+file_put_contents("$app/names.txt", '');
 $brokerFqdn = $brokerRun('fqdn');
 $fqdnLog = array_slice(MuDesk\Audit::search(['event' => 'rdp_redirect', 'user' => 'webuser'])['rows'], 0, 2);
 $fqdnTls = array_values(preg_grep('/^rdsh2\.empresa\.test:/', array_keys(MuDesk\Store::read('tls'))));   // (see the check below)
+$fqdnAsked  = [file_get_contents("$app/names.txt")];
+$brokerName = $brokerRun('byname');
+$nameLog    = MuDesk\Audit::search(['event' => 'rdp_redirect', 'user' => 'webuser'])['rows'][0] ?? [];
+$fqdnAsked[] = file_get_contents("$app/names.txt");
+$brokerNameRec = $brokerRun('byname', null, null, [['host' => '127.0.0.2', 'record' => true]]);
+unlink("$app/names.json");
+unlink("$app/names.txt");
 $recBoth = [['host' => '127.0.0.2', 'record' => true], ['host' => '127.0.0.3', 'record' => true]];   // (each computer it names)
 $brokerRec     = $brokerRun('', null, null, $recBoth);
 $brokerRecLate = $brokerRun('late', null, null, $recBoth);
@@ -14649,6 +14667,12 @@ check('connection broker: a computer named by its address and its name: the name
     array_map(static fn(array $r): array => [$r['to'] ?? null, $r['target_ip'] ?? null, $r['instead_of'] ?? null], $fqdnLog)],
     [['redirect sent', 'target Cookie: mstshash=ana cluster=13 session=42 user=ana password=Galleta-1'], ['rdsh2.empresa.test'],
      [['rdsh2.empresa.test', '127.0.0.2', 'rdsh2.empresa.test'], ['rdsh2.empresa.test', '127.0.0.3', null]]]);
+// ... that name looked up only when none of its addresses answers, and then the address it gives taken, by the same rules
+// (before, before the first was tried: with a DNS that did not answer, the session waited a minute or more for it)
+check('connection broker: a computer\'s name looked up only once its addresses do not answer, and its address then taken; not that of a stricter one',
+    [$fqdnAsked, $brokerName[0], [$nameLog['to'] ?? null, $nameLog['target_ip'] ?? null, $nameLog['instead_of'] ?? null], $brokerNameRec[0], $brokerNameRec[1]],
+    [['', "rdsh2.empresa.test\n"], ['redirect sent', 'target Cookie: mstshash=ana cluster=13 session=42 user=ana password=Galleta-1'],
+     ['rdsh2.empresa.test', '127.0.0.2', 'rdsh2.empresa.test'], ['redirect sent'], ['target_denied']]);
 // ... how TLS went there remembered for that name at that address only (before, for the name: any server could name
 // itself so, and what it did was remembered for the computer of that name, for every user)
 check('connection broker: how TLS went with a computer named by its name at the address it gave: remembered for that address only',

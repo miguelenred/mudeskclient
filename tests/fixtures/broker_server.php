@@ -13,7 +13,7 @@
 //   elsewhere after the logon; rejoin: the target activates it and keeps it until the client connects again (a guest joining a
 //   shared session), which must come to the target, not the broker: three connections; loop: every connection a broker's,
 //   sending the client on, at most 6 connections; lateloop: the same once each session is activated; fqdn: the computer's
-//   name given too, TargetFQDN rdsh2.empresa.test; count: the broker alone, then "sent <bytes>", all it wrote to the client;
+//   name given too, TargetFQDN rdsh2.empresa.test; byname: the same, with 127.0.0.3 alone as its address; count: the broker alone, then "sent <bytes>", all it wrote to the client;
 //   dead: the broker alone, its computer's addresses 127.0.0.11 to .15, each taking seconds to fail: refused after two by
 //   Windows; elsewhere, where a refusal is immediate, a listener with its queue full, which takes no more)
 // Listens on 127.0.0.1 and 127.0.0.2 (the same port), prints the port, then "redirect sent" for the first connection and
@@ -168,12 +168,12 @@ for ($n = 0, $max = $mode === 'rejoin' ? 3 : ($loop ? 6 : ($mode === 'count' || 
             $activate($c);
             echo "activated\n";
         }
-        $addrs  = $dead ?: ['127.0.0.3', '127.0.0.2'];
+        $addrs  = $dead ?: ($mode === 'byname' ? ['127.0.0.3'] : ['127.0.0.3', '127.0.0.2']);
         $to     = $u16($loop ? '127.0.0.2' : $addrs[0]);         // (a loop: straight to the computer that answers)
         $addrs  = pack('V', count($addrs)) . implode('', array_map(static fn(string $a): string => pack('V', strlen($u16($a))) . $u16($a), $addrs));
         $tcert  = $u16(base64_encode(pack('VVV', 1, 1, 4) . 'xxxx' . pack('VVV', 32, 1, strlen($der)) . $der));
         $fields = '';
-        $named  = $mode === 'fqdn' ? [$u16('rdsh2.empresa.test')] : [];
+        $named  = in_array($mode, ['fqdn', 'byname'], true) ? [$u16('rdsh2.empresa.test')] : [];
         foreach ($rdstls ? [$to, $u16('ana'), $pk, $guid, $tcert, $addrs] : [$to, $u16('ana'), $u16('Galleta-1'), ...$named, $tcert, $addrs] as $f) {
             $fields .= pack('V', strlen($f)) . $f;
         }

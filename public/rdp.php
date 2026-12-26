@@ -705,7 +705,7 @@ $gwOpen = $gw === null ? null : static function (string $target, int $port) use 
     return new Gateway($gw[0], $ip, $gw[1], $gwLogin, $gwDomain, $gwPassword, $target, $port, Client::NAME,
         static fn(string $fp, string $sha1 = '') => $pinFor($gw[0], $fp, null, true, $sha1), $consent);
 };
-$redirect = null;                             // a connection broker's redirection being followed: [info, host, ip, the others, TLS scope]
+$redirect = null;                             // a connection broker's redirection being followed: [info, host, ip, the others, TLS scope, addresses tried]
 $build = static function () use (&$client, &$dvc, &$rail, &$clip, &$snd, &$drive, &$size, &$redirect, &$localDir, &$watched, &$sharing, $sess, $tr, $conn, $ip, $gw, $gwOpen, $login, $domain, $password, $perf, $app, $in, $emit, $sid, $user, $scale): void {
     [$w, $h, $mons] = $size;
     $has      = static fn(string $k): bool => in_array($k, $sharing, true);
@@ -862,51 +862,48 @@ try {
         }
         return Connections::targetKey($peer) !== Connections::targetKey($conn) && Connections::targetLimit($peer) > 0;
     };
-    $follow = static function (Redirection $r, bool $late = false) use (&$redirect, $conn, $gw, $ip, $login, $audit, $stricter): void {
-        $late && Access::forget();            // (maybe hours after the session started: its names looked up again)
-        $targets = Client::redirectTargets($r->info, $gw !== null);
-        if ($targets === []) {
-            $to = [[$redirect[1] ?? $conn['host'], $redirect[2] ?? ($gw !== null ? '' : $ip), $redirect[4] ?? '']];   // (the same computer)
-        } elseif ($gw !== null) {
-            $to = array_map(static fn(string $t): array => [$t, '', ''], $targets);
-        } else {
-            $to = [];
-            foreach ($targets as $t) {
-                Transport::tick();           // (each name looked up may take seconds: see $connectTo)
-                if (($a = Access::resolveTarget($t)) !== null && !in_array($a, array_column($to, 1), true)) {
-                    $to[] = [$t, $a, ''];
-                }
-            }
-            if ($to === []) {
-                Audit::log('rdp_denied', $audit + ['host' => $targets[0], 'reason' => 'target_not_allowed', 'redirected' => true], null, false);
-                throw new ProtocolException($targets[0], 'target_denied');
+    // the next of the computers a broker names ($left, taken out of it) that is an allowed target and not a stricter one:
+    // [its name, the address connected to, how its TLS is told apart], null when none is left; $why: what the last refused
+    // was. Each name looked up only here, once those before it did not answer (before, all of them before the first was tried:
+    // with its addresses there, a session waited a minute or more for a DNS that does not answer the computer's name)
+    $nextOf = static function (array $info, array &$left, array $tried, string &$why = '') use ($gw, $stricter): ?array {
+        $fqdn = (string)($info['fqdn'] ?? '');
+        $fqdn = strlen($fqdn) <= 253 && preg_match('/^[A-Za-z0-9](?:[A-Za-z0-9.-]*[A-Za-z0-9])?$/D', $fqdn) ? $fqdn : '';
+        while (($t = array_shift($left)) !== null) {
+            Transport::tick();               // (a name looked up may take seconds: see $connectTo)
+            $a = $gw !== null ? '' : Access::resolveTarget($t);
+            if ($a === null || ($a !== '' && in_array($a, array_map('strtolower', $tried), true))) {
+                continue;
             }
             // its addresses named by the computer's name the broker gave too (TargetFQDN): that name for Kerberos, TLS and the
             // certificate's pin, the address checked connected to (before, Kerberos found no realm for an address: NTLM,
             // which a domain that turns NTLM off refuses). How TLS went there is remembered for that name at that address
             // only (third: see Client::connect; before, any server could name itself so, and what it did was remembered for
             // the computer of that name, for every user)
-            $fqdn = (string)($r->info['fqdn'] ?? '');
-            if ($fqdn !== '' && strlen($fqdn) <= 253 && preg_match('/^[A-Za-z0-9](?:[A-Za-z0-9.-]*[A-Za-z0-9])?$/D', $fqdn)) {
-                foreach ($to as $i => [$t]) {
-                    if (filter_var($t, FILTER_VALIDATE_IP) !== false) {
-                        $to[$i] = [$fqdn, $t, '@' . strtolower($t)];
-                    }
-                }
+            $to = $a !== '' && $fqdn !== '' && filter_var($t, FILTER_VALIDATE_IP) !== false ? [$fqdn, $t, '@' . strtolower($t)] : [$t, $a, ''];
+            // (by its name, and by the address connected to)
+            if (!$stricter($to[0]) && ($a === '' || !$stricter($to[1]))) {
+                return $to;
             }
+            $why = 'redirect_stricter';
         }
-        if ($targets !== []) {
-            // (each one by its name, and by the address connected to)
-            $to = array_values(array_filter($to, static fn(array $e): bool => !$stricter($e[0]) && ($e[1] === '' || !$stricter($e[1]))));
-            if ($to === []) {
-                Audit::log('rdp_denied', $audit + ['host' => $targets[0], 'reason' => 'redirect_stricter', 'redirected' => true] + ($late ? ['late' => true] : []), null, false);
-                throw new ProtocolException($targets[0], 'target_denied');
-            }
+        return null;
+    };
+    $follow = static function (Redirection $r, bool $late = false) use (&$redirect, $conn, $gw, $ip, $login, $audit, $nextOf): void {
+        $late && Access::forget();            // (maybe hours after the session started: its names looked up again)
+        $left = $targets = Client::redirectTargets($r->info, $gw !== null);
+        $why  = 'target_not_allowed';
+        $to   = $targets === [] ? [$redirect[1] ?? $conn['host'], $redirect[2] ?? ($gw !== null ? '' : $ip), $redirect[4] ?? '']   // (the same computer)
+            : $nextOf($r->info, $left, [], $why);
+        if ($to === null) {
+            Audit::log('rdp_denied', $audit + ['host' => $targets[0], 'reason' => $why, 'redirected' => true]
+                + ($late && $why === 'redirect_stricter' ? ['late' => true] : []), null, false);
+            throw new ProtocolException($targets[0], 'target_denied');
         }
-        Audit::log('rdp_redirect', $audit + ['to' => $to[0][0], 'target_ip' => $to[0][1] !== '' ? $to[0][1] : null, 'session' => $r->info['session'],
+        Audit::log('rdp_redirect', $audit + ['to' => $to[0], 'target_ip' => $to[1] !== '' ? $to[1] : null, 'session' => $r->info['session'],
             'routing_token' => $targets === [] && $r->info['lb'] !== null, 'user_changed' => ($r->info['user'] ?? '') !== '' && strcasecmp($r->info['user'], $login) !== 0]
             + ($late ? ['late' => true] : []), null, true);
-        $redirect = [$r->info, $to[0][0], $to[0][1], array_slice($to, 1), $to[0][2]];
+        $redirect = [$r->info, $to[0], $to[1], $left, $to[2], [$to[1]]];
     };
     // the bytes of a connection that ends, added once (then zeroed: the end adds what the last one has; before, a redirection
     // refused added its connection's twice)
@@ -919,7 +916,7 @@ try {
     };
     // connected, following a broker's redirections (at most 3 in a row), and once more with a computer that gets less, or
     // more, than what was offered to it (see $verify); the bytes of each connection counted
-    $connectTo = static function (callable $verify) use (&$client, &$redirect, &$drive, $build, $follow, $audit, $tally): void {
+    $connectTo = static function (callable $verify) use (&$client, &$redirect, &$drive, $build, $follow, $nextOf, $audit, $tally): void {
         // what a computer opened of the shared folder before it sent the client on: closed and audited, as once connected
         $left = static function () use (&$drive): void {
             $drive?->closeAll();
@@ -946,7 +943,8 @@ try {
             } catch (ProtocolException $e) {
                 // a broker's computer that cannot be reached (or that the gateway does not reach): the next one it named
                 $next = $e->key !== 'sharing';
-                if ($next ? ($redirect[3] ?? []) === [] || !in_array($e->key, ['unreachable', 'gateway_denied'], true) : $again++ > 3) {
+                $to   = in_array($e->key, ['unreachable', 'gateway_denied'], true) && $redirect !== null ? $nextOf($redirect[0], $redirect[3], $redirect[5]) : null;
+                if ($next ? $to === null : $again++ > 3) {
                     throw $next ? $e : new ProtocolException('Another computer answers each time', 'protocol');   // (one each hop)
                 }
                 if (isset($client->t)) {
@@ -955,9 +953,8 @@ try {
                 }
                 $left();
                 if ($next) {
-                    [$to, $toIp, $toScope] = array_shift($redirect[3]);
-                    Audit::log('rdp_redirect', $audit + ['to' => $to, 'target_ip' => $toIp !== '' ? $toIp : null, 'instead_of' => $redirect[1], 'reason' => $e->key], null, true);
-                    $redirect = [$redirect[0], $to, $toIp, $redirect[3], $toScope];
+                    Audit::log('rdp_redirect', $audit + ['to' => $to[0], 'target_ip' => $to[1] !== '' ? $to[1] : null, 'instead_of' => $redirect[1], 'reason' => $e->key], null, true);
+                    $redirect = [$redirect[0], $to[0], $to[1], $redirect[3], $to[2], [...$redirect[5], $to[1]]];
                 }
                 $build();
             }

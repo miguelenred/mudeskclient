@@ -101,10 +101,15 @@ final class Auth
         return is_string($v) && preg_match('/^[A-Za-z0-9,-]{22,256}$/D', $v) ? $v : '';
     }
 
-    /** Whether the request brings a PHP session's cookie (one sessionId() takes, valid or not): signed out, none. */
+    /**
+     * Whether the request brings the cookie of a PHP session that is there (one sessionId() takes): signed out, none. Before,
+     * one of a session no longer there counted too: a request sent just before signing in, signing out or changing the password
+     * (each ends the session's id) that arrived after it was refused, but opened a new session, whose cookie took the place of
+     * the right one: the page signed out, or its sign-in screen taking no sign-in until it was loaded again.
+     */
     public static function hasCookie(): bool
     {
-        return isset($_COOKIE[self::cookie(self::SESSION_COOKIE)]) || (!Http::isHttps() && isset($_COOKIE[self::SESSION_COOKIE]));
+        return self::sessionExists(self::sessionId($_COOKIE));
     }
 
     /**

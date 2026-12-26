@@ -3399,12 +3399,16 @@ $ckSidOf = static fn(array $c, ?bool $https = null): string => MuDesk\Auth::sess
 $ckHostSeen[] = [$ckSidOf([MuDesk\Auth::cookie('MUDESKSID') => $ckSid]), $ckSidOf([MuDesk\Auth::cookie('MUDESKSID', false) => $ckSid]), $ckSidOf(['MUDESKSID' => $ckSid]),
     $ckSidOf([MuDesk\Auth::cookie('MUDESKSID', false) => $ckSid], false), $ckSidOf(['MUDESKSID' => $ckSid], false), $ckSidOf([MuDesk\Auth::cookie('MUDESKSID') => '../../x'])];
 $_COOKIE = [MuDesk\Auth::cookie('MUDESKSID', false) => $ckSid, 'MUDESKSID' => $ckSid];
+$ckFile = MuDesk\Config::dir('sessions') . '/sess_' . $ckSid;
+file_put_contents($ckFile, '');
 $ckHostSeen[] = MuDesk\Auth::hasCookie();
 unset($_SERVER['HTTPS']);
 $ckHostSeen[] = MuDesk\Auth::hasCookie();
+unlink($ckFile);                                                       // (signed out: its session is no longer there)
+$ckHostSeen[] = MuDesk\Auth::hasCookie();
 $_COOKIE = [$ckName => $dev('k00')];                                   // (this browser again, as the checks below want it)
-check('cookies: over HTTPS named "__Host-..."; a known browser\'s of the name before moved; a session\'s without the prefix never taken there',
-    $ckHostSeen, [true, ['k00' => true], [true, false], [$ckSid, '', '', $ckSid, $ckSid, ''], false, true]);
+check('cookies: over HTTPS named "__Host-..."; a known browser\'s of the name before moved; a session\'s without the prefix never taken there, nor one whose session is gone',
+    $ckHostSeen, [true, ['k00' => true], [true, false], [$ckSid, '', '', $ckSid, $ckSid, ''], false, true, false]);
 // new web sessions: at most 1000 an hour from one address (an IPv6 one by its /64), refused then without writing; another
 // hour's do not count; this machine's never (a proxy on it not declared gives every client its address). Before, each request
 // without a session made a file, without limit: enough of them filled the disk or the hosting's file quota

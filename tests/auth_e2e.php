@@ -124,7 +124,8 @@ check('guided setup: the server\'s checks only with the code, every one, each ok
 check('guided setup: a request of a second, with when the server began and ended it', $waitCode === 200 && ($wait['end'] ?? 0) - ($wait['start'] ?? 0) >= 0.99 && $waitT >= 0.99,
     sprintf('%d, %.3f s on the server, %.3f s here', $waitCode, ($wait['end'] ?? 0) - ($wait['start'] ?? 0), $waitT));
 [$streamCode, , $streamT, $streamBody] = $admin->api('setup.stream', ['setup_code' => $code, 'seconds' => 2]);
-check('guided setup: a long request, a line a second', $streamCode === 200 && preg_split('/\s+/', trim($streamBody)) === ['1', '2'] && $streamT >= 1.9);
+check('guided setup: a long request, a line a second', $streamCode === 200 && preg_split('/\s+/', trim($streamBody)) === ['1', '2'] && $streamT >= 1.9,
+    sprintf('%d, %.3f s, %s', $streamCode, $streamT, json_encode(trim($streamBody))));
 [, $rdpBad] = $admin->api('setup.rdp', ['setup_code' => $code, 'host' => 'no valid name!', 'port' => 3389]);
 check('guided setup: a remote computer with a name that is none: said', ($rdpBad['ok'] ?? null) === false && ($rdpBad['problem'] ?? '') === 'address');
 
@@ -206,9 +207,28 @@ check('the failures of an address are kept after a sign-in from it', $c1 === 200
 // per-user lock: an attacker spreading over IPs cannot lock the owner out of a browser he already used
 @unlink("$data/ratelimit.json");
 $known = new Browser('10.5.0.1');
+// a request on its way while $do changes the session of browser $b (the profile's list, another tab's): it arrives after, with
+// the cookies of before. Refused, and it leaves $b its session: before, its answer brought a new one's cookie, which took the
+// place of the one just given (signed out at once after signing in, or no sign-in taken any more by the screen that asks for it)
+$overtaken = static function (Browser $b, callable $do): int {
+    $late = clone $b;
+    $had  = $late->cookies;
+    $do();
+    [$c] = $late->api('profile.activity');
+    $b->cookies = array_merge($b->cookies, array_diff_assoc($late->cookies, $had));   // (a browser has one of each name: the last that came)
+    return $c;
+};
 $known->api('state');
-[$c] = $known->api('login', ['username' => 'admin', 'password' => $pass]);
+$cLate = $overtaken($known, static function () use ($known, $pass, &$c): void { [$c] = $known->api('login', ['username' => 'admin', 'password' => $pass]); });
 check('owner logs in (browser becomes known)', $c === 200);
+[$cOn] = $known->api('conns.list');
+check('a request that arrives after its sign-in is refused, and the session goes on', [$cLate, $cOn] === [403, 200], "$cLate $cOn");
+$known = new Browser('10.5.0.1');                                      // (another: nothing of the check above left in it)
+$known->api('state');
+$known->api('login', ['username' => 'admin', 'password' => $pass]);
+$cLate = $overtaken($known, static function () use ($known): void { $known->api('logout'); $known->api('state'); });
+[$cOn] = $known->api('login', ['username' => 'admin', 'password' => $pass]);
+check('a request that arrives after its sign-out is refused, and the sign-in screen goes on', [$cLate, $cOn] === [403, 200], "$cLate $cOn");
 $known->api('logout');
 for ($i = 0; $i < 5; $i++) {
     $a = new Browser('10.6.0.' . ($i + 1));
@@ -245,10 +265,10 @@ $s2->api('state');
 [$c] = $s2->api('login', ['username' => 'admin', 'password' => $pass]);
 check('second session of the owner', $c === 200);
 $new = 'Monte-Azul-' . bin2hex(random_bytes(4)) . '?';
-[$c] = $s1->api('profile.password', ['old' => $pass, 'new' => $new]);
+$cLate = $overtaken($s1, static function () use ($s1, $pass, $new, &$c): void { [$c] = $s1->api('profile.password', ['old' => $pass, 'new' => $new]); });
 check('password changed', $c === 200);
 [$c] = $s1->api('conns.list');
-check('the session that changed it stays open', $c === 200);
+check('the session that changed it stays open, also with a request of before arriving after', [$cLate, $c] === [403, 200], "$cLate $c");
 [$c] = $s2->api('conns.list');
 check('the other session is closed', $c === 401);
 
@@ -267,6 +287,36 @@ check('over HTTPS the cookies are "__Host-" ones; without the prefix the session
     implode(',', $names) . " HTTP $c");
 [$c] = $s1->api('conns.list');
 check('...and the session itself goes on', $c === 200, "HTTP $c");
+
+// a cookie of a session that is not there (made up, 300 characters, a list; with the names of before the prefix; two at once,
+// the live one without it) opens none, whatever is asked for but "state": refused and written down, no cookie given, no
+// session file made, nothing counted among its address's new sessions
+$sidName = (string)current(preg_grep('/^__Host-MUDESKSID_/', $names));
+$bare    = substr($sidName, strlen('__Host-'));
+$dead    = bin2hex(random_bytes(16));
+$jars    = ['made up' => [$sidName => $dead], '300 characters' => [$sidName => str_repeat('a', 300)], 'a list' => [$sidName . '[]' => $dead], 'a path' => [$sidName => '../../config'],
+    'no prefix' => [$bare => $dead], 'no mark' => ['MUDESKSID' => $dead], 'two' => [$bare => $s1->cookies[$sidName], $sidName => $dead]];
+$files   = static fn(): array => array_diff((array)scandir("$data/sessions"), ['.', '..']);
+$bad     = [];
+@unlink("$data/sessionlimit.json");
+foreach ($jars as $what => $jar) {
+    $x = new Browser('10.15.0.1');
+    [$x->csrf, $had] = [$s1->csrf, $files()];
+    foreach ($what === 'made up' ? ['conns.list', 'login', 'passkey.begin', 'session.left', 'logout'] : ['login'] as $action) {
+        $x->cookies = $jar;
+        [$c, $j]    = $x->api($action, ['username' => 'admin', 'password' => $new]);
+        [$c, $j['error'] ?? '', $x->cookies] === [403, 'csrf', $jar] || $bad[] = "$what $action $c";
+    }
+    foreach ($what === 'made up' ? ['rdp.php?a=stream', 'files.php?a=list', 'backup.php?a=upload&id=x&o=0'] : ['rdp.php?a=stream'] as $path) {
+        [$c, $j] = $x->raw($path, '{}');
+        [$c, $j['error'] ?? ''] === [401, 'auth'] || $bad[] = "$what $path $c";
+    }
+    $files() === $had || $bad[] = "$what: a session made";
+}
+$counted = is_file("$data/sessionlimit.json");
+[$c]     = $x->api('state');
+check('a session\'s cookie of none that is there: refused everywhere, no session made nor counted; "state" gives one',
+    [$bad, $counted, $c, count(array_diff_assoc($x->cookies, $jar))] === [[], false, 200, 1], implode(', ', array_slice($bad, 0, 5)) . " $c");
 
 // new sessions from one address: at most 1000 an hour (before, each request without one made a session file, without limit:
 // enough of them filled the disk or the hosting's file quota); a browser with its session goes on from it
@@ -297,6 +347,8 @@ $reasons = array_count_values(array_map(static fn($r) => $r['reason'] ?? '', $fi
 foreach (['unknown_user', 'bad_password', 'locked_ip', 'locked_user', 'locked_global'] as $r) {
     check("audit: login failure '$r' recorded", isset($reasons[$r]), json_encode($reasons));
 }
+$refused = array_map(static fn($r) => ($r['action'] ?? '') . ' ' . ($r['error'] ?? ''), $find(['ip' => '10.15.0.1', 'event' => 'request_failed']));
+check('audit: a session\'s cookie of none that is there, refused by the page\'s requests and by a session\'s', !array_diff(['/api.php csrf', '/rdp.php?a=stream auth'], $refused), implode(', ', array_unique($refused)));
 $all = $find(['ok' => '0']);
 check('audit: failed filter only returns failures', $all !== [] && array_filter($all, static fn($r) => $r['ok'] !== false) === []);
 $closed = array_column($find(['event' => 'session_closed']), 'reason');

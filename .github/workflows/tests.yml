@@ -289,6 +289,13 @@ jobs:
             bash /src/deploy/lxc/install.sh --from /src --hostname ci.test
             for i in $(seq 1 20); do test "$(ws)" = 101 && break; sleep 1; done
             test "$(ws)" = 101'
+      # (Apache once did not start again after its configuration was found right, and the log did not say why)
+      - name: What Apache and the service said, and who has the ports, when something above failed
+        if: failure()
+        run: |
+          sudo journalctl -u apache2 -u mudesk-ws --no-pager -n 80
+          sudo tail -n 20 /var/log/apache2/error.log || true
+          sudo ss -ltnp
 
   nginx:
     # the manual's rules (the first nginx block of docs/HOSTING.md and the one of docs/WEBSOCKET.md), the whole project under /mudesk/

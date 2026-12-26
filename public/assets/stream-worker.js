@@ -399,16 +399,34 @@ function unread() {
   return r;
 }
 
-/** The answer's stream, read when read() asks, and on by itself while ahead(true), until hold.cut waits. */
+/**
+ * The answer's stream, read when read() asks, and on by itself while ahead(true), until hold.cut waits. What came so is read
+ * first, and meanwhile a byte is taken for each four read (spare, by what they take: see unread): what waits only gets less,
+ * and the web server never has an answer nobody takes, which it ends (PHP's own in 10 s, others in about a minute). Before,
+ * nothing was taken until all of it was drawn: 470 MB took 50 s, and the session was cut.
+ */
 function httpReader(body) {
   const r = unread();
-  let on = false, asked = null, going = null;
-  const next = () => (asked ??= body.read().catch((error) => ({ error, done: true })).then((x) => { asked = null; r.give(x); return x; }));
+  let on = false, asked = null, going = null, spare = 0;
+  const next = () => (asked ??= body.read().catch((error) => ({ error, done: true })).then((x) => {
+    const held = r.held;
+    asked = null;
+    r.give(x);
+    spare -= x.done ? Infinity : r.held - held;
+    return x;
+  }));
   return {
-    read() { if (!r.held) next(); return r.read(); },
+    read() {
+      const held = r.held;
+      if (!held) { spare = 0; next(); return r.read(); }
+      const x = r.read();
+      spare += (held - r.held) / 4;
+      if (spare > 0 && r.held) next();
+      return x;
+    },
     ahead(yes) {
       on = yes;
-      if (on) going ??= (async () => { while (on && r.held <= hold.cut && !(await next()).done); })().then(() => { going = null; });
+      if (on) going ??= (async () => { while (on && r.held <= hold.cut && !(await next()).done); })().then(() => { going = null; spare = 0; });
     },
   };
 }

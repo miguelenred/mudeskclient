@@ -695,6 +695,62 @@ const leftHeld = (ev) => ev.filter((e) => e === 'mouse:9000').length > ev.filter
       JSON.stringify({ times, ptr: ptr && [ptr.pal.length, ptr.ms], logs: got.filter((m) => m.t === 'log') }));
   }
 
+  const tile = (() => {                                  // (an update of a 64 x 64 bitmap of one colour, 200 times)
+    const one = Uint8Array.from([0, 0, 0, 0, 63, 0, 63, 0, 64, 0, 64, 0, 16, 0, 1, 4, 5, 0, 0xf3, 0, 16, 1, 0]), u = new Uint8Array(5 + 5 + 200 * one.length);
+    u[0] = 1; new DataView(u.buffer).setUint32(1, u.length - 5, true); u[5] = 1; new DataView(u.buffer).setUint16(8, 200, true);
+    for (let i = 0; i < 200; i++) u.set(one, 10 + i * one.length);
+    return u;
+  })();
+  const size6 = new Uint8Array(10); size6.set([2, 5, 0, 0, 0, 128, 7, 56, 4, 16]);
+  // a page held (it answers no mark), over HTTP, and a server that never stops: the answer is read on, up to 128 MB. Drawing
+  // again, what waited goes first and the answer is taken meanwhile, one byte for each four: never nobody at it (before, none
+  // until all of it was drawn, and the web server ended the session), and what waits only gets less, in pieces of 20 bytes
+  // too; held again halfway, up to 128 MB again and no more. (The same piece given again and again: none of it really held)
+  const held9 = async (len, most, again = 0) => {
+    const piece = new Uint8Array(len), first = [size6, ...Array(100).fill(tile)], tc = testClock(), out = [];
+    piece[0] = 4; new DataView(piece.buffer).setUint32(1, len - 5, true);
+    let took = 0, drew = 0, mark = 0, answers = false, alone = 0, longest = 0, peak = 0, ended = null;
+    globalThis.fetch = async () => ({ ok: true, body: { getReader: () => ({ read: async () => {
+      if (first.length) return { value: first.shift(), done: false };
+      if (took === most) { await new Promise((r) => { ended = r; }); return { done: true }; }
+      alone = 0;
+      if (++took === again) first.push(...Array(100).fill(tile));
+      peak = Math.max(peak, took - drew);
+      return { value: piece, done: false };
+    } }) } });
+    const answer = () => globalThis.onmessage({ data: { cmd: 'mark', at: mark } });
+    globalThis.postMessage = (m) => {
+      if (m.t === 'frame' && m.type === 4) {
+        drew++;
+        if (took - drew > 1) longest = Math.max(longest, ++alone);
+        if (drew === again - 1) answers = false;         // (held again here, with the bitmaps after it)
+      }
+      for (const op of m.ops || []) if (op.op === 'mark') { mark = op.at; if (answers) queueMicrotask(answer); }
+    };
+    const session = globalThis.onmessage({ data: { url: 'https://gateway.test/rdp.php?a=stream', headers: {}, body: '' } });
+    for (let i = 0; i < (again ? 2 : 1); i++) {
+      await tc.advance(4900);
+      const before = took;
+      await tc.advance(200);
+      out.push(before, took - drew);                     // taken before 5 s of it, and what waits then
+      alone = longest = 0;
+      answers = true;
+      answer();
+    }
+    while (!ended) await tc.advance(0);
+    out.push(longest, peak, took - drew);                // drawn in a row with nobody at the answer, the most that waited, what is left
+    ended();
+    await session;
+    tc.restore();
+    globalThis.onmessage({ data: { cmd: 'stop' } });
+    globalThis.postMessage = (m) => posted.push(m);
+    return out;
+  };
+  const late9 = { big: await held9(1 << 20, 300), small: await held9(20, 400000), again: await held9(1 << 20, 400, 100) };
+  check('worker: a page held over HTTP that draws again: what waited first, the answer taken meanwhile, a byte for each four; held again halfway, up to 128 MB again',
+    JSON.stringify([late9.big, late9.again]) === '[[0,128,4,129,0],[0,128,154,128,4,129,0]]' && late9.small[0] === 0 && Math.abs(late9.small[1] - 251700) < 50
+      && late9.small[2] <= 4 && late9.small[3] - late9.small[1] < 50 && late9.small[4] === 0, JSON.stringify(late9));   // (of 532 bytes each, what the bitmaps take besides)
+
   // the WebSocket service, when the page found it: the session's request as its first message ({csrf, body}), the frames
   // from its binary messages as over HTTP, the input and the token sent on it, the end as over HTTP; a refusal before the
   // frames (a text message) ends the session with it; a service that does not open: HTTP at once
@@ -784,13 +840,7 @@ const leftHeld = (ev) => ev.filter((e) => e === 'mouse:9000').length > ev.filter
   posted.length = 0;
   const w6 = wsStart();
   await tick(); await tick();
-  const s6 = sockets.at(-1), tile = (() => {             // (an update of a 64 x 64 bitmap of one colour, 200 times)
-    const one = Uint8Array.from([0, 0, 0, 0, 63, 0, 63, 0, 64, 0, 64, 0, 16, 0, 1, 4, 5, 0, 0xf3, 0, 16, 1, 0]), u = new Uint8Array(5 + 5 + 200 * one.length);
-    u[0] = 1; new DataView(u.buffer).setUint32(1, u.length - 5, true); u[5] = 1; new DataView(u.buffer).setUint16(8, 200, true);
-    for (let i = 0; i < 200; i++) u.set(one, 10 + i * one.length);
-    return u;
-  })();
-  const size6 = new Uint8Array(10); size6.set([2, 5, 0, 0, 0, 128, 7, 56, 4, 16]);
+  const s6 = sockets.at(-1);
   s6.onmessage({ data: size6.buffer });
   for (let i = 0; i < 200; i++) s6.onmessage({ data: tile.slice().buffer });
   await tick();

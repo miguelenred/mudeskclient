@@ -53,4 +53,12 @@ export const ev = {
   sync: (flags) => new Uint8Array([0x60 | flags]),
   mouse: (flags, x, y) => new Uint8Array([0x20, flags & 0xff, flags >> 8, x & 0xff, x >> 8, y & 0xff, y >> 8]),
   mouseX: (flags, x, y) => new Uint8Array([0x40, flags & 0xff, flags >> 8, x & 0xff, x >> 8, y & 0xff, y >> 8]),
+  size: (e, o = 0) => [2, 7, 7, 1, 3][e[o] >> 5],        // the bytes of the event of e at o
+  // the key or mouse button that event presses or lets go: its number twice, and one more when let go; -1 for any other event
+  press: (e, o = 0) => {
+    const k = e[o] >> 5;
+    if (k === 0) return ((e[o] & 0x1e) << 7 | e[o + 1]) << 1 | (e[o] & 1);
+    const b = k > 2 ? 0 : k === 1 ? e[o + 2] & 0x70 : e[o + 1] & 3;
+    return b ? (k << 16 | b) << 1 | (e[o + 2] & 0x80 ? 0 : 1) : -1;
+  },
 };

@@ -3611,6 +3611,51 @@ const cutWatch = (s) => {
       && afterEnd === 1 && JSON.stringify(guest) === '[2,1]',
     JSON.stringify({ waited, again, oneAtATime, order, backTo4, gaveUp, tries, afterEnd, guest }));
 }
+{ // a key or a mouse button let go in a request that comes over 0.5 s after a later one (the gateway went on without it), or
+  // that never gets there, let go again (before, 1.5.0 too, it stayed pressed on the remote computer: the Windows key, and the
+  // next L locked it); not one in time, nor one only slow, nor one pressed again since or in that same request; and 5 times
+  // more at most when none gets there
+  const fetch0 = globalThis.fetch, posts = [], pend = [], hex = (x) => [...x].map((b) => b.toString(16).padStart(2, '0')).join('');
+  let answer = () => 204;
+  globalThis.fetch = (url, o) => {
+    posts.push(hex(o.body.slice(4)));
+    const a = answer(posts.at(-1));
+    return a === 'hold' ? new Promise((r) => pend.push(() => r({ ok: true, status: 204 }))) : Promise.resolve({ ok: a < 300, status: a });
+  };
+  const clock = testClock({ now: true }), advance = (ms) => clock.advance(ms);
+  const { s, canvas: c, keyboard: k } = await session();
+  tap(k, 'KeyR'); await advance(0);                      // (the first one brings the locks' state too)
+  const winUp = '0101035b', from = async (f) => { await advance(6000); const n = posts.length; await f(); await advance(20); while (pend.length) { pend.splice(0).forEach((x) => x()); await advance(0); } answer = () => 204; await advance(3000); return posts.slice(n).join(' '); };
+  // its request held for ms, a later key's (KeyR) there at once, unless alone
+  const held = (ms, { alone = false, then = async () => {} } = {}) => from(async () => {
+    s.key('MetaLeft', false); await advance(0);
+    answer = (m) => (m === winUp ? 'hold' : 204);
+    s.key('MetaLeft', true); await advance(0);
+    if (!alone) { tap(k, 'KeyR'); await advance(0); }
+    await advance(ms); await then();
+  });
+  const late = await held(700), inTime = await held(300), slow = await held(700, { alone: true });
+  const since = await held(700, { then: async () => { s.key('MetaLeft', false); await advance(0); } });
+  s.key('MetaLeft', true); await advance(0);
+  const lost = async (status) => from(async () => { s.key('MetaLeft', false); await advance(0); answer = (m) => (m === winUp ? status : 204); s.key('MetaLeft', true); await advance(0); });
+  const refused = await lost(403), gone = await lost(410), whole = await from(async () => { answer = () => 403; tap(k, 'KeyR'); await advance(0); });
+  const button = await from(async () => { c.fire('pointerdown', mouse(0, 1)); await advance(0); answer = (m) => (/200010.{8}$/.test(m) ? 403 : 204); c.fire('pointerup', mouse(0, 0)); await advance(0); });
+  // pressed again when it is known: a letter held (it repeats), and the mouse dragging: neither let go
+  const again = await from(async () => {
+    answer = (m) => (/0113$/.test(m) || /200010.{8}$/.test(m) ? 'hold' : 204);
+    s.key('KeyR', false); c.fire('pointerdown', mouse(0, 1)); await advance(0); s.key('KeyR', true); c.fire('pointerup', mouse(0, 0)); await advance(0);
+    tap(k, 'KeyA'); await advance(700);
+    for (let i = 0; i < 3; i++) { s.key('KeyR', false); await advance(30); }
+    c.fire('pointerdown', mouse(0, 1)); await advance(0);
+  });
+  s.stop(); clock.restore(); globalThis.fetch = fetch0;
+  const tapR = '010200130113', win = '0101025b', kept = again.split(' 0102001e011e ')[1];   // (what went after the A)
+  check('a key or a button let go in a request that comes too late, or never, let go again; not one in time, only slow, pressed again since or in that request',
+    late === [win, winUp, tapR, winUp].join(' ') && inTime === [win, winUp, tapR].join(' ') && slow === [win, winUp].join(' ') && since === [win, winUp, tapR, win].join(' ')
+      && refused === [win, ...Array(6).fill(winUp)].join(' ') && gone === [win, winUp].join(' ') && whole === tapR && /^\S+90\S{8}( \S*200010\S{8}){6}$/.test(button)
+      && /^(01010013 ){3}\S*200090\S{8}$/.test(kept),
+    JSON.stringify({ late, inTime, slow, since, refused, gone, whole, button, again }));
+}
 
 // ------------------------------------------------------------ keys and buttons held, a paste, the end of a session
 

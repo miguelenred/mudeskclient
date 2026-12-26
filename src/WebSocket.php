@@ -487,21 +487,24 @@ final class WebSocket
      * @param int $frames frames read at most (the rest left in $buf for the next call)
      * @param bool $toText none read past the first text message (a page's request: what follows it is its session's own); and
      *        no copy of what it says left behind (see Secret::wipe)
+     * @param ?bool $more set: whether it stopped there with bytes left to read now (not a frame still to come whole)
      * @return list<array{0:int,1:string}>
      */
-    public static function read(string &$buf, ?array &$frag, int $max = self::MAX_MESSAGE, int $frames = PHP_INT_MAX, bool $toText = false): array
+    public static function read(string &$buf, ?array &$frag, int $max = self::MAX_MESSAGE, int $frames = PHP_INT_MAX, bool $toText = false, ?bool &$more = null): array
     {
         // (walked with an offset, the buffer cut once at the end: before, what was left of it was copied after every frame,
         // and a megabyte of empty frames took seconds)
-        $out = [];
-        $len = strlen($buf);
+        $out  = [];
+        $len  = strlen($buf);
+        $more = $len >= 2;
         try {
-            for ($at = 0, $n = 0; $len - $at >= 2 && $n++ < $frames;) {
+            for ($at = 0, $n = 0; $more && $n++ < $frames;) {
                 $at = self::frameAt($buf, $at, $len, $frag, $max, $out, $toText);
                 if ($at < 0) {
-                    $at = -$at - 1;                           // (the rest of the frame still to come)
+                    [$at, $more] = [-$at - 1, false];         // (the rest of the frame still to come)
                     break;
                 }
+                $more = $len - $at >= 2;
                 if ($toText && $out !== [] && $out[array_key_last($out)][0] === self::TEXT) {
                     break;
                 }

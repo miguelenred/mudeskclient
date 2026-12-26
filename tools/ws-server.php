@@ -805,8 +805,8 @@ function gatewayFrames(array &$c, int $now): void
     try {
         global $busy;
         $had    = $c['proc'] === null ? strlen($c['buf']) : 0;
-        $frames = WebSocket::read($c['buf'], $c['frag'], $c['proc'] === null ? \MuDesk\RdGateway::PRE_MAX : RDG_MESSAGE_MAX, FRAMES_TURN);
-        strlen($c['buf']) >= 2 && count($frames) >= FRAMES_TURN && $busy = true;
+        $frames = WebSocket::read($c['buf'], $c['frag'], $c['proc'] === null ? \MuDesk\RdGateway::PRE_MAX : RDG_MESSAGE_MAX, FRAMES_TURN, false, $c['imore']);
+        $c['imore'] && $busy = true;
         // before its tunnel, RDG_PRE_FRAMES at most (and its socket not read past 2 * PRE_MAX waiting: see the main loop).
         // Before, empty messages and pings, which add nothing toward PRE_MAX, were taken without end, and each turn copied
         // the rest of what it had sent, up to 8 MB. And all it sent before its tunnel, 2 * PRE_MAX at most: the frames of a
@@ -1658,7 +1658,9 @@ for (;;) {
         }
         if ($c['sock'] !== null) {
             // (a native client before its tunnel: no more than 2 * PRE_MAX waiting, see gatewayFrames)
-            if (($more && !$c['closing'] && strlen($c['out']) < OUT_HIGH && strlen($c['toProc']) < IN_HIGH && !waitsBack($c)
+            // (nor while frames of it wait for the next turn, see FRAMES_TURN. Before, up to IN_HIGH of them piled up here,
+            // copied at each turn: users signed in who sent empty ones without end slowed every other's session or tunnel)
+            if (($more && !$c['closing'] && !$c['imore'] && strlen($c['out']) < OUT_HIGH && strlen($c['toProc']) < IN_HIGH && !waitsBack($c)
                 && strlen($c['buf']) < ($c['proc'] === null && $c['kind'] === 'rdg' ? 2 * \MuDesk\RdGateway::PRE_MAX
                     : ($c['proc'] === null && $c['kind'] === null ? 2 * FIRST_MAX : IN_HIGH))) || $c['shut']) {
                 $r[] = $c['sock'];                    // (closing, its sending side closed: read until it ends, see below)
@@ -2004,15 +2006,15 @@ for (;;) {
                 // (its request, read already, while another request of its user's has the web session: looked at again 10 ms
                 // later, then twice as long each time, half a second at most, for the FIRST_TIME it has; the rest goes on)
                 $first  = $c['first'] !== '';
-                $frames = !$first ? WebSocket::read($c['buf'], $c['frag'], $pre ? FIRST_MAX : WebSocket::MAX_MESSAGE, FRAMES_TURN, $pre)
+                $c['imore'] = false;
+                $frames = !$first ? WebSocket::read($c['buf'], $c['frag'], $pre ? FIRST_MAX : WebSocket::MAX_MESSAGE, FRAMES_TURN, $pre, $c['imore'])
                     : (microtime(true) >= $c['firstAt'] ? [[WebSocket::TEXT, $c['first']]] : []);
                 if ($frames !== []) {
                     $c['first'] = '';                  // (no other copy of it left: see forgetRequest)
                 } elseif ($first) {
                     $again = min($again, $c['firstAt']);
                 }
-                strlen($c['buf']) >= 2 && !$first && (count($frames) >= FRAMES_TURN || ($pre && $frames !== [] && $frames[array_key_last($frames)][0] === WebSocket::TEXT))
-                    && $busy = true;
+                $c['imore'] && $busy = true;
                 if ($pre && !$first && strlen($c['buf']) < $had) {
                     // (its request as it came, its mask beside it: see forgetRequest. A part of a message never ended too)
                     Secret::wipe($raw, Secret::SAID_MAX);

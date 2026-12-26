@@ -2300,6 +2300,15 @@ $wsFrag = null;
 $wsToGot = [MuDesk\WebSocket::read($wsTo[0], $wsFrag, MuDesk\WebSocket::MAX_MESSAGE, 256, true), strlen($wsTo[0]),
     MuDesk\WebSocket::read($wsTo[1], $wsFrag, MuDesk\WebSocket::MAX_MESSAGE, 256, true), strlen($wsTo[1])];
 check('WebSocket frames: none read past a text message when asked (the rest left for the next read)', $wsToGot, [[[1, 'Hello']], 11, [[9, ''], [1, 'Hello']], 11]);
+// ... and whether it stopped with bytes left to read now: at the number of frames asked for, a message's parts counted too, or
+// past a text one; not with nothing left, nor a frame still to come whole
+$wsLeft = static function (string $buf, bool $toText = false): array {
+    $frag = $more = null;
+    return [count(MuDesk\WebSocket::read($buf, $frag, 1000, 3, $toText, $more)), strlen($buf), $more];
+};
+check('WebSocket frames: whether it stopped with some left to read now', [$wsLeft(str_repeat("\x82\x80\x01\x02\x03\x04", 4)), $wsLeft(str_repeat("\x82\x80\x01\x02\x03\x04", 3)),
+    $wsLeft("\x02\x80\x01\x02\x03\x04" . str_repeat("\x00\x80\x01\x02\x03\x04", 3)), $wsLeft("\x82\x80\x01\x02\x03\x04\x82\x80\x01"), $wsLeft($wsHello . $wsHello, true), $wsLeft($wsHello, true), $wsLeft('')],
+    [[3, 6, true], [3, 0, false], [0, 6, true], [1, 3, false], [1, 11, true], [1, 0, false], [0, 0, false]]);
 // a client's close answered with its code, none for none; a payload of one byte, a code no client sends (1005, 1006, 1015,
 // unassigned ones) with 1002; a reason that is no UTF-8 with 1007, never sent back (before, its first two bytes went back)
 check('WebSocket frames: a client\'s close answered with its code if it may send it (RFC 6455 7.4), 1002 if not, 1007 for a reason that is no UTF-8',
@@ -10444,6 +10453,30 @@ fclose($gcf->s);
 $wsEnd($gcP, $gcPipes);
 check('gateway through the WebSocket service: before its tunnel, twice PRE_MAX at most (the frames of a message never ended: closed with 1008 at once, not after its 10 s)',
     [$gcf->status, $gcSaid[0] ?? null, $gcT < 5], [101, ['ws', 8, 1008], true]);
+// ... and past its tunnel, its identifier accepted, what it sends faster than it is taken waits in its connection, not in the
+// service: 6 MB of empty frames take as long at once as a megabyte at a time (the best of 3). Before, up to IN_HIGH of them
+// waited in the service, all of it copied for each 256 taken, and every other session's answers waited for that
+[$gvP, $gvPipes, $gvPort] = $wsStart();
+$gv = $gOpen($gvPort, MuDesk\RdGateway::issue($gUser, $gConn, 'wid-gv', '198.51.100.7')['token'], '203.0.113.93');
+$gvOk = array_map($gHr, $gRead($gv, 2));
+$gvMb = str_repeat("\x82\x80\x01\x02\x03\x04", 174762);
+$gvIn = static function (int $at, int $parts) use ($gv, $gvMb, $gRead): float {   // seconds until its ping is answered, each time
+    for ($t = microtime(true); $parts > 0; $parts--) {
+        fwrite($gv->s, str_repeat($gvMb, $at) . "\x89\x80\x01\x02\x03\x04");
+        if (($gRead($gv, 1, 120)[0][1] ?? null) !== 10) {
+            return NAN;
+        }
+    }
+    return microtime(true) - $t;
+};
+$gvT = [];
+for ($i = 0; $i < 3 && ($i === 0 || $gvT[0] > 1.7 * $gvT[1]); $i++) {
+    $gvT = [min($gvT[0] ?? INF, $gvIn(6, 1)), min($gvT[1] ?? INF, $gvIn(1, 6))];
+}
+fclose($gv->s);
+$wsEnd($gvP, $gvPipes);
+check('gateway through the WebSocket service: 6 MB of empty frames past its tunnel cost it no more at once than a megabyte at a time',
+    [$gvOk, $gvT[0] < 1.7 * $gvT[1] ? true : $gvT], [['00000000', '00000000'], true]);
 
 // the older transport of two connections through the WebSocket service, as Remote Desktop Connection of Windows 7 with RDP 8,
 // 8 and 8.1 opens it with an identifier: its OUT (200 and Windows' own few bytes, then the gateway's packets as they are),

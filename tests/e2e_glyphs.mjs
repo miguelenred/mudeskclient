@@ -33,10 +33,12 @@ const result = await page.evaluate(async () => {
     else if (o.op === 'fill') { ctx.fillStyle = `rgb(${o.color & 255},${(o.color >> 8) & 255},${(o.color >> 16) & 255})`; ctx.fillRect(o.x, o.y, o.w, o.h); }
     else if (o.op === 'text') drawText(ctx, o, paths);
   });
-  // expected: white, the opaque rectangle 8,8-60,22 in blue, then each glyph's set bits in its colour inside its clip box
+  // expected: white, the opaque rectangle 8,8-60,22 in blue, then each glyph's set bits in its colour inside its clip box; the
+  // rectangle ends before its right and bottom values, as Windows Server 2003 draws it (the protocol does not say; one pixel
+  // more covers the next row's first line: see orders.js)
   const want = new Uint32Array(80 * 60).fill(0xffffffff);
   const put = (x, y, c) => { if (x >= 0 && y >= 0 && x < 80 && y < 60) want[y * 80 + x] = c; };
-  for (let y = 8; y <= 22; y++) for (let x = 8; x <= 60; x++) put(x, y, 0xffff0000);
+  for (let y = 8; y < 22; y++) for (let x = 8; x < 60; x++) put(x, y, 0xffff0000);
   const stamp = (key, ox, oy, c, box) => {
     const g = defs.get(key), stride = (g.w + 7) >> 3;
     for (let y = 0; y < g.h; y++) for (let x = 0; x < g.w; x++) {

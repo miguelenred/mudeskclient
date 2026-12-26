@@ -34,10 +34,14 @@ const api = (action, body = {}) => page.evaluate(async ([a, b]) => {
 // adding a passkey asks for the current password: the password field of the card that holds "Add passkey"
 const passkeyPassword = () => page.locator('.card', { has: page.locator('text=/Añadir passkey|Add passkey/') }).locator('input[type=password]').fill(pass);
 
-// first run with the setup code, then a connection with a saved RDP password
+// the guided first run (the setup code, the checks, the administrator), then a connection with a saved RDP password
 await page.goto(base + '/index.php');
 await page.waitForSelector('input[name=setup_code]');
 await page.fill('input[name=setup_code]', readFileSync(data + '/setup-code.php', 'utf8').split('\n')[1]);
+await page.click('button.primary');
+const checked = '.setup-checks ~ .row.end button.primary:enabled';
+await page.waitForSelector(checked, { timeout: 120000 });   // (a long request and requests at once are tried first)
+await page.click(checked);
 await page.fill('input[name=username]', 'admin');
 await page.fill('input[name=password]', pass);
 await page.fill('input[name=password2]', pass);
@@ -55,7 +59,7 @@ await page.click('text=/Añadir passkey|Add passkey/');
 await page.waitForSelector('.badge.on >> text=/Sin contraseña|Passwordless/', { timeout: 15000 });
 check('passkey with PRF can sign in without password', true);
 await page.click('text=/Salir|Sign out/');
-await page.waitForSelector('text=/Entrar con passkey|Sign in with a passkey/');
+await page.waitForSelector('input[name=username]');        // signed out (the profile's help names the button below too)
 
 let captured = null;
 page.on('request', (r) => { if (r.postData()?.includes('"passkey.login"')) captured = r.postData(); });
@@ -73,14 +77,15 @@ const t0 = Date.now();
 await s.waitForSelector('.overlay.hidden, .overlay .cert-prints', { state: 'attached', timeout: 30000 }).catch(() => {});
 if (await s.$('.overlay:not(.hidden) .cert-prints')) await s.click('.overlay button.primary');
 await s.waitForSelector('.overlay.hidden', { state: 'attached', timeout: 30000 }).catch(() => {});
-await s.waitForTimeout(4000);
-const colours = await s.evaluate(() => {                 // the remote desktop is drawn: many different colours
+const seen = () => s.evaluate(() => {                      // the remote desktop is drawn: many different colours
   const c = document.querySelector('canvas');
   const d = c.getContext('2d').getImageData(0, 0, c.width, c.height).data;
   const set = new Set();
   for (let i = 0; i < d.length; i += 4 * 97) set.add((d[i] << 16) | (d[i + 1] << 8) | d[i + 2]);
   return set.size;
 });
+let colours = 0;                                         // (a slow computer takes a while to draw its first picture)
+for (const end = Date.now() + 30000; colours <= 8 && Date.now() < end;) { await s.waitForTimeout(1000); colours = await seen(); }
 if (process.env.DEBUG) console.log('  overlay:', await s.evaluate(() => document.querySelector('.overlay')?.className + ' ' + document.querySelector('.overlay')?.textContent));
 check('RDP session with the saved password after passwordless sign-in', colours > 8, `${colours} colours, ${Date.now() - t0} ms`);
 await s.close();
@@ -103,6 +108,7 @@ await page.click('text=/Añadir passkey|Add passkey/');
 await page.waitForSelector('.badge >> text=/Segundo paso|Second step/', { timeout: 15000 });
 check('passkey without PRF stored as second step', true);
 await page.click('text=/Salir|Sign out/');
+await page.waitForSelector('input[name=username]');
 await page.click('text=/Entrar con passkey|Sign in with a passkey/');
 const msg = await page.waitForSelector('.error:not(:empty)', { timeout: 15000 }).then((e) => e.textContent(), () => '');
 check('...and cannot sign in alone', /segundo paso|second step/i.test(msg), msg);

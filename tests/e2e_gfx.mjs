@@ -38,7 +38,7 @@ if (!(await page.$(`.conn:has-text("${name}")`))) {
   await page.fill('.modal input[name=port]', port);
   await page.fill('.modal input[name=user]', process.env.RDP_USER || 'x');
   await page.fill('.modal input[name=password]', process.env.RDP_PASS || 'x');
-  await page.click('.modal summary');
+  for (const s of ['net-fields', 'screen-fields']) await page.click(`.modal .${s} > summary`);   // (the sections of these choices)
   await page.selectOption('.modal select[name=security]', 'tls');
   await page.selectOption('.modal select[name=bpp]', process.env.BPP || '32');
   await page.selectOption('.modal select[name=gfx]', gfx ? 'on' : 'off');
@@ -62,6 +62,12 @@ if (await s.$('.overlay:not(.hidden) .cert-prints')) await s.click('.overlay but
 await s.waitForSelector('.overlay.hidden', { state: 'attached', timeout: 30000 });
 log('connected in', Date.now() - t0, 'ms');
 await s.mouse.move(1000, 790);                           // pointer out of the compared area
+const colours = () => s.evaluate(() => {
+  const c = document.querySelector('canvas'), d = c.getContext('2d').getImageData(0, 0, c.width, c.height).data, set = new Set();
+  for (let i = 0; i < d.length; i += 4 * 97) set.add((d[i] << 16) | (d[i + 1] << 8) | d[i + 2]);
+  return set.size;
+});
+for (const end = Date.now() + 30000; await colours() <= 8 && Date.now() < end;) await s.waitForTimeout(1000);   // (a slow computer takes a while to draw its first picture)
 await s.waitForTimeout(4000);
 
 // compare the canvas with the reference capture (P6 PPM)

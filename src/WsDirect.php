@@ -23,6 +23,7 @@ final class WsDirect
     /** Seconds the browser may take nothing before it is taken as gone (the service's WRITE_STALL); the tests make it short */
     public static int $writeStall = 90;
     private const INPUT_HIGH  = 8 << 20;         // bytes of the browser's waiting for the session past which it is not read
+    private const READ_FRAMES = 16384;           // of its frames, taken out of those bytes at a time (each time what is left is copied)
 
     /** @var resource|null */
     private static mixed $sock = null;
@@ -161,32 +162,36 @@ final class WsDirect
             self::$buf .= $d;
         }
         try {
-            foreach (WebSocket::read(self::$buf, self::$frag) as [$op, $data]) {
-                if ($op === WebSocket::BINARY) {
-                    if (self::$verified && Sessions::browserOk($data)) {
-                        Http::$serviceInput .= pack('V', strlen($data));
-                        Http::$serviceInput .= $data;
-                    }
-                } elseif ($op === WebSocket::TEXT) {
-                    // only its input token, once (the session's file read once); a wrong one, or a larger message, ends it
-                    if (strlen($data) > WebSocket::TEXT_MAX) {
-                        return self::refuse(1009);
-                    }
-                    $m = json_decode($data, true, 8);
-                    if (!self::$verified && is_array($m) && is_string($m['token'] ?? null)) {
-                        if (!Sessions::tokenOk(self::$sid, $m['token'])) {
-                            return self::refuse(1008);
+            // (READ_FRAMES at a time: before, all of them in one list, which empty ones without end made of hundreds of MB, past
+            // the session's memory_limit)
+            do {
+                foreach (WebSocket::read(self::$buf, self::$frag, WebSocket::MAX_MESSAGE, self::READ_FRAMES, false, $more) as [$op, $data]) {
+                    if ($op === WebSocket::BINARY) {
+                        if (self::$verified && Sessions::browserOk($data)) {
+                            Http::$serviceInput .= pack('V', strlen($data));
+                            Http::$serviceInput .= $data;
                         }
-                        self::$verified = true;
+                    } elseif ($op === WebSocket::TEXT) {
+                        // only its input token, once (the session's file read once); a wrong one, or a larger message, ends it
+                        if (strlen($data) > WebSocket::TEXT_MAX) {
+                            return self::refuse(1009);
+                        }
+                        $m = json_decode($data, true, 8);
+                        if (!self::$verified && is_array($m) && is_string($m['token'] ?? null)) {
+                            if (!Sessions::tokenOk(self::$sid, $m['token'])) {
+                                return self::refuse(1008);
+                            }
+                            self::$verified = true;
+                        }
+                    } elseif ($op === WebSocket::PING) {
+                        self::$gone || self::send(WebSocket::frame(WebSocket::PONG, $data));
+                    } elseif ($op === WebSocket::CLOSE) {
+                        self::$gone || self::send(WebSocket::closeAnswer($data));
+                        [self::$gone, self::$closing] = [true, true];
+                        return false;
                     }
-                } elseif ($op === WebSocket::PING) {
-                    self::$gone || self::send(WebSocket::frame(WebSocket::PONG, $data));
-                } elseif ($op === WebSocket::CLOSE) {
-                    self::$gone || self::send(WebSocket::closeAnswer($data));
-                    [self::$gone, self::$closing] = [true, true];
-                    return false;
                 }
-            }
+            } while ($more);
         } catch (\RuntimeException) {                 // (a frame a browser does not send: the connection ends)
             return self::refuse(1002);
         }

@@ -2330,10 +2330,11 @@ unset($tkSince, $tkTook, $tkGot, $tkN, $tkAll, $tkNow);
 // tests/fixtures/wsdirect.php): its frames out as binary messages, a refusal before them as one text message, then the
 // close; the browser's input taken only after its token, a wrong token closed with 1008, a larger text message with 1009,
 // what a browser never sends with 1002; a ping answered; its close answered, nothing written after it; what the service
-// had not sent yet first, the frames it had read taken; a browser that takes nothing let go after WRITE_STALL, the write to it
-// left at once when its session ends; one that left seen (and writing to it neither waits nor warns)
+// had not sent yet first, the frames it had read taken; 8 MB of empty frames in little memory (before, 375 MB: past the
+// session's limit); a browser that takes nothing let go after WRITE_STALL, the write to it left at once when its session ends;
+// one that left seen (and writing to it neither waits nor warns)
 $wsdGot = [];
-foreach (['frames', 'refusal', 'input', 'token', 'ping', 'close', 'bigtext', 'unmasked', 'pending', 'stall', 'ended', 'gone'] as $wsdCase) {
+foreach (['frames', 'refusal', 'input', 'token', 'ping', 'close', 'bigtext', 'unmasked', 'pending', 'empties', 'stall', 'ended', 'gone'] as $wsdCase) {
     $wsdP = proc_open([PHP_BINARY, __DIR__ . '/fixtures/wsdirect.php', $wsdCase], [1 => ['file', PHP_OS_FAMILY === 'Windows' ? 'NUL' : '/dev/null', 'w'], 2 => ['pipe', 'w']], $wsdPipes);
     $wsdGot[$wsdCase] = json_decode((string)stream_get_contents($wsdPipes[2]), true) ?? $wsdCase;
     fclose($wsdPipes[2]);
@@ -2342,7 +2343,7 @@ foreach (['frames', 'refusal', 'input', 'token', 'ping', 'close', 'bigtext', 'un
 check('WebSocket, a session holding its browser\'s connection itself: its frames and refusal, the browser\'s input after its token only, its limits and close, what the service left it, a browser that takes nothing or left', $wsdGot, [
     'frames' => [2, true, 2, 70000, [8, 1000], 1], 'refusal' => [[1, '{"error":"csrf"}'], [8, 1000]], 'input' => [true, 0], 'token' => [false, true, [8, 1008]],
     'ping' => [true, [10, 'hi']], 'close' => [false, true, [8, 1001], null], 'bigtext' => [false, [8, 1009]], 'unmasked' => [false, [8, 1002]],
-    'pending' => ['HTTP-tail', true, [10, 'p1']], 'stall' => [true, false, true, [true, false]], 'ended' => [true, 'killed', true, true, true], 'gone' => [false, true]]);
+    'pending' => ['HTTP-tail', true, [10, 'p1']], 'empties' => [true, [10, 'p2'], 0, true], 'stall' => [true, false, true, [true, false]], 'ended' => [true, 'killed', true, true, true], 'gone' => [false, true]]);
 unset($wsdGot, $wsdCase, $wsdP, $wsdPipes);
 // over HTTP, where PHP itself waits for the browser (here one that takes 64 KB in 0.3 s): a long answer in pieces, whether the
 // session ended looked at once it waited a second and each second then; ended (here the third time), the write is left, what it

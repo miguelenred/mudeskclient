@@ -96,6 +96,12 @@ switch ($argv[1] ?? '') {
         WsDirect::take($sock, $frame(9, 'p1'), 'HTTP-tail', 'sid');
         $res = [fread($cli, 9), Http::serviceRead(), $next()];
         break;
+    case 'empties':                                  // 8 MB of empty frames, then a ping: its memory not taken by them
+        ini_set('memory_limit', '2G');
+        WsDirect::take($sock, str_repeat("\x82\x80abcd", intdiv(8 << 20, 6)) . $frame(9, 'p2'), '', 'sid');
+        $res = [Http::serviceRead(), $next(), strlen(Http::$serviceInput), memory_get_peak_usage() >> 20];
+        $res[3] = $res[3] < 64 ? true : $res[3];
+        break;
     case 'stall':                                    // a browser that takes nothing for $writeStall seconds: gone, and said so
         ini_set('memory_limit', '1G');               // (its 64 MB made, then written at once: past PHP's default 128 MB)
         WsDirect::$writeStall = 3;                   // ($over told so meanwhile: something taken at first, then nothing)

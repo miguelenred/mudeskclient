@@ -865,7 +865,8 @@ try {
     // the next of the computers a broker names ($left, taken out of it) that is an allowed target and not a stricter one:
     // [its name, the address connected to, how its TLS is told apart], null when none is left; $why: what the last refused
     // was. Each name looked up only here, once those before it did not answer (before, all of them before the first was tried:
-    // with its addresses there, a session waited a minute or more for a DNS that does not answer the computer's name)
+    // with its addresses there, a session waited a minute or more for a DNS that does not answer the computer's name); the
+    // name its addresses are given is, before the first, only to compare it with a rule on that port ($stricter)
     $nextOf = static function (array $info, array &$left, array $tried, string &$why = '') use ($gw, $stricter): ?array {
         $fqdn = (string)($info['fqdn'] ?? '');
         $fqdn = strlen($fqdn) <= 253 && preg_match('/^[A-Za-z0-9](?:[A-Za-z0-9.-]*[A-Za-z0-9])?$/D', $fqdn) ? $fqdn : '';

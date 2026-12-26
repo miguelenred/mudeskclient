@@ -13,7 +13,7 @@ const come = async (seen) => { for (const t = Date.now(); !seen() && Date.now() 
 const testClock = (o = {}) => {
   const real = [globalThis.setTimeout, globalThis.clearTimeout, performance.now];
   let now = 0;
-  const base = performance.now();
+  const base = Math.ceil(performance.now());               // (whole: with decimals, base + now - at may leave a rest, a wait of 1 ms more)
   if (o.now) performance.now = () => base + now;           // (opt-in: performance.now on the same clock)
   const date0 = Date.now, dateBase = Date.now();
   if (o.date) Date.now = () => dateBase + now;             // (opt-in: Date.now too)

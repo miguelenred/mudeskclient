@@ -323,3 +323,5 @@ Medido en un equipo de dos procesadores con Windows 11, que era también el equi
 | Lo mismo: una animación con el canal gráfico | 3,3 % | 3,5 % |
 | La memoria de la pasarela, en los tres | 4 MB | 4 MB |
 | La memoria de los decodificadores de la página, mediana / máximo: los mismos bytes de una animación con el canal gráfico (1024 × 768, 1324 mensajes; la misma imagen final), con la basura recogida antes de cada lectura | 27,53 / 30,23 MB | 27,58 / 30,30 MB |
+| La página en Chrome, con el flujo grabado de una pestaña que se vuelve a mostrar (7680 × 2160, el canal gráfico, 34 MB, 122 imágenes; la misma imagen final), 5 veces cada versión, por turnos: su última imagen (mediana), dado todo de golpe | 11,1 s | 10,9 s |
+| Lo mismo, dado a la velocidad a la que llegó | 25,1 s | 25,1 s |

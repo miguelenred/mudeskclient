@@ -309,3 +309,17 @@ Frente a la 1.4.0, solo el camino del WebSocket en Linux (WSL 1 con el equipo li
 | 40 MB sin pausa | 29,7 MB/s | 27,5 MB/s (−7 %) |
 
 La sesión tiene ahora ella misma la conexión de su navegador: un proceso menos en el camino de cada tecla y cada imagen. Sin pausa es al revés: la sesión lee y descifra (1 s por cada 52 MB), separa los mensajes (0,2 s) y los escribe al servidor web (0,5 s), uno detrás de otro, mientras que en la 1.4.0 el servicio escribía a la vez que la sesión seguía leyendo. Leer en trozos mayores y un búfer de envío mayor no lo cambiaron. 27 MB/s son unos 220 Mbit/s para una sola sesión; el texto desplazándose de arriba ocupa 0,3 MB/s.
+
+## La 1.6.0 frente a la 1.5.0
+
+Medido en un equipo de dos procesadores con Windows 11, que era también el equipo remoto. Las dos versiones son iguales, dentro de lo que cambia de una ronda a otra:
+
+| Qué | 1.5.0 | 1.6.0 |
+|---|---:|---:|
+| Arrancar el proceso de una sesión, copia del servicio WebSocket (Linux en WSL 1, PHP 8.3): desde la petición de la página, con su WebSocket abierto, hasta el primer mensaje de ese proceso; el equipo remoto, un puerto de prueba que acepta la conexión y no dice nada (medianas de tres rondas de 12 conexiones) | 38 / 34 / 34 ms | 36 / 35 / 35 ms |
+| Lo mismo, el proceso un PHP arrancado para la sesión | 81 / 87 / 81 ms | 79 / 104 / 83 ms |
+| La CPU de la pasarela (`tests/bench.mjs`, mediana de tres rondas): texto desplazándose | 1,9 % de un núcleo | 1,7 % |
+| Lo mismo: una ventana arrastrada | 1,6 % | 1,2 % |
+| Lo mismo: una animación con el canal gráfico | 3,3 % | 3,5 % |
+| La memoria de la pasarela, en los tres | 4 MB | 4 MB |
+| La memoria de los decodificadores de la página, mediana / máximo: los mismos bytes de una animación con el canal gráfico (1024 × 768, 1324 mensajes; la misma imagen final), con la basura recogida antes de cada lectura | 27,53 / 30,23 MB | 27,58 / 30,30 MB |

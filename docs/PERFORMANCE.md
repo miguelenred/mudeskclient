@@ -309,3 +309,17 @@ Against 1.4.0, the WebSocket's path alone on Linux (WSL 1 with the computer free
 | 40 MB without pause | 29.7 MB/s | 27.5 MB/s (−7 %) |
 
 The session now holds its browser's connection itself: one process less on the way of each key and image. Without pause it is the other way round: the session reads and decrypts (1 s for each 52 MB), splits the messages (0.2 s) and writes them to the web server (0.5 s) in turn, while in 1.4.0 the service wrote as the session went on reading. Larger reads and a larger send buffer did not change it. 27 MB/s is about 220 Mbit/s for one session; the text scrolling above takes 0.3 MB/s.
+
+## 1.6.0 against 1.5.0
+
+Measured on a computer of two processors with Windows 11, which was also the remote computer. The two versions are the same, within what changes from one round to the next:
+
+| What | 1.5.0 | 1.6.0 |
+|---|---:|---:|
+| Starting a session's process, a copy of the WebSocket service (Linux on WSL 1, PHP 8.3): from the page's request, its WebSocket open, to that process's first message; the remote computer, a test port that takes the connection and says nothing (medians of three rounds of 12 connections) | 38 / 34 / 34 ms | 36 / 35 / 35 ms |
+| The same, the process a PHP started for the session | 81 / 87 / 81 ms | 79 / 104 / 83 ms |
+| The gateway's CPU (`tests/bench.mjs`, median of three rounds): text scrolling | 1.9 % of one core | 1.7 % |
+| The same: a window dragged | 1.6 % | 1.2 % |
+| The same: an animation through the graphics pipeline | 3.3 % | 3.5 % |
+| The gateway's memory, in the three | 4 MB | 4 MB |
+| The page's decoders' memory, median / most: the same bytes of an animation through the graphics pipeline (1024 × 768, 1324 messages; the same final picture), the garbage collected before each reading | 27.53 / 30.23 MB | 27.58 / 30.30 MB |

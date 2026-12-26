@@ -324,4 +324,4 @@ Measured on a computer of two processors with Windows 11, which was also the rem
 | The gateway's memory, in the three | 4 MB | 4 MB |
 | The page's decoders' memory, median / most: the same bytes of an animation through the graphics pipeline (1024 × 768, 1324 messages; the same final picture), the garbage collected before each reading | 27.53 / 30.23 MB | 27.58 / 30.30 MB |
 | The page in Chrome, given the recorded stream of a tab shown again (7680 × 2160, the graphics pipeline, 34 MB, 122 frames; the same final picture), 5 times each version, taking turns: its last picture (median), all given at once | 11.1 s | 10.9 s |
-| The same, given as fast as it had come | 25.1 s | 25.1 s |
+| The same (its first 117 frames), given as fast as it had come | 25.1 s | 25.1 s |

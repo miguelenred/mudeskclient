@@ -15,7 +15,7 @@ process.on('exit', () => {
   try { execSync(`${X} rm -f /tmp/ra.txt /tmp/rb.bin /tmp/got.bmp /tmp/remote.bmp`); } catch { /* the remote computer is gone */ }
 });
 
-const browser = await chromium.launch({ executablePath: '/usr/bin/google-chrome', args: ['--no-sandbox'] });
+const browser = await chromium.launch({ executablePath: process.env.CHROME || '/usr/bin/google-chrome', args: ['--no-sandbox'] });
 const ctx = await browser.newContext({ viewport: { width: 1100, height: 750 }, acceptDownloads: true });
 const page = await ctx.newPage();
 const errors = [];

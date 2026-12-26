@@ -372,8 +372,8 @@ final class Client
                 if ($val !== 1 || $o['security'] !== 'auto' || $this->legacyOnly) {
                     throw $e;
                 }
-                // no TLS this server and OpenSSL share (Windows Server 2003 offers RC4 and triple DES, which OpenSSL 3 leaves
-                // out): Standard RDP Security instead, as with a server that refuses TLS
+                // no TLS with this server, TLS 1.0 and triple DES (ours, see startTls) tried too: Standard RDP Security instead,
+                // as with a server that refuses TLS
                 $this->trace?->log('tls', ['failed' => $e->getMessage(), 'then' => 'Standard RDP Security']);
                 $this->t->close();
                 $this->legacyOnly = true;

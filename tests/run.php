@@ -2209,8 +2209,8 @@ fclose($bigIn);
 fclose($bigOut);
 unset($bigMsg, $bigGot, $bigCopy);
 // ... and nothing read past what a message can be, nor past 32 bytes that are not the session's secret (TCP: any process of this
-// computer can connect): one that sends without pause. Before, read for as long as it sent: the session's input held (1.5.0),
-// and its memory taken until it died (1.6.0, not released)
+// computer can connect): one that sends without pause. Before, read for as long as it sent, and the session's input held
+// meanwhile; its memory would be taken too
 final class SkEndless
 {
     public $context;
@@ -2535,8 +2535,8 @@ check('WebSocket service: over HTTPS, the web session of the "__Host-" cookie on
     MuDesk\WebSocket::hasSession(MuDesk\Auth::cookie('MUDESKSID', true) . "=$wsHas", false)],
     [true, false, false, false, false]);
 // one its user made large (the names of a ZIP): told by its first bytes, for less than what going over a megabyte byte by byte
-// takes here, as overwriting it does without the sodium extension (1.6.0, not released: 50 connections of such a user held the
-// only loop of the service, everybody else's sessions with it, for up to 1.1 s). One whose user comes far into it, found too
+// takes here, as overwriting it would without the sodium extension (50 connections of such a user would hold the only loop of
+// the service, everybody else's sessions with it, for a second). One whose user comes far into it, found too
 $wsBig  = bin2hex(random_bytes(16));
 $wsFar  = bin2hex(random_bytes(16));
 $wsLong = $wsSer('zip', array_fill(0, 7000, str_repeat('n', 120)));
@@ -3937,7 +3937,7 @@ $codeDirs = ['src', 'src/Rdp', 'public', 'public/assets', 'tests', 'tests/fixtur
     'deploy/macos', 'deploy/proxmox', 'deploy/helm/mudeskclient', 'deploy/helm/mudeskclient/templates'];
 foreach ($codeDirs as $d) {
     foreach (glob(__DIR__ . "/../$d/*") ?: [] as $f) {
-        if (is_file($f) && preg_match('~(\.(php|js|mjs|css|html|sh|ini|conf|ya?ml|tpl|ps1|cmd|cs)|/NOTES\.txt)$~', $f) && !str_contains((string)file_get_contents($f), 'miguelenred.es/mudeskclient')) {
+        if (is_file($f) && preg_match('~(\.(php|js|mjs|py|css|html|sh|ini|conf|ya?ml|tpl|ps1|cmd|cs)|/NOTES\.txt)$~', $f) && !str_contains((string)file_get_contents($f), 'miguelenred.es/mudeskclient')) {
             $noUrl[] = "$d/" . basename($f);
         }
     }
@@ -8862,6 +8862,24 @@ foreach ([[], ['-d', 'disable_functions=sodium_memzero']] as $wpPhp) {
 }
 check('a secret overwritten, with the sodium extension and without it: its variable empty, what shares its text as it was, no more gone over than asked for',
     $wpSeen, array_fill(0, 2, json_encode(['', '', str_repeat('y', 40), null, '', 'text', '', true])));
+// texts that come in pieces, joined (pages' requests past SAID_MAX): once done with, nothing of them left in their process's
+// memory, wherever they were as they grew, with the sodium extension and without it (looked at on Linux with ffi, where what
+// is looked for is once itself). Before, without sodium, where one moved from stayed as it was
+$waCode = 'require $argv[1]; $s = $n = []; for ($k = 0; $k < 20; $k++) { $s[$k] = strrev("terces") . str_repeat("a", 3500); $n[$k] = 0; }'
+    . 'for ($i = 0; $i < 6; $i++) { for ($k = 0; $k < 20; $k++) { $m = str_repeat("b", 1000); MuDesk\Secret::append($s[$k], $m, 4096, $n[$k]); } }'
+    . '$l = strlen($s[0]); for ($k = 0; $k < 20; $k++) { MuDesk\Secret::wipe($s[$k]); } $f = 1; if (PHP_OS_FAMILY === "Linux" && class_exists("FFI")) { $f = 0; $w = strrev("aaaaaaaaterces");'
+    . '$c = FFI::cdef("uintptr_t memmem(uintptr_t in, size_t bytes, const char *what, size_t size);"); foreach (file("/proc/self/maps") as $r) {'
+    . 'if (sscanf($r, "%x-%x rw", $a, $b) === 2 && str_contains($r, " rw")) { for (; ($at = $c->memmem($a, $b - $a, $w, 14)) !== 0; $a = $at + 1) { $f++; } } } }'
+    . 'echo json_encode([$l, $f - 1]);';
+$waSeen = [];
+foreach ([[], ['-d', 'disable_functions=sodium_memzero']] as $waPhp) {
+    $waP = proc_open([PHP_BINARY, ...$waPhp, '-d', 'memory_limit=256M', '-r', $waCode, __DIR__ . '/../src/Secret.php'], [1 => ['pipe', 'w'], 2 => ['file', $nul, 'w']], $waPipes);
+    $waSeen[] = stream_get_contents($waPipes[1]);
+    fclose($waPipes[1]);
+    proc_close($waP);
+}
+check('a secret that comes in pieces, joined: nothing of it left behind by what it grew from, with the sodium extension and without it',
+    $waSeen, array_fill(0, 2, '[9506,0]'));
 // ... and the same NTLMv2 answer from it sealed as from it in the clear (MS-NLMP's test vector, as above)
 // a browser signed in on the test copy (its session file, with the sign-in's wid that each sign-in sets: without it a remote
 // session is refused, see Auth::stillSignedIn); RDP hosts on this computer allowed
@@ -14237,30 +14255,27 @@ for ($i = 0; $i < 12; $i++) {
 }
 $gwBounds[] = count($gwMsgs->messages);
 // (pump(): its writes to the gateway's socket taken no more, 2 MB of them waiting; the gateway's next bytes left in its socket.
-// Over TCP, as a gateway is: WSL 1's Unix sockets wait on a write larger than their buffer even when told not to. Its TCP
-// sockets take some more a moment after they took nothing: full only when nothing is taken for 0.25 s, and 1 MB more waiting)
-$gwPs = stream_socket_server('tcp://127.0.0.1:0');
-$gwPa = stream_socket_client('tcp://' . stream_socket_get_name($gwPs, false), $en, $es, 5);
-$gwPb = stream_socket_accept($gwPs, 5);
-fclose($gwPs);
-stream_set_blocking($gwPa, false);
-for ($i = $zeros = 0; $i < 3000 && $zeros < 50; $i++) {
-    $zeros = (int)@fwrite($gwPa, str_repeat('w', 65536)) === 0 ? $zeros + 1 : 0;
-    $zeros > 0 && usleep(5000);
+// One that takes nothing whatever the system: a real one's buffers grow once full, on a Mac past the megabyte left here)
+final class GwFull
+{
+    public $context;
+    public function stream_open(string $path, string $mode, int $options, ?string &$opened): bool { return true; }
+    private string $there = "\x82";
+    public function stream_write(string $d): int { return 0; }
+    public function stream_read(int $n): string { [$d, $this->there] = [$this->there, '']; return $d; }
+    public function stream_eof(): bool { return false; }
 }
-fwrite($gwPb, "\x82");
+stream_wrapper_register('gwfull', GwFull::class);
 $gwPumped = (new ReflectionClass(MuDesk\Rdp\Gateway::class))->newInstanceWithoutConstructor();
-$gwPumped->sock = $gwPa;
+$gwPumped->sock = $gwPa = fopen('gwfull://', 'r+b');
 (new ReflectionProperty(MuDesk\Rdp\Gateway::class, 'out'))->setValue($gwPumped, str_repeat('x', 3 << 20));
-usleep(100000);
 $gwPumped->pump();
-$gwBounds[] = [$zeros >= 50, (new ReflectionProperty(MuDesk\Rdp\Gateway::class, 'in'))->getValue($gwPumped), (string)fread($gwPa, 10)];
+$gwBounds[] = [(new ReflectionProperty(MuDesk\Rdp\Gateway::class, 'in'))->getValue($gwPumped), (string)fread($gwPa, 1)];
 fclose($gwPa);
-fclose($gwPb);
 check('RD Gateway: a chunked body or one said past 1 MB, an endless head, a frame or a packet over 16 MB or under its header, a stream without its handshake, refused; a frame of a negative length; a control frame over 125 bytes or in pieces; pings piling up no pongs; 8 messages kept; not read by pump() while 2 MB wait', $gwBounds,
     ['Gateway: HTTP body too large', 'Gateway: HTTP body too large', 'Gateway: no HTTP answer', 'Gateway: frame of 16777217 bytes', 'Gateway: packet of 16777217 bytes',
      'Gateway: packet of 7 bytes', 'Gateway: no handshake on its stream', 'Gateway: frame of -9223372036854775808 bytes',
-     'Gateway: bad control frame', 'Gateway: bad control frame', true, 8, [true, '', "\x82"]]);
+     'Gateway: bad control frame', 'Gateway: bad control frame', true, 8, ['', "\x82"]]);
 proc_terminate($rdg2);
 proc_close($rdg2);
 proc_terminate($echo2P);
@@ -18765,20 +18780,27 @@ if (here(PHP_OS_FAMILY === 'Linux' && function_exists('pcntl_fork') && extension
         array_map('fclose', [$bzWait, $bzOther, ...$bzGone]);
         usleep(1500000);
         $bzSeen[$bzK][] = $bzHas($bzId);
-        // (one that comes in two parts, its password whole in the first, refused; and a message begun and never ended)
+        // (one that comes in two parts, its password whole in the first, refused; and a message begun and never ended, every
+        // other one with a frame after it that a browser does not send; the longer ones in three)
         [$bzHalf, $bzLeft] = [[], []];
-        foreach ([[100, 100], [100, 1300], [700, 700], [900, 900], [200, 3000], [1500, 2000]] as [$n, $m]) {
+        foreach ([[100, 100], [100, 1300], [700, 700], [900, 900], [200, 3000], [1500, 2000], [500, 4400], [100, 9000]] as [$n, $m]) {
             foreach ([0x81, 0x01] as $b0) {
                 $bzHalf[] = $s = $wsOpen($bzPort, 'https://mudesk.test', bin2hex(random_bytes(16)))[0];
                 $d        = json_encode(['csrf' => $wcsrf, 'body' => ['x' => str_repeat('.', $n), 'password' => 'SENTI' . 'NEL-A-x9Qw7', 'y' => str_repeat('.', $m)]]);
                 fwrite($s, chr($b0) . "\xFE" . pack('n', strlen($d)) . "\0\0\0\0" . substr($d, 0, $n + 100));
                 usleep(60000);
-                fwrite($s, substr($d, $n + 100));
+                if ($m > 3900) {                                      // (past what is overwritten each time without sodium)
+                    fwrite($s, substr($d, $n + 100, 4200));
+                    usleep(60000);
+                }
+                fwrite($s, substr($d, $n + 100 + ($m > 3900 ? 4200 : 0)) . (count($bzHalf) % 4 === 2 ? "\0\0" : ''));
                 usleep(60000);
                 $bzLeft[] = $bzHas($bzId);
             }
         }
-        array_map('fclose', $bzHalf);
+        array_map('fclose', $bzHalf);                                 // (their browsers gone)
+        usleep(300000);
+        $bzLeft[]       = $bzHas($bzId);
         $bzSeen[$bzK][] = implode($bzLeft);
         // (3 MB of others' waiting in the service: without sodium, a PHP of its own, not a copy that would overwrite all that)
         $bzFull = array_map(static function () use ($wsOpen, &$bzPort) {
@@ -18802,7 +18824,7 @@ if (here(PHP_OS_FAMILY === 'Linux' && function_exists('pcntl_fork') && extension
     }
     array_map(static fn(string $id): bool => unlink(MuDesk\Config::dir('sessions') . "/sess_$id"), [$bzId, $bzTheirs]);
     check('WebSocket service: the password of a request that waits for its web session, is refused, comes in parts or never ends, never in another\'s session, nor in the service once done with; nor the cookie of another browser\'s connection, nor the web session of another\'s session; the same without sodium, in a PHP of its own when the others have much there',
-        $bzSeen, array_map(static fn(string $own): array => [true, true, '0', '0', '0', '880203f0', '0', '0', '0', '0', str_repeat('0', 16), '0', str_repeat('0', 12), [$own]], [function_exists('sodium_memzero') ? 'a copy' : 'its own', 'its own']));
+        $bzSeen, array_map(static fn(string $own): array => [true, true, '0', '0', '0', '880203f0', '0', '0', '0', '0', str_repeat('0', 16), '0', str_repeat('0', 17), [$own]], [function_exists('sodium_memzero') ? 'a copy' : 'its own', 'its own']));
 }
 proc_terminate($bzSrv);
 fclose($bzPipes[1]);
@@ -18810,9 +18832,9 @@ proc_close($bzSrv);
 MuDesk\Connections::delete($wu['id'], $bzConn['id']);
 
 // a session open for longer than its process's heartbeat (15 s), ended by an administrator, by its computer and by its user,
-// over HTTP and through the WebSocket service: why, the same in the audit and in what its page is told. Before (1.6.0, not
-// released), the heartbeat gave a list of its own the name of what carries out a session's end: every such end died of a fatal
-// error, audited as that, and its page, told nothing, could take it for a cut and connect again by itself
+// over HTTP and through the WebSocket service: why, the same in the audit and in what its page is told. An end that
+// died of a fatal error (one name for two things in rdp.php's loop is enough, once the heartbeat has run) would be audited as
+// that, and its page, told nothing, could take it for a cut and connect again by itself
 $agMax = MuDesk\Settings::get('max_sessions_per_user');
 MuDesk\Settings::save(['max_sessions_per_user' => 10]);
 [$agSvc, $agSvcP, $agPort] = $wsStart();

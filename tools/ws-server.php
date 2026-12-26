@@ -609,6 +609,21 @@ function forgetRequest(string &$frame, array &$msg, string &$body): void
 }
 
 /**
+ * What connection $c said and nobody reads any more, overwritten (see Secret::wipe, $most too) and let go: a request not read
+ * yet or not whole, a message begun and never ended, the request that waited. Before, a connection that ended left the first
+ * two as they were in the service's memory, its password in them, and so in the copy of it that the next session is.
+ */
+function forgetSaid(array &$c, int $most = Secret::SAID_MAX): void
+{
+    Secret::wipe($c['buf'], $most);
+    Secret::wipe($c['first'], $most);
+    if ($c['frag'] !== null) {
+        Secret::wipe($c['frag'][1], $most);
+        $c['frag'] = null;
+    }
+}
+
+/**
  * Whether a session or a tunnel can be a copy of this process: its code the same as when it started, and what the others'
  * connections hold little enough to be overwritten there at once (see forgetService; at once always with sodium). Else a PHP
  * started for it, which has nothing of theirs.
@@ -1170,11 +1185,9 @@ function forgetService(mixed $keep = null): void
     // go: a fork has a copy of the service's memory, and a session that went wrong had other users' cookies in it
     foreach (array_keys($conns) as $i) {
         if ($keep === null || $conns[$i]['sock'] !== $keep) {
-            foreach (['buf', 'first', 'req', 'token', 'psecret', 'rbuf', 'ibuf', 'text', 'toProc', 'back'] as $k) {
+            forgetSaid($conns[$i], PHP_INT_MAX);
+            foreach (['req', 'token', 'psecret', 'rbuf', 'ibuf', 'text', 'toProc', 'back'] as $k) {
                 Secret::wipe($conns[$i][$k]);
-            }
-            if ($conns[$i]['frag'] !== null) {
-                Secret::wipe($conns[$i]['frag'][1]);      // (a message begun and not ended)
             }
             foreach (array_keys($conns[$i]['server']) as $h) {
                 Secret::wipe($conns[$i]['server'][$h]);
@@ -1510,8 +1523,8 @@ function closeWith(array &$c, string $frames): void
         $c['closing'] = true;
         $c['endAt'] ??= time();
         // (what it sent is not read any more: before, kept until it left)
-        [$c['buf'], $c['frag'], $c['ibuf'], $c['rbuf']] = ['', null, '', ''];
-        Secret::wipe($c['first'], Secret::SAID_MAX);
+        [$c['ibuf'], $c['rbuf']] = ['', ''];
+        forgetSaid($c);
     }
 }
 
@@ -1537,7 +1550,7 @@ function leave(array &$c): void
         Secret::wipe($c['req']);                      // (not connected back yet: it is told the end when it does)
         $c['req'] = '';
     }
-    Secret::wipe($c['first'], Secret::SAID_MAX);
+    forgetSaid($c);
     $c['left'] ??= time();
 }
 
@@ -1740,7 +1753,7 @@ for (;;) {
                 leave($conns[array_key_first($waiting)]);   // (--shard: its service answers at once; the oldest silent one let go)
             }
             unset($waiting);                                // (no copy of what they said left for a forked session: see forgetService)
-            $conns[get_resource_id($s)] = ['sock' => $s, 'peer' => (string)$peer, 'buf' => '', 'up' => false, 'frag' => null, 'since' => $now,
+            $conns[get_resource_id($s)] = ['sock' => $s, 'peer' => (string)$peer, 'buf' => '', 'grew' => 0, 'up' => false, 'frag' => null, 'since' => $now,
                 'out' => '', 'outAt' => 0, 'proved' => !$shard, 'closing' => false, 'shutAt' => 0, 'server' => [], 'proc' => null, 'pid' => null, 'pipes' => null,
                 'mode' => null, 'text' => '', 'sid' => '', 'token' => '', 'verified' => false, 'left' => null, 'req' => '', 'back' => '', 'asked' => 0,
                 'shut' => false, 'drained' => 0, 'kind' => null, 'rbuf' => '', 'toProc' => '', 'toAt' => 0, 'pong' => null, 'stall' => null, 'took' => 0, 'pre' => 0, 'preBytes' => 0, 'first' => '', 'firstAt' => 0.0, 'tries' => 0,
@@ -1827,7 +1840,7 @@ for (;;) {
             } else {
                 $room -= strlen($d);
                 if ($c['proc'] === null && strlen($c['buf']) <= FIRST_MAX) {
-                    Secret::append($c['buf'], $d, Secret::SAID_MAX);   // (its cookie and its password: nothing of them left behind)
+                    Secret::append($c['buf'], $d, Secret::SAID_MAX, $c['grew']);   // (its cookie and its password: nothing of them left behind)
                 } else {
                     $c['buf'] .= $d;
                 }
@@ -2000,8 +2013,9 @@ for (;;) {
                 }
                 strlen($c['buf']) >= 2 && !$first && (count($frames) >= FRAMES_TURN || ($pre && $frames !== [] && $frames[array_key_last($frames)][0] === WebSocket::TEXT))
                     && $busy = true;
-                if ($pre && !$first && $frames !== [] && $frames[array_key_last($frames)][0] === WebSocket::TEXT) {
-                    Secret::wipe($raw, Secret::SAID_MAX);      // (its request as it came, its mask beside it: see forgetRequest)
+                if ($pre && !$first && strlen($c['buf']) < $had) {
+                    // (its request as it came, its mask beside it: see forgetRequest. A part of a message never ended too)
+                    Secret::wipe($raw, Secret::SAID_MAX);
                 }
                 unset($pre, $raw);
                 // (and all it sent before that request, 2 * FIRST_MAX at most, as a native client's: see gatewayFrames. Before,
@@ -2073,6 +2087,7 @@ for (;;) {
                 unset($frames, $data);
             } catch (RuntimeException) {                 // (a frame a browser does not send: the connection ends)
                 closeWith($c, WebSocket::frame(WebSocket::CLOSE, pack('n', 1002)));
+                Secret::wipe($raw, Secret::SAID_MAX);        // (what came before that frame: see above)
             }
             if ($c['proc'] === null && !$c['closing'] && $now - $c['since'] > FIRST_TIME) {
                 closeWith($c, WebSocket::frame(WebSocket::CLOSE, pack('n', 1008)));

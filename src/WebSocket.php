@@ -159,8 +159,8 @@ final class WebSocket
         // cookie of everyone who had started a session was in each new one)
         stream_set_read_buffer($h, 0);
         $says = static function () use ($h): bool {
-            // (its user is among the first it says. The rest, which a user can make large, only when it is not there: before
-            // (1.6.0, not released), all of it read and overwritten at each connection, and 50 of them held the service)
+            // (its user is among the first it says. The rest, which a user can make large, only when it is not there: all of it
+            // read and overwritten at each connection, 50 of them would hold the service for a second)
             foreach ([Secret::SAID_MAX, 1 << 20] as $most) {
                 $data = (string)@stream_get_contents($h, $most, 0);
                 $all  = strlen($data) < $most;
@@ -482,7 +482,7 @@ final class WebSocket
      * reserved bit, an unknown opcode, a control frame fragmented or over 125 bytes, a message over MAX_MESSAGE, a
      * continuation with no message begun, or a new message before the last one ended.
      *
-     * @param ?array{0:int,1:string} $frag the message whose fragments are being joined
+     * @param ?array{0:int,1:string,2:int} $frag the message whose fragments are being joined (and times it grew: see Secret::append)
      * @param int $max the largest message taken (MAX_MESSAGE; less before a session is open, whose request is small)
      * @param int $frames frames read at most (the rest left in $buf for the next call)
      * @param bool $toText none read past the first text message (a page's request: what follows it is its session's own); and
@@ -515,7 +515,7 @@ final class WebSocket
     /**
      * One frame of $buf at $at (see read()): where the next one starts, or -($at + 1) when this one is not all there yet.
      *
-     * @param ?array{0:int,1:string} $frag
+     * @param ?array{0:int,1:string,2:int} $frag
      * @param list<array{0:int,1:string}> $out
      */
     private static function frameAt(string $buf, int $at, int $len, ?array &$frag, int $max, array &$out, bool $once): int
@@ -566,12 +566,12 @@ final class WebSocket
                 throw new \RuntimeException('WebSocket: continuation with no message begun');
             }
             if ($once) {
-                Secret::append($frag[1], $data, Secret::SAID_MAX);
+                Secret::append($frag[1], $data, Secret::SAID_MAX, $frag[2]);
             } else {
                 $frag[1] .= $data;
             }
             if ($fin) {
-                $out[] = $frag;
+                $out[] = [$frag[0], $frag[1]];
                 $frag  = null;
             }
         } elseif ($frag !== null) {
@@ -579,7 +579,7 @@ final class WebSocket
         } elseif ($fin) {
             $out[] = [$op, $data];
         } else {
-            $frag = [$op, $data];
+            $frag = [$op, $data, 0];
         }
         return $next;
     }

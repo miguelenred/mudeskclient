@@ -58,6 +58,8 @@ final class Secret
 
     /** Bytes of what a browser says before its session overwritten once used where there is no sodium (a page's is some 2 KB). */
     public const SAID_MAX = 4096;
+    /** ... and times one that is longer grows overwritten there too: what comes in pieces of 1 KB or more, whole (see append()). */
+    private const GROWN = 32;
 
     /**
      * $s overwritten with zeros, then emptied: in place when nothing else holds that text (PHP changes a string's bytes in
@@ -80,16 +82,17 @@ final class Secret
 
     /**
      * $more put after $s, with neither the text $s was nor $more left where they were (see wipe, $most too): with .= PHP
-     * moves a text that grows, and leaves the one it was as it is. As .= does once $s is over $most without sodium: going over
-     * that much again for each byte that comes would be a way for anybody to hold the service.
+     * moves a text that grows, and leaves the one it was as it is. As .= does once $s is over $most without sodium and grew
+     * GROWN times so ($times counts them): going over that much again for each byte that comes would be a way for anybody to
+     * hold the service.
      */
-    public static function append(#[\SensitiveParameter] string &$s, #[\SensitiveParameter] string &$more, int $most = PHP_INT_MAX): void
+    public static function append(#[\SensitiveParameter] string &$s, #[\SensitiveParameter] string &$more, int $most = PHP_INT_MAX, int &$times = 0): void
     {
         if ($s === '') {
             [$s, $more] = [$more, ''];
             return;
         }
-        if (strlen($s) > $most && !function_exists('sodium_memzero')) {
+        if (strlen($s) > $most && ++$times > self::GROWN && !function_exists('sodium_memzero')) {
             $s .= $more;
             return;
         }

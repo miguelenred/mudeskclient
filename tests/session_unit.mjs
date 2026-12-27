@@ -7,11 +7,20 @@ const check = (name, ok, info = '') => { console.log((ok ? 'OK   ' : 'FAIL ') + 
 const tick = () => new Promise((r) => setTimeout(r, 0));
 // what a step waits for, not a time: on a busy computer it comes later (30 s at most, then its check fails)
 const come = async (seen) => { for (const t = Date.now(); !seen() && Date.now() - t < 30000;) await new Promise((r) => setTimeout(r, 5)); };
+// the timers of real time under way. Those a test leaves behind (its session's, stopped or not) are no one's: a later test with
+// its own clock begins without them (one's goodbye, 1.2 s after its test, went among what the session of another sent)
+const under = new Set();
+{
+  const [set, clear] = [globalThis.setTimeout, globalThis.clearTimeout];
+  globalThis.setTimeout = (f, ms, ...a) => { const tm = set(() => { under.delete(tm); f(...a); }, ms); under.add(tm); return tm; };
+  globalThis.clearTimeout = (tm) => { under.delete(tm); clear(tm); };
+}
 // the test's own clock for the session's timers (retries, resize checks): the timers due run in their order, the answers
 // between them, the same on any computer, loaded or not (checks in real time failed now and then on a busy one); a timer
-// of 0 ms stays a real one (tick)
+// of 0 ms stays a real one (tick), and advance waits for it (before, 10 s of this clock went by before one of them on a quick one)
 const testClock = (o = {}) => {
   const real = [globalThis.setTimeout, globalThis.clearTimeout, performance.now];
+  under.forEach(real[1]);
   let now = 0;
   const base = Math.ceil(performance.now());               // (whole: with decimals, base + now - at may leave a rest, a wait of 1 ms more)
   if (o.now) performance.now = () => base + now;           // (opt-in: performance.now on the same clock)
@@ -24,8 +33,8 @@ const testClock = (o = {}) => {
     due.push(tm);
     return tm;
   };
-  globalThis.clearTimeout = (tm) => { if (tm && typeof tm === 'object') tm.f = null; else real[1](tm); };
-  const settle = async () => { for (let i = 0; i < 4; i++) await new Promise((r) => setImmediate(r)); };
+  globalThis.clearTimeout = (tm) => { if (tm?.at !== undefined) tm.f = null; else real[1](tm); };   // (one of 0 ms, a real one, too)
+  const settle = async () => { for (let i = 0; i < 4 || under.size; i++) await new Promise((r) => setImmediate(r)); };
   return {
     async advance(ms) {
       const end = now + ms;

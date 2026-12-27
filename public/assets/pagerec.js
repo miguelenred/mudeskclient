@@ -9,8 +9,10 @@ import { WebmRemux } from './webm.js';
 
 const FPS = 15;                                          // pictures a second at most
 const SLICE = 1000;                                      // ms of video in each piece sent
-const LATE = 3000;                                       // ms of video the browser may have still to encode, at most (see #behind)
-const STUCK = 10000;                                     // ... and how long none of it comes before it is waited for no more
+const LATE = 3000;                                       // ms of video the browser may have still to encode
+const MOST = LATE * FPS / 1000, FULL = MOST + 15;        // ... in pictures: from MOST one is given every POKE ms, from FULL every STUCK (see #tick)
+const POKE = 500;
+const STUCK = 10000;                                     // ms none of it comes before it is waited for no more
 const LAST = 1000 / FPS + 5;                             // ms the last picture comes after the one before, at least (see #lastPicture)
 const CTX_WAIT = 300;                                    // ms an audio context of its own is given to start (never, on a page not used yet)
 const MAX_W = 3840, MAX_H = 2160;                        // a larger desktop is scaled into it
@@ -79,9 +81,9 @@ export function drawPicture(out, s, at) {
  * sound and the microphone the remote computer hears on a line of its own (also while the page is muted), and records
  * both with MediaRecorder; each second's piece goes to send(message) in order: [22][u16 number][u32 piece][u8 flags]
  * (the first: + u16 length + JSON {mime, w, h, sound}), then its bytes. Stopped, the rest goes with REC_LAST; a browser
- * that cannot record says so with REC_FAILED. A browser that falls behind (a slow or busy computer) is given no more
- * pictures until it has less than LATE to encode, and stopped it is given time for the screen as it ends; before, they
- * waited in its memory (1080p, 30 s: 2.7 GB) and what was left was lost. The sound is never left out.
+ * that cannot record says so with REC_FAILED. A browser that falls behind (a slow or busy computer) is given fewer
+ * pictures until it has less than MOST of them to encode, and stopped it is given time for the screen as it ends; before,
+ * they waited in its memory (1080p, 30 s: 2.7 GB) and what was left was lost. The sound is never left out.
  *
  * session: {surface, drawSeen, ptr, mouseAt, counts: {frames}, soundFormats, micFormatMsg (the last frames 7 'F' and 13),
  * audio (its player: its AudioContext, running once the page was clicked or a key pressed)}; sound: whether the session has
@@ -154,6 +156,7 @@ export class PageRecorder {
     this.mr = new MediaRecorder(stream, { ...(this.mime ? { mimeType: this.mime } : {}), videoBitsPerSecond: pageBitrate(w, h),
       ...(this.sound ? { audioBitsPerSecond: 64000 } : {}), videoKeyFrameIntervalDuration: 5000 });
     this.info = { mime: this.mr.mimeType || this.mime || 'video/webm', w, h, sound: this.sound };
+    this.given = [];                                     // when each picture not in the file yet was given
     this.video = new WebmRemux(false);                   // (what is in the file already: see #behind)
     this.mr.ondataavailable = (e) => { if (e.data?.size) this.#piece(e.data, 0); };
     this.mr.onstop = () => this.#piece(null, this.failed ? REC_FAILED : REC_LAST);
@@ -179,11 +182,16 @@ export class PageRecorder {
     }
   }
 
-  /** A new picture of the video when the desktop or the pointer changed, or a second went by; none while it is behind. */
+  /**
+   * A new picture of the video when the desktop or the pointer changed, or a second went by; fewer while many wait to be
+   * encoded, never none: Chrome keeps what it has encoded until another comes. Given none, both waited for each other: one
+   * every 10 s to the end, and nearly always so in a tab not seen, whose pictures come one a second.
+   */
   #tick() {
     const s = this.s, seen = this.seen, now = performance.now();
     if (s.counts.frames === seen.f && s.mouseAt === seen.at && s.ptr === seen.p && now - seen.t < 1000) return;
-    if (this.#behind() > LATE && now - seen.t < STUCK) return;
+    const n = this.#waiting();
+    if (n >= MOST && now - seen.t < (n < FULL ? POKE : STUCK)) return;
     Object.assign(seen, { f: s.counts.frames, at: s.mouseAt, p: s.ptr, t: now });
     this.#picture();
   }
@@ -193,12 +201,20 @@ export class PageRecorder {
     drawPicture(this.ctx2d, this.s, this.s.mouseAt);
     this.last = performance.now();
     this.first ??= this.last;
+    this.given.push(this.last);
     if (typeof this.track.requestFrame === 'function') this.track.requestFrame();
     else this.stream.requestFrame?.();
   }
 
   /** The ms of video given and not in the file yet, as its own pieces say; 0 for a file that is not a WebM (Safari's MP4). */
   #behind() { return this.video.bad ? 0 : this.last - this.first - this.video.videoEnd * this.video.scale / 1e6; }
+
+  /** The pictures given and not in the file yet: those later than its video (one the browser left out never comes). */
+  #waiting() {
+    const end = this.last - this.#behind() + 500 / FPS;
+    while (this.given[0] <= end) this.given.shift();
+    return this.given.length;
+  }
 
   /** The session's sound (frame 7) and microphone (its format, frame 13; what the page sent, 16-bit PCM). */
   onSound(d) { if (d[0] === 70 || !this.done) this.player?.onMessage(d); }

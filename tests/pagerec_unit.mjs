@@ -195,26 +195,28 @@ const read = (m) => {
 
 {
   // a browser that falls behind: its video in pieces (WebM: a cluster of blocks at their times) goes only as far as `coded`.
-  // With less than 3 s to encode, every picture, as before; past it none, the sound all the same, and again as soon as it
-  // catches up; stopped, the screen as it ends is given and waited for, silent, and only then the rest goes. One that gives
-  // nothing more: a picture every 10 s, and waited for 10 s
+  // With fewer than 45 pictures to encode (3 s of them), every one, as before (each piece has a single one here: those a
+  // browser leaves out are not waited for); from there two a second, and from 60 one every 10 s, the sound all the same, and
+  // all of them again as soon as it catches up; stopped, the screen as it ends is given and waited for, silent, and only then
+  // the rest goes. One that gives nothing more is waited for 10 s
   const now0 = performance.now;
   let now = 5000;
   performance.now = () => now;
   const surface = { name: 'desktop', width: 640, height: 480 };
-  const run = async (codes, seconds, stopAfter) => {
+  const run = async (codes, seconds, stopAfter, seen = true) => {
     const session = shows(surface, { audio: { ctx: new AudioContext() },
       soundFormats: new Uint8Array([70, ...new TextEncoder().encode(JSON.stringify([{ tag: 1, ch: 1, rate: 8000, bits: 8, align: 1 }]))]) });
     const sent = [], r = new PageRecorder({ session, gen: 9, send: (m) => sent.push(read(m)), sound: true });
     r.start();
     const mr = recorders.at(-1), t0 = now, by = [];
-    let coded = -1, asked = 0;
+    const given = [0];
+    let coded = -1, asked = 0, most = 0, hole = 0;
     mr.requestData = () => { asked++; };
     mr.stop = () => { mr.state = 'inactive'; mr.stopped = now - t0; mr.onstop?.(); };
     const head = [...el(0x1A45DFA3, new Uint8Array(4)), 0x18, 0x53, 0x80, 0x67, 0x01, 255, 255, 255, 255, 255, 255, 255,
       ...el(0x1654AE6B, el(0xAE, [el(0xD7, Uint8Array.of(1)), el(0x83, Uint8Array.of(1))]))];
     const give = () => {                                 // what it has encoded by now, up to the last picture given
-      const to = Math.min(codes(now - t0), r.last - r.first);
+      const to = Math.min(codes(now - t0, given), r.last - r.first);
       if (to <= coded) return;
       const block = el(0xA3, Uint8Array.of(0x81, 0, 0, 0x80, 1)), cluster = el(0x1F43B675, [el(0xE7, Uint8Array.of(to >> 16, to >> 8 & 255, to & 255)), block]);
       mr.ondataavailable({ data: new Blob([new Uint8Array([...(coded < 0 ? head : []), ...cluster])]) });
@@ -224,11 +226,13 @@ const read = (m) => {
       now += 1000 / 15;
       if (Math.floor((now - t0) / 1000) > Math.floor((now - t0 - 1000 / 15) / 1000) || r.done) give();
       await settle();
-      if (!r.done) { session.counts.frames++; r.onSound(new Uint8Array([87, 0, 0, ...new Uint8Array(500)])); }
+      if (!r.done) { if (seen) session.counts.frames++; r.onSound(new Uint8Array([87, 0, 0, ...new Uint8Array(500)])); }
       const f = r.track.frames;
       contexts.at(-1).currentTime = (now - t0) / 1000;
       tick();
       by[Math.floor((now - t0) / 1000)] = (by[Math.floor((now - t0) / 1000)] ?? 0) + r.track.frames - f;
+      if (r.track.frames > f) { hole = Math.max(hole, r.last - r.first - given.at(-1)); given.push(r.last - r.first); }
+      if (!r.done) most = Math.max(most, given.filter((g) => g > coded).length);
     };
     for (let i = 0; i < seconds * 15; i++) await step();
     const pictures = r.track.frames, played = contexts.at(-1).played.length;
@@ -239,18 +243,29 @@ const read = (m) => {
     const last = r.last - r.first;
     for (let i = 0; i < stopAfter * 15 && !mr.stopped; i++) await step();
     await settle();
-    return { pictures, by: by.join(), played, asked: asked > 0, silent, last: Math.round(at - last), after: mr.stopped - at, coded: coded - Math.floor(last), end: sent.at(-1).flags, extra: contexts.at(-1).played.length - played };
+    return { pictures, by: by.join(), most, hole: Math.round(hole), played, asked: asked > 0, silent, last: Math.round(at - last), after: mr.stopped - at, coded: coded - Math.floor(last), end: sent.at(-1).flags, extra: contexts.at(-1).played.length - played };
   };
   const well = await run((t) => t, 6, 20);
   const slow = await run((t) => (t < 6000 ? t / 10 : t), 10, 20);   // (a tenth of what it is given for 6 s, then all)
   const busy = await run((t) => t / 4, 8, 40);
-  const stuck = await run((t) => Math.min(t, 1000), 16, 40);
+  const stuck = await run((t) => Math.min(t, 1000), 34, 40);
+  const back = await run((t) => (t < 20000 ? Math.min(t, 1000) : t), 16, 40);
+  // Chrome: busy for 4 s, and what it has encoded comes only once another picture does; in a tab seen, and in one that is not
+  // (a picture a second). Before, given none past 3 s, each waited for the other: one every 10 s to the end
+  const holds = (n) => (t, given) => (t < 4000 ? -1 : t > n * 1000 ? t : given.at(-2));
+  const held = await run(holds(20), 20, 20), unseen = await run(holds(30), 30, 20, false);
+  const tired = await run((t, given) => given[Math.floor(t / 1000)] ?? Infinity, 240, 90);   // (one picture a second, for minutes)
   performance.now = now0;
-  check('page recording: a browser that keeps up is given every picture; one behind, none past 3 s to encode, all the sound, and again once it catches up; stopped, its end waited for; a stuck one, 10 s',
+  check('page recording: a browser that holds what it encoded until another picture comes is given one twice a second at least, or each second\'s in a tab not seen',
+    held.hole <= 600 && held.pictures > 250 && held.most <= 60 && unseen.hole <= 1100 && unseen.pictures >= 29 && [held, unseen].every((x) => Math.abs(x.coded) < 67),
+    JSON.stringify({ held, unseen }));
+  check('page recording: at most 60 pictures wait for a browser that encodes one a second, however long, or none; one that comes back once stopped keeps its end',
+    tired.most <= 60 && tired.pictures > 280 && stuck.most <= 62 && back.most <= 62 && Math.abs(back.coded) < 67 && back.after > 3900 && back.after < 5100, JSON.stringify({ tired: { ...tired, by: '' }, stuck, back }));
+  check('page recording: a browser that keeps up is given every picture; one behind, fewer past 45 to encode, all the sound, and again once it catches up; stopped, its end waited for; a stuck one, 10 s',
     well.pictures === 91 && well.after < 200
       && slow.pictures > 95 && slow.pictures < 125 && slow.by.split(',')[7] >= 14 && busy.pictures < 100 && busy.after > 1000
-      && [well, slow, busy].every((x) => Math.abs(x.coded) < 67) && stuck.pictures <= 16 + 45 + 2 && stuck.by.split(',').slice(6, 16).join('') === '0000000010' && stuck.after > 9900 && stuck.after < 10500
-      && [[well, 90], [slow, 150], [busy, 120], [stuck, 240]].every(([x, n]) => x.played === n && x.end === REC_LAST && x.asked && x.last === 0 && x.silent && x.extra === 0),
+      && [well, slow, busy].every((x) => Math.abs(x.coded) < 67) && stuck.pictures <= 16 + 60 + 3 && /^0*10{9}10*$/.test(stuck.by.split(',').slice(13, 34).join('')) && stuck.after > 9900 && stuck.after < 10500
+      && [[well, 90], [slow, 150], [busy, 120], [stuck, 510]].every(([x, n]) => x.played === n && x.end === REC_LAST && x.asked && x.last === 0 && x.silent && x.extra === 0),
     JSON.stringify({ well, slow, busy, stuck }));
 }
 

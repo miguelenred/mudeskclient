@@ -16,6 +16,8 @@ final class Drdynvc implements Channel
 
     private ?int $dispId = null;
     private ?int $gfxId = null;
+    private int $acked = -1;                    // the frames the page had decoded at its last acknowledgement
+    public int $turn = 0;                       // the times this session was connected again before (F_RESET says it to the page)
     private ?int $micId = null;
     private ?Audin $mic = null;
     private ?int $touchId = null;
@@ -240,10 +242,17 @@ final class Drdynvc implements Channel
         }
     }
 
-    /** FRAME_ACKNOWLEDGE from the browser: $ids = u32 frameId + u32 totalFramesDecoded. */
+    /**
+     * FRAME_ACKNOWLEDGE from the browser: $ids = u32 frameId + u32 totalFramesDecoded. They come in any order
+     * (Sessions::OUT_OF_BAND), and each says of all before it: one that is not newer than the last is left out. So is one of
+     * the connection before ($ids may end with its $turn), whose count was another: after it, every one of this one was older.
+     */
     public function gfxAck(string $ids): void
     {
-        if ($this->gfxId !== null) {
+        $frames = unpack('V', $ids, 4)[1];
+        if ($this->gfxId !== null && $frames > $this->acked && (strlen($ids) < 9 || ord($ids[8]) === $this->turn)) {
+            $ids         = substr($ids, 0, 8);
+            $this->acked = $frames;
             $this->send(3, $this->gfxId, pack('vvVV', 0x000D, 0, 20, 0) . $ids);
         }
     }

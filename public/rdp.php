@@ -706,7 +706,8 @@ $gwOpen = $gw === null ? null : static function (string $target, int $port) use 
         static fn(string $fp, string $sha1 = '') => $pinFor($gw[0], $fp, null, true, $sha1), $consent);
 };
 $redirect = null;                             // a connection broker's redirection being followed: [info, host, ip, the others, TLS scope, addresses tried]
-$build = static function () use (&$client, &$dvc, &$rail, &$clip, &$snd, &$drive, &$size, &$redirect, &$localDir, &$watched, &$sharing, $sess, $tr, $conn, $ip, $gw, $gwOpen, $login, $domain, $password, $perf, $app, $in, $emit, $sid, $user, $scale): void {
+$turn  = 0;                                   // the times it was connected again in this same session (see $anew)
+$build = static function () use (&$turn, &$client, &$dvc, &$rail, &$clip, &$snd, &$drive, &$size, &$redirect, &$localDir, &$watched, &$sharing, $sess, $tr, $conn, $ip, $gw, $gwOpen, $login, $domain, $password, $perf, $app, $in, $emit, $sid, $user, $scale): void {
     [$w, $h, $mons] = $size;
     $has      = static fn(string $k): bool => in_array($k, $sharing, true);
     $devices  = $has('server_folder') || $has('local_folder') || $has('printer');
@@ -749,6 +750,7 @@ $build = static function () use (&$client, &$dvc, &$rail, &$clip, &$snd, &$drive
     // H.264 when the browser encodes it (about a tenth of the bytes of JPEG)
     $dvc = new Drdynvc($client, !empty($in['avc']), $has('mic'), $conn['touch'],
         $has('camera') ? (($in['lang'] ?? '') === 'en' ? 'MuDesk camera' : 'Cámara de MuDesk') : null, !empty($in['cam_h264']));
+    $dvc->turn = $turn & 255;                 // (a redirection followed, or a computer that did not answer, after it too)
     $client->addChannel($dvc);
     $rail = $app !== '' ? new Rail($client, $app, (string)($conn['app_args'] ?? ''), !empty($in['again']), !empty($in['resume'])) : null;   // it may be running there
     if ($rail) {
@@ -782,6 +784,12 @@ $build();
     $status(['end' => 'internal']);
     exit;
 }
+// connected again in this same session: every page decodes anew, told which time this is (see Drdynvc::gfxAck)
+$anew = static function () use ($build, $emit, &$turn): void {
+    $turn++;
+    $build();
+    $emit(Client::F_RESET, chr($turn & 255));
+};
 
 $status(['token' => $token, 'trace' => $trace] + ($sharing !== $shared ? ['sharing' => $sharing] : []));
 // recorded connection: the page is told (and says so) before anything is shown; no recording, no session
@@ -1158,8 +1166,7 @@ try {
             $drive?->release();
             $dvc->stopCapture();                 // (the browser lets go of its microphone and camera until asked again)
             $follow($late, true);
-            $build();
-            $emit(Client::F_RESET, '');
+            $anew();
             $connectTo($verify);
             $sess->heartbeat();
             continue;
@@ -1267,7 +1274,7 @@ try {
                 }
                 $client->refresh();
             } elseif ($type === 10 && strlen($m) >= 9) {
-                $dvc->gfxAck(substr($m, 1, 8));
+                $dvc->gfxAck(substr($m, 1, 9));
             } elseif ($type === 16 && strlen($m) <= 62) {   // multitouch: a frame of the fingers on the screen (Rdpei)
                 $lastIn = time();                            // (in use: a session used only with the fingers ended as idle)
                 $dvc->touchData(substr($m, 1));
@@ -1349,8 +1356,7 @@ try {
             $drive?->removeLocal(false);         // (its files still open audited; the folder shared again on the new one)
             $drive?->release();
             $dvc->stopCapture();                 // (the browser lets go of its microphone and camera until asked again)
-            $build();
-            $emit(Client::F_RESET, '');
+            $anew();
             $status(['viewers' => $watchers = $sess->viewerCount(), 'area' => $area()]);
             Sessions::report($sid, ['viewers' => $watchers]);   // (for the administration's status)
             $connectTo($verify);                 // (each computer's pinned certificate: the same as when it started)

@@ -99,6 +99,7 @@ function contain(c, w, h) {
 const MSG = { INPUT: 1, RESIZE: 2, VISIBLE: 3, CLIP: 4, QUIT: 5, REFRESH: 6, TEXT: 7, PASTE: 8, GFX_ACK: 10, DIAG: 11, CLIP_PASTE: 12, MONITORS: 13, RAIL: 14, MIC: 15, TOUCH: 16, GW_CONSENT: 17,
   CAM: 18, FOLDER: 19, FOLDER_IO: 20, FOLDER_LIST: 21, REC };
 const LANE = 0xFFFFFFFF;                                 // out of order (Sessions::OUT_OF_BAND): camera pictures, the folder's answers, the recording's video
+const ANY_ORDER = new Set([MSG.REFRESH, MSG.GFX_ACK]);   // ... and these, among the numbered: a late key's request does not stop the picture
 const GUEST_MSG = new Set([MSG.INPUT, MSG.TEXT, MSG.PASTE, MSG.TOUCH]);   // what a guest given control sends (Sessions::GUEST_TYPES)
 const SC = { minimize: 0xF020, maximize: 0xF030, restore: 0xF120, close: 0xF060 };   // RemoteApp window commands (SC_*)
 const DIAG_MAX = 300;                                    // browser notes per session in diagnostic mode
@@ -129,7 +130,7 @@ const recOf = (m) => m[1] | (m[2] << 8);
 const REC_TRIES = 10;                                    // times a piece of it is sent (again with each next piece, about a second apart)
 const INPUT_RETRY = [50, 100, 200, 400, 800];            // ms before each new try of an input request that did not get there (1.55 s in all)
 const REFUSED = new Set([429, 503, 508]);                // answered without being run (a hosting's limit of processes at once, its own rate limit)
-const INPUT_LATE = 500;                                  // ms a request missing is waited for by the gateway (see Sessions::read)
+const INPUT_LATE = 2000;                                 // ms a request missing is waited for by the gateway (Sessions::GAP_WAIT)
 const REFUSED_QUIET = 5000;                              // ms after the last of those with one input request at a time
 const PASTE_CAP = 2500;                                  // ms a paste holds the keys typed after it, at most (see the paste event)
 
@@ -420,8 +421,8 @@ export class RdpSession {
     this.worker?.postMessage({ cmd: 'size', area: Math.ceil(w * h * k * k) });
   }
 
-  /** The graphics pipeline's surfaces and cache, new (a new connection, or the same stream connected again). */
-  #newGfx() {
+  /** The graphics pipeline's surfaces and cache, new (a new connection, or the same stream connected again, turn times by now). */
+  #newGfx(turn = 0) {
     const g = this.gfx = new GfxSurfaces({
       out: () => ({ ctx: this.sctx }),
       // RemoteApp's windows on surfaces of their own: where each one is on the desktop (shown, not minimized), their order
@@ -434,11 +435,12 @@ export class RdpSession {
       reset: (w, h) => this.#resize(w, h),
       ack: (frame, decoded) => {                 // only the latest acknowledgement is kept: it covers the earlier frames
         if (this.stopped || this.guest || g !== this.gfx) return;   // (a guest's page does not pace the server)
-        const m = new Uint8Array(9);
+        const m = new Uint8Array(10);
         const dv = new DataView(m.buffer);
         m[0] = MSG.GFX_ACK;
         dv.setUint32(1, frame, true);
         dv.setUint32(5, decoded, true);
+        m[9] = turn;                             // (its count starts anew each time: see Drdynvc::gfxAck)
         this.ack = m;
         this.#pump();
       },
@@ -631,7 +633,7 @@ export class RdpSession {
       case 16: this.cam?.onMessage(d); break;
       case 17: this.folder?.onRequest(d); break;
       case 14:                                           // connected again for a guest: everything is drawn anew
-        this.#newGfx();
+        this.#newGfx(d[0]);
         Object.assign(this, { bcache: new Map(), gcache: new Map(), ack: null });
         this.cam?.stop();                                // (the camera and its pictures of before: asked for again if still used)
         this.folder?.reset();                            // (the folder announced again by the gateway: its files opened anew)
@@ -1776,7 +1778,7 @@ export class RdpSession {
       }
       const payload = this.outbox.shift();
       const body = new Uint8Array(payload.length + 4);
-      new DataView(body.buffer).setUint32(0, this.seq++, true);
+      new DataView(body.buffer).setUint32(0, ANY_ORDER.has(payload[0]) ? LANE : this.seq++, true);
       body.set(payload, 4);
       this.inflight++;
       this.#send(body, gen, 0, payload);
@@ -1786,12 +1788,13 @@ export class RdpSession {
   /**
    * One request of #pump, in flight until it got there or was given up. Refused by the hosting without being run (REFUSED:
    * its limit of PHP processes at once reached, say) it goes again after INPUT_RETRY[tries] ms, 5 times at most: before,
-   * the keys and clicks in it were lost (the gateway waits 0.5 s for one missing, then goes on without it), and a key
+   * the keys and clicks in it were lost (the gateway waits INPUT_LATE for one missing, then goes on without it), and a key
    * released in it stayed pressed on the remote computer. Lost on the way (no answer, a proxy's 502 or 504) it goes again
    * too, but not a guest's: the gateway takes the owner's by their number (a copy of one that got there is left out), a
    * guest's as they come (a copy would type twice). A session gone (410) or a request refused by the gateway (404): not again.
-   * What it lets go is let go again when it never got there, or so late that the gateway went on without it (#letGoAgain;
-   * payload: the message of #packEvents).
+   * One refused for good (a hosting's filter, say), or tried in vain: what it let go is let go again (#letGo), the first in
+   * its own place, with its number (a guest's has none): what comes after waits for it no more. So is one's that got there
+   * so late that the gateway went on without it. payload: the message in body, as #packEvents or #letGo made it.
    */
   #send(body, gen, tries, payload, first = performance.now()) {
     // the WebSocket service: in order, on the session's own connection. Not the goodbye (QUIT): the page ends the worker at
@@ -1822,8 +1825,18 @@ export class RdpSession {
           return;
         }
         const seq = new DataView(body.buffer).getUint32(0, true), lost = status === 0 || status >= 300;
-        if (body[4] === MSG.INPUT && (payload.again || 0) < INPUT_RETRY.length && (lost ? status !== 410 : seq < this.arrived && performance.now() - first > INPUT_LATE)) this.#letGoAgain(body, payload);
-        if (!lost) this.arrived = Math.max(this.arrived, seq);
+        if (seq !== LANE && (payload.again || 0) < INPUT_RETRY.length && (lost ? status !== 410 : seq < this.arrived && performance.now() - first > INPUT_LATE)) {
+          const up = this.#letGo(body, payload);
+          if (lost && !tries && this.token && !this.guest) {
+            const place = new Uint8Array(up.length + 4);
+            place.set(body.subarray(0, 4));
+            place.set(up, 4);
+            this.#send(place, gen, 0, up, first);
+            return;
+          }
+          if (up[1]) this.outbox.push(up);
+        }
+        if (!lost && seq !== LANE) this.arrived = Math.max(this.arrived, seq);
         if (status !== 0 && !refused) { const c = this.counts, d = performance.now() - t0; c.rtt = c.rtt ? c.rtt * 0.8 + d * 0.2 : d; }
         this.inflight--;
         this.#pump();
@@ -1831,22 +1844,22 @@ export class RdpSession {
   }
 
   /**
-   * The keys and mouse buttons let go in input request body let go again, in a message of their own: before, one lost, or that
-   * got there over 0.5 s after a later one (a busy server), left them pressed on the remote computer until pressed again: the
+   * The keys and mouse buttons let go in input request body, in a message of their own (none, or not input: an empty one),
+   * to let them go again: before, one lost, or that got there too late (a busy server), left them pressed on the remote computer until pressed again: the
    * Windows key, say, and the next L locked it. Not those pressed in that same request, nor any pressed again in a later one
    * (pressed: in which, the last time), though let go since: gone before that release, it ended the new click elsewhere, as a
    * drag. One let go twice does nothing more there.
    */
-  #letGoAgain(body, { again = 0, pack }) {
+  #letGo(body, { again = 0, pack }) {
     const here = new Set(), m = [MSG.INPUT, 0];
-    for (let o = 6, n; o < body.length; o += n) {
+    for (let o = 6, n; body[4] === MSG.INPUT && o < body.length; o += n) {
       n = ev.size(body, o);
       const p = ev.press(body, o);
       if (p < 0) continue;
       if (!(p & 1)) here.add(p >> 1);
       else if (!here.has(p >> 1) && !(this.pressed.get(p >> 1) > pack)) { m[1]++; m.push(...body.subarray(o, o + n)); }
     }
-    if (m[1]) this.outbox.push(Object.assign(new Uint8Array(m), { again: again + 1, pack }));
+    return Object.assign(new Uint8Array(m), { again: again + 1, pack });
   }
 
   #packEvents() {
@@ -1859,7 +1872,7 @@ export class RdpSession {
     let o = 2;
     for (const e of batch) {
       const p = ev.press(e);
-      if (p >= 0 && !(p & 1)) this.pressed.set(p >> 1, m.pack);   // (see #letGoAgain)
+      if (p >= 0 && !(p & 1)) this.pressed.set(p >> 1, m.pack);   // (see #letGo)
       m.set(e, o);
       o += e.length;
     }

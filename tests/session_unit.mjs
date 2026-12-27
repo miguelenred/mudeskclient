@@ -3766,7 +3766,7 @@ const cutWatch = (s) => {
   tap(k, 'KeyH');
   await advance(0);
   const gaveUp = [posts.slice(p0).map((x) => x.seq - posts[p0].seq).join(), new Set(posts.slice(p0, p0 + 6).map((x) => x.body)).size, s.inflight];
-  // lost on the way: again (a network error, 502, 504); not again: 410, 404
+  // lost on the way: again (a network error, 502, 504); not again: 410, 404 (its place filled, with nothing: what comes after does not wait for it)
   const tries = [];
   for (const a of ['network', 502, 504, 410, 404]) {
     await advance(6000);
@@ -3806,18 +3806,20 @@ const cutWatch = (s) => {
   globalThis.fetch = fetch0;
   check('input refused by the hosting (429, 503, 508): sent again with its number, 5 times at most, one request at a time meanwhile and for 5 s; lost on the way again too (not a guest\'s); 404, 410 and a session ended not again',
     waited === 1 && JSON.stringify(again) === JSON.stringify([again[0], again[0]]) && oneAtATime === 3 && JSON.stringify(order) === '[0,0,1,2]'
-      && backTo4 === 4 && JSON.stringify(gaveUp) === JSON.stringify(['0,0,0,0,0,0,1', 1, 0]) && JSON.stringify(tries) === '[2,2,2,1,1]'
+      && backTo4 === 4 && JSON.stringify(gaveUp) === JSON.stringify(['0,0,0,0,0,0,1', 1, 0]) && JSON.stringify(tries) === '[2,2,2,1,2]'
       && afterEnd === 1 && JSON.stringify(guest) === '[2,1]',
     JSON.stringify({ waited, again, oneAtATime, order, backTo4, gaveUp, tries, afterEnd, guest }));
 }
-{ // a key or a mouse button let go in a request that comes over 0.5 s after a later one (the gateway went on without it), or
+{ // a key or a mouse button let go in a request that comes over 2 s after a later one (the gateway went on without it), or
   // that never gets there, let go again (before, 1.5.0 too, it stayed pressed on the remote computer: the Windows key, and the
   // next L locked it); not one in time, nor one only slow, nor one pressed again since or in that same request; and 5 times
-  // more at most when none gets there
-  const fetch0 = globalThis.fetch, posts = [], pend = [], hex = (x) => [...x].map((b) => b.toString(16).padStart(2, '0')).join('');
+  // more at most when none gets there. One refused for good: in its own place, with its number, empty if it let nothing go
+  // (what comes after it does not wait for it on the gateway)
+  const fetch0 = globalThis.fetch, posts = [], seqs = [], pend = [], hex = (x) => [...x].map((b) => b.toString(16).padStart(2, '0')).join('');
   let answer = () => 204;
   globalThis.fetch = (url, o) => {
     posts.push(hex(o.body.slice(4)));
+    seqs.push(o.body[0] | o.body[1] << 8);
     const a = answer(posts.at(-1));
     return a === 'hold' ? new Promise((r) => pend.push(() => r({ ok: true, status: 204 }))) : Promise.resolve({ ok: a < 300, status: a });
   };
@@ -3833,17 +3835,19 @@ const cutWatch = (s) => {
     if (!alone) { tap(k, 'KeyR'); await advance(0); }
     await advance(ms); await then();
   });
-  const late = await held(700), inTime = await held(300), slow = await held(700, { alone: true });
-  const since = await held(700, { then: async () => { s.key('MetaLeft', false); await advance(0); } });
+  const late = await held(2200), inTime = await held(1700), slow = await held(2200, { alone: true });
+  const since = await held(2200, { then: async () => { s.key('MetaLeft', false); await advance(0); } });
   s.key('MetaLeft', true); await advance(0);
   const lost = async (status) => from(async () => { s.key('MetaLeft', false); await advance(0); answer = (m) => (m === winUp ? status : 204); s.key('MetaLeft', true); await advance(0); });
-  const refused = await lost(403), gone = await lost(410), whole = await from(async () => { answer = () => 403; tap(k, 'KeyR'); await advance(0); });
+  const places = async (f) => { const n = seqs.length, x = await f(); return [x, seqs.slice(n).map((q) => q - seqs[n]).join('')]; };
+  const [refused, inPlace] = await places(() => lost(403)), gone = await lost(410);
+  const [whole, empty] = await places(() => from(async () => { answer = () => 403; tap(k, 'KeyR'); await advance(0); }));
   const button = await from(async () => { c.fire('pointerdown', mouse(0, 1)); await advance(0); answer = (m) => (/200010.{8}$/.test(m) ? 403 : 204); c.fire('pointerup', mouse(0, 0)); await advance(0); });
   // pressed again when it is known: a letter held (it repeats), and the mouse dragging: neither let go
   const again = await from(async () => {
     answer = (m) => (/0113$/.test(m) || /200010.{8}$/.test(m) ? 'hold' : 204);
     s.key('KeyR', false); c.fire('pointerdown', mouse(0, 1)); await advance(0); s.key('KeyR', true); c.fire('pointerup', mouse(0, 0)); await advance(0);
-    tap(k, 'KeyA'); await advance(700);
+    tap(k, 'KeyA'); await advance(2200);
     for (let i = 0; i < 3; i++) { s.key('KeyR', false); await advance(30); }
     c.fire('pointerdown', mouse(0, 1)); await advance(0);
   });
@@ -3851,7 +3855,7 @@ const cutWatch = (s) => {
   // ... nor a button pressed and let go again since, its release still waiting to go (four requests on their way)
   const between = await from(async () => {
     c.fire('pointerdown', mouse(0, 1)); await advance(0); answer = () => 'hold';
-    c.fire('pointerup', mouse(0, 0)); await advance(0); answer = () => 204; tap(k, 'KeyR'); await advance(700); answer = () => 'hold';
+    c.fire('pointerup', mouse(0, 0)); await advance(0); answer = () => 204; tap(k, 'KeyR'); await advance(2200); answer = () => 'hold';
     tap(k, 'KeyA'); await advance(0); tap(k, 'KeyB'); await advance(0);
     c.fire('pointerdown', mouse(0, 1)); await advance(0); c.fire('pointerup', mouse(0, 0)); await advance(0);
     pend.shift()(); await advance(0);
@@ -3863,14 +3867,22 @@ const cutWatch = (s) => {
     s.key('KeyR', false); await advance(0);
   });
   s.key('KeyR', true); await advance(0);
+  // what is said of the picture, out of that order: a whole one asked for; those drawn, with the times this session was connected
+  // again, since their count starts anew each time (one said late by the connection before stopped the new one's picture)
+  const at = posts.length, drew = async (frame) => { s.worker.onmessage({ data: { t: 'gfx', ops: [{ op: 'end', frame }] } }); await advance(20); };
+  s.refresh(); await advance(0); await drew(7); await drew(8);
+  s.worker.onmessage({ data: { t: 'frame', type: 14, d: Uint8Array.of(1) } }); await drew(9);
+  const picture = posts.slice(at).join(' '), free = seqs.slice(at).every((q) => q === 0xffff);
   s.stop(); clock.restore(); globalThis.fetch = fetch0;
   const tapR = '010200130113', win = '0101025b', kept = again.split(' 0102001e011e ')[1];   // (what went after the A)
   check('a key or a button let go in a request that comes too late, or never, let go again; not one in time, only slow, pressed again since or in that request',
     late === [win, winUp, tapR, winUp].join(' ') && inTime === [win, winUp, tapR].join(' ') && slow === [win, winUp].join(' ') && since === [win, winUp, tapR, win].join(' ')
-      && refused === [win, ...Array(6).fill(winUp)].join(' ') && gone === [win, winUp].join(' ') && whole === tapR && /^\S+90\S{8}( \S*200010\S{8}){6}$/.test(button)
+      && refused === [win, ...Array(6).fill(winUp)].join(' ') && gone === [win, winUp].join(' ') && inPlace === '0111111' && whole === [tapR, ...Array(5).fill('0100')].join(' ') && empty === '000000' && /^\S+90\S{8}( \S*200010\S{8}){6}$/.test(button)
       && /^(01010013 ){3}\S*200090\S{8}$/.test(kept) && (between.match(/2000[19]0/g) || []).join() === '200090,200010,200090,200010'
       && /0013( 0100)?$/.test(far) && !far.includes('01010113'),
-    JSON.stringify({ late, inTime, slow, since, refused, gone, whole, button, again, between, far: far.slice(-60) }));
+    JSON.stringify({ late, inTime, slow, since, refused, inPlace, gone, whole, empty, button, again, between, far: far.slice(-60) }));
+  check('what the page says of the picture waits behind no key: out of order, and each picture drawn with the connection it is of',
+    free && picture === '06 0a070000000100000000 0a080000000200000000 0a090000000100000001', `${free} ${picture}`);
 }
 
 // ------------------------------------------------------------ keys and buttons held, a paste, the end of a session

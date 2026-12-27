@@ -2229,40 +2229,125 @@ $skp('secret')->setValue($sk, null);
 check('sessions: one that sends without pause read no further than a message can be, and dropped at once without the session\'s secret',
     [$skGot[0] > 4 << 20 && $skGot[0] <= (4 << 20) + 65536 + 64, $skGot[1] === $skGot[0], $skGot[2] <= 65536], [true, true, true], implode(', ', $skGot));
 // input sent again by the page (refused by the hosting, or its answer lost: see session.js #send): a copy of one already
-// taken is left out; one waited for (those after it held, under 0.5 s) taken in its place and in order, once; one given up
-// (0.5 s with those after it waiting) left out when it comes late
+// taken is left out; one waited for, those after it held, taken in its place and in order, once, though it comes at the
+// page's last try (1.55 s: before, 1.5.0 too, given up after 0.5 s, and its keys and clicks lost); one given up (2 s with
+// those after it waiting) left out when it comes late
 // (done again, five times at most, when the computer stopped this process so long that the one waited for was given up)
-for ($dpTry = 0, $dpHeld = 1.0; $dpTry < 5 && $dpHeld > 0.45; $dpTry++) {
+for ($dpTry = 0, $dpHeld = 9.0; $dpTry < 5 && $dpHeld > 1.95; $dpTry++) {
     $dpS    = bin2hex(random_bytes(16));
     $dpSess = MuDesk\Sessions::register($dpS, ['uid' => 'u-again', 'token' => 't']);
-    $dpRead = static function (int $turns) use ($dpSess): array {
+    $dpRead = static function (float $s) use ($dpSess): array {
         $got = [];
-        for ($i = 0; $i < $turns; $i++) {
+        $end = microtime(true) + $s;
+        do {
             usleep(20000);
             array_push($got, ...$dpSess->read());
-        }
+        } while (microtime(true) < $end);
         return $got;
     };
     $dpSend = static fn(int $seq, string $m): bool => MuDesk\Sessions::send($dpS, pack('V', $seq) . "\x01$m");
     $dpSend(0, 'a');
-    $dpGot = [$dpRead(5)];
+    $dpGot = [$dpRead(0.1)];
     $dpSend(0, 'a');                                      // (its answer lost: sent again)
     $dpHeld = microtime(true);
     $dpSend(2, 'c');                                      // (1 refused: sent again below)
-    $dpGot[] = $dpRead(5);
+    $dpGot[] = $dpRead(1.0);
+    usleep((int)max(0, 1.55e6 - 1e6 * (microtime(true) - $dpHeld)));
+    $dpGot[] = $dpRead(0);
     $dpSend(1, 'b');
     $dpSend(1, 'b');
-    $dpGot[] = $dpRead(5);
+    $dpGot[] = $dpRead(0.1);
     $dpHeld = microtime(true) - $dpHeld;
     $dpSend(4, 'e');                                      // (3 given up)
-    $dpGot[] = $dpRead(40);
+    $dpGot[] = $dpRead(2.4);
     $dpSend(3, 'd');
-    $dpGot[] = $dpRead(5);
+    $dpGot[] = $dpRead(0.1);
     $dpSess->close();
     unset($dpSess, $dpRead, $dpSend);
 }
 check('sessions: input sent again by the page taken once and in order; a copy of one taken, or one given up that comes late, left out',
-    $dpGot, [["\x01a"], [], ["\x01b", "\x01c"], ["\x01e"], []]);
+    $dpGot, [["\x01a"], [], [], ["\x01b", "\x01c"], ["\x01e"], []]);
+// ... many missing, one before each that comes: each waits its 2 s, not that of the others too (a page of its own that leaves
+// them out only holds itself up); what has no order (out of it, or a guest's) not held behind them; and more than a message
+// can be waiting, which no page sends, let go after the 0.5 s of before: no more of it is kept than then
+$gmS    = bin2hex(random_bytes(16));
+$gmSess = MuDesk\Sessions::register($gmS, ['uid' => 'u-gaps', 'token' => 't']);
+$gmHeld = new ReflectionProperty(MuDesk\Sessions::class, 'held');
+$gmRead = static function (int $turns) use ($gmSess): array {
+    for ($got = []; $turns-- > 0; usleep(20000)) {
+        array_push($got, ...$gmSess->read());
+    }
+    return $got;
+};
+// ($gmWait: as if those with those numbers had come that long ago, so that nothing here depends on how fast this computer is)
+$gmWait = static function (float $s, int ...$seqs) use ($gmHeld, $gmSess): array {
+    $h = $gmHeld->getValue($gmSess);
+    foreach ($h as $n => [, $m]) {
+        $h[$n] = [microtime(true) - (in_array($n, $seqs, true) ? $s : 0), $m];
+    }
+    $gmHeld->setValue($gmSess, $h);
+    return $gmSess->read();
+};
+foreach ([1, 3, 5, 7, 9] as $n) {
+    MuDesk\Sessions::send($gmS, pack('V', $n) . "\x01$n");
+}
+MuDesk\Sessions::send($gmS, pack('V', MuDesk\Sessions::OUT_OF_BAND) . "\x0aack");
+MuDesk\Sessions::send($gmS, pack('V', MuDesk\Sessions::GUEST_INPUT) . "\x01guest");
+$gmGot = [$gmRead(5), $gmWait(1.5, 1, 3, 5, 7), $gmWait(2.1, 1, 3, 5, 7), $gmWait(2.1, 9)];
+foreach ([str_repeat('x', 1 << 20) => 6, 'x' => 20000] as $m => $n) {   // (of a megabyte; or small ones, by their number)
+    $gmHeld->setValue($gmSess, array_combine($gmAt = range(11, 9 + 2 * $n, 2), array_fill(0, $n, [0.0, $m])));
+    $gmGot[] = count($gmWait(0.6, ...$gmAt));
+}
+$gmGot[] = count($gmHeld->getValue($gmSess));
+// thousands of them at once, as the WebSocket service could bring them: gone through once, not once for each
+$gmHeld->setValue($gmSess, array_combine(range(100001, 700001, 6), array_fill(0, 100001, [microtime(true) - 3, "\x01"])));
+$gmFrom  = microtime(true);
+$gmGot[] = count($gmSess->read());
+$gmTook  = microtime(true) - $gmFrom;
+$gmSess->close();
+check('sessions: messages missing one after another: 2 s for each that waits, not added up; what has no order not held; past 4 MB waiting (many small ones too), 0.5 s; 100,000 gaps at once in under 1 s',
+    [...$gmGot, $gmTook < 1], [["\x0aack", "\x22\x01guest"], [], ["\x011", "\x013", "\x015", "\x017"], ["\x019"], 6, 20000, 0, 100001, true], round($gmTook, 3) . ' s');
+unset($gmSess, $gmGot, $gmHeld, $gmAt);
+// what the page says it has drawn, in any order: only what is newer than the last, and none of the connection before (a guest
+// came: the page counts from 0 again; 5000 frames said late by the one before, and the server was told of nothing more)
+$gaMem = fopen('php://memory', 'w+b');
+$gaT   = (new ReflectionClass(MuDesk\Rdp\Transport::class))->newInstanceWithoutConstructor();
+$gaT->sock = $gaMem;
+$gaC = new MuDesk\Rdp\Client(['width' => 800, 'height' => 600], static fn() => null);
+$gaC->t = $gaT;
+(new ReflectionProperty($gaC, 'channelIds'))->setValue($gaC, ['drdynvc' => 1004]);
+(new ReflectionProperty($gaC, 'channelOpts'))->setValue($gaC, ['drdynvc' => 0xC0000000]);
+$gaD = new MuDesk\Rdp\Drdynvc($gaC, true);
+(new ReflectionProperty($gaD, 'gfxId'))->setValue($gaD, 5);
+$gaD->turn = 1;
+$gaGot = [];
+foreach ([[1, 1], [3, 1], [2, 1], [3, 1], [5000, 0], [5001, 3], [4, 1], [6, null]] as [$n, $turn]) {
+    ftruncate($gaMem, 0);
+    rewind($gaMem);
+    $gaD->gfxAck(pack('VV', 70 + $n, $n) . ($turn === null ? '' : chr($turn)));
+    rewind($gaMem);
+    str_contains((string)stream_get_contents($gaMem), pack('vvVVVV', 0x000D, 0, 20, 0, 70 + $n, $n)) && $gaGot[] = $n;
+}
+check('graphics: what the page has drawn told to the server as it advances, whatever order it comes in, and nothing of the connection before', $gaGot, [1, 3, 4, 6]);
+// ... and every connection made in this session has the turn the page was told, a redirection followed or a computer that did
+// not answer after a guest came too (rdp.php's own lines; the picture stopped there: all the page said was of another time)
+$gaSrc = (string)file_get_contents(__DIR__ . '/../public/rdp.php');
+preg_match('/\$dvc = new Drdynvc\(.*?addChannel\(\$dvc\);/s', $gaSrc, $gaMade);
+preg_match('/^\$anew = .*?^\};/ms', $gaSrc, $gaAnew);
+$gaGot = (static function () use ($gaMade, $gaAnew, $gaC): array {
+    [$turn, $dvc, $client, $in, $conn, $has, $told, $all] = [0, null, $gaC, [], ['touch' => false], static fn(): bool => false, 0, []];
+    $emit  = static function (int $type, string $d) use (&$told): void { $told = ord($d); };
+    $build = null;
+    eval('$build = function () use (&$turn, &$dvc, $client, $in, $conn, $has): void { ' . str_replace('new Drdynvc', 'new \MuDesk\Rdp\Drdynvc', $gaMade[0] ?? '') . ' };'
+        . str_replace('Client::', '\MuDesk\Rdp\Client::', $gaAnew[0] ?? ''));
+    foreach ([$build, $build, $anew, $build, $build, $anew, $build] as $made) {
+        $made();
+        $all[] = "$told $dvc->turn";
+    }
+    return $all;
+})();
+check('graphics: what the page has drawn counts in every connection made in a session, those of a redirection or a retry after a guest came too', $gaGot, ['0 0', '0 0', '1 1', '1 1', '1 1', '2 2', '2 2']);
+unset($gaMem, $gaT, $gaC, $gaD, $gaSrc, $gaMade, $gaAnew);
 
 // the WebSocket service's frames (RFC 6455, its own examples): the handshake's accept key; a masked "Hello" whole, cut
 // anywhere (kept until the rest comes) and in two fragments with a ping between them; the server's frames unmasked, with
@@ -14953,15 +15038,15 @@ if (here($sockIn, $noSock)) {
     $pump(static fn($got) => count($got) >= 4);                                     // (the owner told of the 4 links revoked)
     $shCtl  = MuDesk\Sessions::share($shSid, 'control');                           // (for the tests after: links again)
     $shView2 = MuDesk\Sessions::share($shSid, 'view');
-    // the owner's out-of-order lane (Sessions::OUT_OF_BAND): its camera's pictures, its folder's answers, a recording's pieces and
-    // whether its page is seen (its worker says it when the page falls far behind) only, each taken as it comes, with no
+    // the owner's out-of-order lane (Sessions::OUT_OF_BAND): its camera's pictures, its folder's answers, a recording's pieces, what it
+    // says of the picture (drawn, or wanted whole) and whether its page is seen (its worker says it when the page falls far behind) only, each taken as it comes, with no
     // sequence number (no key waits behind a picture); anything else on it, or on the guests' lane, refused
     $laneSend = static fn(int $seq, string $payload): int => $wres($anon("rdp.php?a=send&sid=$shSid", pack('V', $seq) . $payload, "X-MuDesk-Token: owner-token\r\n"))[0];
     $lane = [$laneSend(0xFFFFFFFF, "\x12JPEG"), $laneSend(0xFFFFFFFF, "\x14\x03\x00\x00\x00"), $laneSend(0xFFFFFFFF, "\x15\x01"), $laneSend(0xFFFFFFFF, "\x16\x01\x00PIECE"),
-             $laneSend(0xFFFFFFFF, "\x03\x00"), $laneSend(0xFFFFFFFF, "\x06"), $laneSend(0xFFFFFFFF, "\x13\x00"), $laneSend(0xFFFFFFFE, "\x03\x00"), $laneSend(0xFFFFFFFE, $mouse), $laneSend(0xFFFFFFFE, "\x12JPEG"), $laneSend(0xFFFFFFFE, "\x16\x01\x00PIECE")];
-    $laneIn = $pump(static fn($got) => count($got) >= 5);
-    check('the browser\'s out-of-order lane: the camera\'s pictures, the folder\'s answers, a recording\'s pieces and whether the page is seen only, taken as they come; nothing else on it, nor on the guests\' lane',
-        [$lane, $laneIn], [[204, 204, 204, 204, 204, 404, 404, 404, 404, 404, 404], ["\x12JPEG", "\x14\x03\x00\x00\x00", "\x15\x01", "\x16\x01\x00PIECE", "\x03\x00"]]);
+             $laneSend(0xFFFFFFFF, "\x03\x00"), $laneSend(0xFFFFFFFF, "\x06"), $laneSend(0xFFFFFFFF, "\x0a\1\0\0\0\1\0\0\0"), $laneSend(0xFFFFFFFF, $mouse), $laneSend(0xFFFFFFFF, "\x13\x00"), $laneSend(0xFFFFFFFE, "\x03\x00"), $laneSend(0xFFFFFFFE, $mouse), $laneSend(0xFFFFFFFE, "\x12JPEG"), $laneSend(0xFFFFFFFE, "\x16\x01\x00PIECE")];
+    $laneIn = $pump(static fn($got) => count($got) >= 7);
+    check('the browser\'s out-of-order lane: the camera\'s pictures, the folder\'s answers, a recording\'s pieces, what is said of the picture and whether the page is seen only, taken as they come; nothing else on it, nor on the guests\' lane',
+        [$lane, $laneIn], [[204, 204, 204, 204, 204, 204, 204, 404, 404, 404, 404, 404, 404], ["\x12JPEG", "\x14\x03\x00\x00\x00", "\x15\x01", "\x16\x01\x00PIECE", "\x03\x00", "\x06", "\x0a\1\0\0\0\1\0\0\0"]]);
     // a link for a while: refused past its time, which the session finds (to let its guests go); a guest given control that has
     // not used it for the administrator's minutes loses it: its link's mode is view from then on (its input refused), and its
     // guests are told in their stream (not those of another link); 0 minutes: never. The setting: 15 minutes as it comes

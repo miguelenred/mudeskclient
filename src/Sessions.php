@@ -18,9 +18,14 @@ final class Sessions
     private float $lookedAt = 0.0;              // (the last time new input connections were looked for)
     private ?string $queue = null;
     private string $pending = '';
+    /** @var array<int, array{float, string}> the page's messages that came before their turn, by number: when, and each */
     private array $held = [];
     private int $seq = 0;
-    private ?float $gapSince = null;
+    /**
+     * Seconds that those wait for one before them that has not come, at most: more than the page tries a request for (1.55 s:
+     * INPUT_RETRY in session.js, whose INPUT_LATE is this too).
+     */
+    private const GAP_WAIT = 2.0;
     /** @var resource[] */
     private array $conns = [];
     /** @var array<int, string> what each connection has sent so far (one message each) */
@@ -728,25 +733,36 @@ final class Sessions
                 $this->events[] = ($seq === self::GUEST_INPUT ? "\x22" : '') . substr($p, $at + 8, $n - 4);
                 continue;
             }
-            if ($seq >= $this->seq) {
-                $this->held[$seq] = (string)substr($p, $at + 8, $n - 4);
+            if ($seq >= $this->seq && !isset($this->held[$seq])) {
+                $this->held[$seq] = [microtime(true), (string)substr($p, $at + 8, $n - 4)];
             }
         }
         $this->pending = $at > 0 ? (string)substr($p, $at) : $p;
         unset($p);
-        // the browser sends several requests in parallel: deliver them in sequence order
-        if ($this->held && !isset($this->held[$this->seq])) {
-            $this->gapSince ??= microtime(true);
-            if (microtime(true) - $this->gapSince > 0.5) { // a request was lost: skip the gap
-                $this->seq = min(array_keys($this->held));
-            }
-        }
         $out          = $this->end !== null ? [$this->end, ...$this->events] : $this->events;   // first, in the order they came
         $this->events = [];
+        // the browser sends several requests in parallel: deliver them in sequence order
         while (isset($this->held[$this->seq])) {
-            $out[] = $this->held[$this->seq];
+            $out[] = $this->held[$this->seq][1];
             unset($this->held[$this->seq++]);
-            $this->gapSince = null;
+        }
+        if ($this->held) {
+            // one missing: gone on without it once any of those after it has waited its time, and without the next ones missing
+            // before each that has too (one lost after another: no wait of its own each). More of them than a message can be
+            // (each with what keeping it takes), which no page sends: a quarter of it, as before
+            $since = microtime(true) - (array_sum(array_map(static fn(array $h): int => strlen($h[1]) + 256, $this->held)) > self::MESSAGE_MAX ? self::GAP_WAIT / 4 : self::GAP_WAIT);
+            if (min(array_column($this->held, 0)) < $since) {
+                ksort($this->held);
+                $last = max(array_keys(array_filter($this->held, static fn(array $h): bool => $h[0] < $since)));
+                foreach ($this->held as $seq => [, $m]) {
+                    if ($seq > $last && $seq !== $this->seq) {
+                        break;
+                    }
+                    $out[] = $m;
+                    unset($this->held[$seq]);
+                    $this->seq = $seq + 1;
+                }
+            }
         }
         return $out;
     }
@@ -764,7 +780,8 @@ final class Sessions
 
     /**
      * A message of the session's own browser, its input token checked before: 204 delivered, 410 the session is gone, 404
-     * not one it may send (type 9 and those from 32 up are not the browser's; out of order, Sessions::OUT_OF_BAND, only its camera's
+     * not one it may send (type 9 and those from 32 up are not the browser's; out of order, Sessions::OUT_OF_BAND, only what it
+     * says of the picture, drawn or wanted whole, which waits behind no key, its camera's
      * pictures, its folder's answers, its recording's video, which no key waits behind, and whether it is seen, which its
      * worker says too). rdp.php?a=send.
      */
@@ -780,7 +797,7 @@ final class Sessions
     public static function browserOk(string $body): bool
     {
         return strlen($body) >= 5 && ord($body[4]) !== 9 && ord($body[4]) < 0x20
-            && (unpack('V', $body)[1] < self::GUEST_INPUT || (unpack('V', $body)[1] === self::OUT_OF_BAND && in_array(ord($body[4]), [3, 18, 20, 21, 22], true)));
+            && (unpack('V', $body)[1] < self::GUEST_INPUT || (unpack('V', $body)[1] === self::OUT_OF_BAND && in_array(ord($body[4]), [3, 6, 10, 18, 20, 21, 22], true)));
     }
 
     /**

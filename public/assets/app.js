@@ -125,7 +125,7 @@ const select = (name, options, value) =>
 const statsText = (fps, ms, kbs) => {
   const pad = (v, n) => String(v).padStart(n);
   const rate = kbs < 999.5 ? pad(Math.round(kbs), 4) + ' KB/s' : pad((kbs / 1024).toFixed(kbs < 10189 ? 1 : 0), 4) + ' MB/s';
-  return `${pad(Math.min(999, Math.round(fps)), 3)} fps · ${pad(ms === null ? '–' : Math.min(9999, Math.round(ms)), 4)} ms · ${rate}`;
+  return `${pad(Math.min(999, Math.round(fps)), 3)} fps · ${pad(ms === null ? '\u2013' : Math.min(9999, Math.round(ms)), 4)} ms · ${rate}`;
 };
 const fmtDate = (s) => s ? new Date(s).toLocaleString(getLang()) : t('never');
 
@@ -902,7 +902,7 @@ const addressText = (c) => (c.user ? (c.domain ? c.domain + '\\' : '') + c.user 
 const KB_NAMES = {
   0x040A: 'Español', 0x0409: 'English (US)', 0x0809: 'English (UK)', 0x041D: 'Svenska', 0x040C: 'Français', 0x0407: 'Deutsch',
   0x0410: 'Italiano', 0x0816: 'Português', 0x0416: 'Português (Brasil)', 0x0414: 'Norsk', 0x0406: 'Dansk', 0x040B: 'Suomi',
-  0x0413: 'Nederlands', 0x0419: 'Русский', 0x080C: 'Français (Belgique)', 0x0807: 'Deutsch (Schweiz)', 0x100C: 'Français (Suisse)',
+  0x0413: 'Nederlands', 0x0419: '\u0420\u0443\u0441\u0441\u043a\u0438\u0439', 0x080C: 'Français (Belgique)', 0x0807: 'Deutsch (Schweiz)', 0x100C: 'Français (Suisse)',
   0x0C0C: 'Français (Canada)', 0x080A: 'Español (Latinoamérica)',
 };
 
@@ -1245,7 +1245,7 @@ function editConn(c, keyboards, opts = {}) {
 function usersPick(users, assigned, groups = []) {
   const all = h('input', { type: 'checkbox', name: 'all_users', checked: assigned.includes('*') });
   const list = h('div', { class: 'cols users-pick' }, users.map((u) => check(u.username, { name: 'u_' + u.id, checked: assigned.includes(u.id) })));
-  // its groups (see Administration → Groups): their users, ticked or through the provider, now and later
+  // its groups (see Administration -> Groups): their users, ticked or through the provider, now and later
   const glist = groups.length > 0 && h('div', { class: 'cols users-pick' }, groups.map((g) => check(g.name, { name: 'g_' + g.id, checked: assigned.includes('g:' + g.id) })));
   const sync = () => [list, glist].forEach((l) => l && l.querySelectorAll('input').forEach((i) => { i.disabled = all.checked; }));
   all.addEventListener('change', sync);
@@ -1458,7 +1458,7 @@ async function runUploads() {
   if (stop === 'auth') return;                           // the session ended: its window says so
   if (stop === 'cancel') toast(t('fx_upload_cancelled'));
   else if (stop === 'quota' || stop === 'tmp_dir') toast(errText(stop), true);
-  else if (failed.length) toast(t('fx_upload_failed', failed.length, failed.slice(0, 3).join(', ') + (failed.length > 3 ? '…' : '')), true);
+  else if (failed.length) toast(t('fx_upload_failed', failed.length, failed.slice(0, 3).join(', ') + (failed.length > 3 ? '\u2026' : '')), true);
   else toast(t('fx_uploaded', done));
 }
 
@@ -2541,7 +2541,7 @@ function adminGroups() {
       h('div', { class: 'field' }, h('span', {}, t('group_members')),
         h('div', { class: 'cols users-pick' }, data.users.map((u) => check(u.username, { name: 'm_' + u.id, checked: !!g?.members.includes(u.id) })))),
       field(t('group_oidc'), h('textarea', { name: 'oidc', rows: 3, spellcheck: 'false', placeholder: t('group_oidc_placeholder') }, (g?.oidc || []).join('\n')),
-        data.oidc ? t('group_oidc_hint', data.claim || '—') : t('group_oidc_off')),
+        data.oidc ? t('group_oidc_hint', data.claim || '\u2014') : t('group_oidc_off')),
       err);
     modal(g ? g.name : t('new_group'), form, (close) => [btn(t('cancel'), () => close(false)), btn(t('save'), () => {
       if (!form.reportValidity()) return;
@@ -2660,7 +2660,7 @@ function adminSettings() {
         h('h3', {}, t('oidc_h')), h('p', { class: 'small muted' }, t('oidc_help')),
         field(t('oidc_redirect'), h('input', { value: oidcRedirect || '', readonly: true, class: 'mono', onfocus: (e) => e.target.select() })),
         h('div', { class: 'cols' },
-          field(t('oidc_issuer'), h('input', { name: 'oidc_issuer', value: s.oidc_issuer || '', placeholder: 'https://login.microsoftonline.com/…/v2.0', autocomplete: 'off', spellcheck: 'false' })),
+          field(t('oidc_issuer'), h('input', { name: 'oidc_issuer', value: s.oidc_issuer || '', placeholder: 'https://login.microsoftonline.com/\u2026/v2.0', autocomplete: 'off', spellcheck: 'false' })),
           field(t('oidc_client_id'), h('input', { name: 'oidc_client_id', value: s.oidc_client_id || '', autocomplete: 'off', spellcheck: 'false' })),
           field(t('oidc_secret'), h('input', { name: 'oidc_secret', type: 'password', autocomplete: 'new-password', placeholder: s.oidc_secret_set ? t('pw_saved') : '' })),
           field(t('oidc_label'), h('input', { name: 'oidc_label', value: s.oidc_label || '', maxlength: 40, placeholder: 'Microsoft' })),
@@ -2794,7 +2794,7 @@ function adminAudit() {
       saveBlob(zipBlob([{ name: 'audit.json', parts: [file], crc: crc32(file) }, { name: 'audit.json.sig', parts: [sig], crc: crc32(sig) }]), name + '.zip');
     } else {
       const q = (v) => '"' + String(v ?? '').replace(/(^|[,;])(?=[=+\-@\t\r])/g, "$1'").replace(/"/g, '""') + '"';   // no formulas in spreadsheets (also after , or ;: split there by one that takes either for a separator)
-      saveBlob(new Blob(['﻿date;user;ip;event;ok;details\r\n' + j.rows.map((x) => [x.t, x.user, x.ip, x.event, x.ok ?? '', brief(x)].map(q).join(';')).join('\r\n')],
+      saveBlob(new Blob(['\ufeffdate;user;ip;event;ok;details\r\n' + j.rows.map((x) => [x.t, x.user, x.ip, x.event, x.ok ?? '', brief(x)].map(q).join(';')).join('\r\n')],
         { type: 'text/csv' }), name + '.csv');
     }
     if (j.rows.length < j.total) toast(t('audit_capped', j.rows.length));
@@ -2987,7 +2987,7 @@ async function viewSession(id) {
     const hint = osk?.querySelector('.hint');             // on the keyboard: which keys are held and how to send one alone
     if (!hint) return;
     const keys = [...osk.querySelectorAll('button')];
-    const held = [...s.sticky].map((c) => keys.find((b) => b.dataset.code === c)?.textContent.replace('⇧ ', '') || c);
+    const held = [...s.sticky].map((c) => keys.find((b) => b.dataset.code === c)?.textContent.replace('\u21e7 ', '') || c);
     hint.textContent = held.length ? t(held.length === 1 ? 'osk_held_one' : 'osk_held_many', held.join(' + ')) : '';
   };
   /** On-screen keyboard (computers with a mouse): opened and closed with its toolbar button; it can sit at the top or the bottom. */
@@ -3040,7 +3040,7 @@ async function viewSession(id) {
   function showClip() {
     const txt = h('textarea', { placeholder: t('clip_hint') }, clip.remoteText || '');
     const at = (ms) => new Date(ms).toLocaleTimeString(getLang(), { hour: '2-digit', minute: '2-digit' });
-    const preview = (s) => { s = s.replace(/\s+/g, ' ').trim(); return s.length > 160 ? s.slice(0, 160) + '…' : s; };
+    const preview = (s) => { s = s.replace(/\s+/g, ' ').trim(); return s.length > 160 ? s.slice(0, 160) + '\u2026' : s; };
     fill(panel, panelHead(t('clipboard_panel')), h('p', { class: 'small muted' }, t('clip_hint')),
       (!clip.in || !clip.out) && h('p', { class: 'small' }, t(clip.in ? 'clip_way_to_remote' : 'clip_way_from_remote')),   // (the administrator's)
       txt,
@@ -3070,7 +3070,7 @@ async function viewSession(id) {
   async function takeShot(area = null) {
     if (shooting || (area && (area[2] < 2 || area[3] < 2))) return;   // one at a time; a click is not a frame
     shooting = true;
-    if (panelOpen === 'shot') showShot(); else toggle('shot', showShot);   // shown at once, "Taking the screenshot…"
+    if (panelOpen === 'shot') showShot(); else toggle('shot', showShot);   // shown at once, "Taking the screenshot..."
     const blob = await s.capture(area).catch(() => null);
     shooting = false;
     if (blob) {
@@ -3402,7 +3402,7 @@ async function viewSession(id) {
       s.screens.map((m, i) => {
         const open = s.views.find((v) => v.mon === i);
         return h('div', { class: 'row', style: 'margin:.4rem 0' },
-          h('span', { class: 'spacer' }, t('screen_label', i + 1, m.w, m.h) + (m.primary ? ' ★' : '')),
+          h('span', { class: 'spacer' }, t('screen_label', i + 1, m.w, m.h) + (m.primary ? ' \u2605' : '')),
           i === s.views[0].mon ? h('span', { class: 'badge on' }, t('this_window'))
             : open ? btn(t('close_screen'), () => { open.canvas.ownerDocument.defaultView.close(); setTimeout(() => panelOpen === 'screens' && showScreens(), 300); }, 'small', null, t('close_screen_hint'))
               : btn(t('open_screen'), () => openScreen(i), 'small primary', null, t('open_screen_hint')));
@@ -3411,8 +3411,8 @@ async function viewSession(id) {
 
   function showKeys() {
     const keys = [['Escape', 'Esc'], ['Tab', 'Tab'], ['ControlLeft', 'Ctrl'], ['AltLeft', 'Alt'], ['ShiftLeft', t('key_shift')], ['MetaLeft', 'Win'],
-      ['ArrowUp', '↑'], ['ArrowDown', '↓'], ['ArrowLeft', '←'], ['ArrowRight', '→'], ['Home', t('key_home')], ['End', t('key_end')],
-      ['PageUp', t('key_pgup')], ['PageDown', t('key_pgdn')], ['Delete', t('key_del')], ['Backspace', '⌫'], ['Enter', '⏎'],
+      ['ArrowUp', '\u2191'], ['ArrowDown', '\u2193'], ['ArrowLeft', '\u2190'], ['ArrowRight', '\u2192'], ['Home', t('key_home')], ['End', t('key_end')],
+      ['PageUp', t('key_pgup')], ['PageDown', t('key_pgdn')], ['Delete', t('key_del')], ['Backspace', '\u232b'], ['Enter', '\u23ce'],
       ...Array.from({ length: 12 }, (_, i) => ['F' + (i + 1), 'F' + (i + 1)])];
     const grid = h('div', { class: 'keys' }, keys.map(([code, label]) => h('button', { type: 'button', class: 'btn' + (s.sticky.has(code) ? ' on' : ''),
       'data-code': code, onclick: () => { s.tapKey(code); syncSticky(); } }, label)));
@@ -3988,7 +3988,7 @@ async function downloadRecordingVideo(sid, info) {
 }
 
 /** A recording in a list: its length ("Recording" while it is made), and the buttons that play, save and delete it. */
-const recLength = (r) => h('td', { class: 'small nowrap' }, r.running ? h('span', { class: 'badge rec' }, t('rec_badge')) : r.ended ? clockText((r.seconds || 0) * 1000) : '—');
+const recLength = (r) => h('td', { class: 'small nowrap' }, r.running ? h('span', { class: 'badge rec' }, t('rec_badge')) : r.ended ? clockText((r.seconds || 0) * 1000) : '\u2014');
 const recPlayBtn = (r) => btn('', () => { location.hash = '#/rec/' + r.id; }, 'small', 'play', t('rec_play'));
 const recVideoBtn = (r) => btn('', () => downloadRecordingVideo(r.id, r), 'small', 'download', t('rec_video'));
 const recDeleteBtn = (r, action, load, err) => btn('', () => attempt(async () => {

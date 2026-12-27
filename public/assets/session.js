@@ -2234,7 +2234,7 @@ export class RdpSession {
       else this.#up(e.code);
     });
     // IME on a computer (Japanese, Chinese...): the text goes once, composed; clearing the box cut the composition ("ka" sent
-    // "k", "か" and then "かな"). After a dead key sent as its scancode (´ + a) the remote computer composes the character
+    // "k", then its kana, and then the whole word again). After a dead key sent as its scancode (´ + a) the remote computer composes the character
     // from the scancodes: that composition's text is left out. Phones and tablets keep their way (each word is a composition).
     k.addEventListener('compositionstart', () => { if (!touchOnly()) this.composing = this.dead ? 'keys' : 'text'; });
     k.addEventListener('compositionend', (e) => {

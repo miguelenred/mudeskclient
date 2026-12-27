@@ -238,8 +238,11 @@ function frame(type, d) {
   }
 }
 
+// what waits to be a whole frame: BUFFER bytes, and as many as it takes while more comes together, let go of once SPARE ms
+// went by without that (before, kept until the session ended: 2 MB after a whole desktop drawn)
+const BUFFER = 1 << 16, SPARE = 10000;
 async function read(reader) {
-  let buf = new Uint8Array(1 << 16), len = 0, last = 0;
+  let buf = new Uint8Array(BUFFER), len = 0, last = 0, full = 0;
   const hs = play.on ? 9 : 5;                            // a recording's frames have their time first
   for (;;) {
     const { value, done } = await reader.read();
@@ -251,8 +254,10 @@ async function read(reader) {
     }
     received += value.length;
     watch.data = Date.now();
-    if (len + value.length > buf.length) {
-      const nb = new Uint8Array(Math.max(buf.length * 2, len + value.length));
+    const need = len + value.length;
+    if (need > BUFFER) full = watch.data;
+    if (need > buf.length || (buf.length > BUFFER && watch.data - full > SPARE)) {
+      const nb = new Uint8Array(need > buf.length ? Math.max(buf.length * 2, need) : BUFFER);
       nb.set(buf.subarray(0, len));
       buf = nb;
     }

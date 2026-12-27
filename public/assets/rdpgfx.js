@@ -232,13 +232,25 @@ export function nscDecode(src, width, height, opaque = false) {
 
 const bgr = (s, p) => (0xff000000 | (s[p + 2]) | (s[p + 1] << 8) | (s[p] << 16)) >>> 0;   // B,G,R bytes -> RGBA word
 
+const VBAR = 52;                                         // the pixels of a vBar at most: no band is taller
+/** One of ClearCodec's caches with room for n vBars, `most` at most: twice as long each time it falls short (2,048 at first). */
+function withRoom(bars, n, most) {
+  let size = bars.length || 2048 * VBAR;
+  while (size < Math.min(n, most) * VBAR) size *= 2;
+  if (size === bars.length) return bars;
+  const more = new Uint32Array(size);
+  more.set(bars);
+  return more;
+}
+
 export class ClearCodec {
   constructor() {
-    // the vBar caches as flat arrays (made on the first band): an entry's pixels at index * VBAR, its length in vlen / slen
-    // (0: never set). Before, two or three small arrays a column of every band (a short vBar, the vBar, a view of it)
-    this.vbars = null;                                   // 32768 vBars of up to 52 pixels
-    this.vlen = null;
-    this.short = null;                                   // 16384 short vBars (their first 52 pixels)
+    // the vBar caches as flat arrays: an entry's pixels at index * VBAR, its length in vlen / slen (0: never set, its pixels
+    // not read). Before, two or three small arrays a column of every band (a short vBar, the vBar, a view of it). As long as
+    // what they hold takes (withRoom): whole from the first band, they were 10 MB a session
+    this.vbars = new Uint32Array(0);                     // 32768 vBars of up to 52 pixels
+    this.vlen = null;                                    // (made on the first band)
+    this.short = new Uint32Array(0);                     // 16384 short vBars (their first 52 pixels)
     this.slen = null;
     this.vCursor = 0;
     this.sCursor = 0;
@@ -293,11 +305,7 @@ export class ClearCodec {
   }
 
   #bands(s, out, width, height, most) {
-    if (!this.vbars) {
-      this.vbars = new Uint32Array(32768 * 52); this.vlen = new Uint8Array(32768);
-      this.short = new Uint32Array(16384 * 52); this.slen = new Uint8Array(16384);
-    }
-    const vbars = this.vbars, vlen = this.vlen, short = this.short, slen = this.slen;
+    const vlen = this.vlen ??= new Uint8Array(32768), slen = this.slen ??= new Uint8Array(16384);
     const dv = new DataView(s.buffer, s.byteOffset, s.byteLength);
     let p = 0;
     while (p + 11 <= s.length) {
@@ -306,10 +314,13 @@ export class ClearCodec {
       const bkg = bgr(s, p + 8);
       p += 11;
       const h = yEnd - yStart + 1;
-      if (h < 1 || h > 52) throw new Error('ClearCodec: bad band height');   // a vBar has 52 pixels at most
+      if (h < 1 || h > VBAR) throw new Error('ClearCodec: bad band height');   // a vBar has 52 pixels at most
       // counted before its columns are gone through, those past the rectangle too (before, uncounted: two bytes a column of
       // 52 pixels, the same bands over and over, 64 MB of them)
-      if ((this.work += Math.max(0, xEnd - xStart + 1) * h) > most) throw new Error('ClearCodec: bands past the budget');
+      const cols = Math.max(0, xEnd - xStart + 1);
+      if ((this.work += cols * h) > most) throw new Error('ClearCodec: bands past the budget');
+      // (room for all its columns at once: looked at in each one, 5 % slower)
+      const vbars = this.vbars = withRoom(this.vbars, this.vCursor + cols, 32768), short = this.short = withRoom(this.short, this.sCursor + cols, 16384);
       const rows = Math.min(h, height - yStart);           // (the band's rows inside the rectangle)
       for (let x = xStart; x <= xEnd; x++) {
         const hdr = dv.getUint16(p, true);
@@ -323,19 +334,19 @@ export class ClearCodec {
             count = Math.max(0, ((hdr >> 8) & 0x3f) - yOn);
             si = this.sCursor;
             // (52 pixels kept at most: no band is taller, so no more is ever drawn of it)
-            for (let i = 0, d = si * 52; i < count; i++, p += 3, d++) if (i < 52) short[d] = bgr(s, p);
+            for (let i = 0, d = si * VBAR; i < count; i++, p += 3, d++) if (i < VBAR) short[d] = bgr(s, p);
             slen[si] = count;
             this.sCursor = (si + 1) % 16384;
           }
           v = this.vCursor;
-          const vb = v * 52, at = Math.min(yOn, h), k = Math.max(0, Math.min(count, h - yOn));
+          const vb = v * VBAR, at = Math.min(yOn, h), k = Math.max(0, Math.min(count, h - yOn));
           vbars.fill(bkg, vb, vb + h);
-          for (let i = 0, d = vb + at, q = si * 52; i < k; i++) vbars[d + i] = short[q + i];
+          for (let i = 0, d = vb + at, q = si * VBAR; i < k; i++) vbars[d + i] = short[q + i];
           vlen[v] = n = h;
           this.vCursor = (v + 1) % 32768;
         } else { v = hdr & 0x7fff; n = vlen[v]; }        // full vBar cache hit (unknown: n 0, left untouched)
         if (x >= width) continue;
-        const vb = v * 52;
+        const vb = v * VBAR;
         for (let y = 0, o = yStart * width + x; y < rows; y++, o += width) out[o] = y < n ? vbars[vb + y] : 0;
       }
     }

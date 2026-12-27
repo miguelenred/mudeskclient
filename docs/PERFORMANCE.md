@@ -312,7 +312,7 @@ The session now holds its browser's connection itself: one process less on the w
 
 ## 1.6.0 against 1.5.0
 
-Measured on a computer of two processors with Windows 11, which was also the remote computer. The two versions are the same, within what changes from one round to the next:
+Measured on a computer of two processors with Windows 11, which was also the remote computer. The two versions are the same, within what changes from one round to the next, but for the page's memory, which is less:
 
 | What | 1.5.0 | 1.6.0 |
 |---|---:|---:|
@@ -323,5 +323,7 @@ Measured on a computer of two processors with Windows 11, which was also the rem
 | The same: an animation through the graphics pipeline | 3.3 % | 3.5 % |
 | The gateway's memory, in the three | 4 MB | 4 MB |
 | The page's decoders' memory, median / most: the same bytes of an animation through the graphics pipeline (1024 × 768, 1324 messages; the same final picture), the garbage collected before each reading | 27.53 / 30.23 MB | 27.58 / 30.30 MB |
+| The whole page's memory in Chrome with an animation through the graphics pipeline (1024 × 768), its worker's too: their JavaScript, the text of their files and their buffers, the garbage collected before each reading | 26.5–28.0 MB | 17.4–17.5 MB |
+| The same, with the pictures of a long session, which fill ClearCodec's caches: Chrome / Edge / Firefox | 30.6–31.3 / 30.9 / 18.2 MB | 27.5 / 27.8 / 15.4 MB |
 | The page in Chrome, given the recorded stream of a tab shown again (7680 × 2160, the graphics pipeline, 34 MB, 122 frames; the same final picture), 5 times each version, taking turns: its last picture (median), all given at once | 11.1 s | 10.9 s |
 | The same (its first 117 frames), given as fast as it had come | 25.1 s | 25.1 s |

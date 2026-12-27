@@ -40,14 +40,14 @@ export function keyboardRows(kbd, t, local = null) {
   return [
     [special('Escape', 'Esc'), ...Array.from({ length: 12 }, (_, i) => special('F' + (i + 1), 'F' + (i + 1))), special('Delete', t('key_del'))],
     [...['Backquote', 'Digit1', 'Digit2', 'Digit3', 'Digit4', 'Digit5', 'Digit6', 'Digit7', 'Digit8', 'Digit9', 'Digit0', 'Minus', 'Equal'].map((c) => key(c)),
-      special('Backspace', '⌫', 1.6)],
-    [special('Tab', '⇥', 1.5), ...letters('QWERTYUIOP').map((c) => key(c)), key('BracketLeft'), key('BracketRight'),
-      es ? special('Enter', '⏎', 1.3) : key('Backslash', 1.3)],
+      special('Backspace', '\u232b', 1.6)],
+    [special('Tab', '\u21e5', 1.5), ...letters('QWERTYUIOP').map((c) => key(c)), key('BracketLeft'), key('BracketRight'),
+      es ? special('Enter', '\u23ce', 1.3) : key('Backslash', 1.3)],
     [special('CapsLock', t('key_caps'), 1.8), ...letters('ASDFGHJKL').map((c) => key(c)), key('Semicolon'), key('Quote'),
-      es ? key('Backslash') : special('Enter', '⏎', 2)],
-    [special('ShiftLeft', '⇧ ' + t('key_shift'), iso ? 1.3 : 2.3), ...(iso ? [key('IntlBackslash')] : []), ...letters('ZXCVBNM').map((c) => key(c)),
-      key('Comma'), key('Period'), key('Slash'), special('ShiftRight', '⇧ ' + t('key_shift'), 2.4)],
+      es ? key('Backslash') : special('Enter', '\u23ce', 2)],
+    [special('ShiftLeft', '\u21e7 ' + t('key_shift'), iso ? 1.3 : 2.3), ...(iso ? [key('IntlBackslash')] : []), ...letters('ZXCVBNM').map((c) => key(c)),
+      key('Comma'), key('Period'), key('Slash'), special('ShiftRight', '\u21e7 ' + t('key_shift'), 2.4)],
     [special('ControlLeft', 'Ctrl', 1.3), special('MetaLeft', 'Win', 1.1), special('AltLeft', 'Alt', 1.1), special('Space', '', 6.5),
-      special('AltRight', es ? 'Alt Gr' : 'Alt', 1.1), special('ArrowLeft', '←'), special('ArrowUp', '↑'), special('ArrowDown', '↓'), special('ArrowRight', '→')],
+      special('AltRight', es ? 'Alt Gr' : 'Alt', 1.1), special('ArrowLeft', '\u2190'), special('ArrowUp', '\u2191'), special('ArrowDown', '\u2193'), special('ArrowRight', '\u2192')],
   ];
 }

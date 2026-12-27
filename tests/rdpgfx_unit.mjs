@@ -425,6 +425,32 @@ sub.writeUInt32LE(16, 10); sub.writeUInt16LE(10, 14); sub.writeUInt16LE(7, 16); 
   const work = c.work, past = attempt(() => c.decode(new Uint8Array(src), 8, 52, 10 * 600 * 52));
   check('ClearCodec: its bands\' work counted, columns past the rectangle too, and limited', work === 50 * 600 * 52 && past === 'ClearCodec: bands past the budget' && c.work === 11 * 600 * 52, `${work} ${past} ${c.work}`);
 }
+// its caches as long as what they hold takes, twice as long each time (whole from the first band, 10 MB a session): 40,000
+// columns stored, each of its own colours, past the end of both; then each entry read back, by number: the last one stored there
+{
+  const c = new ClearCodec(), N = 40000, sizes = [];
+  const send = (columns, to = c) => {
+    const bytes = columns.flat(), src = Buffer.from([...Array(14).fill(0), ...Array(11).fill(0), ...bytes]);
+    src.writeUInt32LE(11 + bytes.length, 6); src.writeUInt16LE(columns.length - 1, 16); src.writeUInt16LE(3, 20);
+    return to.decode(new Uint8Array(src), columns.length, 4).px;
+  };
+  const row = (from, to, f) => Array.from({ length: to - from }, (_, i) => f(from + i));
+  const right = (px, ns) => ns.every((n, x) => [0, 1, 2, 3].every((y) => px[y * ns.length + x] === (0xff000000 | (n & 255) << 16 | (n >> 8) << 8 | y) >>> 0));
+  let ok = true;
+  for (let n = 0; n < N; n += 1000) {
+    ok &&= right(send(row(n, n + 1000, (i) => [0, 4, ...row(0, 4, (y) => [i & 255, i >> 8, y]).flat()])), row(n, n + 1000, (i) => i));
+    sizes.push(`${c.vbars.length / 52}/${c.short.length / 52}`);
+  }
+  const once = new ClearCodec();                        // (5,000 at once, in one band)
+  ok &&= right(send(row(0, 5000, (i) => [0, 4, ...row(0, 4, (y) => [i & 255, i >> 8, y]).flat()]), once), row(0, 5000, (i) => i)) && once.vbars.length === 8192 * 52;
+  const grown = [...new Set(sizes)].join(' '), last = (i, size) => i + size * Math.floor((N - 1 - i) / size);
+  let whole = true, shorts = true;
+  for (let i = 0; i < 32768; i += 1024) whole &&= right(send(row(i, i + 1024, (k) => [k & 255, 0x80 | k >> 8])), row(i, i + 1024, (k) => last(k, 32768)));
+  for (let i = 0; i < 16384; i += 1024) shorts &&= right(send(row(i, i + 1024, (k) => [k & 255, 0x40 | k >> 8, 0])), row(i, i + 1024, (k) => last(k, 16384)));
+  check('ClearCodec: its caches grow with what they hold, up to their size and no more, with every entry in its place',
+    ok && whole && shorts && grown === '2048/2048 4096/4096 8192/8192 16384/16384 32768/16384' && sizes[1] === '2048/2048' && sizes[2] === '4096/4096',
+    JSON.stringify({ ok, whole, shorts, grown }));
+}
 check('ClearCodec: subcodec beyond the right edge', attempt(() => new ClearCodec().decode(new Uint8Array(sub), 8, 8)) === '');
 // ... and one that does not fit in it, as FreeRDP (its size, from the data, asked for gigabytes): it was drawn cut
 const sub9 = Buffer.alloc(54, 0xff);

@@ -410,7 +410,7 @@ export class ClipboardBridge {
     list.className = 'small';
     s.files.slice(0, 50).forEach((f) => {
       const li = document.createElement('li');
-      li.textContent = `${f.name} (${fmtSize(f.size, 1)})` + (s.state === 'uploading' ? (f.done ? ' ✓' : ' …') : '');
+      li.textContent = `${f.name} (${fmtSize(f.size, 1)})` + (s.state === 'uploading' ? (f.done ? ' \u2713' : ' \u2026') : '');
       list.append(li);
     });
     if (s.files.length > 50) list.append(Object.assign(document.createElement('li'), { textContent: `+${s.files.length - 50}` }));

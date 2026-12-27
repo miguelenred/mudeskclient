@@ -514,6 +514,27 @@ const leftHeld = (ev) => ev.filter((e) => e === 'mouse:9000').length > ev.filter
   check('worker: a big frame is not copied again on every read', got[0].t === 'frame' && got[0].d.length === size && moved < size,
     `${(moved / 1e6).toFixed(0)} MB moved`);
 
+  // what a big frame took is let go of once 10 s went by without another (kept until the session ended before: 2 MB after a
+  // whole desktop), not with a big one half come, however long it takes, and what waits then goes with it: every frame whole
+  {
+    const now0 = Date.now, set0 = Uint8Array.prototype.set, sizes = [];
+    let now = now0(), n = 0;
+    const big = (size) => { const u = new Uint8Array(5 + size).map((_, i) => i * 7 + n); n++; u[0] = 4; new DataView(u.buffer).setUint32(1, size, true); return u; };
+    const a = big(1e6), b = big(300), c = big(300), d = big(5e5), e = big(300), f = big(1e6);
+    // [seconds after the one before, bytes]: a in 64 KB reads; small ones for 9.9 s; one more, half of it; its other half with half of d; the rest, 15 s later
+    const steps = [...Array.from({ length: 16 }, (_, i) => [0, a.slice(i * 65536, (i + 1) * 65536)]), [5, b], [4.9, b], [0.2, c.slice(0, 100)],
+      [1, c.slice(100)], [0, d.slice(0, 3e5)], [15, d.slice(3e5)], [9, e], [2, e], [0, f]];
+    Date.now = () => now;
+    Uint8Array.prototype.set = function (v, at) { if (at !== undefined) sizes.push(this.length); return set0.call(this, v, at); };   // (each read, put into the buffer)
+    const all = await run({ ok: true, body: { getReader: () => ({ read: async () => { if (!steps.length) return { done: true }; const [s, value] = steps.shift(); now += s * 1000; return { value, done: false }; } }) } });
+    Uint8Array.prototype.set = set0;
+    Date.now = now0;
+    const want = [a, b, b, c, d, e, e, f], came = all.filter((m) => m.t === 'frame' && m.type === 4);
+    const same = came.length === want.length && came.every((m, i) => m.d.length === want[i].length - 5 && m.d.every((v, k) => v === want[i][k + 5]));
+    check('worker: the memory a big frame took is let go of 10 s after, every frame whole', same && sizes.slice(15).join(' ') === '1048576 1048576 1048576 65536 65536 300000 600000 600000 65536 1000005',
+      `${same} ${came.length} ${sizes.slice(15).join(' ')}`);
+  }
+
   // a frame length the gateway never sends: -5 as a signed number (the worker spun for ever on it) or 2^31 - 1 (the buffer
   // grew until the tab died) ends the stream with an error, and the request is cancelled
   const broken = async (n) => {

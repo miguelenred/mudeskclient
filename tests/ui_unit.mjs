@@ -193,6 +193,15 @@ await settle();
     keys.es?.length > 400 && twice.es.length === 0 && twice.en.length === 0 && [...es].every((k) => en.has(k)) && [...en].every((k) => es.has(k)),
     JSON.stringify({ twice, onlyEs: [...es].filter((k) => !en.has(k)), onlyEn: [...en].filter((k) => !es.has(k)) }));
 
+  // no character past U+00FF in the page's files, their comments included: written \uXXXX (Chrome and Edge keep a file with a
+  // single one at two bytes for each of its characters, as long as the page is open: 0.7 MB more each session)
+  const { readdirSync } = await import('node:fs');
+  const js = ['', 'assets/'].flatMap((d) => readdirSync(new URL('../public/' + d, import.meta.url)).filter((f) => f.endsWith('.js')).map((f) => d + f));
+  const wide = js.flatMap((f) => readFileSync(new URL('../public/' + f, import.meta.url), 'utf8').split('\n')
+    .flatMap((l, n) => (/[^\0-\xff]/.test(l) ? [`${f}:${n + 1}`] : [])));
+  check('the page\'s files: no character past U+00FF, which doubles what the browser keeps of the whole file',
+    js.length > 20 && js.includes('assets/i18n.js') && wide.length === 0, wide.slice(0, 20).join(' '));
+
   // every error the gateway answers (Http::fail('key')) has its text (e_key, or r_key for the end of a session): the
   // page showed "Error: offset" for an upload whose file changed meanwhile
   const php = ['api.php', 'rdp.php', 'files.php', 'index.php'].map((f) => readFileSync(new URL('../public/' + f, import.meta.url), 'utf8'))

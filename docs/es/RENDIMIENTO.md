@@ -312,7 +312,7 @@ La sesión tiene ahora ella misma la conexión de su navegador: un proceso menos
 
 ## La 1.6.0 frente a la 1.5.0
 
-Medido en un equipo de dos procesadores con Windows 11, que era también el equipo remoto. Las dos versiones son iguales, dentro de lo que cambia de una ronda a otra:
+Medido en un equipo de dos procesadores con Windows 11, que era también el equipo remoto. Las dos versiones son iguales, dentro de lo que cambia de una ronda a otra, salvo en la memoria de la página, que es menos:
 
 | Qué | 1.5.0 | 1.6.0 |
 |---|---:|---:|
@@ -323,5 +323,7 @@ Medido en un equipo de dos procesadores con Windows 11, que era también el equi
 | Lo mismo: una animación con el canal gráfico | 3,3 % | 3,5 % |
 | La memoria de la pasarela, en los tres | 4 MB | 4 MB |
 | La memoria de los decodificadores de la página, mediana / máximo: los mismos bytes de una animación con el canal gráfico (1024 × 768, 1324 mensajes; la misma imagen final), con la basura recogida antes de cada lectura | 27,53 / 30,23 MB | 27,58 / 30,30 MB |
+| La memoria de la página entera en Chrome con una animación por el canal gráfico (1024 × 768), con la de su worker: su JavaScript, el texto de sus ficheros y sus búferes, con la basura recogida antes de cada lectura | 26,5–28,0 MB | 17,4–17,5 MB |
+| Lo mismo, con las imágenes de una sesión larga, que llenan las cachés de ClearCodec: Chrome / Edge / Firefox | 30,6–31,3 / 30,9 / 18,2 MB | 27,5 / 27,8 / 15,4 MB |
 | La página en Chrome, con el flujo grabado de una pestaña que se vuelve a mostrar (7680 × 2160, el canal gráfico, 34 MB, 122 imágenes; la misma imagen final), 5 veces cada versión, por turnos: su última imagen (mediana), dado todo de golpe | 11,1 s | 10,9 s |
 | Lo mismo (sus primeras 117 imágenes), dado a la velocidad a la que llegó | 25,1 s | 25,1 s |

@@ -1902,9 +1902,10 @@ const cutWatch = (s) => {
   // another 10 minutes later is as the first. No picture since it failed: the monitors' layout having been sent again where
   // the server takes it, a new connection 16 s later; elsewhere, at once. Never while something would be cut: guests, a print
   // or files of the shared folder (the gateway says so), the microphone, the camera; nor before the hosting's cut meanwhile;
-  // nor once it sees, nor by what the connection before still said, nor by a guest's page
+  // nor while its user is at it (what is pressed goes to the computer: before, a click made then was lost); nor once it sees,
+  // nor by what the connection before still said, nor by a guest's page
   const clock = testClock({ date: true });
-  let { s, wk } = await session();
+  let { s, wk, canvas, keyboard } = await session();
   s.avc = true;
   s.soft = false;
   const { next } = cutWatch(s), notes = [], diag = s.diag;
@@ -1973,6 +1974,24 @@ const cutWatch = (s) => {
     r.push(await again(5000));
     waits.push(r.join());
   }
+  // (in use every 2 s for 20 s, each way in its turn: all of it goes, and connected again 3 s after the last, 2 of them in its turn)
+  const used = [], ways = [() => tap(keyboard, 'KeyA'), () => { canvas.fire('pointerdown', mouse(0, 1)); canvas.fire('pointerup', mouse(0, 0)); }, () => canvas.fire('pointermove', mouse(-1, 0)),
+    () => canvas.fire('wheel', { deltaX: 0, deltaY: 100, deltaMode: 0, clientX: 9, clientY: 9 }), () => { canvas.fire('pointerdown', touch(1, 9, 9)); canvas.fire('pointerup', touch(1, 9, 9)); },
+    () => { s.touchOn = true; canvas.fire('pointerdown', touch(1, 9, 9)); canvas.fire('pointerup', touch(1, 9, 9)); },
+    () => { s.setTouchpad(true); canvas.fire('pointerdown', touch(1, 9, 9)); canvas.fire('pointermove', touch(1, 90, 9)); canvas.fire('pointerup', touch(1, 90, 9)); s.setTouchpad(false); },
+    () => s.typeText('hola'), () => s.pasteText('hola'), () => s.clickAt([9, 9])];
+  for (const why of ['unfit', 'blind']) {
+    Object.assign(s, { avc: true, soft: true, lostAt: Date.now(), disp: false });
+    if (why === 'unfit') s.gfx.lost(); else s.gfx.blind(true);
+    const r = [];
+    for (const way of ways) {
+      const n = sent.length, old = s.sid;
+      way();
+      r.push((await again(2000)) === 'no' && sent.slice(n).some((x) => x.payload[0] !== 6 && x.url.includes(old)) ? 1 : 0);
+    }
+    used.push(r.join(''), await again(10000));
+    s.touchOn = false;
+  }
   // (H.264 sent all the same to a page that no longer takes it: not connected again and again)
   s.avc = false;
   s.gfx.blind(true);
@@ -2009,6 +2028,8 @@ const cutWatch = (s) => {
   check('H.264 decoder that failed with no picture since: connected again quietly, 16 s later where the monitors\' layout is sent again; not once it sees, nor by the connection before, nor a guest\'s page',
     JSON.stringify(blinds) === JSON.stringify(['0.5', '16', 'no', false, null, 'no']) && asked === '6 6,1' && guest === 'true,1' && left === 0 && why.join('|') === "the H.264 decoder failed, in software too|the H.264 decoder failed|renewed before the hosting's cut",
     JSON.stringify({ blinds, asked, guest, left, why }));
+  check('reconnection: for that decoder, not while its keyboard, mouse, wheel, touch, touchpad or a paste is in use: all of it goes to the computer, and 3 s after the last it connects',
+    JSON.stringify(used) === JSON.stringify(['1111111111', '1 without soft', '1111111111', '1 soft']), JSON.stringify(used));
   check('reconnection: never while guests watch; for that decoder, nor while something is printed, files go through the shared folder, or the microphone or the camera is in use, which the hosting\'s cut does not wait for',
     waits.join(' | ') === 'guests,no,1,no,1 | io,no,1,75,no | mic,no,1,75,no | cam,no,1,75,no', waits.join(' | '));
 }

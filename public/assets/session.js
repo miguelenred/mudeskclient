@@ -479,7 +479,8 @@ export class RdpSession {
    * limit (the cut, if it comes, as without this). Before, they were ended at three quarters of the time, the owner only
    * away from the keyboard. The same for a decoder that failed and no picture since (blind, see MEND_WAIT), or in software too
    * (unfit), but no cut comes then: nor while the microphone or the camera is in use, something is printed or files go through
-   * the shared folder (io: the gateway says so).
+   * the shared folder (io: the gateway says so), nor before that moment, however long it takes: what its user does still goes
+   * to the computer, though not seen (a click in the 0.2 to 0.3 s without a connection goes nowhere).
    */
   #planRenew() {
     clearTimeout(this.renewTimer);
@@ -487,9 +488,9 @@ export class RdpSession {
       if (this.stopped || !this.token) return;
       const now = Date.now();
       // (nor while files go through the clipboard or this computer's folder: before, a transfer was cut halfway)
-      const busy = this.recorder || this.recEnds.size || this.viewers > 0 || this.clipboard?.busy || this.folder?.busy;
-      if (!busy && mend && now >= mendAt && !this.io && !this.mic?.live && !this.cam?.live) { this.#renew(true); return; }
-      if (!busy && cut && (now >= cut.last || (now >= cut.from && now - (this.inputAt || 0) >= RENEW_IDLE))) { this.#renew(); return; }
+      const busy = this.recorder || this.recEnds.size || this.viewers > 0 || this.clipboard?.busy || this.folder?.busy, idle = now - (this.inputAt || 0) >= RENEW_IDLE;
+      if (!busy && idle && mend && now >= mendAt && !this.io && !this.mic?.live && !this.cam?.live) { this.#renew(true); return; }
+      if (!busy && cut && (now >= cut.last || (now >= cut.from && idle))) { this.#renew(); return; }
       // looked at again: every second, sooner by the cut's last moment, while it has not come
       if (mend || (cut && (!busy || now < cut.end))) this.renewTimer = setTimeout(look, busy || !cut ? 1000 : Math.min(1000, Math.max(50, cut.last - now)));
     };

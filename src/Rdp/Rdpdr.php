@@ -98,6 +98,8 @@ final class Rdpdr implements Channel
     private const PATH_MAX = 65534;
     /** Each request to the browser numbered (in this process: also across the connections made again); its answer must say it */
     private static int $localNo = 0;
+    private int $ioAt = 0;               // when a file of the shared folder was last read or written (see busy())
+    private const IO_S = 5;
 
     /** Access that changes a file or folder (MS-SMB2 2.2.13.1): write, append, extended attributes, attributes, delete,
      *  security, owner, all, generic write; refused to a folder read only for the remote computer (see way()) */
@@ -117,6 +119,12 @@ final class Rdpdr implements Channel
         $this->driveName = trim((string)preg_replace('/[^\x20-\x7E]+/', '', $driveName)) ?: 'MuDesk';
         $this->root  = Files::root($uid);
         $this->quota = Files::quotaLeft($uid) === PHP_INT_MAX ? PHP_INT_MAX : 0;
+    }
+
+    /** Whether something is being printed, or a file of the shared folder was read or written in the last IO_S seconds. */
+    public function busy(): bool
+    {
+        return $this->jobs || time() - $this->ioAt < self::IO_S;
     }
 
     /** Gives back the quota taken in advance beyond $keep bytes (all of it when the session ends). */
@@ -615,6 +623,9 @@ final class Rdpdr implements Channel
             return;
         }
         $h      = $this->handles[$fileId] ?? null;
+        if ($major === 0x03 || $major === 0x04) {
+            $this->ioAt = time();
+        }
         if ($major !== 0x00 && $this->filesDir !== 'both' && $this->way($major, null, null, $major === 0x06 && $r->left() >= 4 ? unpack('V', $r->data, $r->pos)[1] : 0,
                 $h === null ? '' : $this->rel($h['path']), $cid)) {
             return;                                     // (a create is looked at once its file is known: see create())

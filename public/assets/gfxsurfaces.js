@@ -10,12 +10,13 @@ const opaque = (px) => { for (let i = 0; i < px.length; i++) if (px[i] < 0xff000
 export class GfxSurfaces {
   /**
    * out(): {ctx, canvas} of the desktop; dirty(x, y, w, h) after each change; reset(w, h); ack(frameId, decoded); log(error);
-   * note(info); refresh(): a full picture asked of the server (an H.264 decoder failed), optional; mark(): everything the
-   * worker sent before is drawn, optional. RemoteApp (its windows on surfaces of their own): place(window) its desktop point
+   * note(info); refresh(layout): a full picture asked of the server (see GfxPipeline#refresh), optional; lost(): an H.264
+   * decoder failed, optional; blind(on): whether something is missing that no decoder will give (see GfxPipeline#unstall),
+   * optional; mark(): everything the worker sent before is drawn, optional. RemoteApp (its windows on surfaces of their own): place(window) its desktop point
    * [x, y] (null: not known, or not shown), zorder() its windows, the topmost first.
    */
-  constructor({ out, dirty, reset, ack, log, note, refresh, mark, place, zorder }) {
-    Object.assign(this, { out, dirty, reset, ack, log, note, refresh, mark, place, zorder });
+  constructor({ out, dirty, reset, ack, log, note, refresh, lost, blind, mark, place, zorder }) {
+    Object.assign(this, { out, dirty, reset, ack, log, note, refresh, lost, blind, mark, place, zorder });
     this.surfaces = new Map();
     this.cache = new Map();
     this.glyphs = new Map();                            // ClearCodec glyph cache: index -> canvas
@@ -271,7 +272,9 @@ export class GfxSurfaces {
       case 'mark': this.mark?.(o.at); break;
       case 'log': this.log(o.msg); break;
       case 'note': this.note(o.msg); break;
-      case 'refresh': this.refresh?.(); break;
+      case 'refresh': this.refresh?.(o.layout); break;
+      case 'lost': this.lost?.(); break;
+      case 'blind': this.blind?.(o.on); break;
     }
   }
 }

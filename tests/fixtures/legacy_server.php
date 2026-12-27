@@ -25,11 +25,13 @@ if (PHP_SAPI !== 'cli' && PHP_SAPI !== 'phpdbg') {
 // until it closes, and the microphone's audio counted.
 // lure: as twicemic, any number of connections; it goes for everything a session may give it: the clipboard, the shared
 // folders and the printer on their static channels (on ids never given, those the client did not announce), and the
-// microphone and the camera on the dynamic one. [redirect to]: redirect's address, sent at up to three connections.
+// microphone, the camera and Display Control on the dynamic one; it begins a print with the second layout of monitors it is
+// asked for, and ends it with the third. [redirect to]: redirect's address, sent at up to three connections.
 //   php legacy_server.php <mode> <method 1|2|8|16> <level 1|2|3> <cert proprietary|x509> <openssl.cnf> [listen on] [redirect to]
 // Prints its port, then: "x224 <requested protocols|none>", "methods 0x..", "info <user> <password>", "license reply
 // <encrypted|plain>", "confirm ok", "input <hex>", "mic <bytes of a packet of audio>" or "error <what>"; lure: "channels
-// <static ones announced>", "dvc <mic|camera> <opened|refused>", "clipboard" (it answered), "devices <names announced>", "gone".
+// <static ones announced>", "dvc <mic|camera> <opened|refused>", "clipboard" (it answered), "devices <names announced>",
+// "layout <x,y,w,h of each monitor>", "refresh <w>x<h>", "gone".
 use MuDesk\Rdp\{Der, RdpSecurity, Reader};
 use MuDesk\Text;
 
@@ -241,6 +243,8 @@ for ($conn = 0; $conn < $most && ($c = @stream_socket_accept($srv, 30)); $conn++
             $at = array_combine($names, $ids);
             if ($lure) {
                 $say($dvcId, "\x10\x08RDCamera_Device_Enumerator\0");
+                $say($dvcId, "\x10\x09Microsoft::Windows::RDS::DisplayControl\0");
+                $prn = $layouts = 0;                             // its printer's number, and the layouts asked for
                 $say($at['cliprdr'] ?? 1104, pack('vvV', 1, 0, 0));   // CLIPRDR: Monitor Ready, then its text asked for
                 $say($at['cliprdr'] ?? 1104, pack('vvVV', 4, 0, 4, 13));
                 $dr = $at['rdpdr'] ?? 1105;                      // RDPDR: Server Announce, its capabilities, Client ID Confirm
@@ -262,13 +266,24 @@ for ($conn = 0; $conn < $most && ($c = @stream_socket_accept($srv, 30)); $conn++
                     [, $d]    = $sec->open($d);
                     if ($ch === $dvcId && strlen($d) > 11 && substr($d, 8, 3) === "\x30\x07\x06") {
                         echo 'mic ', strlen($d) - 11, "\n";
-                    } elseif ($lure && $ch === $dvcId && strlen($d) >= 14 && $d[8] === "\x10") {   // a Create Response's status
+                    } elseif ($lure && $ch === $dvcId && substr($d, 8, 6) === "\x30\x09" . pack('V', 2)) {   // a layout of monitors
+                        for ($i = unpack('V', $d, 22)[1], $o = 26, $mons = []; $i > 0; $i--, $o += 40) {
+                            $mons[] = implode(',', unpack('lx/ly/Vw/Vh', $d, $o + 4));
+                        }
+                        echo 'layout ', implode(' ', $mons), "\n";
+                        if ($prn && in_array(++$layouts, [2, 3], true)) {   // (an I/O request to the printer: create, then close)
+                            $say($dr, pack('vvVVVVV', 0x4472, 0x4952, $prn, $layouts - 2, $layouts, $layouts === 2 ? 0 : 2, 0) . str_repeat("\0", 32));
+                        }
+                    } elseif ($lure && $ch === 1003 && strlen($d) > 25 && $d[14] === "\x21") {   // Refresh Rect
+                        echo 'refresh ', implode('x', array_map(static fn(int $v): int => $v + 1, unpack('vw/vh', $d, 26))), "\n";
+                    } elseif ($lure && $ch === $dvcId && strlen($d) >= 14 && $d[8] === "\x10" && $d[9] !== "\x09") {   // a Create Response's status
                         echo 'dvc ', $d[9] === "\x07" ? 'mic' : 'camera', unpack('V', $d, 10)[1] === 0 ? " opened\n" : " refused\n";
                     } elseif ($lure && $ch === ($at['cliprdr'] ?? 0)) {
                         echo "clipboard\n";
                     } elseif ($lure && $ch === ($at['rdpdr'] ?? 0) && substr($d, 8, 4) === pack('vv', 0x4472, 0x4441)) {   // Device List Announce
                         for ($i = unpack('V', $d, 12)[1], $o = 16, $dev = []; $i > 0; $i--, $o += 20 + unpack('V', $d, $o + 16)[1]) {
                             $dev[] = rtrim(substr($d, $o + 8, 8), "\0");
+                            end($dev) === 'PRN2' && $prn = unpack('V', $d, $o + 4)[1];
                         }
                         echo 'devices ', implode(' ', $dev), "\n";
                     }

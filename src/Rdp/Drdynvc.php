@@ -317,6 +317,16 @@ final class Drdynvc implements Channel
     }
 
     /**
+     * The monitors' layout as it is sent again ($mons: as resizeMonitors(); none, one monitor of the desktop's size): Windows
+     * answers with the graphics' surfaces made anew, a key frame in them (0.2 s), nothing on the desktop moved. False without
+     * Display Control or the graphics channel.
+     */
+    public function again(array $mons): bool
+    {
+        return $this->c->gfx && $this->resizeMonitors($mons ?: [[0, 0, $this->c->width, $this->c->height, true]]);
+    }
+
+    /**
      * Several monitors from the browser, [[x, y, w, h, primary (1)], ...] relative to the primary: at most 16, each 200..8192
      * px within +-32766, exactly one primary, at 0,0. Null for anything else (one monitor is no layout of several).
      */

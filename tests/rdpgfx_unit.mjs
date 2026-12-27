@@ -198,8 +198,8 @@ check('progressive: tile outside the rectangles', threw === '', threw);
   p2.onData(wire4(0, 0x000e, 0, meta([[0, 0, 16, 8], [16, 8, 32, 16]], 1), meta([[0, 0, W, H]], 2)));
   await p2.idle();
   const video = ops.filter((o) => o.op === 'video');
-  const fallback = video.length === 3 && video[0].frame === frames.at(-2) && JSON.stringify(video[0].rects) === '[{"l":0,"t":0,"r":16,"b":8},{"l":16,"t":8,"r":32,"b":16}]'
-    && !video[1].frame && !video[2].frame && frames.at(-1).closed;
+  const fallback = video.length === 1 && video[0].frame === frames.at(-2) && JSON.stringify(video[0].rects) === '[{"l":0,"t":0,"r":16,"b":8},{"l":16,"t":8,"r":32,"b":16}]'
+    && frames.at(-1).closed;
   // a stream's rectangles overlapping, more pixels in all than the surface (a few KB brought 10,000 over a whole 1080p
   // surface, each converted on its own): their bounding box, converted once; one past the surface draws nothing
   fmt = 'I420';
@@ -890,9 +890,11 @@ check('ZGFX: match beyond the history refused', attempt(() => new Zgfx().decompr
 // H.264: pictures matched to their chunks, given up on, asked for again; decoders closed with their surface or pipeline
 {
   const Dec0 = globalThis.VideoDecoder, decs = [];
+  let noSoft = false;                             // (a browser with no H.264 in software)
   globalThis.VideoDecoder = class {              // outputs only when told: out(i), the picture of its i-th chunk, with that chunk's time
     constructor(o) { Object.assign(this, { o, chunks: [], closed: false }); decs.push(this); }
-    configure() {}
+    static isConfigSupported(c) { return Promise.resolve({ supported: !noSoft && c.hardwareAcceleration === 'prefer-software' }); }
+    configure(c) { this.how = c.hardwareAcceleration ?? ''; }
     decode(c) { this.chunks.push(c.timestamp); }
     close() { this.closed = true; }
     out(i) { const f = { timestamp: this.chunks[i], closed: false, close() { this.closed = true; } }; this.o.output(f); return f; }
@@ -912,10 +914,11 @@ check('ZGFX: match beyond the history refused', attempt(() => new Zgfx().decompr
     head.writeUInt32LE(parts[0].length);
     return w2s(id, 0x0e, Buffer.concat([head, ...parts]));
   };
+  const box = (r) => [r.l, r.t, r.r, r.b].join();
   const both = (id) => avc444(id, [[[0, 0, 64, 64]], key(100)], [[[0, 0, 64, 64]], key(100)]);
 
   // the decoder drops a chunk: the next picture is the next chunk's (it was taken for the dropped one's, and every one after
-  // it shifted by one), the dropped one's operations go without a picture; a picture of an entry already gone is freed
+  // it shifted by one), the dropped one's operations go without a picture; its own, late, with nothing left to draw, is freed
   start();
   g.onData(msg(create(1), avc(1, key(100)), end(1)));
   g.onData(msg(avc(1, delta), end(2)));
@@ -950,27 +953,32 @@ check('ZGFX: match beyond the history refused', attempt(() => new Zgfx().decompr
   check('H.264: a failing decoder asks for a full picture, once in a while', ops.filter((o) => o.op === 'refresh').length === 1 && ends() === '1,2', ops.map((o) => o.op).join());
 
   // a decoder that gives nothing for a second: what waits for its pictures goes without them (the end of frame waited for
-  // good: no acknowledgement, and the server sent nothing more), a full picture asked for; a picture after that is freed
+  // good: no acknowledgement, and the server sent nothing more); a picture after that is drawn all the same, once, and one with
+  // nothing left to draw freed (every one was: a desktop whose first picture took over a second stayed black)
   start();
   g.onData(msg(create(1), avc(1, key(100)), end(1)));
   g.onData(msg(avc(1, delta), end(2)));
   const waited = ends() === '';
   await sleep(1300);
-  const gone = decs[0].out(0);
-  check('H.264: a decoder silent for a second is given up on', waited && ends() === '1,2' && ops.filter((o) => o.op === 'refresh').length === 1 && gone.closed, `${waited} ${ends()}`);
+  const early = ops.filter((o) => o.op === 'refresh' || o.frame?.close).length, gone = decs[0].out(0), kept = decs[0].out(1), lateOps = ops.filter((o) => o.frame?.close);
+  check('H.264: a decoder silent for a second is given up on, and its pictures drawn when they come', waited && ends() === '1,2' && early === 0 && !gone.closed && !kept.closed
+    && lateOps.map((o) => [o.op, o.frame === gone, o.rects.map(box)].join()).join(' ') === 'video,true,0,0,64,64 video,false,0,0,64,64' && g.owed.length === 0,
+    JSON.stringify({ waited, ends: ends(), early, gone: gone.closed, late: lateOps.map((o) => [o.op, o.rects]) }));
 
-  // what a decoder drops is missing on the screen, and the server sends it again only when it changes there: a full picture asked
-  // for, in either codec (never before); not for an access unit that has no picture. And a full picture needed again before
+  // what a decoder drops is missing on the screen, and the server sends it again only when it changes there: the next picture,
+  // which is all of the surface, draws it too, in either codec, and nothing is asked of the server. A full picture needed again before
   // REFRESH_GAP is asked for once it is over, one for all of them, none after dispose() (it was let go: two failures as a session
   // starts left the second one's piece unpainted for good); a server whose every picture fails, one each REFRESH_GAP at most,
   // and one that only answers each request, whose picture fails, further and further apart
-  const refreshes = () => ops.filter((o) => o.op === 'refresh').length, sei = hex('0000000106 0501aa80'), asks = [];
+  // (how each one was asked for: by the monitors' layout sent again, L, or by Refresh Rect alone, r)
+  const ways = () => ops.filter((o) => o.op === 'refresh').map((o) => (o.layout ? 'L' : 'r')).join('');
+  const refreshes = () => ways().length, sei = hex('0000000106 0501aa80'), asks = [];
   start();
   g.onData(msg(create(1), avc(1, key(100)), avc(1, delta), avc(1, delta), end(1)));
   decs[0].out(0);
   asks.push(refreshes());
   decs[0].out(2);
-  asks.push(refreshes());
+  asks.push(refreshes(), ops.filter((o) => o.frame?.close).at(-1).rects.map(box).join('+'));
   start();
   g.onData(msg(create(1), both(1), both(1), both(1), end(1)));
   decs[1].out(0);
@@ -1005,7 +1013,7 @@ check('ZGFX: match beyond the history refused', attempt(() => new Zgfx().decompr
       while (at.length < refreshes()) at.push(clock - t0);
       if (answers ? clock - t0 === at.at(-1) + 100 : (clock - t0) % 50 === 0) { g.onData(msg(avc(1, key(100)), end(clock))); fail(); }
     });
-    return at.join();
+    return `${at.join()} ${ways()}`;
   };
   asks.push(asked(4500, false), asked(40000, true));
   start();
@@ -1028,10 +1036,311 @@ check('ZGFX: match beyond the history refused', attempt(() => new Zgfx().decompr
   const put = timers.size;
   g.dispose();
   asks.push(put > 0 && timers.size === 0);
+
+  // a decoder that gives nothing more: a full picture asked for once something is owed for 4 s, then each time after twice as
+  // long, from the second one on by the monitors' layout (with it go the decoder and what it had yet to give); one that is only slow, each picture 7 s after its data, and a server that sends all of it at each request: shown when
+  // it comes, and not asked for again for good
+  start();
+  g.onData(msg(create(1), avc(1, key(100)), end(1)));
+  const dead = [], slow = [], t0 = clock;
+  forward(130000, () => { while (dead.length < refreshes()) dead.push(Math.round((clock - t0) / 1000)); });
+  dead.push(ways());
+  start();
+  g.onData(msg(create(1), avc(1, key(100)), end(1)));
+  const t1 = clock, due = [], seen = [];
+  let answered = 0, drawn = 0, given = 0;
+  forward(60000, () => {
+    while (seen.length < decs[0].chunks.length) seen.push(clock);
+    while (given < seen.length && clock - seen[given] >= 7000) decs[0].out(given++);
+    while (answered < refreshes()) { answered++; slow.push(Math.round((clock - t1) / 1000)); due.push(clock + 50); }
+    if (due[0] === clock) { due.shift(); g.onData(msg(avc(1, key(100)), end(2))); }
+    if (!drawn && ops.some((o) => o.frame?.close)) drawn = Math.round((clock - t1) / 1000);
+  });
+  check('H.264: a decoder that gives nothing asks for a full picture, each time twice as late; a slow one is not asked for good', dead.join() === '5,13,29,61,125,rLLLL' && slow.join() === '5' && drawn === 7 && g.owed.length === 0 && timers.size === 0,
+    JSON.stringify({ dead, slow, drawn, owed: g.owed.length, timers: timers.size }));
+
+  // a screen that changes without a stop: with a decoder always 1.5 s late, its pictures drawn as they come, nothing asked for
+  // (each one given up on took the place of the one before, and none was drawn until it stopped); with one that gives
+  // nothing, a full picture asked for all the same
+  const film = (seconds, late) => {
+    start();
+    g.onData(msg(create(1), avc(1, key(100)), end(1)));
+    const at = [clock];
+    let given = 0, next = clock + 40;
+    forward(seconds * 1000, () => {
+      if (clock >= next) { next += 40; g.onData(msg(avc(1, delta), end(2))); at.push(clock); }
+      while (late && given < at.length && clock - at[given] >= late) decs[0].out(given++);
+    });
+    return [ops.filter((o) => o.frame?.close).length, refreshes()];
+  };
+  const [films, nothing] = [film(8, 1500), film(20, 0)];
+  check('H.264: a screen that changes without a stop drawn as its slow decoder gives it; none given, a full picture asked for', films[0] >= 155 && films[1] === 0 && nothing.join() === '0,2', `${films} | ${nothing}`);
+
+  // a decoder that failed and no key frame since: the page told, 4 s after, once something comes that cannot be drawn (it
+  // connects again); not with nothing to draw, nor for a decoder let go of; told again when a key frame comes, or the surface goes
+  const told = [];
+  const mark = () => { let n = 0; return () => { for (const o of ops.slice(n)) o.at = clock; n = ops.length; }; };
+  const fails = () => decs.at(-1).o.error(new Error('failed')), give = () => { for (const x of decs) while ((x.n ?? 0) < x.chunks.length) x.out((x.n = (x.n ?? 0) + 1) - 1); };
+  const says = (from) => ops.filter((o) => o.op === 'blind').map((o) => `${o.on ? 'blind' : 'sees'} ${((o.at - from) / 1000).toFixed(0)}`).join();
+  for (const kind of [avc, both]) {
+    const first = kind === avc ? avc(1, key(100)) : both(1), more = kind === avc ? avc(1, delta) : avc444(1, [[[0, 0, 64, 64]], delta], [[[0, 0, 64, 64]], delta]);
+    start();
+    let m = mark(), at = clock;
+    g.onData(msg(create(1), first, end(1)));
+    give();
+    fails();
+    forward(30000, m);
+    told.push(says(at) || 'nothing');                    // (a still screen: what is seen is good)
+    at = clock;
+    g.onData(msg(more, end(2)));
+    forward(3000, m);
+    told.push(says(at));
+    g.onData(msg(first, end(3)));                       // a key frame at last
+    give();
+    forward(3000, m);
+    told.push(says(at));
+    start();
+    m = mark();
+    at = clock;
+    g.onData(msg(create(1), first, end(1)));
+    fails();
+    let next = clock;
+    forward(12000, () => { if (clock >= next) { next += 500; g.onData(msg(more, end(2))); } m(); });
+    told.push(says(at));
+    g.onData(msg(pdu(10, [1, 0]), end(4)));
+    forward(3000, m);
+    told.push(says(at));
+  }
+  check('H.264: the page told of a decoder that failed with no key frame since', told.join(' | ') === Array(2).fill('nothing | blind 1 | blind 1,sees 4 | blind 4 | blind 4,sees 13').join(' | '), told.join(' | '));
+
+  // a decoder that failed: said once for each time (AVC444's two, or those of several surfaces, fail together), so that the page
+  // counts them; in software from the next one on, once told so, where the browser has it. And the layout for a picture with no
+  // decoder to give it, which Refresh Rect does not bring
+  const losses = [], times = () => ops.filter((o) => o.op === 'lost').length, broken = () => { for (const x of decs.splice(0)) x.o.error(new Error('failed')); };
+  start();
+  g.onData(msg(create(1), create(2), both(1), avc(2, key(100)), end(1)));
+  losses.push(decs.length);
+  broken();
+  losses.push(times(), ways());
+  forward(1000);
+  g.onData(msg(both(1), end(2)));
+  broken();
+  losses.push(times());
+  forward(1000);
+  g.onData(msg(both(1), end(3)));
+  losses.push(decs.map((x) => x.how).join());
+  await g.soft();
+  g.onData(msg(both(1), end(4)));
+  broken();
+  g.onData(msg(both(1), avc(2, key(100)), end(5)));
+  losses.push(times(), decs.map((x) => x.how).join());
+  noSoft = true;
+  start();
+  await g.soft();
+  g.onData(msg(create(1), avc(1, key(100)), end(1)));
+  losses.push(decs[0].how, times());
+  noSoft = false;
+  for (const picture of [avc(1, delta), avc444(1, [[[0, 0, 64, 64]], delta], [[[0, 0, 64, 64]], delta])]) {   // (no key frame yet: the layout, each time)
+    start();
+    g.onData(msg(create(1), picture, end(1)));
+    losses.push(ways());
+    forward(7000);
+    losses.push(ways());
+  }
+  // (AVC444's two fail one after the other: once the server makes it all anew, not asked for again)
+  const anew = msg(pdu(14, [...le32(128), ...le32(64), ...le32(0)]), create(1), create(2), both(1), end(9));
+  start();
+  g.onData(msg(create(1), both(1), end(1)));
+  forward(100);
+  broken();
+  forward(200);
+  g.onData(anew);
+  for (const d of decs) d.out(0);
+  forward(30000);
+  losses.push(ways());
+  // (and a decoder that is only slow later on, Refresh Rect first as ever)
+  start();
+  g.onData(msg(create(1), avc(1, key(100)), end(1)));
+  broken();
+  g.onData(msg(avc(1, key(100)), end(2)));
+  decs[0].out(0);
+  forward(70000);
+  g.onData(msg(avc(1, delta), end(3)));
+  forward(6000);
+  losses.push(ways());
+  check('H.264: a decoder that failed said once for each time, the monitors\' layout asked for at once; decoded in software from then on when told, where the browser has it',
+    losses.join(' | ') === '3 | 1 | L | 2 | , | 3 | prefer-software,prefer-software,prefer-software |  | 0 | L | LL | L | LLL | L | Lr', losses.join(' | '));
+
+  // a copy from where a picture is owed has what was there before, and so has a cached one: a full picture asked for, once,
+  // when what was owed came (by the layout: until then it would throw it away); not
+  // for a copy from elsewhere, nor from what something newer drew. And after a minute of nothing owed, 4 s again before asking
+  const s2s = (src, dst, rect, pt) => pdu(5, [src, 0, dst, 0, ...rect.flatMap((v) => [v, 0]), 1, 0, ...pt.flatMap((v) => [v, 0])]), s2c = (rect) => pdu(6, [1, 0, ...Array(8).fill(0), 7, 0, ...rect.flatMap((v) => [v, 0])]);
+  const plain = pdu(4, [1, 0, 1, 2, 3, 255, 1, 0, 0, 0, 0, 0, 16, 0, 16, 0]), stale = [];
+  for (const copy of [s2s(1, 2, [0, 0, 16, 16], [0, 0]), s2c([0, 0, 16, 16]), Buffer.concat([plain, s2s(1, 2, [0, 0, 16, 16], [0, 0]), s2c([0, 0, 16, 16])]), s2s(2, 1, [0, 0, 16, 16], [0, 0])]) {
+    start();
+    g.onData(msg(create(1), create(2), avc(1, key(100)), copy, end(1)));
+    forward(3000);
+    const early = refreshes();
+    decs[0].out(0);
+    forward(100000);
+    stale.push(`${early}-${ways() || 0}`);
+  }
+  start();
+  g.onData(msg(create(1), avc(1, key(100)), end(1)));
+  forward(70000);
+  decs[0].out(0);
+  forward(70000);
+  const n2 = refreshes(), t2 = clock, after = [];
+  g.onData(msg(avc(1, delta), end(2)));
+  forward(20000, () => { while (n2 + after.length < refreshes()) after.push(Math.round((clock - t2) / 1000)); });
+  check('H.264: a copy from where a picture is owed has a full one asked for, once; after a minute of nothing owed, no longer wait than at first', stale.join() === '0-L,0-L,0-0,0-0' && n2 === 4 && after.join() === '5,13',
+    JSON.stringify({ stale, n2, after }));
+
+  // a picture that draws what one before it was to, with something drawn between them that still waits (behind a picture of
+  // another surface): not over that, whichever comes first
+  start();
+  g.onData(msg(create(1), create(2), avc(1, key(100)), end(1)));
+  forward(2100);
+  const corner = Buffer.alloc(14);                       // (its own rectangle: the last 16 x 16)
+  corner.writeUInt32LE(1);
+  [48, 48, 64, 64].forEach((v, i) => corner.writeUInt16LE(v, 4 + i * 2));
+  g.onData(msg(avc(2, key(100)), plain, w2s(1, 0x0b, Buffer.concat([corner, delta])), end(2)));
+  decs[0].out(1);
+  decs[1].out(0);
+  const drawn1 = ops.filter((o) => o.id === 1 && (o.op === 'fill' || o.frame?.close)).map((o) => `${o.op} ${o.rects.map(box).join(' ')}`);
+  const under = ops.find((o) => o.id === 1 && o.frame?.close)?.rects ?? [], px = under.reduce((n, r) => n + (r.r - r.l) * (r.b - r.t), 0);
+  check('H.264: what a picture draws of one before it leaves alone what waits to be drawn first', drawn1[0] === 'fill 0,0,16,16' && drawn1.length === 2 && px === 64 * 64 - 16 * 16
+    && !under.some((r) => r.l < 16 && r.t < 16) && g.owed.length === 0, drawn1.join(' | '));
+
+  // a slow decoder leaves the screen as one in time does: random messages (H.264 in both codecs over two surfaces, fills,
+  // pixels, copies, cached bitmaps, surfaces made again with the same number, changes of output) given to two pipelines, one's
+  // pictures at once, the other's whenever, over a second late or never; what each draws, pixel by pixel. A server's pictures
+  // are all of its surface: what each stream had, with the message's rectangles changed
+  {
+    const S = 64, LumaDec = globalThis.VideoDecoder, pics = [];
+    let seed = 11, late = false, frames = [], all = [];
+    const rnd = (n) => { seed = (seed * 1103515245 + 12345) >>> 0; return (seed >>> 8) % n; };
+    globalThis.VideoDecoder = class {
+      constructor(o) { Object.assign(this, { o, wait: [], closed: false }); if (late) all.push(this); }
+      configure() {}
+      close() { this.closed = true; }
+      decode(c) { this.wait.push([c.timestamp, pics[c.data.at(-2) * 256 + c.data.at(-1)]]); if (!late) this.give(); }
+      give() {
+        if (this.closed || !this.wait.length) return;
+        const [timestamp, p] = this.wait.shift(), f = { timestamp, p, open: true, codedWidth: S, codedHeight: S, format: 'I420', close() { this.open = false; }, allocationSize: () => S * S * 3 / 2,
+          async copyTo(b) { b.set(p); return [{ offset: 0, stride: S }, { offset: S * S, stride: S / 2 }, { offset: S * S * 5 / 4, stride: S / 2 }]; } };
+        frames.push(f);
+        this.o.output(f);
+      }
+    };
+    const page = () => {                                 // what gfxsurfaces.js does with them, on arrays
+      const at = new Map(), cache = new Map(), put = (s, x, y, w, h, f) => { if (s) for (let j = y; j < y + h; j++) for (let i = x; i < x + w; i++) if (i < S && j < S) s[j * S + i] = f(i, j); };
+      const take = (s, l, t, w, h) => { const o = []; for (let j = 0; j < h; j++) for (let i = 0; i < w; i++) o.push(s?.[(t + j) * S + l + i] ?? 0); return o; };
+      return { at, ends: [], draw(o) {
+        const s = at.get(o.id);
+        if (o.op === 'create') at.set(o.id, new Uint32Array(S * S));
+        else if (o.op === 'delete') at.delete(o.id);
+        else if (o.op === 'px') put(s, o.x, o.y, o.w, o.h, (i, j) => o.px[(j - o.y) * o.w + i - o.x]);
+        else if (o.op === 'fill') for (const r of o.rects) put(s, r.l, r.t, r.r - r.l, r.b - r.t, () => o.color);
+        else if (o.op === 'video') { if (o.frame) { if (!o.frame.open) throw new Error('a picture closed'); for (const r of o.rects) put(s, r.l, r.t, r.r - r.l, r.b - r.t, (i, j) => o.frame.p[j * S + i]); o.frame.close(); } }
+        else if (o.op === 's2s') { const w = o.rect.r - o.rect.l, h = o.rect.b - o.rect.t, k = take(at.get(o.src), o.rect.l, o.rect.t, w, h); for (const [x, y] of o.pts) put(at.get(o.dst), x, y, w, h, (i, j) => k[(j - y) * w + i - x]); }
+        else if (o.op === 's2c') { const w = o.rect.r - o.rect.l, h = o.rect.b - o.rect.t; cache.set(o.slot, [w, h, take(s, o.rect.l, o.rect.t, w, h)]); }
+        else if (o.op === 'c2s') { const c = cache.get(o.slot); if (c) for (const [x, y] of o.pts) put(s, x, y, c[0], c[1], (i, j) => c[2][(j - y) * c[0] + i - x]); }
+        else if (o.op === 'end') this.ends.push(o.frame);
+      } };
+    };
+    const u16 = (...v) => v.flatMap((x) => [x & 255, x >> 8]), rect = (k) => { const l = rnd(S / k), t = rnd(S / k); return [l * k, t * k, (l + 1 + rnd(S / k - l)) * k, (t + 1 + rnd(S / k - t)) * k]; };
+    const count = { copied: 0, bad: 0, open: 0, ends: 0, late: 0, dropped: 0, first: '' };
+    const tick = () => new Promise(setImmediate);
+    for (let n = 0; n < 200; n++) {
+      const enc = {}, own = new Uint8Array(16), sides = [page(), page()], from = seed, from2 = n % 2 === 1;   // enc: what each stream of a surface has; own: surface 2's 16 x 16 cells, 1 if not H.264's now
+      let asked = 0;
+      const pipes = sides.map((s, i) => new GfxPipeline((o) => { if (i && o.op === 'refresh') asked++; s.draw(o); }));
+      const send = async (...m) => { for (const [i, p] of pipes.entries()) { late = i === 1; p.onData(msg(...m)); } await tick(); };
+      const au = (name, rects) => {                      // the stream's next picture: its rectangles changed
+        const p = enc[name] = Uint8Array.from(enc[name] ?? new Uint8Array(S * S * 3 / 2));
+        for (const [l, t, r, b] of rects) { const v = [rnd(256), rnd(256), rnd(256)]; for (let y = t; y < b; y++) for (let x = l; x < r; x++) { p[y * S + x] = v[0]; const c = (y >> 1) * S / 2 + (x >> 1); p[S * S + c] = v[1]; p[S * S * 5 / 4 + c] = v[2]; } }
+        pics.push(p);
+        const meta = Buffer.alloc(4 + rects.length * 10); meta.writeUInt32LE(rects.length); rects.forEach((q, i) => q.forEach((v, k) => meta.writeUInt16LE(v, 4 + i * 8 + k * 2)));
+        return Buffer.concat([meta, key(1), Buffer.from([(pics.length - 1) >> 8, (pics.length - 1) & 255])]);
+      };
+      const cells = ([l, t, r, b]) => { const o = []; for (let y = t >> 4; y < (b + 15) >> 4; y++) for (let x = l >> 4; x < (r + 15) >> 4; x++) o.push(y * 4 + x); return o; };
+      const some = (k) => Array.from({ length: 1 + rnd(3) }, () => rect(k)), others = (id, q) => { if (id === 2) for (const c of cells(q)) own[c] = 1; };
+      const four = (lc, luma, chroma) => {
+        const parts = [lc !== 2 && au('2l', luma), lc !== 1 && au('2c', chroma)].filter(Boolean), h = Buffer.alloc(4);
+        h.writeUInt32LE(((lc << 30) | (lc ? 0 : parts[0].length)) >>> 0);
+        return w2s(2, 0x0e, Buffer.concat([h, ...parts]));
+      };
+      const all444 = () => { own.fill(0); return four(0, [[0, 0, S, S]], [[0, 0, S, S]]); };
+      const some444 = () => {                            // (one stream alone only where H.264 drew last, as a server's)
+        const a = some(16), lc = rnd(3), mine = a.every((q) => cells(q).every((c) => !own[c]));
+        if (mine) return four(lc, a, a.slice(0, 1 + rnd(a.length)));
+        for (const q of a) for (const c of cells(q)) own[c] = 0;
+        return four(0, a, a);
+      };
+      all = [];
+      frames = [];
+      pics.length = 0;
+      let f = 0;
+      await send(pdu(14, [...le32(S), ...le32(S), ...le32(0)]), create(1), create(2), create(3), w2s(1, 0x0b, au('1', [[0, 0, S, S]])), all444(), end(++f));
+      for (let k = 0; k < 25; k++) {
+        const what = rnd(10);
+        if (what < 6) {
+          const m = [];
+          for (let j = rnd(4); j >= 0; j--) {
+            const kind = rnd(14), id = 1 + rnd(2), q = rect(kind % 2 ? 4 : 16), w = q[2] - q[0], h = q[3] - q[1], slot = 1 + rnd(3);
+            if (kind < 4) m.push(w2s(1, 0x0b, au('1', some(4))));
+            else if (kind < 8) m.push(some444());
+            else if (kind === 8) { m.push(pdu(4, [...u16(id), rnd(256), rnd(256), rnd(256), 255, ...u16(1, ...q)])); others(id, q); }
+            else if (kind === 9) { const x = Buffer.alloc(17 + w * h * 4, rnd(256)); x.writeUInt16LE(id, 0); x.writeUInt16LE(0, 2); x[4] = 0x20; q.forEach((v, i) => x.writeUInt16LE(v, 5 + 2 * i)); x.writeUInt32LE(w * h * 4, 13); m.push(pdu(1, x)); others(id, q); }
+            else if (kind === 10) { m.push(pdu(4, [...u16(3), rnd(256), rnd(256), rnd(256), 255, ...u16(1, ...rect(4))]), pdu(5, [...u16(from2 ? 1 + rnd(3) : 3, id, ...q, 1, S - w, S - h)])); others(id, [S - w, S - h, S, S]); }
+            else if (kind === 11) { m.push(pdu(6, [...u16(from2 ? 1 + rnd(3) : 3), ...Array(8).fill(0), ...u16(slot, ...q)]), pdu(7, [...u16(slot, id, 1, S - w, S - h)])); others(id, [S - w, S - h, S, S]); }
+            else if (kind === 12 && !rnd(3)) { m.push(pdu(10, u16(id)), create(id)); if (id === 1) { delete enc[1]; m.push(w2s(1, 0x0b, au('1', [[0, 0, S, S]]))); } else { delete enc['2l']; delete enc['2c']; m.push(all444()); } }
+            else if (kind === 13) m.push(pdu(14, [...le32(S), ...le32(S), ...le32(0)]));
+          }
+          await send(...m, end(++f));
+        } else if (what < 8) forward(rnd(1500));
+        else for (const d of all) for (let j = rnd(4); j > 0; j--) { if (!rnd(8) && d.wait.length > 1) { d.wait.shift(); count.dropped++; } d.give(); }
+        await tick();
+      }
+      // the pictures still to come, then one more of each stream (what was dropped goes with it), and what each has in the end
+      count.late += pipes[1].owed.length > 0;
+      for (const d of all) while (d.wait.length && !d.closed) d.give();
+      await tick();
+      await send(w2s(1, 0x0b, au('1', [[0, 0, 0, 0]])), four(0, [[0, 0, 0, 0]], [[0, 0, 0, 0]]), end(++f));
+      for (const d of all) d.give();
+      await tick();
+      const same = [1, 2].every((id) => Buffer.compare(Buffer.from(sides[0].at.get(id).buffer), Buffer.from(sides[1].at.get(id).buffer)) === 0);
+      if (from2 && !same) forward(70000);                // (a copy of what was not there yet: put right by the full picture asked for)
+      if (!same && from2 && asked) count.copied++;
+      else if (!same) { count.bad++; count.first ||= `sequence ${n}, seed ${from}`; }
+      count.open += frames.filter((x) => x.open).length;
+      count.ends += sides[0].ends.join() !== sides[1].ends.join();
+      for (const p of pipes) p.dispose();
+    }
+    check('H.264: 200 random sequences leave the same screen with a slow decoder as with one in time, every picture closed, every end of frame in order',
+      count.bad + count.open + count.ends === 0 && count.copied > 5 && count.late > 50 && count.dropped > 10, JSON.stringify(count));
+    globalThis.VideoDecoder = LumaDec;
+  }
+
+  // what is owed is bounded, however it is cut: a picture that did not come, then a message of 30,000 fills of a pixel over it
+  // (all of its pieces kept until the end took 47 s)
+  start();
+  g.onData(msg(pdu(14, [...le32(1024), ...le32(1024), ...le32(0)]), surface(1, 1024, 1024), avc(1, key(100)), end(1)));
+  forward(1100);
+  Object.assign(g.owed[0], { r: 1024, b: 1024 });       // (the helper's picture is of 64 x 64)
+  const dots = Buffer.alloc(8 + 30000 * 8);
+  dots.writeUInt16LE(1, 0);
+  dots.writeUInt16LE(30000, 6);
+  for (let i = 0; i < 30000; i++) { const x = (i % 500) * 2, y = Math.floor(i / 500) * 2; [x, y, x + 1, y + 1].forEach((v, k) => dots.writeUInt16LE(v, 8 + i * 8 + k * 2)); }
+  const spent = process.hrtime.bigint();
+  g.onData(msg(pdu(4, dots), end(2)));
+  const took = Number(process.hrtime.bigint() - spent) / 1e6;
+  check('H.264: what is owed is at most 1,024 pieces, cut in little time', g.owed.length >= 512 && g.owed.length <= 1024 && took < 10000, `${g.owed.length} pieces, ${took.toFixed(0)} ms`);
   [globalThis.setTimeout, globalThis.clearTimeout] = real;
   delete performance.now;
-  check('H.264: a picture lost asks for a full one, also just after another; one each 2 s at most, further apart when none helps, and none once over',
-    asks.join(' | ') === '0 | 1 | 1 | 0 | 1 | 0,2000,4000 | 0,2000,6000,14000,30000 | 1 | 2 | 4 | true', asks.join(' | '));
+  check('H.264: a failed decoder asks for a full picture, also just after another; one each 2 s at most, further apart when none helps, and none once over; a dropped picture, none',
+    asks.join(' | ') === '0 | 0 | 0,0,64,64 | 0 | 0 | 1 | 0,2000,4000 LLL | 0,2000,6000,14000,30000 LLLLL | 1 | 2 | 5 | true', asks.join(' | '));
 
   // AVC444: a picture held for the other stream's is freed with its surface (DeleteSurface)...
   start();

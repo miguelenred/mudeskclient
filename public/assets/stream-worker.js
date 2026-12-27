@@ -307,15 +307,14 @@ function openWs(url, csrf, body) {
 // server is asked not to draw, as while no window of the session is seen: by the worker itself, since a page held says
 // nothing, out of order, and again with each HOLD_MORE more. Once all of it is read the page is told, and asks for the screen
 // as it is now. While the gateway records the session, whose recording would stand still, or a guest watches, for whom the
-// server draws all the same, with HOLD_FAR. HOLD_ROOM past either, for what comes until it stops, no more is taken (see
-// wsReader and httpReader). say: where a message goes, {url, token} (only the session's own page has it); quiet: asked, and
-// not all read since; asked: over HTTP, all those requests answered or failed
-const HOLD = 64 << 20, HOLD_FAR = 512 << 20, HOLD_MORE = 16 << 20, HOLD_ROOM = 64 << 20;
-const hold = { next: 0, cut: 0, recorded: false, watched: false, quiet: false, say: null, asked: null };
-/** Where the server is asked and where no more is taken, with `held` waiting: past the limit already, asked now, not cut. */
+// server draws all the same, with HOLD_FAR. Past HOLD_CUT, no more is taken (see wsReader and httpReader): far from the
+// first limit, since sound and files go on without the drawing. say: where a message goes, {url, token} (only the session's
+// own page has it); quiet: asked, and not all read since; asked: over HTTP, all those requests answered or failed
+const HOLD = 64 << 20, HOLD_FAR = 512 << 20, HOLD_MORE = 16 << 20, HOLD_CUT = HOLD_FAR + (64 << 20);
+const hold = { next: 0, recorded: false, watched: false, quiet: false, say: null, asked: null };
+/** Where the server is asked, with `held` waiting: past the limit already, asked now. */
 function limits(held = 0) {
   hold.next = Math.max(hold.recorded || hold.watched ? HOLD_FAR : HOLD, held);
-  hold.cut = Math.min(hold.next, HOLD_FAR) + HOLD_ROOM;
 }
 function noDrawing() {
   const body = Uint8Array.of(255, 255, 255, 255, 3, 0);  // (Sessions::OUT_OF_BAND; the message: not seen)
@@ -400,7 +399,7 @@ function unread() {
 }
 
 /**
- * The answer's stream, read when read() asks, and on by itself while ahead(true), until hold.cut waits. What came so is read
+ * The answer's stream, read when read() asks, and on by itself while ahead(true), until HOLD_CUT waits. What came so is read
  * first, and meanwhile a byte is taken for each four read (spare, by what they take: see unread): what waits only gets less,
  * and the web server never has an answer nobody takes, which it ends (PHP's own in 10 s, others in about a minute). Before,
  * nothing was taken until all of it was drawn: 470 MB took 50 s, and the session was cut.
@@ -426,7 +425,7 @@ function httpReader(body) {
     },
     ahead(yes) {
       on = yes;
-      if (on) going ??= (async () => { while (on && r.held <= hold.cut && !(await next()).done); })().then(() => { going = null; spare = 0; });
+      if (on) going ??= (async () => { while (on && r.held <= HOLD_CUT && !(await next()).done); })().then(() => { going = null; spare = 0; });
     },
   };
 }
@@ -441,11 +440,11 @@ function wsReader(s) {
     if (typeof e.data === 'string') { try { r.refusal = JSON.parse(e.data); } catch { r.refusal = {}; } give({ done: true }); return; }
     r.got = true;
     give({ value: new Uint8Array(e.data), done: false });
-    // a WebSocket cannot be told to wait: more than hold.cut not read yet (the page far behind, see FLOW_MAX, and a server
+    // a WebSocket cannot be told to wait: more than HOLD_CUT not read yet (the page far behind, see FLOW_MAX, and a server
     // that goes on, see HOLD), and it is closed, as a network cut (connected again, the screen as it is now). Before, it all
     // stayed here, without end
-    if (r.held > hold.cut) {
-      postMessage({ t: 'log', msg: `stream: ${hold.cut >> 20} MB waiting to be drawn` });
+    if (r.held > HOLD_CUT) {
+      postMessage({ t: 'log', msg: `stream: ${HOLD_CUT >> 20} MB waiting to be drawn` });
       r.clear();
       s.close();
       give({ done: true });
@@ -480,14 +479,12 @@ onmessage = async ({ data }) => {
   if (data.cmd === 'send') { send(data); return; }       // (input, through the service)
   if (data.cmd === 'token') { hold.say = data; if (ws?.readyState === 1) ws.send(JSON.stringify({ token: data.token })); return; }
   if (data.cmd === 'diag') { gfx.stats = {}; diag ||= setInterval(diagTick, 10000); return; }
+  if (data.cmd === 'soft') { gfx.soft(); return; }
   if (data.cmd === 'size') { gfx.asked = Math.max(gfx.asked, +data.area || 0); return; }   // (the desktop the page asks for: see GfxPipeline#room)
   if (data.cmd) { playCmd(data); return; }
   Object.assign(play, { on: !!data.timed, from: data.from || 0, speed: data.speed || 1, paused: false, at: 0, ms: data.from || 0, told: 0, whole: false,
     exp: !!data.exp, cur: 0, dirty: false, drawn: 0, cap: -1, ack: null });
-  if (play.exp) {                                       // a video made: H.264 decoded in software, each picture out at once, where
-    gfx.software = await (globalThis.VideoDecoder?.isConfigSupported({ codec: 'avc1.42e01f', hardwareAcceleration: 'prefer-software' })   // the browser has it
-      .then((r) => !!r.supported, () => false) ?? false);
-  }
+  if (play.exp || data.soft) await gfx.soft();          // (a video made: each picture out at once; soft: see RdpSession's #badDecoder)
   ctrl = new AbortController();
   Object.assign(watch, { ms: 0, data: Date.now(), ping: 0, armed: false, stalled: 0 });
   Object.assign(hold, { recorded: false, watched: false, quiet: false, say: null, asked: null });

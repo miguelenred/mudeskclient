@@ -20,6 +20,7 @@ final class Audit
     /** A line of the chain: its body up to "p" (1), "p" (2) and "h" (3). */
     private const CHAINED  = '/^(.*,"p":"([0-9a-f]{32})?"),"h":"([0-9a-f]{32})"\}$/';
     private const ANON_IP  = 100;                    // lines an hour about refused requests of someone not signed in, per address (see refused())
+    public const KNOWN_IP  = 1000;                   // ... of one known by what the request brought, or of a whole office's sign-ins
     private const ANON_ALL = 5000;                   // and from all addresses
     private const OMITTED  = 1 << 20;                // bytes an hour of whose were those left out, of each event and reason (see omitted())
     /**
@@ -146,13 +147,15 @@ final class Audit
      * A line about a refused request of someone not signed in, within its limits: each event and reason ($data['reason']) has
      * its own, $each lines an hour from one address (Auth::addressKeys: an IPv6 network's too) and ANON_ALL from all of them.
      * $who: who it is for certain, by what the request brought (the user of a valid gateway identifier, the link of a shared
-     * session): counted apart from the others at its address. Past a limit, one line says so (audit_limited), and once the
-     * hour is over another says how many were left out and whose (omitted()). Before (1.5.0), one limit for all of them,
-     * and none for a sign-in the domain could not check, a tunnel or a guest refused; then theirs in that same one: 101
-     * requests of anybody at the same address, or those of 51 networks, and nobody else's refusals were written.
+     * session): counted apart from the others at its address, and KNOWN_IP lines instead of ANON_IP. Past a limit, one line
+     * says so (audit_limited), and once the hour is over another says how many were left out and whose (omitted()). Before
+     * (1.5.0), one limit for all of them, and none for a sign-in the domain could not check, a tunnel or a guest refused;
+     * then theirs in that same one: 101 requests of anybody at the same address, or those of 51 networks, and nobody else's
+     * refusals were written.
      */
-    public static function refused(string $event, array $data = [], ?string $user = null, string $who = '', int $each = self::ANON_IP): void
+    public static function refused(string $event, array $data = [], ?string $user = null, string $who = '', ?int $each = null): void
     {
+        $each ??= $who === '' ? self::ANON_IP : self::KNOWN_IP;
         $hour = intdiv(time(), 3600);
         $pool = rtrim($event . ' ' . ($data['reason'] ?? ''));
         $mine = rtrim("$pool $who");

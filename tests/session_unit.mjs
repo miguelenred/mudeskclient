@@ -702,10 +702,10 @@ const leftHeld = (ev) => ev.filter((e) => e === 'mouse:9000').length > ev.filter
     return u;
   })();
   const size6 = new Uint8Array(10); size6.set([2, 5, 0, 0, 0, 128, 7, 56, 4, 16]);
-  // a page held (it answers no mark), over HTTP, and a server that never stops: the answer is read on, up to 128 MB. Drawing
+  // a page held (it answers no mark), over HTTP, and a server that never stops: the answer is read on, up to 576 MB. Drawing
   // again, what waited goes first and the answer is taken meanwhile, one byte for each four: never nobody at it (before, none
   // until all of it was drawn, and the web server ended the session), and what waits only gets less, in pieces of 20 bytes
-  // too; held again halfway, up to 128 MB again and no more. (The same piece given again and again: none of it really held)
+  // too; held again halfway, up to 576 MB again and no more. (The same piece given again and again: none of it really held)
   const held9 = async (len, most, again = 0) => {
     const piece = new Uint8Array(len), first = [size6, ...Array(100).fill(tile)], tc = testClock(), out = [];
     piece[0] = 4; new DataView(piece.buffer).setUint32(1, len - 5, true);
@@ -746,10 +746,10 @@ const leftHeld = (ev) => ev.filter((e) => e === 'mouse:9000').length > ev.filter
     globalThis.postMessage = (m) => posted.push(m);
     return out;
   };
-  const late9 = { big: await held9(1 << 20, 300), small: await held9(20, 400000), again: await held9(1 << 20, 400, 100) };
-  check('worker: a page held over HTTP that draws again: what waited first, the answer taken meanwhile, a byte for each four; held again halfway, up to 128 MB again',
-    JSON.stringify([late9.big, late9.again]) === '[[0,128,4,129,0],[0,128,154,128,4,129,0]]' && late9.small[0] === 0 && Math.abs(late9.small[1] - 251700) < 50
-      && late9.small[2] <= 4 && late9.small[3] - late9.small[1] < 50 && late9.small[4] === 0, JSON.stringify(late9));   // (of 532 bytes each, what the bitmaps take besides)
+  const late9 = { big: await held9(1 << 20, 800), small: await held9(2048, 400000), again: await held9(1 << 20, 900, 100) };
+  check('worker: a page held over HTTP that draws again: what waited first, the answer taken meanwhile, a byte for each four; held again halfway, up to 576 MB again',
+    JSON.stringify([late9.big, late9.again]) === '[[0,576,4,577,0],[0,575,601,576,4,577,0]]' && late9.small[0] === 0 && Math.abs(late9.small[1] - 235930) < 200
+      && late9.small[2] <= 4 && late9.small[3] - late9.small[1] < 50 && late9.small[4] === 0, JSON.stringify(late9));   // (of 2,560 bytes each, what the bitmaps take besides)
 
   // the WebSocket service, when the page found it: the session's request as its first message ({csrf, body}), the frames
   // from its binary messages as over HTTP, the input and the token sent on it, the end as over HTTP; a refusal before the
@@ -836,7 +836,8 @@ const leftHeld = (ev) => ev.filter((e) => e === 'mouse:9000').length > ev.filter
   await looked();
   check('worker: a message of the lane through the service is out until it leaves the socket', JSON.stringify(own) === '["true","","true","true","false","false"]', JSON.stringify(own));
 
-  // the page far behind (it answers no mark), a WebSocket goes on giving: past 128 MB not read yet, closed, as a network cut
+  // the page far behind (it answers no mark), a WebSocket goes on giving: past 576 MB not read yet, closed, as a network
+  // cut (past 128, sound or a file alone, with the drawing stopped, cut a session that 1.5.0 kept)
   posted.length = 0;
   const w6 = wsStart();
   await tick(); await tick();
@@ -851,9 +852,9 @@ const leftHeld = (ev) => ev.filter((e) => e === 'mouse:9000').length > ev.filter
   globalThis.onmessage({ data: { cmd: 'mark', at: Infinity } });
   await Promise.race([w6, new Promise((r) => setTimeout(r, 1000))]);
   held6.push(posted.at(-1).t, posted.at(-1).err, posted.at(-1).end);
-  check('worker: what a WebSocket gives while the page is behind kept to 128 MB, then closed as a network cut', drawnThen > 0 && JSON.stringify(held6) === '[8,"stream: 128 MB waiting to be drawn","end",null,null]', JSON.stringify({ drawnThen, held6 }));
+  check('worker: what a WebSocket gives while the page is behind kept to 576 MB, then closed as a network cut', drawnThen > 0 && JSON.stringify(held6) === '[36,"stream: 576 MB waiting to be drawn","end",null,null]', JSON.stringify({ drawnThen, held6 }));
   // ... and with 64 MB the worker itself asks the server not to draw (the page may be held by a dialog), out of order, again
-  // with each 16 MB more (a server that goes on: closed at 128 MB all the same); the input goes on meanwhile. All of it read,
+  // with each 16 MB more (a server that goes on: closed at 576 MB all the same); the input goes on meanwhile. All of it read,
   // the page is told, and what waits is counted anew. A page without the session's token (a guest's) asks nothing: above
   const hold7 = async (pieces, more) => {
     posted.length = 0;
@@ -864,7 +865,7 @@ const leftHeld = (ev) => ev.filter((e) => e === 'mouse:9000').length > ev.filter
     const chunk7 = new Uint8Array(16 << 20);             // (a keep-alive of 16 MB: nothing to draw)
     chunk7[0] = 6; new DataView(chunk7.buffer).setUint32(1, chunk7.length - 5, true);
     const said = [];
-    for (let i = 0; i < pieces && s7.readyState !== 3; i++) { s7.onmessage({ data: chunk7.slice().buffer }); said.push(out().length); }
+    for (let i = 0; i < pieces && s7.readyState !== 3; i++) { s7.onmessage({ data: chunk7.buffer }); said.push(out().length); }
     globalThis.onmessage({ data: { cmd: 'send', body: Uint8Array.of(0, 0, 0, 0, 1, 7) } });
     said.push(out().at(-1), [...new Set(out().slice(1, -1))].join('|'), posted.some((m) => m.t === 'caught'), s7.readyState);
     globalThis.onmessage({ data: { cmd: 'mark', at: Infinity } });
@@ -875,12 +876,11 @@ const leftHeld = (ev) => ev.filter((e) => e === 'mouse:9000').length > ev.filter
     await Promise.race([w7, new Promise((r) => setTimeout(r, 1000))]);
     return said;
   };
-  const few7 = await hold7(3), many7 = await hold7(6, true), deaf7 = await hold7(12);   // (the first piece already with the reader; the 1 of each: the token)
+  const few7 = await hold7(3), many7 = await hold7(6, true), deaf7 = await hold7(50);   // (the first piece already with the reader; the 1 of each: the token)
   check('worker: with 64 MB unread the server asked not to draw, again with each 16 MB more, the input going on; all read, the page told',
     JSON.stringify([few7, many7]) === JSON.stringify([[1, 1, 1, '0,0,0,0,1,7', '', false, 1, 0], [1, 1, 1, 1, 2, 3, '0,0,0,0,1,7', '255,255,255,255,3,0', false, 1, 1, 2]])
-      && deaf7.slice(0, 9).join() === '1,1,1,1,2,3,4,5,6' && deaf7.slice(-2).join() === '3,0', JSON.stringify({ few7, many7, deaf7 }));
-  // ... while the gateway records the session, or a guest watches, with 512 MB, and closed past 576 (before, its recording stood
-  // still with 64, and with a guest it was closed at 128): by what the gateway says as it comes, however it is cut in
+      && deaf7.slice(0, 37).join() === [1, 1, 1, ...Array.from({ length: 34 }, (_, i) => i + 1)].join() && deaf7.slice(-2).join() === '3,0', JSON.stringify({ few7, many7, deaf7 }));
+  // ... while the gateway records the session, or a guest watches, with 512 MB (before, its recording stood still with 64): by what the gateway says as it comes, however it is cut in
   // messages, not once what waits before it is read; one made in the page does not count (nor once connected again), nor what the server writes in a
   // picture; a guest who leaves with more than 64 MB waiting: asked at once, not closed, and never past 576 whoever comes and
   // goes. Pieces of 20 bytes count by what they take. (The same 16 MB given again and again: none of it is really held)
@@ -919,10 +919,10 @@ const leftHeld = (ev) => ev.filter((e) => e === 'mouse:9000').length > ev.filter
     forged: await far8([1, '\0\0\0' + String.fromCharCode(3, 12, 0, 0, 0) + '{"viewers":1}'], [8, '{"viewers":1}'], 99),
     small: await far8([150000, 20]), turns: await far8(come, 30, ...Array(20).fill([gone, 1, come, 1]).flat()),
   };
-  const far0 = { none: [[8, 4], '128'], recorded: [[36, 32], '576'], page: [[8, 4], '128'], ended: [[8, 4], '128'], guest: [[36, 32], '576'],
-    comes: [[6, 4], [30, 26], '576'], cut: [[6, 4], [30, 26], '576'], leaves: [[20, 0], 'asked', [4, 1], '384'], forged: [[8, 4], '128'],
+  const far0 = { none: [[36, 4], '576'], recorded: [[36, 32], '576'], page: [[36, 4], '576'], ended: [[36, 4], '576'], guest: [[36, 32], '576'],
+    comes: [[6, 4], [30, 26], '576'], cut: [[6, 4], [30, 26], '576'], leaves: [[20, 0], 'asked', [16, 1], '576'], forged: [[36, 4], '576'],
     small: [[150000, 126145], 'open'] };
-  check('worker: recorded by the gateway, or with a guest watching: the server asked not to draw with 512 MB, closed past 576; what the gateway says taken as it comes',
+  check('worker: recorded by the gateway, or with a guest watching: the server asked not to draw with 512 MB, not with 64; closed past 576 whoever watches; what the gateway says taken as it comes',
     Object.entries(far0).every(([k, v]) => JSON.stringify(far[k]) === JSON.stringify(v)) && far.turns.at(-1) === '576' && far.turns.slice(0, -1).reduce((n, x) => n + (x[0] | 0), 0) === 36, JSON.stringify(far));
   delete globalThis.WebSocket;
   check('worker: through the WebSocket service the request first, the frames as over HTTP (also cut across messages), the token and the input on it, the end as over HTTP; refused before the frames: said; a service that does not open: HTTP at once; one closed before its first frame: HTTP that time; stopped while it opens: nothing goes on',
@@ -1589,11 +1589,14 @@ const leftHeld = (ev) => ev.filter((e) => e === 'mouse:9000').length > ev.filter
   // window was still in view; only when no window of the session is seen
   const docL = {}, add0 = document.addEventListener;
   document.addEventListener = (t, f) => (docL[t] ||= []).push(f);
+  const winL = {};
+  globalThis.addEventListener = (t, f) => (winL[t] ||= []).push(f);
   const { s } = await session();
+  delete globalThis.addEventListener;
   document.addEventListener = add0;
   s.setMonitors([{ vx: 0, vy: 0, w: 1920, h: 1080, primary: true }, { vx: 1920, vy: 0, w: 1920, h: 1080, primary: false }], 0);
-  const otherL = {}, other = new El();
-  other.ownerDocument = { hidden: false, addEventListener: (t, f) => (otherL[t] ||= []).push(f), defaultView: { innerWidth: 1920, innerHeight: 1080, addEventListener() {} } };
+  const otherL = {}, otherW = {}, other = new El();
+  other.ownerDocument = { hidden: false, addEventListener: (t, f) => (otherL[t] ||= []).push(f), defaultView: { innerWidth: 1920, innerHeight: 1080, addEventListener: (t, f) => (otherW[t] ||= []).push(f) } };
   s.addView(other, new El(), 1);
   const f = sent.length;
   document.hidden = true;
@@ -1618,6 +1621,16 @@ const leftHeld = (ev) => ev.filter((e) => e === 'mouse:9000').length > ev.filter
   await tick();
   const after = sent.slice(f2).filter((r) => r.payload[0] === 3 || r.payload[0] === 6).map((r) => r.payload.slice(0, 2).join(':'));
   check('visibility: the server does not draw while the print dialog holds the page', told.join() === '0' && after[0] === '3:0' && after[1] === '3:1' && after[2]?.startsWith('6'), JSON.stringify({ told, after }));
+  // ... and a browser that does not say its dialog closed (no afterprint): a key, a click or a touch says it, once (before, the
+  // server did not draw again until the window was hidden and shown)
+  const backs = [];
+  for (const [win, type] of [[winL, 'keydown'], [winL, 'pointerdown'], [otherW, 'keydown'], [otherW, 'pointerdown']]) {   // (another screen's window too)
+    const f4 = sent.length;
+    winL.beforeprint.forEach((h) => h());
+    for (let i = 0; i < 2; i++) { win[type]?.forEach((h) => h({ type })); await tick(); }
+    backs.push(sent.slice(f4).filter((r) => r.payload[0] === 3).map((r) => r.payload[1]).join(''));
+  }
+  check('visibility: a key, a click or a touch says that the print dialog closed, where the browser does not', backs.join() === '01,01,01,01', JSON.stringify(backs));
   // ... but it goes on while the gateway records the session (its recording showed a still picture meanwhile), also after
   // the status of a connection made again, which does not say who records; one made in the page, or none, is told as before
   const dialog = async (st) => {
@@ -1883,6 +1896,121 @@ const cutWatch = (s) => {
     JSON.stringify(files) === JSON.stringify([null, 83000, true, [1]]), JSON.stringify(files));
   check('reconnection: not before the hosting\'s cut while guests watch; once they left, as before', JSON.stringify(guests) === JSON.stringify([null, 86000, true, ['connecting (quiet)']]),
     JSON.stringify(guests));
+
+  // the worker says that the H.264 decoder failed: at the second time within 10 minutes its next ones in software, at the third
+  // (that one failing too) without H.264 in a new connection, made at once and quietly, its place asked back; the first of
+  // another 10 minutes later is as the first. No picture since it failed: the monitors' layout having been sent again where
+  // the server takes it, a new connection 16 s later; elsewhere, at once. Never while something would be cut: guests, a print
+  // or files of the shared folder (the gateway says so), the microphone, the camera; nor before the hosting's cut meanwhile;
+  // nor once it sees, nor by what the connection before still said, nor by a guest's page
+  const clock = testClock({ date: true });
+  let { s, wk } = await session();
+  s.avc = true;
+  s.soft = false;
+  const { next } = cutWatch(s), notes = [], diag = s.diag;
+  s.diag = (o) => { notes.push(o.note); diag.call(s, o); };
+  const say = (w, j) => w.onmessage({ data: { t: 'frame', type: 3, d: new TextEncoder().encode(JSON.stringify(j)) } });
+  let at = 0, sid = s.sid;
+  const again = async (ms, status = {}) => {             // connected again within ms? after how many seconds; the new one connected
+    await new Promise((r) => setTimeout(r, 0));          // (a timer of 0 ms is a real one)
+    for (const from = at; at - from < ms;) {
+      await clock.advance(500);
+      at += 500;
+      if (s.worker === wk) continue;
+      const w = await next(wk), req = w.msgs.find((m) => m.url), body = JSON.parse(req?.body || '{}'), after = (at - from) / 1000;
+      wk = w;
+      const back = sid && body.replaces === sid;
+      say(wk, { token: 't' });
+      say(wk, { connected: true, ...status });
+      await tick();
+      sid = s.sid;
+      return back ? `${after}${body.avc ? '' : ' without'}${req.soft ? ' soft' : ''}` : 'its place not asked back';
+    }
+    return 'no';
+  };
+  const told = () => wk.msgs.filter((m) => m.cmd === 'soft').length, fails = [], blinds = [], waits = [];
+  // (the times it fails, and what the page does)
+  s.gfx.lost();
+  fails.push(await again(610000), told());
+  s.gfx.lost();
+  fails.push(await again(20000), told());
+  s.gfx.lost();
+  fails.push(await again(20000), told());
+  s.gfx.lost();
+  fails.push(await again(20000), told());
+  s.gfx.lost();
+  fails.push(await again(20000), told());
+  // (without a picture since)
+  Object.assign(s, { avc: true, soft: false, lostAt: -Infinity });   // (as the user connecting anew: see start())
+  s.gfx.blind(true);
+  blinds.push(await again(20000));
+  const old = [s.gfx, wk];
+  wk.onmessage({ data: { t: 'frame', type: 5, d: new Uint8Array(0) } });   // (Display Control open)
+  s.gfx.blind(true);
+  blinds.push(await again(20000));
+  s.gfx.blind(true);
+  await again(10000);
+  s.gfx.blind(false);
+  blinds.push(await again(100000));
+  old[0].blind(true);                                    // (what the connection before still said is not of the new one)
+  old[0].lost();
+  old[1].onmessage({ data: { t: 'gfx', ops: [{ op: 'blind', on: true }] } });
+  blinds.push(s.blind, s.lostAt);
+  // (what it waits for, and what the hosting's cut does: from 75 s of 100 on; once over, at the next look)
+  const uses = { guests: [() => say(wk, { viewers: 1 }), () => say(wk, { viewers: 0 })], io: [() => say(wk, { io: true }), () => say(wk, { io: false })],
+    mic: [() => { s.mic = { live: {}, stop() { this.live = null; } }; }, () => { s.mic.live = null; }],
+    cam: [() => { s.cam = { live: {}, stop() { this.live = null; } }; }, () => { s.cam.live = null; }] };
+  for (const [k, [on, off]] of Object.entries(uses)) {
+    s.disp = false;
+    on();
+    s.gfx.blind(true);
+    const r = [k, await again(30000)];
+    off();
+    r.push(await again(5000, { renew_in: 100 }));
+    on();
+    r.push(await again(85000));
+    off();
+    r.push(await again(5000));
+    waits.push(r.join());
+  }
+  // (H.264 sent all the same to a page that no longer takes it: not connected again and again)
+  s.avc = false;
+  s.gfx.blind(true);
+  blinds.push(await again(40000));
+  s.gfx.blind(false);
+  s.avc = true;
+  // (the gateway asked: a whole picture, or the monitors' layout)
+  const n0 = sent.length;
+  s.refresh();
+  s.gfx.refresh(true);
+  await tick();
+  const asked = sent.slice(n0).map((x) => [...x.payload].join()).join(' ');
+  s.gfx.blind(true);
+  say(wk, { io: true });
+  s.stop();                                              // (stopped meanwhile: nothing more)
+  const made = workers.length;
+  await clock.advance(5000);
+  const left = workers.length - made;
+  const why = [...new Set(notes.map((n) => /cut off \((.*?)\)/.exec(n)?.[1]).filter(Boolean))];
+  const g = new RdpSession({ container: new El(), canvas: new El(), keyboard: new El(), conn: { id: '', name: '' }, csrf: 'x', retries: 0, guest: { link: 'abc.SECRET' }, onState: () => {} });
+  g.start();
+  await tick();
+  const gw = workers.at(-1);
+  say(gw, { watch: 'control', owner: 'ana', conn: 'PC', sid: 'abc' });
+  await tick();
+  g.gfx.blind(true);
+  for (let i = 0; i < 4; i++) g.gfx.lost();
+  await clock.advance(60000);
+  const guest = [g.worker === gw, gw.msgs.filter((m) => m.cmd === 'soft').length].join();
+  g.stop();
+  clock.restore();
+  check('H.264 decoder that fails: in software from the second time within 10 minutes, without H.264 in a new connection at the third',
+    JSON.stringify(fails) === JSON.stringify(['no', 0, 'no', 0, 'no', 1, '0.5 without soft', 0, 'no', 0]), JSON.stringify(fails));
+  check('H.264 decoder that failed with no picture since: connected again quietly, 16 s later where the monitors\' layout is sent again; not once it sees, nor by the connection before, nor a guest\'s page',
+    JSON.stringify(blinds) === JSON.stringify(['0.5', '16', 'no', false, null, 'no']) && asked === '6 6,1' && guest === 'true,1' && left === 0 && why.join('|') === "the H.264 decoder failed, in software too|the H.264 decoder failed|renewed before the hosting's cut",
+    JSON.stringify({ blinds, asked, guest, left, why }));
+  check('reconnection: never while guests watch; for that decoder, nor while something is printed, files go through the shared folder, or the microphone or the camera is in use, which the hosting\'s cut does not wait for',
+    waits.join(' | ') === 'guests,no,1,no,1 | io,no,1,75,no | mic,no,1,75,no | cam,no,1,75,no', waits.join(' | '));
 }
 
 // ------------------------------------------------------------ the sharpest picture

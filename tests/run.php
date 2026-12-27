@@ -2657,7 +2657,7 @@ check('audit: an IPv6 address counted by its /64 and its /48 for the lines about
 // identifier, a sign-in the domain could not check and a shared session's guest their own (before, 101 requests did not)
 $_SERVER['REMOTE_ADDR'] = '203.0.113.79';
 $anSet(['request_failed' => 5000, 'access_denied csrf' => 5000, 'rdg_denied identifier_unknown' => 5000],
-    ['request_failed' => ['203.0.113.79' => 100], 'rdg_denied client_not_allowed otro' => ['203.0.113.79' => 100], 'login_fail unreachable' => ['203.0.113.79' => 999]]);
+    ['request_failed' => ['203.0.113.79' => 100], 'rdg_denied client_not_allowed otro' => ['203.0.113.79' => 1000], 'login_fail unreachable' => ['203.0.113.79' => 999]]);
 MuDesk\Audit::refused('request_failed', ['error' => 'auth']);
 MuDesk\RdGateway::denied('identifier_unknown');
 MuDesk\RdGateway::denied('client_not_allowed', [], 'otro');
@@ -2666,7 +2666,15 @@ MuDesk\Audit::refused('login_fail', ['method' => 'windows', 'reason' => 'unreach
 MuDesk\Audit::refused('login_fail', ['method' => 'windows', 'reason' => 'mitm'], 'ana', '', 1000);
 MuDesk\Audit::refused('login_fail', ['method' => 'windows', 'reason' => 'unreachable'], 'luis', '', 1000);
 MuDesk\Audit::refused('share_join', ['share' => 'abc', 'reason' => 'busy'], null, 'abc');
-$anSeen = array_map(static fn($r) => implode(' ', array_filter([$r['event'], $r['user'] ?? '', $r['of'] ?? '', $r['reason'] ?? ''])), array_reverse(MuDesk\Audit::search(['ip' => '203.0.113.79'], 0, 100)['rows']));
+// (of one known by a valid identifier or link, 1,000 an hour, as a sign-in the domain could not check: 1.5.0 had no limit there)
+for ($i = 0; $i < 101; $i++) {
+    MuDesk\RdGateway::denied('outside_hours', [], 'eva');
+    MuDesk\Audit::refused('share_join', ['share' => 'def', 'reason' => 'busy'], null, 'def');
+    MuDesk\RdGateway::denied('identifier_expired');
+}
+$anRows  = MuDesk\Audit::search(['ip' => '203.0.113.79'], 0, 1000)['rows'];
+$anKnown = array_count_values(array_map(static fn($r) => $r['event'] . ' ' . ($r['reason'] ?? '') . ' ' . ($r['share'] ?? $r['user'] ?? ''), $anRows));
+$anSeen = array_map(static fn($r) => implode(' ', array_filter([$r['event'], $r['user'] ?? '', $r['of'] ?? '', $r['reason'] ?? ''])), array_values(array_filter(array_reverse($anRows), static fn($r) => !in_array($r['reason'] ?? '', ['outside_hours', 'identifier_expired'], true) && ($r['share'] ?? '') !== 'def')));
 $anSet([], []);
 array_map('unlink', glob("$tmp/data/run/omitted-*") ?: []);
 if ($anWas === null) {
@@ -2677,6 +2685,9 @@ if ($anWas === null) {
 check('audit: the lines about someone not signed in: nobody spends those of another reason, nor of a user\'s gateway identifier or a shared session\'s link', $anSeen,
     ['audit_limited request_failed', 'audit_limited rdg_denied identifier_unknown', 'audit_limited rdg_denied client_not_allowed', 'rdg_denied ana client_not_allowed',
      'login_fail ana unreachable', 'login_fail ana mitm', 'audit_limited login_fail unreachable', 'share_join busy']);
+check('audit: 1,000 lines an hour from an address about a user or a guest refused, 100 about nobody known',
+    array_map(static fn(string $k): int => $anKnown[$k] ?? 0, ['rdg_denied outside_hours eva', 'share_join busy def', 'rdg_denied identifier_expired ', 'audit_limited identifier_expired ']),
+    [101, 101, 100, 1]);
 
 // audit read a line at a time, from the end in blocks of 1 MB (a day of hundreds of MB went whole into memory and stopped
 // sign-ins): the same lines with their numbers, also those across blocks, and little memory for a day of 40 MB
@@ -4384,9 +4395,12 @@ $dir = sys_get_temp_dir() . '/mudesk-test-' . bin2hex(random_bytes(4));
 $dev = new Rdpdr($client, 'test', false, true, $dir);
 $irp = static fn(int $file, int $cid, int $major, string $rest) => pack('vv', 0x4472, 0x4952) . pack('VVVVV', 2, $file, $cid, $major, 0) . $rest;
 $dev->onData(pack('vvvvV', 0x4472, 0x4343, 1, 12, 7));                 // client id confirm -> device list
+$busy = [$dev->busy()];                                                   // (whether something would be cut: see Rdpdr::busy)
 $dev->onData($irp(0, 1, 0x00, str_repeat("\0", 32)));                     // create
+$busy[] = $dev->busy();
 $dev->onData($irp(1, 2, 0x04, pack('VP', 13, 0) . str_repeat("\0", 20) . '%PDF-1.7 test')); // write
 $dev->onData($irp(1, 3, 0x02, str_repeat("\0", 32)));                     // close
+$busy[] = $dev->busy();
 rewind($mem);
 $out = (string)stream_get_contents($mem);
 check('printer announced as MuDeskPDF', str_contains($out, Text::toUtf16('MuDeskPDF')) && str_contains($out, 'PRN2'), true);
@@ -4525,10 +4539,20 @@ $open = static fn(string $path, int $access, int $disp, int $opts) => pack('VPVV
 $drv->onData($dirp(0, 1, 0x00, $open('\docs', 0x1, 2, 0x1)));            // 1: mkdir
 $drv->onData($dirp(1, 2, 0x02, ''));
 $drv->onData($dirp(0, 3, 0x00, $open('\docs\a.txt', 0x2, 2, 0x40)));     // 2: new file, write 5 bytes
+$busy[] = $drv->busy();
 $drv->onData($dirp(2, 4, 0x04, pack('VP', 5, 0) . str_repeat("\0", 20) . 'hello'));
+$busy[]  = $drv->busy();
+$quiet5  = static fn() => (new ReflectionProperty(Rdpdr::class, 'ioAt'))->setValue($drv, time() - 5);   // (5 s later)
+$quiet5();
+$busy[] = $drv->busy();
 $drv->onData($dirp(2, 5, 0x02, ''));
 $drv->onData($dirp(0, 6, 0x00, $open('\docs\a.txt', 0x1, 1, 0x40)));     // 3: read it
+$busy[] = $drv->busy();
 $drv->onData($dirp(3, 7, 0x03, pack('VP', 100, 0)));
+$busy[] = $drv->busy();
+$quiet5();
+check('something printed, or a file of the shared folder read or written in the last 5 s: said so; not for a file that only stays open', $busy,
+    [false, true, false, false, true, false, false, true]);
 $drv->onData($dirp(3, 8, 0x02, ''));
 $drv->onData($dirp(0, 9, 0x00, $open('\docs\a.txt', 0x80, 1, 0x40)));    // 4: attributes only
 $drv->onData($dirp(4, 10, 0x02, ''));
@@ -10260,14 +10284,15 @@ check('gateway: an address refused for its guesses refused a made-up identifier,
             && in_array($r['reason'] ?? '', ['too_many_refused', 'identifier_unknown'], true)), 'reason')],
     [['00000000', '800759F8'], ['00000000', '00000000'], 20, ['too_many_refused']]);
 // a tunnel's refusals (here its client's network not allowed; also outside its hours, its identifier just taken by another):
-// audited within the limits of refusals of someone not signed in, 100 an hour of a user from an address, then one line saying
+// audited within the limits of refusals of someone not signed in, 1,000 an hour of a user from an address, then one line saying
 // so, however many others were refused there; the client refused each time all the same. Before (1.5.0), a line at each try without limit: a native client tries again by
 // itself, and one sending tunnels in a loop wrote up to 120 a minute
 $gdAl    = MuDesk\Store::read('auditlimit');
 $gdKeep  = MuDesk\Settings::get('clients');
 $gdFrom  = time();
 $gdTok   = MuDesk\RdGateway::issue($gUser, $gConn, 'wid-denied', '198.51.100.7')['token'];
-$anSet(['request_failed' => 5000, 'rdg_denied identifier_unknown' => 5000], ['request_failed' => ['203.0.113.83' => 100], 'rdg_denied client_not_allowed' => ['203.0.113.83' => 100]]);
+$anSet(['request_failed' => 5000, 'rdg_denied identifier_unknown' => 5000], ['request_failed' => ['203.0.113.83' => 100], 'rdg_denied client_not_allowed' => ['203.0.113.83' => 100],
+    'rdg_denied client_not_allowed webuser' => ['203.0.113.83' => 900]]);   // (900 already, not to write them all)
 MuDesk\Settings::save(['clients' => ['mode' => 'list', 'list' => ['127.0.0.1', '::1']]]);
 file_put_contents("$tmp/rdg-deny.php", '<?php require $argv[1]; $n = 0; for ($i = 0; $i < (int)$argv[3]; $i++) {'
     . ' [$a, $b] = stream_socket_pair(PHP_OS_FAMILY === "Windows" ? STREAM_PF_INET : STREAM_PF_UNIX, STREAM_SOCK_STREAM, STREAM_IPPROTO_IP);'
@@ -10281,7 +10306,7 @@ proc_close($gdP);
 MuDesk\Settings::save(['clients' => $gdKeep]);
 $gdRows = array_filter(MuDesk\Audit::search(['ip' => '203.0.113.83'], 0, 1000)['rows'], static fn($r) => ($r['ip'] ?? '') === '203.0.113.83' && strtotime((string)($r['t'] ?? 'now')) >= $gdFrom);
 MuDesk\Store::update('auditlimit', static function (array &$a) use ($gdAl): void { $a = $gdAl; });
-check('gateway: a tunnel\'s refusals audited within limits of its user\'s own (100 an hour from an address, then one line saying so), each refused all the same',
+check('gateway: a tunnel\'s refusals audited within limits of its user\'s own (1,000 an hour from an address, then one line saying so), each refused all the same',
     [$gdRefused, array_count_values(array_map(static fn($r) => ($r['event'] ?? '') . ':' . ($r['scope'] ?? $r['reason'] ?? '') . ':' . ($r['user'] ?? ''), $gdRows)),
      MuDesk\RdGateway::find($gdTok) !== null, preg_grep('/(Warning|Notice|Deprecated|Fatal error)/', (array)@file("$tmp/rdg-deny.err")),
      is_int(MuDesk\RdGateway::find($gdTok)['d'] ?? null)],                   // (marked refused: see the next check but one)
@@ -14883,7 +14908,7 @@ if (here($sockIn, $noSock)) {
     MuDesk\Settings::save(['max_sessions_total' => 1]);
     $sbBusy = static fn(): int => count(array_filter(MuDesk\Audit::search(['event' => 'share_join'], 0, 1000)['rows'], static fn($r) => ($r['reason'] ?? '') === 'busy'));
     $sbSeen = [];
-    foreach ([100, 99] as $sbN) {
+    foreach ([1000, 999] as $sbN) {
         MuDesk\Store::update('auditlimit', static function (array &$a) use ($sbN, $shCtl): void {
             $a = ['hour' => intdiv(time(), 3600), 'all' => ['request_failed' => 5000], 'ip' => ['request_failed' => ['127.0.0.1' => 100], "share_join busy {$shCtl['id']}" => ['127.0.0.1' => $sbN]]];
         });
@@ -19532,7 +19557,8 @@ $unGo = static function (array $srv, string $c, array $more, array $wait = ['dvc
         ['t' => $type, 'n' => $len] = unpack('Ct/Vn', $body, $o);
         $j    = $type === MuDesk\Rdp\Client::F_STATUS ? (array)json_decode(substr($body, $o + 5, $len), true) : [];
         $said = array_merge($said, isset($j['end']) ? [array_filter(array_intersect_key($j, ['end' => 0, 'detail' => 0, 'ask' => 0, 'host' => 0]))]
-            : array_filter([$j['sharing'] ?? null, isset($j['connected']) ? 'connected' : null, isset($j['local_folder']) ? 'no folder' : null], static fn($x): bool => $x !== null));
+            : array_filter([$j['sharing'] ?? null, isset($j['connected']) ? 'connected' : null, isset($j['local_folder']) ? 'no folder' : null,
+                isset($j['io']) ? ($j['io'] ? 'printing' : 'printed') : null], static fn($x): bool => $x !== null));
     }
     $got = array_values(array_unique(preg_grep('/^(info|dvc|clipboard|devices)/', $lines)));
     sort($got);
@@ -19598,6 +19624,45 @@ if (here($sockIn, $noSock)) {
     check('a computer that sends its data unsigned: connected again for a guest with what was ticked for it, audited once',
         [$unJoin[1], $unJoin[2], count($unSaid(9))], [['rdpsnd drdynvc', 'rdpsnd drdynvc'], ['dvc camera refused', 'dvc mic opened', 'info ana Clave-XP-1'], 5]);
 }
+// a page whose H.264 decoder failed asks for a whole picture (message 6 with a 1): with the graphics pipeline and Display
+// Control, the monitors' layout as it is then sent again (the size the user last asked for, several monitors with their
+// places), which is no resize of the user's in the audit, and Refresh Rect after it (a server may take no notice of the
+// layout it has); asked for without the 1, or in a session without that pipeline, Refresh Rect alone. The page is told while
+// something is printed, and when it is over: it does not connect again meanwhile
+$laC    = MuDesk\Connections::save($wu['id'], ['host' => '127.0.0.1', 'port' => $unHigh[2], 'security' => 'auto', 'user' => 'ana', 'gfx' => 'on',
+    'clipboard' => false, 'drive' => false, 'printer' => true, 'audio' => false], null)['id'];
+$laPage = static function (int $both, string ...$asks): callable {            // each one sent once what the computer said to the one before came
+    return static function (string $sid, callable $read, array &$lines) use ($both, $asks): void {
+        $n = 0;
+        foreach ($asks as $i => $m) {
+            $n += $m === "\x06\x01" ? $both : 1;                               // ($both: a layout and a Refresh Rect, or the latter alone)
+            $came = static function () use (&$lines, $n): bool { return count(preg_grep('/^(layout|refresh)/', $lines)) >= $n; };
+            MuDesk\Sessions::send($sid, pack('V', $i + 1) . $m);
+            $read($came);
+            if (!$came()) {
+                return;                                                          // (the rest not waited for either)
+            }
+        }
+    };
+};
+$laTwo  = [[0, 0, 1024, 768, 1], [1024, 0, 1000, 700, 0]];
+$laFrom = count(MuDesk\Audit::search(['event' => 'rdp_resize'], 0, 1000)['rows']);
+$laAll  = [];
+$laSaid = $unGo($unHigh, $laC, [], ['devices PRN2'], static function (string $sid, callable $read, array &$lines) use ($laPage, $laTwo, &$laAll): void {
+    $laPage(2, "\x06\x01", "\x02" . pack('vv', 1000, 700), "\x06\x01", "\x0D" . json_encode($laTwo), "\x06\x01", "\x06", "\x06\x02")($sid, $read, $lines);
+    $laAll = array_values(preg_grep('/^(layout|refresh)/', $lines));
+});
+$laPlain = [];
+$unGo($unHigh, $unHC, [], $unWait, static function (string $sid, callable $read, array &$lines) use ($laPage, &$laPlain): void {
+    $laPage(1, "\x06\x01")($sid, $read, $lines);
+    $laPlain = array_values(preg_grep('/^(layout|refresh)/', $lines));
+});
+check('a whole picture asked for by a page whose decoder failed: the monitors\' layout as it is then sent again, and Refresh Rect, this one alone without the graphics pipeline; no resize audited for it; the page told while something is printed',
+    [$laAll, $laPlain, $laSaid[0], count(MuDesk\Audit::search(['event' => 'rdp_resize'], 0, 1000)['rows']) - $laFrom],
+    [['layout 0,0,800,600', 'refresh 800x600', 'layout 0,0,1000,700', 'layout 0,0,1000,700', 'refresh 1000x700', 'layout 0,0,1024,768 1024,0,1000,700',
+      'layout 0,0,1024,768 1024,0,1000,700', 'refresh 2024x768', 'refresh 2024x768', 'refresh 2024x768'],
+     ['refresh 800x600'], ['connected', 'no folder', 'printing', 'printed', ['end' => 'killed']], 2]);
+MuDesk\Connections::delete($wu['id'], $laC);
 foreach ([$unSrv, $unHigh, $unSends, $unTo] as [$p, $h]) {
     proc_terminate($p);
     proc_close($p);

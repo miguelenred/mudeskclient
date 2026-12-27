@@ -677,6 +677,9 @@ const GFX_CMDS = { 1: 'wireToSurface1', 2: 'wireToSurface2', 3: 'deleteEncodingC
 const GFX_CODECS = { 0: 'uncompressed', 3: 'remoteFX', 8: 'clearCodec', 10: 'planar', 11: 'avc420', 12: 'alpha', 14: 'avc444', 15: 'avc444v2' };
 const STALL = 1000;                                // ms an H.264 decoder may owe pictures without giving any (see #unstall)
 const REFRESH_GAP = 2000;                          // ms between two full pictures asked for (see #refresh)
+const PATIENCE = 4000;                             // ms something may be owed before a full picture is asked for; twice as many each time (see #unstall)
+const PATIENCE_MAX = 64000;
+const OWED_MAX = 512;                              // pieces of the screen owed, twice as many at most (see #trim)
 // the pixels one message may draw, decode, fill or copy: 16 times the output (#room). A whole RemoteFX picture is about 3
 // times (its rectangle, its tiles, their conversion), H.264 or planar once; past it, the message's drawing is left out
 // and a full picture asked for. Before, any number of its PDUs: 68 bytes made 3 GiB of pixels, 213 bytes 65,535 fills
@@ -705,6 +708,19 @@ const aligned = (n) => Math.ceil(n / WIN_ALIGN) * WIN_ALIGN;
 // lately is closed (its next picture asked for whole). Before, any number: 2,000 surfaces of 1 x 1 had 2,000 decoders
 const AVC_MAX = 8;
 
+/** Whether two rectangles have something in common. */
+const meet = (a, b) => a.l < b.r && a.r > b.l && a.t < b.b && a.b > b.t;
+
+/** What is left of piece p once r, over some of it, is drawn: up to four. */
+function cut(p, r) {
+  const t = Math.max(p.t, r.t), b = Math.min(p.b, r.b), out = [];
+  if (t > p.t) out.push({ ...p, b: t });
+  if (b < p.b) out.push({ ...p, t: b });
+  if (r.l > p.l) out.push({ ...p, t, b, r: r.l });
+  if (r.r < p.r) out.push({ ...p, t, b, l: r.r });
+  return out;
+}
+
 export class GfxPipeline {
   constructor(emit) {
     this.emit = emit;
@@ -714,12 +730,13 @@ export class GfxPipeline {
     this.prog = new ProgressiveDecoder();
     this.decoders = new Map();                      // surfaceId -> {dec, pending: []}
     this.yuv = new Map();                           // surfaceId -> AVC444: {main, aux, luma, chroma, jobs} (see #avc444)
+    this.owed = [];                                 // pieces of the screen whose picture did not come in time (see #owe)
     this.argb = new Set();                          // surfaces with an alpha channel
     this.sizes = new Map();                         // surfaceId -> [width, height]
     this.outArea = 0;                               // pixels of the graphics output (ResetGraphics)
     this.outWin = 0;                                // ... and of a window's surface as large as it (WIN_ALIGN): see #most
     this.asked = 0;                                 // the most pixels the page asked for its desktop (0: not known): see #room
-    this.slots = new Map();                         // cache slot -> its bytes (CACHE_MAX in all)
+    this.slots = new Map();                         // cache slot -> its size, w * 65536 + h (CACHE_MAX bytes in all)
     this.cached = 0;
     this.queue = [];                                // ordered ops waiting for asynchronous video frames
     this.idlers = [];                               // idle() waiting for that queue to empty
@@ -730,6 +747,13 @@ export class GfxPipeline {
     this.refreshed = -Infinity;                     // when a full picture was last asked for (#refresh)
     this.again = 0;                                 // timer of the one put off, if any
     this.offs = 0;                                  // those put off in a row
+    this.patience = PATIENCE;                       // how long something may be owed before one is asked for (#unstall)
+    this.owedAt = 0;                                // since when something is owed, and when it last was (after a minute of nothing, patience is what it was)
+    this.owing = 0;
+    this.stale = false;                             // something copied from where a picture was owed: only a full one puts it right
+    this.lostAt = -1;                               // when a decoder last failed (see #lost)
+    this.relay = false;                             // the request waiting (again) is for the layout too (see #refresh)
+    this.blind = false;                             // the page told that what is owed has no decoder to give it (#unstall)
     this.stats = null;                              // diagnostic mode: message and codec counts
     this.spent = 0;                                 // pixels the message being read drew so far, and its most (see MSG_SCREENS)
     this.budget = 0;
@@ -745,16 +769,124 @@ export class GfxPipeline {
   }
 
   #out(op, transfer = []) {
-    this.queue.push({ op, transfer, ready: true });
+    this.#push({ op, transfer, ready: true, ts: this.ts });
     this.#flush();
+  }
+
+  /** An operation at the end of the queue (ts: the next access unit's time, or its own). */
+  #push(entry) {
+    this.queue.push(entry);
+    return entry;
   }
 
   #flush() {
     while (this.queue.length && this.queue[0].ready) {
-      const { op, transfer } = this.queue.shift();
-      this.emit(op, transfer);
+      const e = this.queue.shift();
+      if (this.owed.length) this.#cover(e);
+      if (e.list) for (const [o, t] of e.list) this.emit(o, t);   // (AVC444's: what its pictures drew, see #yuvDraw)
+      else this.emit(e.op, e.transfer);
     }
     if (!this.queue.length) for (const r of this.idlers.splice(0)) r();
+  }
+
+  /**
+   * What the picture of time ts of a surface was to draw, and did not: its decoder gave none in time, dropped it or failed.
+   * A decoder's picture is all of the surface, not only what changed, so the stream's next one to come out, this one if it is
+   * only late, draws it (#pay): the rectangles are kept until then, less what is drawn over them meanwhile (#cover). Before,
+   * a late picture was thrown away: the desktop's first one, over a second in a slow decoder, left the screen black for good.
+   * kind: AVC444's stream ('luma', 'chroma'; null: AVC420).
+   */
+  #owe(id, kind, rects, ts) {
+    const now = performance.now();
+    if (now - this.owing >= PATIENCE_MAX) this.patience = PATIENCE;
+    if (!this.owed.length) this.owedAt = now;
+    this.owing = now;
+    for (const { l, t, r, b } of rects) if (r > l && b > t) this.owed.push({ id, kind, ts, l, t, r, b });
+    this.#trim();
+    if (this.owed.length) this.#watch();
+  }
+
+  /** What is owed from before entry e of the queue, less what it draws: nothing late goes over something newer. */
+  #cover({ op, ts, list }) {
+    const id = op.dst ?? op.id, box = (l, t, w, h) => ({ l, t, r: l + w, b: t + h });
+    switch (op.op) {
+      case 'create': case 'delete': this.owed = this.owed.filter((p) => p.id !== id || p.ts >= ts); break;
+      case 'px': case 'glyph': case 'alpha': this.#cut(id, null, [box(op.x, op.y, op.w, op.h)], ts); break;
+      case 'fill': this.#cut(id, null, op.rects, ts); break;
+      // (each of AVC444's streams its own: the luma's leaves the chroma owed, and the reverse; without a picture, nothing drawn)
+      case 'video': if (list) for (const [kind, rects] of op.parts) this.#cut(id, kind, rects, ts); else if (op.frame) this.#cut(id, null, op.rects, ts); break;
+      case 's2c': this.#copied(id, op.rect, ts); break;
+      case 's2s': this.#copied(op.src, op.rect, ts); this.#cut(id, null, op.pts.map(([x, y]) => box(x, y, op.rect.r - op.rect.l, op.rect.b - op.rect.t)), ts); break;
+      case 'c2s': this.#cut(id, null, op.pts.map(([x, y]) => box(x, y, op.w, op.h)), ts); break;
+      default:
+    }
+  }
+
+  /** Rectangles drawn at ts taken out of what is owed there from before (kind: AVC444's stream; null: both, and AVC420's). */
+  #cut(id, kind, rects, ts) {
+    for (const r of rects) {
+      const { owed } = this;
+      for (let i = owed.length - 1; i >= 0; i--) {
+        const p = owed[i];
+        if (meet(p, r) && p.id === id && p.ts < ts && !(kind && kind !== p.kind)) owed.splice(i, 1, ...cut(p, r));
+      }
+      this.#trim();
+    }
+  }
+
+  /** Rectangle r of a surface copied at ts: with something owed there, the copy has what was there before (see #unstall). */
+  #copied(id, r, ts) {
+    if (this.owed.some((p) => p.id === id && p.ts < ts && meet(p, r))) this.stale = true;
+  }
+
+  /** Past twice OWED_MAX pieces, down to it. */
+  #trim() {
+    if (this.owed.length > 2 * OWED_MAX) this.owed = this.#apart(this.owed.sort((a, b) => b.ts - a.ts));
+  }
+
+  /**
+   * Those pieces with nothing in common within a stream: what a later picture draws too (they go first) left out of the ones
+   * before it (same: a picture's own too). OWED_MAX at most, the largest: the rest, only a full picture brings.
+   */
+  #apart(pieces, same = false) {
+    const px = (p) => (p.r - p.l) * (p.b - p.t);
+    let out = [];
+    for (const p of pieces) {
+      let left = [p];
+      for (const q of out) if ((same || q.ts !== p.ts) && q.id === p.id && q.kind === p.kind && left.some((x) => meet(x, q))) left = left.flatMap((x) => (meet(x, q) ? cut(x, q) : [x]));
+      out.push(...left);
+      if (out.length > OWED_MAX) {
+        out = out.sort((a, b) => px(b) - px(a)).slice(0, OWED_MAX);
+        this.stale = true;
+      }
+    }
+    return out;
+  }
+
+  /**
+   * The rectangles owed that a picture of time ts of that surface and stream draws besides its own, no longer owed: less what
+   * waits in the queue to be drawn before it.
+   */
+  #pay(id, kind, ts, own) {
+    if (!this.owed.length) return [];
+    this.#cut(id, kind, own, ts);
+    for (const e of this.queue) { if (e.ts > ts) break; this.#cover(e); }
+    const mine = (p) => p.id === id && p.kind === kind && p.ts <= ts, out = this.owed.filter(mine);
+    if (out.length) this.owed = this.owed.filter((p) => !mine(p));
+    return this.#apart(out, true);
+  }
+
+  /** A place in the queue for a late picture of time ts: where its own was, before everything that came after it. */
+  #late(op, ts, list) {
+    const e = { op, transfer: [], ready: false, ts, list }, i = this.queue.findIndex((x) => x.ts > ts);
+    this.queue.splice(i < 0 ? this.queue.length : i, 0, e);
+    return e;
+  }
+
+  /** The place p of a picture that will not come, or not in time: it goes on without it, and what it was to draw is owed. */
+  #without(p) {
+    if (p.job) p.job.need--; else p.entry.ready = true;
+    if (p.picture) this.#owe(p.id, p.kind, p.rects, p.ts);   // (an access unit without a picture gives none: nothing lost)
   }
 
   /**
@@ -824,6 +956,12 @@ export class GfxPipeline {
 
   #rect(dv, o) {
     return { l: dv.getUint16(o, true), t: dv.getUint16(o + 2, true), r: dv.getUint16(o + 4, true), b: dv.getUint16(o + 6, true) };
+  }
+
+  /** The size of what a slot of the cache has, [w, h]; an empty one: 0, 0. */
+  #slotSize(slot) {
+    const v = this.slots.get(slot) ?? 0;
+    return [v >>> 16, v & 65535];
   }
 
   /** px more pixels drawn by the message (see MSG_SCREENS), in n more pieces: past its budget, it throws (said once: the rest is left out). */
@@ -928,6 +1066,10 @@ export class GfxPipeline {
         this.outWin = aligned(w) * aligned(h);
         this.budget = Math.max(this.budget, MSG_SCREENS * this.#room());   // (the output it said, from now on)
         this.prog.fit(4 * this.#most());
+        // (all of it is sent anew: a request put off is not needed; if something stays owed, #unstall asks)
+        clearTimeout(this.again);
+        this.again = 0;
+        this.relay = false;
         this.#out({ op: 'reset', w, h });
         break;
       }
@@ -967,25 +1109,25 @@ export class GfxPipeline {
         const id = dv.getUint16(0, true), slot = dv.getUint16(10, true), r = this.#rect(dv, 12), [sw, sh] = this.sizes.get(id) || [0, 0];
         if (r.r <= r.l || r.b <= r.t || r.r > sw || r.b > sh) throw new Error('GFX: cache rectangle outside its surface');
         if (slot < 1 || slot > SLOTS_MAX) throw new Error('GFX: cache slot out of range');   // (65,536 tiny canvases were possible)
-        const bytes = (r.r - r.l) * (r.b - r.t) * 4;
-        if (this.cached - (this.slots.get(slot) || 0) + bytes > CACHE_MAX) throw new Error('GFX: bitmap cache over 100 MB');
+        const w = r.r - r.l, h = r.b - r.t, bytes = w * h * 4, [ow, oh] = this.#slotSize(slot), old = ow * oh * 4;
+        if (this.cached - old + bytes > CACHE_MAX) throw new Error('GFX: bitmap cache over 100 MB');
         this.#spend(bytes >> 2, 3);
-        this.cached += bytes - (this.slots.get(slot) || 0);
-        this.slots.set(slot, bytes);
+        this.cached += bytes - old;
+        this.slots.set(slot, w * 65536 + h);
         this.#out({ op: 's2c', id, slot, rect: r });
         break;
       }
       case 0x0007: {
-        const slot = dv.getUint16(0, true), n = dv.getUint16(4, true), pts = [];
-        this.#spend(n * ((this.slots.get(slot) || 0) >> 2), n);   // (each copy the slot's pixels)
+        const slot = dv.getUint16(0, true), n = dv.getUint16(4, true), pts = [], [w, h] = this.#slotSize(slot);
+        this.#spend(n * w * h, n);                     // (each copy the slot's pixels)
         for (let i = 0; i < n; i++) pts.push([dv.getUint16(6 + i * 4, true), dv.getUint16(8 + i * 4, true)]);
-        this.#out({ op: 'c2s', slot, id: dv.getUint16(2, true), pts });
+        this.#out({ op: 'c2s', slot, id: dv.getUint16(2, true), pts, w, h });
         break;
       }
       case 0x0008: {
-        const slot = dv.getUint16(0, true);
-        if (!this.slots.has(slot)) break;              // (an empty one: nothing to tell the page)
-        this.cached -= this.slots.get(slot);
+        const slot = dv.getUint16(0, true), [w, h] = this.#slotSize(slot);
+        if (!w) break;                                 // (an empty one: nothing to tell the page)
+        this.cached -= w * h * 4;
         this.slots.delete(slot);
         this.#out({ op: 'evict', slot });
         break;
@@ -1073,15 +1215,14 @@ export class GfxPipeline {
   #closeVideo(id) {
     const d = this.decoders.get(id), y = this.yuv.get(id);
     if (d) {                                         // close() outputs nothing more and calls no error: free the waiting frames
-      for (const e of d.pending) e.ready = true;
-      d.pending = [];
+      this.#giveUp(d);
       d.dec.close();
       this.decoders.delete(id);
     }
     if (y) {                                         // (AVC444: its two decoders, and the pictures they still owed)
-      for (const k of ['luma', 'chroma']) if (y[k]) { y[k].dec.close(); y[k] = null; }
+      for (const k of ['luma', 'chroma']) if (y[k]) { this.#giveUp(y[k]); y[k].dec.close(); y[k] = null; }
       for (const job of y.jobs) {
-        for (const e of job.entries) e.ready = true;
+        job.entry.ready = true;
         job.luma?.frame?.close();                    // (pictures of a browser without planes, held for the other stream's)
         job.chroma?.frame?.close();
       }
@@ -1102,15 +1243,58 @@ export class GfxPipeline {
     v.set(id, true);
   }
 
-  /** An access unit of surface id for its decoder d, once its picture's own size is within AVC_OVER and counted (owed: its place among d's). */
-  #decode(d, id, nal, owed) {
+  /** Every picture decoder d owes given up on. */
+  #giveUp(d) {
+    for (const p of d.pending.splice(0)) this.#without(p);
+  }
+
+  /**
+   * Decoder d failed: the next one needs a key frame, asked for. The page is told, once for each time (the decoders of
+   * before the last failure end with it, as a graphics card's do): it says when to decode in software (soft).
+   */
+  #lost(d) {
+    if (d.made > this.lostAt) this.emit({ op: 'lost' });
+    this.lostAt = performance.now();
+    this.#refresh(true);
+  }
+
+  /** H.264 decoded in software from the next decoder on, where the browser has it. */
+  async soft() {
+    this.software = await (globalThis.VideoDecoder?.isConfigSupported({ codec: 'avc1.42e01f', hardwareAcceleration: 'prefer-software' })
+      .then((r) => !!r.supported, () => false) ?? false);
+  }
+
+  /** The rectangles of a picture that cannot be decoded, for want of a key frame, owed; one asked for. */
+  #keyless(id, kind, rects) {
+    this.#owe(id, kind, rects, this.ts++);
+    this.#refresh(true);
+  }
+
+  /**
+   * An access unit of surface id for its decoder d, once its picture's own size is within AVC_OVER and counted (p: its place
+   * among d's). One that fails (e.g. a delta frame first) gives nothing: its place goes on without it, a key frame asked for.
+   */
+  #decode(d, id, nal, p) {
+    if (!d.pending.length) d.last = performance.now();
+    d.pending.push(p);
+    try {
+      this.#given(d, id, nal, p);
+    } catch (e) {
+      this.emit({ op: 'log', msg: 'H.264: ' + e.message });
+      const i = d.pending.indexOf(p);
+      if (i >= 0) this.#without(d.pending.splice(i, 1)[0]);
+      this.#refresh(true);
+    }
+  }
+
+  #given(d, id, nal, p) {
     const own = {}, chunk = avcChunk(nal, this.ts++, own), room = this.#avcRoom(id), px = own.px ?? d.px ?? 0;   // (none: the SPS before goes on)
     const [w, h] = this.sizes.get(id) || [0, 0], most = Math.max(AVC_OVER * w * h, AVC_SMALL);
     if (this.lied || px > most) throw new Error('a picture far larger than its surface');
     d.px = px;
     d.most = Math.max(d.most ?? 0, most);            // (an id used again for a smaller one: its last pictures still to come)
     this.#spend(Math.max(0, px - room));
-    owed.picture = own.picture;
+    p.picture = own.picture;
     d.dec.decode(chunk);
     this.#watch();
   }
@@ -1122,17 +1306,12 @@ export class GfxPipeline {
   }
 
   /**
-   * The places owed by d before the picture of time ts, which its decoder dropped: each to gone(). A full picture asked for: what
-   * they drew is missing on the screen, and the server sends it again only when it changes (before, it stayed so).
+   * The place of the picture of time ts that d gave (null: given up on). Pictures come out in the order given (the SPS says no
+   * reordering): the ones owed before it, its decoder dropped, and what they were to draw is drawn with this one (see #owe).
    */
-  #dropped(d, ts, gone) {
-    let lost = false;
-    while (d.pending.length && d.pending[0].ts < ts) {
-      const owed = d.pending.shift();
-      lost ||= owed.picture;                         // (an access unit without a picture gives none: nothing lost)
-      gone(owed);
-    }
-    if (lost) this.#refresh();
+  #placeOf(d, ts) {
+    while (d.pending.length && d.pending[0].ts < ts) this.#without(d.pending.shift());
+    return d.pending[0]?.ts > ts ? null : d.pending.shift() ?? null;
   }
 
   /** Whether a picture out is past AVC_OVER all the same (its SPS put where none goes, after a slice): no more are decoded then. */
@@ -1152,53 +1331,36 @@ export class GfxPipeline {
     let d = this.decoders.get(id);
     if (!d) {
       const codec = avcCodec(nal);
-      if (!codec) { if (nal.length) this.#refresh(); return; }   // wait for a key frame with SPS (asked for)
-      d = { pending: [], last: 0 };                   // last: when it last gave a picture, or began to owe one
+      if (!codec) { if (nal.length) this.#keyless(id, null, rects); return; }   // wait for a key frame with SPS (asked for)
+      d = { pending: [], last: 0, gave: 0, made: performance.now() };   // last: when it last gave a picture (gave), or began to owe one
       d.dec = new VideoDecoder({
         output: (frame) => {
-          d.last = performance.now();
-          // pictures come out in the order given (the SPS says no reordering): the chunks before this one's, which the
-          // decoder dropped, go out without theirs; a picture whose entry was given up on (#unstall) is freed
-          this.#dropped(d, frame.timestamp, (e) => { e.ready = true; });
-          const entry = d.pending[0]?.ts > frame.timestamp ? null : d.pending.shift();
-          if (!entry || this.#over(d, frame)) {
-            frame.close();
-            if (entry) entry.ready = true;
-            this.#flush();
-            return;
+          d.last = d.gave = performance.now();
+          let entry = this.#placeOf(d, frame.timestamp)?.entry;
+          const over = this.#over(d, frame), more = over ? [] : this.#pay(id, null, frame.timestamp, entry?.op.rects ?? []);
+          if (!over && !entry && more.length) entry = this.#late({ op: 'video', id, rects: [] }, frame.timestamp);
+          if (over || !entry) frame.close();           // (a late one with nothing left to draw)
+          else {
+            entry.op.rects.push(...more);
+            entry.op.frame = frame;
+            entry.transfer = [frame];
           }
-          entry.op.frame = frame;
-          entry.transfer = [frame];
-          entry.ready = true;
+          if (entry) entry.ready = true;
           this.#flush();
         },
         error: (e) => {
           this.emit({ op: 'log', msg: 'H.264: ' + e.message });
-          for (const p of d.pending) p.ready = true;   // skip the lost frames, keep the rest in order
-          d.pending = [];
+          this.#giveUp(d);                             // skip the lost frames, keep the rest in order
           this.decoders.delete(id);
           this.#flush();
-          this.#refresh();                             // (the next decoder needs a key frame)
+          this.#lost(d);
         },
       });
       d.dec.configure({ codec, optimizeForLatency: true, colorSpace: BT709, ...(this.software ? { hardwareAcceleration: 'prefer-software' } : {}) });
       this.decoders.set(id, d);
     }
-    const entry = { op: { op: 'video', id, rects }, transfer: [], ready: false, ts: this.ts };   // (ts: its chunk's)
-    this.queue.push(entry);
-    if (!d.pending.length) d.last = performance.now();
-    d.pending.push(entry);
-    try {
-      if (nal.length) {
-        this.#decode(d, id, nal, entry);
-        return;
-      }
-    } catch (e) {                                     // e.g. a delta frame first: nothing will come out for this entry
-      this.emit({ op: 'log', msg: 'H.264: ' + e.message });
-      this.#refresh();
-    }
-    d.pending.splice(d.pending.indexOf(entry), 1);
-    entry.ready = true;
+    const entry = this.#push({ op: { op: 'video', id, rects }, transfer: [], ready: !nal.length, ts: this.ts });   // (ts: its chunk's)
+    if (nal.length) this.#decode(d, id, nal, { id, kind: null, rects: [...rects], ts: entry.ts, entry });
     this.#flush();
   }
 
@@ -1213,7 +1375,7 @@ export class GfxPipeline {
     const head = new DataView(data.buffer, data.byteOffset, data.byteLength).getUint32(0, true), lc = head >>> 30, n1 = head & 0x3fffffff;
     if (lc === 3 || (lc === 0 && 4 + n1 > data.length)) throw new Error('GFX: AVC444 stream sizes beyond its data');
     const streams = lc === 0 ? [['luma', data.subarray(4, 4 + n1)], ['chroma', data.subarray(4 + n1)]] : [[lc === 1 ? 'luma' : 'chroma', data.subarray(4)]];
-    const job = { v2, need: 0, entries: [], parts: [] };   // parts: [stream, its rectangles, its H.264 data]
+    const job = { v2, need: 0, ts: this.ts, parts: [] };   // parts: [stream, its rectangles, its H.264 data]
     for (const [kind, s] of streams) {
       const dv = new DataView(s.buffer, s.byteOffset, s.byteLength), n = s.length >= 4 ? dv.getUint32(0, true) : -1;
       if (n < 0 || 4 + n * 10 > s.length) throw new Error('GFX: AVC444 metablock beyond its data');
@@ -1229,55 +1391,47 @@ export class GfxPipeline {
     }
     let st = this.yuv.get(id);
     if (!st) this.yuv.set(id, st = { main: null, aux: null, luma: null, chroma: null, jobs: [], spare: { luma: null, chroma: null } });
-    for (const [, rects] of job.parts) {             // (their places among the other operations, kept until the pictures are out)
-      for (let i = 0; i < rects.length; i++) {
-        const e = { op: { op: 'video', id }, transfer: [], ready: false };   // (a video without a frame draws nothing)
-        job.entries.push(e);
-        this.queue.push(e);
-      }
-    }
+    st.v2 = v2;
+    // its place among the other operations, kept until the pictures are out (list: what they draw, see #yuvDraw)
+    job.entry = this.#push({ op: { op: 'video', id, parts: job.parts }, transfer: [], ready: false, ts: job.ts, list: [] });
     st.jobs.push(job);
-    for (const [kind, , nal] of job.parts) {
+    for (const [kind, rects, nal] of job.parts) {
       let d = st[kind];
       if (!d) {
         const codec = avcCodec(nal);
         if (!codec) {                                  // wait for a key frame with SPS (asked for)
           if (this.stats) this.stats[`avc444:${kind} before its SPS`] = (this.stats[`avc444:${kind} before its SPS`] || 0) + 1;
-          if (nal.length) this.#refresh();
+          if (nal.length) this.#keyless(id, kind, rects);
           continue;
         }
         d = st[kind] = this.#yuvDecoder(id, st, kind, codec);
       }
       if (!nal.length) continue;
       job.need++;
-      const p = { job, ts: this.ts };                 // (ts: its chunk's)
-      if (!d.pending.length) d.last = performance.now();
-      d.pending.push(p);
-      try {
-        this.#decode(d, id, nal, p);
-      } catch (e) {                                   // e.g. a delta frame first: nothing will come out for it
-        this.emit({ op: 'log', msg: 'H.264: ' + e.message });
-        const i = d.pending.indexOf(p);
-        if (i >= 0) { d.pending.splice(i, 1); job.need--; }
-        this.#refresh();
-      }
+      this.#decode(d, id, nal, { id, kind, rects: [...rects], ts: this.ts, job });   // (ts: its chunk's)
     }
     this.#yuvFlush(id, st);
   }
 
   #yuvDecoder(id, st, kind, codec) {
-    const d = { pending: [], last: 0 };             // pending: {job, ts}; last: as #avc's
+    const d = { pending: [], last: 0, gave: 0, made: performance.now() };   // (as #avc's)
     d.dec = new VideoDecoder({
       output: (frame) => {
-        d.last = performance.now();
-        // (in the order given, as #avc's: the jobs of chunks the decoder dropped go without this stream's picture)
-        this.#dropped(d, frame.timestamp, (p) => { p.job.need--; });
-        const job = d.pending[0]?.ts > frame.timestamp ? null : d.pending.shift()?.job;
-        if (!job || this.#over(d, frame)) {
+        d.last = d.gave = performance.now();
+        const ts = frame.timestamp;
+        let job = this.#placeOf(d, ts)?.job;
+        if (this.#over(d, frame)) {
           frame.close();
           if (job) job.need--;
           this.#yuvFlush(id, st);
           return;
+        }
+        const more = this.#pay(id, kind, ts, job?.parts.find(([k]) => k === kind)[1] ?? []);
+        if (job && more.length) job.parts.push([kind, more]);   // (on their own: its rectangles may be drawn as one, see #yuvDraw)
+        else if (!job) {                                         // (a late one: its planes are the stream's latest all the same)
+          job = { v2: st.v2, need: 1, ts, parts: [[kind, more]], entry: this.#late({ op: 'video', id, parts: [] }, ts, []) };
+          const i = st.jobs.findIndex((j) => j.ts > ts);
+          st.jobs.splice(i < 0 ? st.jobs.length : i, 0, job);
         }
         const done = (p) => { job[kind] = p; job.need--; this.#yuvFlush(id, st); };
         if (frame.format === 'I420' || frame.format === 'NV12') {
@@ -1289,11 +1443,10 @@ export class GfxPipeline {
       },
       error: (e) => {
         this.emit({ op: 'log', msg: 'H.264: ' + e.message });
-        for (const { job } of d.pending) job.need--;   // skip the lost pictures, keep the rest in order
-        d.pending = [];
+        this.#giveUp(d);                               // skip the lost pictures, keep the rest in order
         if (st[kind] === d) st[kind] = null;
         this.#yuvFlush(id, st);
-        this.#refresh();                               // (the next decoder needs a key frame)
+        this.#lost(d);
       },
     });
     d.dec.configure({ codec, optimizeForLatency: true, colorSpace: BT709, ...(this.software ? { hardwareAcceleration: 'prefer-software' } : {}) });
@@ -1311,21 +1464,23 @@ export class GfxPipeline {
       } catch (e) {                                    // (its rectangles undrawn; the next messages still go)
         this.emit({ op: 'log', msg: 'gfx: ' + e.message });
       } finally {
-        for (const e of job.entries) e.ready = true;
+        job.entry.ready = true;
       }
     }
     this.#flush();
   }
 
   #yuvDraw(id, st, job) {
+    const { list, op } = job.entry;
+    op.parts = job.parts.filter(([k]) => job[k]);     // (a stream whose picture did not come draws nothing: owed)
     if (this.stats) {                                  // (diagnostic mode: which way its pictures were drawn)
       const k = job.luma?.frame ? 'avc444:4:2:0 (no planes)' : job.chroma ? 'avc444:full colour' : 'avc444:luma only';
       this.stats[k] = (this.stats[k] || 0) + 1;
     }
     if (job.chroma?.frame) job.chroma.frame.close();
     if (job.luma?.frame) {                             // no planes: the luma picture through its own rectangles (4:2:0)
-      const rects = job.parts.find(([k]) => k === 'luma')[1];
-      if (job.entries.length) Object.assign(job.entries[0], { op: { op: 'video', id, rects, frame: job.luma.frame }, transfer: [job.luma.frame] });
+      const rects = job.parts.flatMap(([k, r]) => (k === 'luma' ? r : []));
+      if (rects.length) list.push([{ op: 'video', id, rects, frame: job.luma.frame }, [job.luma.frame]]);
       else job.luma.frame.close();
       return;
     }
@@ -1338,28 +1493,25 @@ export class GfxPipeline {
     // (a few KB brought 10,000 over a whole 1080p surface, each converted on its own): their bounding box instead, converted
     // once and drawn by the stream's first entry (a message converts twice the surface at most, both streams over all of it)
     const W = Math.min(sw, m?.w ?? 0), H = Math.min(sh, m?.h ?? 0);
-    let i = 0;
-    for (const [, rects] of job.parts) {
+    for (const [, rects] of op.parts) {
       const areas = [], all = noBox();
       let sum = 0;
       for (const r of rects) {
         const w = Math.min(r.r, W) - r.l, h = Math.min(r.b, H) - r.t;
-        if (w <= 0 || h <= 0) { areas.push(null); continue; }
+        if (w <= 0 || h <= 0) continue;
         areas.push([r.l, r.t, w, h]);
         sum += w * h;
         grow(all, r.l, r.t, r.l + w, r.t + h);
       }
       if (sum > W * H) areas.splice(0, areas.length, [all[0], all[1], all[2] - all[0], all[3] - all[1]]);
-      for (let k = 0; k < areas.length; k++) {
-        if (!areas[k]) continue;
-        const [x, y, w, h] = areas[k], px = yuv444Rect(m, a, job.v2, x, y, w, h, sw, sh);
-        Object.assign(job.entries[i + k], { op: { op: 'px', id, x, y, w, h, px }, transfer: [px.buffer] });
+      for (const [x, y, w, h] of areas) {
+        const px = yuv444Rect(m, a, job.v2, x, y, w, h, sw, sh);
+        list.push([{ op: 'px', id, x, y, w, h, px }, [px.buffer]]);
       }
-      i += rects.length;
     }
   }
 
-  /** The watchdog of the pictures owed, once a second while there are some (see #unstall). */
+  /** The watchdog of the pictures a decoder has to give, and of what is owed, once a second while there are some (see #unstall). */
   #watch() {
     if (this.watchdog) return;
     this.watched = performance.now();
@@ -1367,54 +1519,70 @@ export class GfxPipeline {
   }
 
   /**
-   * The pictures a decoder owes when it gave none since the watchdog started, STALL ms ago: their operations go out without
-   * them, in their order, and a full picture is asked for. Before, an entry waited for its picture for ever, and everything
-   * after it (the end of frame too: no acknowledgement, so the server sent nothing more).
+   * The pictures a decoder has not given when it gave none since the watchdog started, STALL ms ago: their operations go out
+   * without them, in their order, and are drawn when they come (see #owe). Before, an entry waited for its picture for ever, and
+   * everything after it (the end of frame too: no acknowledgement, so the server sent nothing more). A full picture is asked
+   * for once something is owed for `patience` ms with no picture out (a decoder that gives nothing more), or was copied from
+   * there meanwhile (the copy stays as it was), each time after twice as long as the time before: a slow decoder would be given
+   * more pictures for good. And when a decoder failed, PATIENCE ms went by since (the layout was asked for then) and what is
+   * owed still has none, for want of a key frame, the page is told (blind): it connects again if nothing helps. Windows 11 sent a whole picture
+   * for 1 of 41 requests, and what it draws in H.264 stayed as it was for good.
    */
   #unstall() {
     this.watchdog = 0;
     const since = this.watched;                       // (not now less STALL: a timer may come a little early)
-    let owed = false, lost = false;
-    for (const d of this.decoders.values()) {
-      if (!d.pending.length) continue;
-      if (d.last > since) { owed = true; continue; }
-      for (const e of d.pending) e.ready = true;
-      d.pending = [];
-      lost = true;
-    }
+    let on = false;
+    const check = (d) => {
+      if (!d?.pending.length) return;
+      if (d.last > since) on = true; else this.#giveUp(d);
+    };
+    for (const d of this.decoders.values()) check(d);
     for (const [id, st] of this.yuv) {
-      for (const d of [st.luma, st.chroma]) {
-        if (!d?.pending.length) continue;
-        if (d.last > since) { owed = true; continue; }
-        for (const { job } of d.pending) job.need--;
-        d.pending = [];
-        lost = true;
-      }
+      check(st.luma);
+      check(st.chroma);
       this.#yuvFlush(id, st);
     }
     this.#flush();
-    if (lost) this.#refresh();
-    if (owed) this.#watch();
+    const giver = (p) => (p.kind ? this.yuv.get(p.id)?.[p.kind] : this.decoders.get(p.id)), now = performance.now();
+    if (this.owed.length || this.stale) {
+      this.owing = now;
+      const orphan = this.owed.some((p) => !giver(p)), from = this.owed.length ? Math.min(...this.owed.map((p) => Math.max(this.owedAt, giver(p)?.gave ?? 0))) : -Infinity;
+      if (!this.again && now - Math.max(this.refreshed, from) >= this.patience) {
+        // (a decoder only slow: its pictures would go with its surface; the first time, Refresh Rect alone)
+        const layout = orphan || !this.owed.length || this.patience > PATIENCE;
+        this.patience = Math.min(2 * this.patience, PATIENCE_MAX);
+        if (layout) this.stale = false;
+        this.#refresh(layout);
+      }
+      on = true;
+    }
+    const blind = this.lostAt >= 0 && now - this.lostAt >= PATIENCE && now - this.owedAt >= STALL && this.owed.some((p) => !giver(p));
+    if (blind !== this.blind) this.emit({ op: 'blind', on: this.blind = blind });
+    if (on) this.#watch();
   }
 
   /**
-   * Asks the page for a full picture from the server (Refresh Rect): a decoder failed or lost pictures, and the next one
-   * starts at a key frame, which may not come otherwise. Once in REFRESH_GAP ms at most (a broken stream errs on every frame):
-   * sooner, put off until then, each one in a row twice as far as the one before, a minute at most (a decoder that fails with
-   * every full picture would have one sent each time, for good). Before, it was not asked for at all: what was lost just after
-   * the last one (two failures as a session starts) stayed unpainted until the server drew there again.
+   * Asks the page for a full picture from the server: a decoder failed or lost pictures, and the next one starts at a key
+   * frame, which may not come otherwise. By Refresh Rect, which Windows 11 hardly ever answers with the graphics channel (1 of
+   * 41 times); layout: by the monitors' layout sent again as it is too, where the server takes one (see Drdynvc::again): the
+   * surfaces are made anew. Once in REFRESH_GAP ms at most (a broken stream errs on every frame): sooner, put off until then,
+   * each one in a row twice as far as the one before, a minute at most (a decoder that fails with every full picture would have
+   * one sent each time, for good). Before, it was not asked for at all: what was lost just after the last one (two failures as a
+   * session starts) stayed unpainted until the server drew there again.
    */
-  #refresh(late = false) {
+  #refresh(layout = false, late = false) {
+    this.relay ||= layout;
     const now = performance.now(), wait = this.refreshed + REFRESH_GAP - now;
     if (wait > 0 && !late) {
-      this.again ||= setTimeout(() => { this.again = 0; this.#refresh(true); }, wait + REFRESH_GAP * (2 ** Math.min(this.offs++, 5) - 1));
+      this.again ||= setTimeout(() => { this.again = 0; this.#refresh(false, true); }, wait + REFRESH_GAP * (2 ** Math.min(this.offs++, 5) - 1));
       return;
     }
     if (!late) this.offs = 0;
     clearTimeout(this.again);
     this.again = 0;
     this.refreshed = now;
-    this.emit({ op: 'refresh' });
+    this.emit({ op: 'refresh', layout: this.relay });
+    this.relay = false;
   }
 
   /**
@@ -1431,11 +1599,13 @@ export class GfxPipeline {
       for (const job of st.jobs) { job.luma?.frame?.close(); job.chroma?.frame?.close(); }
       st.jobs = [];
     }
-    for (const e of this.queue) if (e.op.op === 'video') e.op.frame?.close();   // (an end of frame's is its number)
+    // (an end of frame's is its number; those of AVC444, in the list of what it draws)
+    for (const e of this.queue) for (const [o] of e.list ?? [[e.op]]) if (o.op === 'video') o.frame?.close();
     this.decoders.clear();
     this.yuv.clear();
     this.videos.clear();
     this.queue = [];
+    this.owed = [];
     for (const r of this.idlers.splice(0)) r();
   }
 }

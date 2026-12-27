@@ -29,6 +29,12 @@ const HUSH_TRY = [0, 150, 300, 600, 1000];               // ms before each quiet
 // RENEW_FROM of the time left, at the first RENEW_IDLE ms its user leaves keyboard and mouse alone, so that the pause of a
 // new connection (about 2 s, most of it Windows) goes by unseen; RENEW_LAST ms before the cut, whatever the user does
 const RENEW_FROM = 0.75, RENEW_IDLE = 3000, RENEW_LAST = 10000;
+// the browser's H.264 decoder failing again within LOST_GAP ms: decoded in software from then on; that one failing too, without
+// H.264, as in a browser that has none, until the user connects anew (see #badDecoder)
+const LOST_GAP = 600000;
+// ... and connected again (a new connection begins with a key frame) with nothing that brings the picture back for MEND_WAIT ms
+// more than the worker waits to say it (#unstall), where the server takes its layout again (Display Control), at once elsewhere
+const MEND_WAIT = 16000;
 // H.264 decoding in this browser (WebCodecs): the server only gets AVC420 offered when it works
 const AVC = typeof VideoDecoder === 'undefined' ? Promise.resolve(false)
   : VideoDecoder.isConfigSupported({ codec: 'avc1.42e01f', optimizeForLatency: true }).then((r) => !!r.supported, () => false);
@@ -236,7 +242,7 @@ export class RdpSession {
     this.appClosed = false;
     Object.assign(this, { quiet: false, railSince: 0, appNotOpened: false, cut: null, scaleGiven: 0 });   // RemoteApp: a new wait for its program
     this.attempt = 0;
-    Promise.all([AVC, sealed]).then(([avc]) => { if (this.disposed || this.stopped) return; this.avc = avc; this.#run(); });
+    Promise.all([AVC, sealed]).then(([avc]) => { if (this.disposed || this.stopped) return; Object.assign(this, { avc, soft: false, lostAt: -Infinity }); this.#run(); });
   }
 
   stop() {
@@ -390,7 +396,7 @@ export class RdpSession {
       return;
     }
     this.#askedSize(this.multi && !one ? this.mons : [{ w, h }]);
-    wk.postMessage({
+    wk.postMessage({ soft: this.soft || undefined,
       url: new URL('rdp.php?a=stream', location.href).href,
       ws: this.ws ? new URL(this.ws, location.href).href.replace(/^http/, 'ws') : undefined,
       headers: { 'Content-Type': 'application/json', 'X-CSRF': this.csrf },
@@ -438,7 +444,9 @@ export class RdpSession {
       },
       log: (msg) => this.#log(msg),
       note: (msg) => this.diag({ note: msg }),
-      refresh: () => { if (g === this.gfx) this.refresh(); },   // (a video decoder lost or behind: a whole picture asked for)
+      refresh: (layout) => { if (g === this.gfx) this.refresh(layout); },   // (a video decoder lost or behind: a whole picture asked for)
+      lost: () => { if (g === this.gfx) this.#badDecoder(); },
+      blind: (on) => { if (g === this.gfx) { this.blind = on && !!this.avc; this.#planRenew(); } },   // (H.264 without a decoder)
       mark: (at) => { if (g === this.gfx) this.worker?.postMessage({ cmd: 'mark', at }); },   // (all before it drawn: the worker reads on)
     });
   }
@@ -452,6 +460,8 @@ export class RdpSession {
   /** What went with the connection that ended: let go of here (its recording, microphone, camera, open files). */
   #dropConnection() {
     clearTimeout(this.renewTimer);
+    this.renewBy = null;
+    this.blind = this.unfit = this.io = false;
     this.gwRecords = false;
     this.lane.rec = [];
     this.#recDrop();
@@ -462,46 +472,64 @@ export class RdpSession {
   }
 
   /**
-   * The hosting ends this connection's PHP process in about ms (the time it let the last ones last: the gateway's renew_in):
+   * The hosting ends this connection's PHP process at renewBy.end (the time it let the last ones last: the gateway's renew_in):
    * connected again before then, quietly, at the first moment its user leaves keyboard and mouse alone from RENEW_FROM of
    * that time on, or RENEW_LAST before it whatever the user does (see the constants). Never while a recording is made in
    * this page, or the rest of one waits to go or is on its way, or guests watch: a new connection ends them, and the limit seen may be no
    * limit (the cut, if it comes, as without this). Before, they were ended at three quarters of the time, the owner only
-   * away from the keyboard.
+   * away from the keyboard. The same for a decoder that failed and no picture since (blind, see MEND_WAIT), or in software too
+   * (unfit), but no cut comes then: nor while the microphone or the camera is in use, something is printed or files go through
+   * the shared folder (io: the gateway says so).
    */
-  #planRenew(ms) {
+  #planRenew() {
     clearTimeout(this.renewTimer);
-    const t0 = Date.now(), from = t0 + ms * RENEW_FROM, last = Math.max(from, t0 + ms - RENEW_LAST);
-    const look = () => {
+    const cut = this.renewBy, mend = this.blind || this.unfit, mendAt = Date.now() + (this.unfit || !this.disp ? 0 : MEND_WAIT), look = () => {
       if (this.stopped || !this.token) return;
       const now = Date.now();
       // (nor while files go through the clipboard or this computer's folder: before, a transfer was cut halfway)
-      if (this.recorder || this.recEnds.size || this.viewers > 0 || this.clipboard?.busy || this.folder?.busy) {   // (looked at again while the cut has not come)
-        if (now < t0 + ms) this.renewTimer = setTimeout(look, 1000);
-        return;
-      }
-      if (now >= last || (now >= from && now - (this.inputAt || 0) >= RENEW_IDLE)) { this.#renew(); return; }
-      this.renewTimer = setTimeout(look, Math.min(1000, Math.max(50, last - now)));
+      const busy = this.recorder || this.recEnds.size || this.viewers > 0 || this.clipboard?.busy || this.folder?.busy;
+      if (!busy && mend && now >= mendAt && !this.io && !this.mic?.live && !this.cam?.live) { this.#renew(true); return; }
+      if (!busy && cut && (now >= cut.last || (now >= cut.from && now - (this.inputAt || 0) >= RENEW_IDLE))) { this.#renew(); return; }
+      // looked at again: every second, sooner by the cut's last moment, while it has not come
+      if (mend || (cut && (!busy || now < cut.end))) this.renewTimer = setTimeout(look, busy || !cut ? 1000 : Math.min(1000, Math.max(50, cut.last - now)));
     };
-    this.renewTimer = setTimeout(look, Math.max(0, from - t0));
+    if (mend || cut) this.renewTimer = setTimeout(look, Math.max(0, Math.min(mend ? mendAt : Infinity, cut ? cut.from : Infinity) - Date.now()));
   }
 
   /**
    * Connected again now, quietly, as after a cut (see HUSH_MS): a new connection, whose time with the hosting starts anew,
    * gives the old one's place back (its id and input token) and tells its process to end; the picture stays, the keys typed
-   * meanwhile go once it takes input.
+   * meanwhile go once it takes input. mend: for a decoder that failed.
    */
-  #renew() {
+  #renew(mend = false) {
     if (this.stopped || !this.token || this.guest || this.replay) return;
     this.lost = { replaces: this.sid, rtoken: this.token };
     this.#dropConnection();
     this.hushSince = Date.now();
     this.hushKeys = [];
     this.hushTry = 0;
-    this.cut = { why: 'renewed before the hosting\'s cut', at: this.hushSince };
+    this.cut = { why: mend ? `the H.264 decoder failed${this.avc ? '' : ', in software too'}` : 'renewed before the hosting\'s cut', at: this.hushSince };
     clearTimeout(this.hushTimer);
     this.hushTimer = setTimeout(() => this.#unhush(true), HUSH_MS);
     this.#run();                                         // (the old connection's worker ended there)
+  }
+
+  /**
+   * The browser's H.264 decoder failed: the next one, at the key frame asked for, is as it was. Failing again within LOST_GAP
+   * ms, in software, where the browser has it (it is the graphics card, nearly always); again, no H.264 in the next
+   * connection, made once it cuts nothing (see #planRenew).
+   */
+  #badDecoder() {
+    const now = Date.now(), again = now - this.lostAt < LOST_GAP;
+    this.lostAt = now;
+    if (again && !this.soft) {
+      this.soft = true;
+      this.worker?.postMessage({ cmd: 'soft' });
+    } else if (again && this.avc) {
+      this.avc = false;
+      this.unfit = true;
+      this.#planRenew();
+    }
   }
 
   #finish() {
@@ -651,6 +679,7 @@ export class RdpSession {
       const consent = !!s.consent;                     // before connecting (its answer sent), or one to read
       Promise.resolve(this.onGatewayMessage?.(String(s.gateway_message), consent)).then((ok) => consent && this.#post([MSG.GW_CONSENT, ok === true ? 1 : 0]));
     }
+    if ('io' in s) this.io = s.io;                       // (something printed, or files through the shared folder: see #planRenew)
     if ('viewers' in s) { this.viewers = s.viewers; this.onViewers?.(s.viewers); }   // the owner: how many guests watch (see #planRenew)
     if (s.local_folder === 'refused') this.folder?.refused();   // no shared folder in this session (or the gateway's policy)
     // recorded (by the connection, an administrator, or its user): said; who started it ('policy', 'admin', 'owner'); a
@@ -689,7 +718,11 @@ export class RdpSession {
       if (!this.guest && !this.replay) this.worker?.postMessage({ cmd: 'watch', ms: STALL_MS });
       if (this.cut) this.diag({ note: `cut off (${this.cut.why}): connected again in ${Date.now() - this.cut.at} ms` });
       this.cut = null;
-      if (s.renew_in > 0 && !this.guest && !this.replay) this.#planRenew(s.renew_in * 1000);   // (before the hosting's cut)
+      if (s.renew_in > 0 && !this.guest && !this.replay) {   // (before the hosting's cut)
+        const now = Date.now(), ms = s.renew_in * 1000, from = now + ms * RENEW_FROM;
+        this.renewBy = { from, last: Math.max(from, now + ms - RENEW_LAST), end: now + ms };
+        this.#planRenew();
+      }
       this.onState('connected', s);
       this.inView = this.#seen();                        // (kept: connected while hidden, coming back said it; it was not)
       this.#post([MSG.VISIBLE, this.inView ? 1 : 0]);
@@ -760,7 +793,10 @@ export class RdpSession {
     v.fit = () => contain(canvas, win.innerWidth, win.innerHeight);
     v.fit();                                             // as the main window: whole and in proportion, also before full screen
     win.addEventListener('resize', () => { v.fit(); this.#sizeSoon(); });   // and its monitor, the size of the window
-    if (canvas.ownerDocument !== document) canvas.ownerDocument.addEventListener?.('visibilitychange', () => this.#visibility());
+    if (canvas.ownerDocument !== document) {
+      canvas.ownerDocument.addEventListener?.('visibilitychange', () => this.#visibility());
+      this.#bindBack(win);
+    }
     this.views.push(v);
     this.#bindPointer(canvas, v);
     this.#bindKeyboard(keyboard);
@@ -1889,7 +1925,8 @@ export class RdpSession {
     if (this.sticky.size) this.#releaseSticky();
   }
 
-  refresh() { this.#post([MSG.REFRESH]); }
+  /** A whole picture asked of the server; layout: the monitors' layout sent again too (see GfxPipeline#refresh). */
+  refresh(layout = false) { this.#post(layout ? [MSG.REFRESH, 1] : [MSG.REFRESH]); }
 
   // ------------------------------------------------------------ input binding
 
@@ -2170,11 +2207,17 @@ export class RdpSession {
     });
   }
 
+  /** A key, a click or a touch in window w: no dialog holds the page (a browser that does not say it closed left the screen still). */
+  #bindBack(w, signal) {
+    for (const type of ['keydown', 'pointerdown']) w.addEventListener?.(type, () => { if (this.held) this.setHeld(false); }, { signal, capture: true });
+  }
+
   #bindWindow() {
     const signal = (this.leaveWindow = new AbortController()).signal;
     document.addEventListener('visibilitychange', () => this.#visibility(), { signal });
     globalThis.addEventListener?.('beforeprint', () => this.setHeld(true), { signal });
     globalThis.addEventListener?.('afterprint', () => this.setHeld(false), { signal });
+    this.#bindBack(globalThis, signal);
     // the network back while waiting to connect again (quietly, or between the tries): tried now
     globalThis.addEventListener?.('online', () => {
       if (this.stopped || this.worker || !this.again || !this.connectedOnce) return;

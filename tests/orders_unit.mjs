@@ -436,7 +436,7 @@ const patBlt = [0x01, 0x0f, ...i16(1), ...i16(2), ...i16(3), ...i16(4)];   // no
   await noise.wait(300);
   eq('stream worker: the sound counts in what the page has to do', loud, ['waiting', 32]);
   // a page held by a window of the browser's (its print dialog) answers nothing: the stream read on 5 s later, kept as it
-  // came, 128 MB at most, and drawn once the page is back, nothing lost. Before, it was not read until then, and the web
+  // came, 576 MB at most, and drawn once the page is back, nothing lost. Before, it was not read until then, and the web
   // server ended it, and the session, in about a minute
   const setTimeout0 = globalThis.setTimeout;
   globalThis.setTimeout = (f, ms, ...a) => setTimeout0(f, ms === 5000 ? 150 : ms, ...a);
@@ -479,20 +479,20 @@ const patBlt = [0x01, 0x0f, ...i16(1), ...i16(2), ...i16(3), ...i16(4)];   // no
   await policy.wait(1000);
   eq('stream worker: with the gateway recording, the server asked not to draw with 512 MB waiting over HTTP too, and 576 kept at most', recorded, ['waiting', 4, '8,7,6,5,4']);
   // (more than that; back for a moment, still far behind, and held again; and another dialog once the page got to what it
-  // had: read on again, 8 more, what they take to look at counted too)
-  const lots = Array(20).fill(frame(6, new Uint8Array(16 << 20))), full = await flood('full', null, [...start, ...fills(5), ...lots, ...fills(6), ...lots]);
+  // had: read on again up to as much, what they take to look at counted too)
+  const lots = Array(48).fill(frame(6, new Uint8Array(16 << 20))), full = await flood('full', null, [...start, ...fills(5), ...lots, ...fills(6), ...lots]);
   const until = async (left) => { for (let i = 0; i < 100 && full.left() !== left; i++) await full.wait(100); return [await full.wait(300), full.left()]; };
-  dialog.push(...await until(38));
+  dialog.push(...await until(66));
   globalThis.onmessage({ data: { cmd: 'mark', at: 1 } });
   await full.wait(400);
   globalThis.onmessage({ data: { cmd: 'mark', at: full.posted.flatMap((m) => m.ops || []).findLast((o) => o.op === 'mark').at } });
-  dialog.push(...await until(18));
+  dialog.push(...await until(46));
   globalThis.onmessage({ data: { cmd: 'stop' } });
   await full.wait(300);
   globalThis.setTimeout = setTimeout0;
   eq('stream worker: stopped with the stream read ahead: of what was kept, only the session\'s state', off, ['ended', 0, 32, 1]);
-  eq('stream worker: a page held by a dialog of the browser: the stream read on, 128 MB of it at most, nothing lost once it is back', dialog,
-    ['waiting', true, 'waiting', 0, 32, 'ended', 480, 'waiting', 38, 'waiting', 18]);
+  eq('stream worker: a page held by a dialog of the browser: the stream read on, 576 MB of it at most, nothing lost once it is back', dialog,
+    ['waiting', true, 'waiting', 0, 32, 'ended', 480, 'waiting', 66, 'waiting', 46]);
   globalThis.fetch = fetch0;
 }
 process.exit(fail ? 1 : 0);

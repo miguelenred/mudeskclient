@@ -979,7 +979,7 @@ final class Auth
             // the user's failure, so not counted, and its line within the limits of someone not signed in: a wide one, a whole
             // office may be behind one address (before, none: one at each try, while the domain's computer was down)
             self::giveBack($keys);
-            Audit::refused('login_fail', ['method' => 'windows', 'reason' => $r], $name, '', 1000);
+            Audit::refused('login_fail', ['method' => 'windows', 'reason' => $r], $name, '', Audit::KNOWN_IP);
             return 'ad_unavailable';
         }
         if ($r !== 'ok' || ($u !== null && !$u['enabled'])) {   // (counted: see reserve)

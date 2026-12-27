@@ -1123,6 +1123,7 @@ try {
     $controlAt = [];                         // the shares with control: when their guests last used it (or came)
     $visible  = true;                        // the owner's page is seen (else the server stops drawing, unless guests watch)
     $watchers = 0;
+    $io       = false;                       // something printed, or files through the shared folder (see Rdpdr::busy)
     $joinWanted = $guestUsed = false;          // a guest waiting to be shown the session; a guest's input taken
     $lateHops   = 0;                           // a broker's redirections once the session was up
     $lastJoin   = 0.0;
@@ -1260,7 +1261,10 @@ try {
                 $client->suppressOutput($visible || $watched);
             } elseif ($type === 4 && $clip) {
                 $clip->fromBrowser(substr($m, 1));
-            } elseif ($type === 6) {
+            } elseif ($type === 6) {                // a whole picture; 1: H.264's, which needs a key frame: both ways, since
+                if (($m[1] ?? '') === "\1") {       // a server may take no notice of the layout it already has
+                    $dvc->again($size[2]);
+                }
                 $client->refresh();
             } elseif ($type === 10 && strlen($m) >= 9) {
                 $dvc->gfxAck(substr($m, 1, 8));
@@ -1363,6 +1367,9 @@ try {
         }
         $client->catchUp();                      // the history of what was forwarded, now that frames and input went out
         $clip?->tick();
+        if ($drive && $drive->busy() !== $io) {      // (the page does not connect again meanwhile)
+            $status(['io' => $io = !$io]);
+        }
         $rec?->tick();
         foreach ($recs as $r) {
             $r['rec']->tick();

@@ -746,7 +746,7 @@ $build = static function () use (&$turn, &$kept, &$client, &$dvc, &$rail, &$clip
     $client->trace = $tr;
     // the same page connected again after a cut, to a computer that said when the user was in (the page saw it), with the
     // password (without one, it is typed on Windows' own screen)
-    $client->holdInput = isset($in['replaces']) && !empty($in['logon']) && !$password->isEmpty() ? 8.0 : 0.0;
+    $client->holdInput = isset($in['replaces']) && !$password->isEmpty() ? Client::holdFor($in['logon'] ?? null) : 0.0;
     if ($kept !== null) {                          // (what the page kept while it connected again comes first)
         $client->keptComes($kept, !empty($in['logon']));
     }

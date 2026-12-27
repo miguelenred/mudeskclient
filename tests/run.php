@@ -6672,6 +6672,10 @@ $hiUntil->setValue($cl, microtime(true) - 1);                                   
 $cl->input("\x01\x30", 1);
 $hiSeen[] = $hiSent();
 check('input after a reconnection waits for the user to be in, in order, a few seconds at most', $hiSeen, ['', true, '', true, '0404001e0404011e0404003004040130']);
+// ... 30 s where nothing was pressed the first time before the user was in (a busy Windows 11 took 6 to 19 s to say it: before,
+// what was typed went to its sign-in screen after 8, and was lost); not for anything else a page says
+check('input after a reconnection waits longer only where the password alone signed the user in',
+    array_map(Client::holdFor(...), ['alone', true, 'x', 1, ['alone'], null, false, '', []]), [30.0, 8.0, 8.0, 8.0, 8.0, 0.0, 0.0, 0.0, 0.0]);
 // ... and no more kept than a page can give in that time (a hostile guest given control): then that wait is over, and all of
 // it goes, in order. Nothing is left out: a key let go that was, stayed pressed on the remote computer
 $hiUntil->setValue($cl, microtime(true) + 60);
@@ -6885,7 +6889,7 @@ check('input kept for a decoder that failed: to the computer and the session it 
     'nothing said in its time' => 'let go live', 'the password typed by hand' => 'let go live live', 'another computer' => 'let go live', 'another one, the same certificate' => 'let go live', 'the same one, by its name too' => 'kept live', 'another computer that never says it' => 'let go live',
     'past its 30 s' => 'let go live', 'past them, never said' => 'let go live', 'its values made up' => 'let go live', 'the end told again, later' => 'let go live live live',
     'the end told before it' => 'kept live', 'the end never told' => 'let go live', 'half of it once Windows said it' => 'let go let go live', 'an ordinary connection' => 'live live', 'connected after a cut of the hosting' => 'kept live live']);
-// (the session's number: to its owner's page only)
+// (the session's number: to its owner's page only; a refused sign-in is not one)
 $kpSeen = [];
 foreach (['in7 cookie', 'refused', 'plain'] as $i) {
     $kpCase(null, true, 0, $i);
@@ -6894,7 +6898,7 @@ foreach (['in7 cookie', 'refused', 'plain'] as $i) {
 check("Windows' number for the session: said to its owner's page, not to guests nor in recordings; the end of what was kept, from the owner in its turn only", [
     $kpSeen, isset(MuDesk\Sessions::GUEST_FRAMES[Client::F_SESSION]), (new ReflectionClassConstant(MuDesk\Recording::class, 'TYPES'))->getValue()[Client::F_SESSION] ?? null,
     in_array(23, MuDesk\Sessions::GUEST_TYPES, true), MuDesk\Sessions::browserOk(pack('V', MuDesk\Sessions::OUT_OF_BAND) . "\x17"), MuDesk\Sessions::browserOk(pack('V', MuDesk\Sessions::GUEST_INPUT) . "\x17"), MuDesk\Sessions::browserOk(pack('V', 5) . "\x17")],
-    [[['18 07000000', '3 {"logon":true}', '3 {"logon":true}'], ['3 {"logon":true}'], ['3 {"logon":true}']], false, null, false, false, false, true]);
+    [[['18 07000000', '3 {"logon":true}', '3 {"logon":true}'], [], ['3 {"logon":true}']], false, null, false, false, false, true]);
 // (what the server says of it cut short at any byte, or with a length that is none: no number, no notice, the session goes on)
 $kpInfo = static fn (string $b): array => (new ReflectionMethod(Client::class, 'sessionInfo'))->invoke(null, new MuDesk\Rdp\Reader($b));
 $kpSeen = [$kpInfo(pack('V', 0) . str_repeat("\x01", 572) . pack('V', 9)), $kpInfo(pack('VvVVV', 3, 38, 3, 0xFFFFFFFF, 8)), $kpInfo(pack('VvVVx28VVV', 3, 38, 3, 28, 8, 0, 0)), $kpInfo(pack('VvV', 3, 0, 0xFFFFFFFF))];

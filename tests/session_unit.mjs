@@ -1742,6 +1742,17 @@ const cutWatch = (s) => {
   // try the hosting refused (its proxy's 502 while it started PHP again) made again at once, quietly too; the keys typed
   // meanwhile sent first, in order, once the new connection takes input; the new stream watched once connected. Before:
   // "Reconnecting" over the desktop, a second's wait, and the keys typed meanwhile lost
+  // (that the password alone signed the user in said too; not where something was pressed before it: typed there, perhaps)
+  const byHand = [];
+  for (const way of [() => {}, (x) => x.canvas.fire('pointermove', mouse(-1, 0)), (x) => tap(x.keyboard, 'KeyA'), (x) => x.s.clickAt([9, 9]), (x) => x.s.typeText('a'),
+    (x) => { x.s.touchOn = true; x.canvas.fire('pointerdown', touch(1, 9, 9)); }]) {
+    const x = await session();
+    way(x);
+    await tick();
+    x.wk.onmessage({ data: { t: 'frame', type: 3, d: new TextEncoder().encode('{"logon":true}') } });
+    x.s.stop();
+    byHand.push(x.s.logon);
+  }
   const clock = testClock();
   const { s, keyboard: k, wk } = await session();
   const { seen, next } = cutWatch(s);
@@ -1768,7 +1779,7 @@ const cutWatch = (s) => {
   clock.restore();
   s.stop();
   check('reconnection: cut off by the hosting, connected again at once and quietly (a refused try again at once), its place asked back, the keys typed meanwhile sent',
-    JSON.stringify([!!w2 && !!w3, body.replaces === oldSid, body.rtoken === 't' && body.logon === true, seen, typed, watched])
+    JSON.stringify([!!w2 && !!w3, body.replaces === oldSid, body.rtoken === 't' && body.logon === 'alone' && byHand.join() === 'alone,alone,true,true,true,true', seen, typed, watched])
       === JSON.stringify([true, true, true, ['connecting (quiet)', 'connecting (quiet)', 'connected'], ['KeyA↓', 'KeyA↑', 'KeyB↓', 'KeyB↑'], true]),
     JSON.stringify({ made: [!!w2, !!w3], replaces: body.replaces === oldSid, rtoken: body.rtoken, logon: body.logon, seen, typed, watched }));
 }

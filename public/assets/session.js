@@ -706,7 +706,7 @@ export class RdpSession {
       this.#lanePump();
       if (this.pendingLayout) { this.pendingLayout = false; this.#sizeSoon(); }   // a window opened, closed or resized while connecting
     }
-    if (s.logon) this.logon = true;
+    if (s.logon) this.logon ||= this.typed ? true : 'alone';   // (nothing pressed before: the password was enough, see Client::holdFor)
     if (s.trace) { this.diagLeft = DIAG_MAX; this.worker?.postMessage({ cmd: 'diag' }); }
     if (s.waking) this.onState('waking', s);           // Wake-on-LAN: the computer did not answer and is being turned on
     if (s.watch && this.guest) {                       // a guest: watching (with control, its input goes with the link's secret)
@@ -1936,6 +1936,7 @@ export class RdpSession {
     this.inputAt = Date.now();                           // (in use: not connected again before the hosting's cut now, see #planRenew)
     if (isMove) this.move = e;
     else {
+      if (ev.press(e) >= 0) this.typed = true;
       if (this.move) { this.events.push(this.move); this.move = null; }
       this.events.push(e);
     }
@@ -1977,7 +1978,7 @@ export class RdpSession {
 
   /** Before a text goes to the session: in use now, and what was typed before it goes first. */
   #beforeText() {
-    this.inputSeen = true;
+    this.inputSeen = this.typed = true;
     this.inputAt = Date.now();                           // (in use: see #planRenew)
     while (this.events.length || this.move) this.#packEvents();   // input typed before the text goes first
   }
@@ -2176,7 +2177,7 @@ export class RdpSession {
    * A lifted finger keeps its last position; one put down and lifted before its frame went is sent down, then up.
    */
   #touch(e, state) {
-    this.inputSeen = true;                              // in use: the web session is kept alive
+    this.inputSeen = this.typed = true;                            // in use: the web session is kept alive
     this.inputAt = Date.now();                           // (in use: see #planRenew)
     let c = this.contacts.get(e.pointerId);
     const p = this.#pos(e);

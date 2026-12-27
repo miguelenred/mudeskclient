@@ -130,7 +130,7 @@ final class Client
      * Connected again after a cut: the input waits, this many seconds at most, until Windows says the user is in (Save Session
      * Info) and a moment more. It takes input before that, on its sign-in screen, while it goes back to the user's desktop
      * (measured on Windows Server 2022: 2 to 4 s, and the desktop takes keys up to 0.55 s after it is said): before, what was
-     * typed during the cut, or right after it, was lost there.
+     * typed during the cut, or right after it, was lost there. See holdFor() for how many.
      */
     public float $holdInput = 0.0;
     /** What the page kept while it connected again for a decoder that failed, still to come or waiting (see keptComes). */
@@ -1168,7 +1168,9 @@ final class Client
                 if ($session !== null) {
                     $this->emit(self::F_SESSION, pack('V', $session));
                 }
-                $this->emit(self::F_STATUS, '{"logon":true}');
+                if ($in !== false) {                   // (refused: not signed in by the password alone, see holdFor)
+                    $this->emit(self::F_STATUS, '{"logon":true}');
+                }
                 break;
         }
     }
@@ -1707,6 +1709,17 @@ final class Client
     public function drawnSinceInput(): bool
     {
         return $this->drawn > $this->drawnAtInput;
+    }
+
+    /**
+     * How long $holdInput may last, by what the page saw of the first sign-in ($logon, its "logon"). true: 8 s, not more, since
+     * that computer may show its sign-in screen again, where the user has to type. 'alone', signed in with nothing pressed:
+     * it is on its way there, and takes what it takes (6 to 19 s measured on a Windows 11 with its processor always busy,
+     * where what was typed was lost at 8 s, 1.5.0 too).
+     */
+    public static function holdFor(mixed $logon): float
+    {
+        return $logon === 'alone' ? 30.0 : (empty($logon) ? 0.0 : 8.0);
     }
 
     /** Sends input at once, ahead of what waits behind a paste (its own Ctrl+V); dropped during a reactivation. */

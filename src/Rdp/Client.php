@@ -1372,7 +1372,10 @@ final class Client
                 $this->inputQueue[] = [$events, $count, $gapMs];
             }
             if (count($this->inputQueue) > self::HELD_MAX) {
-                $this->holdUntil = min($this->holdUntil, 1.0);   // (that wait is over, as at its last moment: nothing left out)
+                // that wait is over, as at its last moment: after a cut, all of it goes. Of what was kept for a decoder that
+                // failed, all of it if Windows said the user is in that same session; if it said nothing yet, only what lets go
+                // (letKept): it might be another's
+                $this->holdUntil = min($this->holdUntil, 1.0);
                 if ($this->kept !== null) {
                     $this->kept['wait'] = 0.0;
                 }

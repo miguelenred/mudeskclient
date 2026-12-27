@@ -67,6 +67,11 @@ function check(string $name, mixed $got, mixed $want, string $note = ''): void  
     $fail += $ok ? 0 : 1;
     echo ($ok ? 'OK   ' : 'FAIL ') . $name . ($ok ? '' : "\n     got  " . var_export($got, true) . "\n     want " . var_export($want, true) . ($note === '' ? '' : "\n     note " . substr($note, 0, 2000))) . "\n";
 }
+/** A check's note of any values: raw bytes among them (what a session sent, say), which are not UTF-8, as U+FFFD. */
+function note(mixed $v): string
+{
+    return json_encode($v, JSON_INVALID_UTF8_SUBSTITUTE | JSON_PARTIAL_OUTPUT_ON_ERROR);
+}
 /**
  * Whether what follows can run here ($can); when not, why, told at the end of the tests: another system, a PHP without an
  * optional extension or a copy without its documentation is no failure, but never passed over in silence. For the checks of
@@ -2573,7 +2578,7 @@ foreach (['128M', '0x10000000', '0256M', '1.5G', '-1'] as $mlV) {
     $mlWant[] = [$mlMax, $mlMax > 0, $mlMax > 0 ? intdiv($mlMax - (16 << 20), 3) : 1 << 30];
 }
 check('php.ini sizes: read as PHP reads them, hexadecimal and octal ones too', [$mlSeen, array_column($mlWant, 0)], [$mlWant, [128 << 20, 256 << 20, 174 << 20, 1 << 30, 0]],
-    json_encode($mlSaid));
+    note($mlSaid));
 // its sessions' memory_limit: the service's own, or 256M (as over HTTP in the Docker image) when the command line's PHP has
 // none (its default: a session through the service had no limit, against 256M through Apache)
 check('WebSocket service: its sessions\' memory limit, the service\'s own or 256M when it has none', array_map([MuDesk\WebSocket::class, 'sessionMemory'], ['-1', '', '512M', ' 1G ']),
@@ -5619,7 +5624,7 @@ if (here($fcShort("$fcRoot/un nombre largo.txt") !== null, 'no short 8.3 names h
          'page, replaced' => [false, true, true, true], 'page, folder deleted' => [true, false, true, true], 'page, junction deleted' => [true, true, false, true]]);
 }
 if (here(($fcSeen = $fcLinks('symlink')) !== [], 'no symbolic link can be made here')) {
-    check('shared folder: a symbolic link deleted or replaced goes alone, the file it leads to stays as it was', $fcSeen, $fcWant, json_encode($fcSaid));
+    check('shared folder: a symbolic link deleted or replaced goes alone, the file it leads to stays as it was', $fcSeen, $fcWant, note($fcSaid));
 }
 MuDesk\Files::removeAll('costtest');
 MuDesk\Settings::save(['files_quota_mb' => 500]);
@@ -6834,6 +6839,7 @@ $kpCase = static function (?array $of, bool $says, float $hold, string $does) us
             'wheel' => $c->input($hiEv(0x0278, 9), 1),
             'late'  => [$kpKeeps->setValue($c, ['wait' => 0.0] + $kpKeeps->getValue($c)), $c->sendInput()],
             'send'  => $c->sendInput(),
+            'flood' => (static function () use ($c): void { $c->guestIn = true; for ($i = 0; $i < 16384; $i++) { $c->input("\x01\x7f", 1); } $c->guestIn = false; })(),
             'over'  => $hiUntil->setValue($c, min($hiUntil->getValue($c), microtime(true) - 1)),
             default => (new ReflectionMethod(Client::class, 'dataPdu'))->invoke($c, new MuDesk\Rdp\Reader(str_repeat("\x00", 8) . "\x26\x00\x00\x00" . $kpBody[$do])),
         };
@@ -6878,6 +6884,7 @@ foreach ([
     'half of it once Windows said it'       => [[], true, 8, 'kept in8 over send kept all live'],
     'an ordinary connection'                => [null, true, 0, 'all live all live'],
     'connected after a cut of the hosting'  => [null, true, 8, 'kept live all in8 over live'],
+    'a hostile guest\'s flood, nothing said' => [[], true, 8, 'kept all flood'],   // (over the most: that wait ends)
 ] as $i => $case) {
     $kpSeen[$i] = trim($kpCase(...$case));
 }
@@ -6888,7 +6895,7 @@ check('input kept for a decoder that failed: to the computer and the session it 
     'the same one, the wheel after it' => 'kept wheel live', 'the sign-in refused' => 'let go live',
     'nothing said in its time' => 'let go live', 'the password typed by hand' => 'let go live live', 'another computer' => 'let go live', 'another one, the same certificate' => 'let go live', 'the same one, by its name too' => 'kept live', 'another computer that never says it' => 'let go live',
     'past its 30 s' => 'let go live', 'past them, never said' => 'let go live', 'its values made up' => 'let go live', 'the end told again, later' => 'let go live live live',
-    'the end told before it' => 'kept live', 'the end never told' => 'let go live', 'half of it once Windows said it' => 'let go let go live', 'an ordinary connection' => 'live live', 'connected after a cut of the hosting' => 'kept live live']);
+    'the end told before it' => 'kept live', 'the end never told' => 'let go live', 'half of it once Windows said it' => 'let go let go live', 'an ordinary connection' => 'live live', 'connected after a cut of the hosting' => 'kept live live', 'a hostile guest\'s flood, nothing said' => 'let go ' . str_repeat('017f', 16384)]);
 // (the session's number: to its owner's page only; a refused sign-in is not one)
 $kpSeen = [];
 foreach (['in7 cookie', 'refused', 'plain'] as $i) {
@@ -18743,7 +18750,7 @@ $rnOn  = $rnConnected();
 MuDesk\Settings::save(['rdp_renew' => false]);
 @unlink("$tmp/data/run/cuts.json");
 check('session: the page told when the hosting\'s cut comes (the limit seen less what this connection ran), only with rdp_renew on',
-    [array_key_exists('renew_in', $rnOff), isset($rnOn['renew_in']) && $rnOn['renew_in'] > 280 && $rnOn['renew_in'] <= 300], [false, true], json_encode([$rnOff, $rnOn]));
+    [array_key_exists('renew_in', $rnOff), isset($rnOn['renew_in']) && $rnOn['renew_in'] > 280 && $rnOn['renew_in'] <= 300], [false, true], note([$rnOff, $rnOn]));
 // a session that its own browser's next connection replaced (cut off and connected again) ends as a normal end in the
 // audit, as the user's: before, as a failure, counted among the session errors of the status page
 $rnRep = $rnConnected('replaced')['sid'];
@@ -18808,7 +18815,7 @@ foreach (MuDesk\Recording::all(static fn(array $m): bool => ($m['conn'] ?? '') =
     MuDesk\Recording::delete($r['id']);
 }
 check('session: an administrator\'s recording takes the place of the user\'s own, stopped by an administrator only; a connection deleted ends its session, and so do the 12 hours of its web session',
-    [$hbA[0], $hbA[1], $hbA[2] < 25, $hbB[0], $hbB[1], $hbB[2] < 25], [['owner', 'admin', 'admin', null], 'killed', true, true, 'signed_out', true], json_encode([$hbA, $hbB]));
+    [$hbA[0], $hbA[1], $hbA[2] < 25, $hbB[0], $hbB[1], $hbB[2] < 25], [['owner', 'admin', 'admin', null], 'killed', true, true, 'signed_out', true], note([$hbA, $hbB]));
 
 // a hostile remote computer (tests/fixtures/hostile_server.php). One that asks for a megabyte of the shared folder 20,000
 // times over and takes the answers slowly: its session ends soon after the page goes and an administrator ends it (before,
@@ -18859,7 +18866,7 @@ $hsHold = $hsRun('hold', static function (string $sid): bool {
     return false;
 });
 check('session with a hostile computer that takes the answers of the shared folder slowly: it ends within 30 s of being ended',
-    [$hsHold[0], $hsHold[1]], [true, true], json_encode($hsHold));
+    [$hsHold[0], $hsHold[1]], [true, true], note($hsHold));
 // one whose process dies of a fatal error (here its memory run out once connected, in a copy of rdp.php, with a limit: the
 // system's own refusal, without one, ends the whole test web server): its end audited all the same, said as that, with how many lines were left out, and nothing of it stays registered
 if (here(memoryEnds() === '', 'PHP ' . PHP_VERSION . ', which ends at its memory limit ' . memoryEnds())) {
@@ -18873,7 +18880,7 @@ if (here(memoryEnds() === '', 'PHP ' . PHP_VERSION . ', which ends at its memory
     check('session whose process dies of a fatal error: its end audited as that, with the lines left out, and nothing of it left',
         [$hsDeadN, $hsDead[0], array_map(static fn(array $r): array => [$r['reason'], $r['ok'], $r['clip_missed'] ?? null],
             MuDesk\Audit::search(['event' => 'rdp_end', 'q' => $hsDead[3]], 0, 5)['rows']), MuDesk\Sessions::info($hsDead[3])],
-        [1, true, [['fatal', false, 1]], null], json_encode($hsDead));
+        [1, true, [['fatal', false, 1]], null], note($hsDead));
 }
 // ... and one told to end by the WebSocket service stopping between its end's line and the rest of its end (here it tells
 // itself, in a copy of rdp.php): said once, as why it ended, and nothing of it left. Before (1.5.0 too), said twice
@@ -18890,7 +18897,7 @@ if (here(function_exists('posix_kill') && function_exists('pcntl_async_signals')
     unlink("$app/public/rdp-told.php");
     check('session told to end by its service stopping while its end is carried out: audited once, as why it ended',
         [$hsToldN, $hsTold[0], $hsTold[1], array_column(MuDesk\Audit::search(['event' => 'rdp_end', 'q' => $hsTold[3]], 0, 5)['rows'], 'reason')],
-        [1, true, true, ['killed']], json_encode($hsTold));
+        [1, true, true, ['killed']], note($hsTold));
 }
 $hsQuota = MuDesk\Settings::get('files_quota_mb');
 MuDesk\Settings::save(['files_quota_mb' => 100]);
@@ -18906,7 +18913,7 @@ $hsSeen = [$hsPre[2], (string)@file_get_contents($hsF), 100 * 1048576 - MuDesk\F
 MuDesk\Files::delete($wu['id'], $hsF);
 MuDesk\Settings::save(['files_quota_mb' => $hsQuota]);
 check('session sent to another computer before its desktop is there: what the first opened in the shared folder closed, its room counted right',
-    $hsSeen, [['sent to itself', 'activated'], 'taken', 0], json_encode($hsPre));
+    $hsSeen, [['sent to itself', 'activated'], 'taken', 0], note($hsPre));
 // one that copies a text over and over (2,000 clipboard lines an hour at most), then ends the session, at each connection;
 // the page connects again by itself (replacing the session that ended, with its token): its lines counted on from those, and
 // how many were left out said in its end. Before (1.5.0), from 0 at each connection: 2,000 lines more each time (75 MB of a
@@ -18938,7 +18945,7 @@ $hcOf = static fn(string $ev, string $k): array => array_map(static fn(string $s
 check('session with a hostile computer that copies over and over and ends the session: its 2,000 clipboard lines counted on in the session its page opens again, those left out said in its end',
     [$hcA['total'], $hcB['total'], $hcOf('clip_audit_cut', 'lines'), $hcOf('rdp_end', 'clip_missed'), $hc1[1] !== '', $hcSaid],
     [1100, 900, [null, 2000], [null, 200], true, ['activated', 'copied', 'activated', 'copied']],
-    json_encode([$hc1, $hc2]));
+    note([$hc1, $hc2]));
 // through the WebSocket service, a computer that draws without end and a browser that takes a little of it now and then: its
 // session, waiting to write, stays registered, one's that takes nothing does not (it gives its place back in a minute); an
 // administrator ends either at once (audited as that, the browser taking nothing then); one that then takes what waited gets
@@ -19317,7 +19324,7 @@ $wsEnd($agSvc, $agSvcP);
 MuDesk\Settings::save(['max_sessions_per_user' => $agMax]);
 $agAll = ['admin' => [[['killed', false]], ['killed']], 'computer' => [[['disconnected', true]], ['disconnected']], 'user' => [[['user', true]], ['user']]];
 check('session open for longer than its heartbeat, ended by an administrator, by its computer and by its user, over HTTP and through the WebSocket service: why, once in the audit and told to its page',
-    $agSeen, array_combine(array_keys($agRun), [...array_values($agAll), ...array_values($agAll)]), json_encode($agSeen));
+    $agSeen, array_combine(array_keys($agRun), [...array_values($agAll), ...array_values($agAll)]), note($agSeen));
 
 // an upload's last piece that came cut short (the network gone, the web server handing over what it had): dropped, the file it
 // was to replace stays as it was (before, the cut one took its place). Here the server says 500 bytes more than it got

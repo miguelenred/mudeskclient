@@ -27,10 +27,11 @@ const HUSH_MS = 5000, HUSH_AFTER_MS = 3000, HUSH_KEYS = 400, STALL_MS = 4000;
 // Connected again for a decoder that failed (#renew), what was typed and clicked before "Reconnecting" is said stays kept until
 // the new connection has a desktop, KEPT_MS after the old one ended at most, and goes to the same computer's same Windows
 // session only: the gateway sees to it (Client::keptComes), told where it was made (mend) and where it ends (MSG.KEPT)
-const KEPT_MS = 30000;
+const KEPT_MS = 30000, KEPT_MOVE = 20;                    // (ms from one point to the next of a line the mouse draws meanwhile)
 /** Whether an input event only lets go of a key or a button, or says the locks (Caps Lock...): kept always. */
 const frees = (e) => e[0] >> 5 === 3 || ev.press(e) % 2 === 1;
-const ofMouse = (e) => e[0] >> 5 === 1 || e[0] >> 5 === 2;
+/** What it is of what is kept, each with HUSH_KEYS of its own: a move, what the mouse's buttons and wheel do, or of the keyboard. */
+const kindOf = (e) => (e[0] >> 5 !== 1 && e[0] >> 5 !== 2 ? 'keys' : e[0] === 0x20 && e[1] === 0 && e[2] === 8 ? 'move' : 'mouse');
 const HUSH_TRY = [0, 150, 300, 600, 1000];               // ms before each quiet try (the last one again until HUSH_MS)
 // connected again before the hosting's cut (the administrator's rdp_renew; the gateway says when it comes, renew_in): from
 // RENEW_FROM of the time left, at the first RENEW_IDLE ms its user leaves keyboard and mouse alone, so that the pause of a
@@ -291,11 +292,19 @@ export class RdpSession {
   }
 
   /**
-   * Keeps something typed or clicked while connecting again quietly, HUSH_KEYS of the keyboard and as many of the mouse at
-   * most (a key is not lost for the wheel turned before it); what lets go of something, always.
+   * Keeps something typed or clicked while connecting again quietly, HUSH_KEYS of each kind at most (a key is not lost for the
+   * wheel turned before it); what lets go of something, always. Of a mouse that only moves, its last place; with a button
+   * down, the line it draws, a point each KEPT_MOVE ms (without them, a drag was a straight line).
    */
   #keep(what, up = false) {
-    if (up || (!this.mend?.shut && this.hushKeys.filter((k) => ofMouse(k) === ofMouse(what)).length < HUSH_KEYS)) this.hushKeys.push(what);
+    const all = this.hushKeys, m = this.mend, kind = kindOf(what), room = all.filter((k) => kindOf(k) === kind).length < HUSH_KEYS;
+    if (m?.shut && !up) return;
+    if (kind === 'move' && all.length && kindOf(all.at(-1)) === kind && (!room || !m.down.size || Date.now() - m.point < KEPT_MOVE)) all[all.length - 1] = what;
+    else if (up || room) {
+      all.push(what);
+      if (kind === 'move') m.point = Date.now();
+      if (kind === 'mouse' && m && ev.press(what) >= 0) m.down[up ? 'delete' : 'add'](ev.press(what) >> 1);
+    }
   }
 
   /** What was kept goes, in order. */
@@ -531,7 +540,7 @@ export class RdpSession {
   /**
    * Connected again now, quietly, as after a cut (see HUSH_MS): a new connection, whose time with the hosting starts anew,
    * gives the old one's place back (its id and input token) and tells its process to end; the picture stays, the keys typed
-   * meanwhile go once it takes input. mend: for a decoder that failed; the clicks too.
+   * meanwhile go once it takes input. mend: for a decoder that failed; what the mouse did too.
    */
   #renew(mend = false) {
     if (this.stopped || !this.token || this.guest || this.replay) return;
@@ -539,7 +548,7 @@ export class RdpSession {
     this.#dropConnection();
     this.hushSince = Date.now();
     this.hushKeys = [];
-    this.mend = mend ? { cert: this.cert, name: this.name, session: this.session, at: this.hushSince } : null;
+    this.mend = mend ? { cert: this.cert, name: this.name, session: this.session, at: this.hushSince, down: new Set(), point: 0 } : null;
     if (mend) {                                          // (a finger is the mouse until the new connection has the multitouch: kept too)
       this.touchOn = false;
       this.contacts.clear();
@@ -1928,8 +1937,8 @@ export class RdpSession {
 
   #input(e, isMove = false) {
     if (this.#cutOff()) {
-      // connecting again for a decoder that failed (its user saw no cut): the clicks and the wheel kept with the keys (see key)
-      if (this.mend && !isMove) this.#keep(e, frees(e));
+      // connecting again for a decoder that failed (its user saw no cut): what the mouse does kept with the keys (see key)
+      if (this.mend) this.#keep(e, frees(e));
       return;
     }
     this.inputSeen = true;

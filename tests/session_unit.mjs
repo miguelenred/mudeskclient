@@ -2025,7 +2025,7 @@ const cutWatch = (s) => {
     s.touchOn = false;
   }
   // (what its user does in the moment without a connection, in its order: a double click, a drag, the right button, the wheel,
-  // a finger, a key; all of it sent once the new one has its desktop, but the moves, and then the end of it told (message 23).
+  // a finger, a key; all of it sent once the new one has its desktop, and then the end of it told (message 23).
   // Not after a cut by the hosting: only its keys, once it takes input, as before)
   const kept = [];
   for (const how of ['mend', 'cut', 'full']) {
@@ -2059,6 +2059,36 @@ const cutWatch = (s) => {
     const all = events(n).filter((x) => x !== 'msg3');
     kept.push([how, before, token, how === 'full' ? `${all.length} ${all[0]} ${all.slice(-2).join(' ')}` : all.join(' ')].join('|'));
     s.touchOn = false;
+  }
+  // (a line drawn with the button down, a corner each 100 ms, its moves each 5 ms: a point each 20, its corners at most that far;
+  // of the mouse that only moves behind, the last place; and one of 10 s, 400 points and its end, that takes no click's place)
+  const drawn = [];
+  for (const how of ['line', 'long']) {
+    say(wk, { connected: true, cert: 'c1' });
+    Object.assign(s, { avc: true, soft: true, lostAt: Date.now(), disp: false, touchOn: false, connectedAt: Date.now() - 4000, retries: 10 });
+    s.gfx.lost();
+    for (let i = 0; i < 100 && s.token; i++) await clock.advance(100);
+    const n = sent.length, put = (type, b, bits, x, y) => canvas.fire(type, { ...mouse(b, bits), clientX: x, clientY: y });
+    const w = await next(wk);
+    wk = w;
+    if (how === 'long') say(wk, { token: 't' });
+    put('pointermove', -1, 0, 3, 3);
+    put('pointerdown', 0, 1, 10, 10);
+    for (let i = 1; i <= (how === 'line' ? 100 : 500); i++) {
+      await clock.advance(how === 'line' ? 5 : 20);
+      put('pointermove', -1, 1, 10 + i, 10 + (i % 40 < 20 ? i % 20 : 20 - i % 20));
+    }
+    put('pointerup', 0, 0, how === 'line' ? 111 : 511, 10);
+    for (let i = 0; i < 30; i++) put('pointermove', -1, 0, 200 + i, 50);
+    if (how === 'long') { for (let i = 0; i < 199; i++) { put('pointerdown', 0, 1, 9, 9); put('pointerup', 0, 0, 9, 9); } tap(keyboard, 'KeyA'); }
+    else say(wk, { token: 't' });
+    say(wk, { connected: true, cert: 'c1' });
+    await tick();
+    const all = [];
+    for (const { payload: p } of sent.slice(n)) for (let o = 2, z; p[0] === 1 && o < p.length; o += z) { z = [2, 7, 7, 1, 3][p[o] >> 5]; all.push(z === 7 ? [p[o + 2] << 8 | p[o + 1], p[o + 3] | p[o + 4] << 8, p[o + 5] | p[o + 6] << 8] : 'key'); }
+    const down = all.findIndex((e) => e[0] === 0x9000), up = all.findIndex((e) => e[0] === 0x1000), line = all.slice(down + 1, up);
+    drawn.push([how, all.slice(0, down).length, line.length, line.every((e) => e[0] === 0x0800), Math.max(...line.slice(0, -1).map((e, i) => e[1] - (line[i - 1] ?? all[down])[1])) <= 5,
+      Math.max(...line.map((e) => e[2])) - Math.min(...line.map((e) => e[2])) >= 16, line.at(-1)?.[1], all.slice(up).filter((e) => e[0] === 0x0800).map((e) => e[1]).join(), all.filter((e) => e[0] === 0x9000).length, all.filter((e) => e === 'key').length].join());
   }
   // (not back in 5 s: "Reconnecting" said, as always. What was done before it stays, and goes once there is a desktop, the
   // gateway told of which computer and Windows session it is and what is left of its 30 s (it drops what is late, or another's);
@@ -2179,6 +2209,8 @@ const cutWatch = (s) => {
     JSON.stringify(used) === JSON.stringify(['1111111111', '1 without soft', '1111111111', '1 soft']), JSON.stringify(used));
   check('reconnection: for that decoder, the clicks, the wheel and the taps of the moment without a connection sent with the keys, in order, once there is a desktop; not after a hosting\'s cut',
     JSON.stringify(kept) === JSON.stringify(['mend|0|0|' + ('mouse:9000 mouse:1000 '.repeat(3) + 'mouse:a000 mouse:2000 mouse:388 mouse:9000 mouse:1000 KeyA↓ KeyA↑ msg23'), 'cut|0|2|KeyA↓ KeyA↑', 'full|0|0|402 mouse:9000 mouse:1000 msg23']), JSON.stringify(kept));
+  check('reconnection: for that decoder, a line drawn with a button down in the moment without a connection keeps its shape, and takes no click\'s place',
+    JSON.stringify(drawn) === JSON.stringify(['line,1,25,true,true,true,110,229,1,0', 'long,1,399,true,true,true,510,,200,3']), JSON.stringify(drawn));
   check('reconnection: for that decoder, the state of the lock keys, a text of the clipboard history, a key held through a try that did not get through and one behind a long wheel, each in its place',
     JSON.stringify(own) === JSON.stringify(['locks 4 msg23', 'locks late 4 msg23', 'history 0 KeyB↓ KeyB↑ msg12 msg23', 'held KeyA↓ KeyA↑ msg23', 'wheel mouse:388 KeyA↓ KeyA↑ msg23']), JSON.stringify(own));
   const done = 'KeyA↓ KeyA↑ mouse:9000 mouse:1000 ', ups = 'KeyB↑ mouse:1000 msg23', gone = 'reconnecting 1 | not told | ';

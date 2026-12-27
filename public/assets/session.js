@@ -24,6 +24,13 @@ const NO_RECONNECT_ERRORINFO = new Set([0x1, 0x2, 0x3, 0x4, 0x5, 0x6, 0x7, 0x9, 
 // the configured tries. Only after it ran HUSH_AFTER_MS (one cut again at once waits as before). Before, the page said
 // "Reconnecting" over the desktop, waited a second before the first try, and what was typed was lost
 const HUSH_MS = 5000, HUSH_AFTER_MS = 3000, HUSH_KEYS = 400, STALL_MS = 4000;
+// Connected again for a decoder that failed (#renew), what was typed and clicked before "Reconnecting" is said stays kept until
+// the new connection has a desktop, KEPT_MS after the old one ended at most, and goes to the same computer's same Windows
+// session only: the gateway sees to it (Client::keptComes), told where it was made (mend) and where it ends (MSG.KEPT)
+const KEPT_MS = 30000;
+/** Whether an input event only lets go of a key or a button, or says the locks (Caps Lock...): kept always. */
+const frees = (e) => e[0] >> 5 === 3 || ev.press(e) % 2 === 1;
+const ofMouse = (e) => e[0] >> 5 === 1 || e[0] >> 5 === 2;
 const HUSH_TRY = [0, 150, 300, 600, 1000];               // ms before each quiet try (the last one again until HUSH_MS)
 // connected again before the hosting's cut (the administrator's rdp_renew; the gateway says when it comes, renew_in): from
 // RENEW_FROM of the time left, at the first RENEW_IDLE ms its user leaves keyboard and mouse alone, so that the pause of a
@@ -97,7 +104,7 @@ function contain(c, w, h) {
   c.style.height = Math.floor(c.height * scale) + 'px';
 }
 const MSG = { INPUT: 1, RESIZE: 2, VISIBLE: 3, CLIP: 4, QUIT: 5, REFRESH: 6, TEXT: 7, PASTE: 8, GFX_ACK: 10, DIAG: 11, CLIP_PASTE: 12, MONITORS: 13, RAIL: 14, MIC: 15, TOUCH: 16, GW_CONSENT: 17,
-  CAM: 18, FOLDER: 19, FOLDER_IO: 20, FOLDER_LIST: 21, REC };
+  CAM: 18, FOLDER: 19, FOLDER_IO: 20, FOLDER_LIST: 21, REC, KEPT: 23 };
 const LANE = 0xFFFFFFFF;                                 // out of order (Sessions::OUT_OF_BAND): camera pictures, the folder's answers, the recording's video
 const ANY_ORDER = new Set([MSG.REFRESH, MSG.GFX_ACK]);   // ... and these, among the numbered: a late key's request does not stop the picture
 const GUEST_MSG = new Set([MSG.INPUT, MSG.TEXT, MSG.PASTE, MSG.TOUCH]);   // what a guest given control sends (Sessions::GUEST_TYPES)
@@ -251,7 +258,7 @@ export class RdpSession {
     clearTimeout(this.renewTimer);
     clearTimeout(this.hushTimer);
     this.hushSince = 0;
-    this.hushKeys = null;
+    this.hushKeys = this.mend = null;
     this.#recDrop();                                     // (the gateway closes its recordings with the session)
     this.mic?.stop();
     this.cam?.stop();
@@ -276,6 +283,26 @@ export class RdpSession {
     }, 3000);
     if (this.replay || this.guest) { this.worker?.postMessage({ cmd: 'stop' }); return; }   // (nothing of theirs to say goodbye with)
     setTimeout(() => this.worker?.postMessage({ cmd: 'stop' }), 300);
+  }
+
+  /** Whether there is no connection to send input to: for a decoder that failed, until the new one has its desktop. */
+  #cutOff() {
+    return !this.token || !!this.mend;
+  }
+
+  /**
+   * Keeps something typed or clicked while connecting again quietly, HUSH_KEYS of the keyboard and as many of the mouse at
+   * most (a key is not lost for the wheel turned before it); what lets go of something, always.
+   */
+  #keep(what, up = false) {
+    if (up || (!this.mend?.shut && this.hushKeys.filter((k) => ofMouse(k) === ofMouse(what)).length < HUSH_KEYS)) this.hushKeys.push(what);
+  }
+
+  /** What was kept goes, in order. */
+  #sendKept() {
+    const kept = this.hushKeys || [];
+    if (this.hushKeys) this.hushKeys = [];
+    for (const k of kept) k.text !== undefined ? this[k.how](k.text) : this.#input(k);
   }
 
   /** The page is done with this session: its window listeners go, and its worker (no more memory held by the tab). */
@@ -310,11 +337,12 @@ export class RdpSession {
     this.scaleNow = this.scaleAsked = this.multi || this.replay || this.guest || this.rail ? 100 : this.scaleGiven || screenScale();
     const one = this.multi && this.mons.length === 1 ? this.mons[0] : null;   // only this window's: a plain one-monitor session
     const { w, h } = one ? { w: one.w, h: one.h } : this.viewSize();
+    // (down: not while keys are kept, one still held may be let go before they are sent)
     // (gen: requests of the connection before still in flight no longer count; locks: synced again on the next key; down,
     // autoShift, cmd: a new connection's computer has no key held, so a Shift still held is pressed there again by the next
     // key's own state, see #syncShift: kept, Shift+Arrow went as Arrow)
     Object.assign(this, { sid: null, token: null, viaWs: false, seq: 0, inflight: 0, gen: (this.gen || 0) + 1, outbox: [], events: [], move: null, ack: null, ackOwed: false,
-      pressed: new Map(), packs: 0, arrived: -1, locks: -1, inView: true, disp: false, ended: null, again: 0, down: new Set(), autoShift: false, cmd: null, bcache: new Map(), gcache: new Map(),
+      pressed: new Map(), packs: 0, arrived: -1, locks: -1, inView: true, disp: false, ended: null, again: 0, down: this.hushKeys?.length ? this.down : new Set(), autoShift: false, cmd: null, bcache: new Map(), gcache: new Map(),
       lane: newLane(), lateSize: null });
     if (this.rail) {                                     // the server sends its windows again
       clearTimeout(this.rail.closing);
@@ -405,6 +433,7 @@ export class RdpSession {
         // RemoteApp: again, reconnected after the connection dropped; resume, the program was open in this page: either way
         // it is started only if its windows do not come back (no second one)
         again: this.rail && this.connectedOnce ? true : undefined, resume: this.resumed || undefined, ...this.lost,
+        kept: this.mend ? { cert: this.mend.cert, name: this.mend.name, session: this.mend.session, left: Math.max(0, KEPT_MS - (Date.now() - this.mend.at)) } : undefined,
         logon: (this.lost && this.logon) || undefined,   // (this computer says when the user is in: the keys wait for it, see Client::$holdInput)
         scale: this.scaleNow > 100 ? this.scaleNow : undefined }),
     });
@@ -482,7 +511,7 @@ export class RdpSession {
    * away from the keyboard. The same for a decoder that failed and no picture since (blind, see MEND_WAIT), or in software too
    * (unfit), but no cut comes then: nor while the microphone or the camera is in use, something is printed or files go through
    * the shared folder (io: the gateway says so), nor before that moment, however long it takes: what its user does still goes
-   * to the computer, though not seen (a click in the 0.2 to 0.3 s without a connection goes nowhere).
+   * to the computer, though not seen; in the 0.2 to 0.3 s without a connection it is kept, and goes as soon as there is one.
    */
   #planRenew() {
     clearTimeout(this.renewTimer);
@@ -502,7 +531,7 @@ export class RdpSession {
   /**
    * Connected again now, quietly, as after a cut (see HUSH_MS): a new connection, whose time with the hosting starts anew,
    * gives the old one's place back (its id and input token) and tells its process to end; the picture stays, the keys typed
-   * meanwhile go once it takes input. mend: for a decoder that failed.
+   * meanwhile go once it takes input. mend: for a decoder that failed; the clicks too.
    */
   #renew(mend = false) {
     if (this.stopped || !this.token || this.guest || this.replay) return;
@@ -510,6 +539,11 @@ export class RdpSession {
     this.#dropConnection();
     this.hushSince = Date.now();
     this.hushKeys = [];
+    this.mend = mend ? { cert: this.cert, name: this.name, session: this.session, at: this.hushSince } : null;
+    if (mend) {                                          // (a finger is the mouse until the new connection has the multitouch: kept too)
+      this.touchOn = false;
+      this.contacts.clear();
+    }
     this.hushTry = 0;
     this.cut = { why: mend ? `the H.264 decoder failed${this.avc ? '' : ', in software too'}` : 'renewed before the hosting\'s cut', at: this.hushSince };
     clearTimeout(this.hushTimer);
@@ -566,7 +600,7 @@ export class RdpSession {
       && (this.hushSince || (!this.attempt && e.end === 'network' && !e.errorInfo && Date.now() - (this.connectedAt || 0) >= HUSH_AFTER_MS));
     if (quiet && !this.hushSince) {
       this.hushSince = Math.min(Date.now(), e.stalled || Infinity);
-      this.hushKeys = [];
+      if (!this.mend) this.hushKeys = [];                // (else what is kept from before stays, see KEPT_MS)
       this.hushTry = 0;
       this.cut = { why: e.stalled ? 'stalled' : navigator.onLine === false ? 'offline' : 'stream ended', at: this.hushSince };   // (diagnostic mode: said once back)
       clearTimeout(this.hushTimer);
@@ -588,19 +622,22 @@ export class RdpSession {
       this.again = setTimeout(() => !this.stopped && this.#run(), this.attempt > 1 ? wait * (1 + Math.random() / 2) : wait);   // (see stop)
       return;
     }
+    this.hushKeys = this.mend = null;
     this.onState('ended', e);
   }
 
   /**
    * The quiet reconnection is over: connected (the keys typed meanwhile already sent), or it ended without connecting (the
    * usual tries from here), or not back HUSH_MS after the cut ($say): "Reconnecting", the first of the configured tries (the
-   * one under way, or one now), the next ones as always. The keys typed meanwhile are dropped: the user sees it was cut off.
+   * one under way, or one now), the next ones as always. The keys typed meanwhile are dropped: the user sees it was cut off;
+   * for a decoder that failed, which cut nothing, what was typed and clicked until then stays, and nothing more (KEPT_MS).
    */
   #unhush(say) {
     clearTimeout(this.hushTimer);
+    if (this.mend && !(say && this.token)) this.mend.shut = true;   // (with a token its desktop is on its way: nothing is said)
     if (!this.hushSince) return;
     this.hushSince = 0;
-    this.hushKeys = null;
+    if (!this.mend) this.hushKeys = null;
     if (!say || this.stopped || this.token) return;
     this.attempt = Math.max(1, this.attempt);
     this.onState('reconnecting', { attempt: this.attempt });
@@ -632,6 +669,7 @@ export class RdpSession {
       case 32: this.audio?.micData?.(d, ms); break;   // a recording: what the user's microphone sent (Recording::MIC)
       case 16: this.cam?.onMessage(d); break;
       case 17: this.folder?.onRequest(d); break;
+      case 18: this.session = new DataView(d.buffer, d.byteOffset).getUint32(0, true); break;   // (Windows' number for it)
       case 14:                                           // connected again for a guest: everything is drawn anew
         this.#newGfx(d[0]);
         Object.assign(this, { bcache: new Map(), gcache: new Map(), ack: null });
@@ -652,6 +690,7 @@ export class RdpSession {
   #status(s) {
     if (s.token) {
       this.token = s.token;
+      this.session = undefined;                          // (of the connection before, which #renew took note of)
       this.up = false;                                   // (its input goes from now on; its desktop, once connected)
       this.sid = this.pendingSid;
       // (the service takes the input with it, and the worker asks with it for no more drawing, see its HOLD)
@@ -662,8 +701,7 @@ export class RdpSession {
     if (s.token || s.sharing) this.onSharing?.(s.sharing ?? null);
     if (s.token) {
       this.clipboard?.connected();                       // (before the keys kept: a Ctrl+V among them sends its text again)
-      for (const k of this.hushKeys || []) k.text !== undefined ? this.typeText(k.text) : this.#input(k);   // typed while cut off: first, in order
-      if (this.hushKeys) this.hushKeys = [];
+      if (!this.mend) this.#sendKept();                  // typed while cut off: first, in order
       this.#pump();
       this.#lanePump();
       if (this.pendingLayout) { this.pendingLayout = false; this.#sizeSoon(); }   // a window opened, closed or resized while connecting
@@ -714,6 +752,15 @@ export class RdpSession {
       if (s.scale) this.scaleNow = this.scaleGiven = s.scale;   // (the sharpest picture: what the gateway gave, its sizes from now on)
       this.attempt = 0;
       this.connectedOnce = this.up = true;
+      [this.cert, this.name] = [s.cert, s.name];
+      if (this.mend) {                                   // (kept until there is a desktop; late, only what lets go)
+        if (Date.now() - this.mend.at > KEPT_MS) this.hushKeys = this.hushKeys.filter((k) => k.text === undefined && frees(k));
+        this.mend = null;
+        this.#sendKept();
+        this.hushKeys = null;
+        while (this.events.length || this.move) this.#packEvents();
+        this.#post([MSG.KEPT]);
+      }
       this.connectedAt = Date.now();
       this.#unhush(false);
       // a stream that stops coming (the network gone without a word: the browser keeps waiting) is taken as cut off after
@@ -1880,7 +1927,11 @@ export class RdpSession {
   }
 
   #input(e, isMove = false) {
-    if (!this.token) return;
+    if (this.#cutOff()) {
+      // connecting again for a decoder that failed (its user saw no cut): the clicks and the wheel kept with the keys (see key)
+      if (this.mend && !isMove) this.#keep(e, frees(e));
+      return;
+    }
     this.inputSeen = true;
     this.inputAt = Date.now();                           // (in use: not connected again before the hosting's cut now, see #planRenew)
     if (isMove) this.move = e;
@@ -1895,8 +1946,8 @@ export class RdpSession {
     const sc = SCANCODES[code];
     if (!sc) return;
     // cut off and connecting again quietly: kept, and sent as soon as the new connection takes input (see #status)
-    if (!this.token && this.hushKeys) {
-      if (this.hushKeys.length < HUSH_KEYS || up) this.hushKeys.push(ev.key(sc, up));   // (a release always: see #up)
+    if (this.hushKeys && this.#cutOff()) {
+      this.#keep(ev.key(sc, up), up);                    // (a release always: see #up)
       return;
     }
     this.#input(ev.key(sc, up));
@@ -1914,11 +1965,11 @@ export class RdpSession {
    * mix up injected characters whatever the pause (see Client::pasteText).
    */
   typeText(text) {
-    if (!this.token && this.hushKeys && text) {          // connecting again quietly: kept with the keys (see #status)
-      if (this.hushKeys.length < HUSH_KEYS) this.hushKeys.push({ text });
+    if (this.hushKeys && text && this.#cutOff()) {       // connecting again quietly: kept with the keys (see #status)
+      this.#keep({ text, how: 'typeText' });
       return;
     }
-    if (!this.token || !text) return;
+    if (this.#cutOff() || !text) return;
     this.#beforeText();
     this.#post(new Uint8Array([...text].length > 1 ? [MSG.PASTE, ...new TextEncoder().encode(text)] : [MSG.TEXT, ...typedText(text)]));
     if (this.sticky.size) this.#releaseSticky();
@@ -1935,6 +1986,10 @@ export class RdpSession {
    *  clipboard, whatever the phone keyboard option (see Client::pasteText). */
   pasteText(text) {
     if (!this.token || !text) return;
+    if (this.mend) {                                     // (its desktop not back yet: behind the keys before it)
+      this.#keep({ text, how: 'pasteText' });
+      return;
+    }
     this.#beforeText();
     const b = new TextEncoder().encode(text), m = new Uint8Array(b.length + 1);
     m[0] = MSG.CLIP_PASTE;
@@ -1996,6 +2051,8 @@ export class RdpSession {
   }
 
   #bindPointer(c, view) {
+    // pts: the fingers that are the mouse; one put down before the connection had the multitouch stays so until lifted (before,
+    // its button stayed pressed on the remote computer)
     const touch = { id: null, timer: 0, start: null, moved: false, right: false, pts: new Map() };
     let held = 0;                                        // mouse buttons pressed on the remote (PointerEvent.buttons bits)
     const press = (e, down, b = e.button) => {
@@ -2013,7 +2070,7 @@ export class RdpSession {
     c.addEventListener('contextmenu', (e) => e.preventDefault());
     c.addEventListener('pointermove', (e) => {
       if (e.pointerType === 'touch' && this.touchpad) { this.#padTouch(e, 'move'); return; }
-      if (e.pointerType === 'touch' && this.touchOn) { this.#touch(e, 1); return; }
+      if (e.pointerType === 'touch' && this.touchOn && !touch.pts.has(e.pointerId)) { this.#touch(e, 1); return; }
       if (e.pointerType === 'touch') {
         touch.pts.set(e.pointerId, e);
         if (touch.pts.size === 2) this.#twoFingers(touch, e);
@@ -2045,7 +2102,7 @@ export class RdpSession {
     c.addEventListener('pointerdown', (e) => {
       view.keyboard.focus({ preventScroll: true });
       if (e.pointerType === 'touch' && this.touchpad) { this.#padTouch(e, 'down'); return; }
-      if (e.pointerType === 'touch' && this.touchOn) { this.#touch(e, 0); return; }
+      if (e.pointerType === 'touch' && this.touchOn && !touch.pts.has(e.pointerId)) { this.#touch(e, 0); return; }
       if (e.pointerType === 'touch') {
         touch.pts.set(e.pointerId, e);
         if (touch.pts.size === 2) {
@@ -2080,7 +2137,7 @@ export class RdpSession {
     };
     const up = (e) => {
       if (e.pointerType === 'touch' && this.touchpad) { this.#padTouch(e, 'up'); return; }
-      if (e.pointerType === 'touch' && this.touchOn) { this.#touch(e, 2); return; }
+      if (e.pointerType === 'touch' && this.touchOn && !touch.pts.has(e.pointerId)) { this.#touch(e, 2); return; }
       if (e.pointerType === 'touch') {
         if (!lifted(e) || touch.right) return;
         if (!touch.moved) {
@@ -2100,7 +2157,7 @@ export class RdpSession {
     c.addEventListener('pointerup', up);
     c.addEventListener('pointercancel', (e) => {
       if (e.pointerType === 'touch' && this.touchpad) { this.#padTouch(e, 'cancel'); return; }
-      if (e.pointerType === 'touch' && this.touchOn) { this.#touch(e, 3); return; }
+      if (e.pointerType === 'touch' && this.touchOn && !touch.pts.has(e.pointerId)) { this.#touch(e, 3); return; }
       if (e.pointerType !== 'touch') { up(e); return; }
       // the browser took the touch (a system gesture starting on the screen): never a click; a drag under way ends there
       if (lifted(e) && touch.moved && !touch.right) this.#mouse(0x1000, e);

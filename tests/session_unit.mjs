@@ -1908,7 +1908,7 @@ const cutWatch = (s) => {
   let { s, wk, canvas, keyboard } = await session();
   s.avc = true;
   s.soft = false;
-  const { next } = cutWatch(s), notes = [], diag = s.diag;
+  const { seen, next } = cutWatch(s), notes = [], diag = s.diag;
   s.diag = (o) => { notes.push(o.note); diag.call(s, o); };
   const say = (w, j) => w.onmessage({ data: { t: 'frame', type: 3, d: new TextEncoder().encode(JSON.stringify(j)) } });
   let at = 0, sid = s.sid;
@@ -1992,6 +1992,121 @@ const cutWatch = (s) => {
     used.push(r.join(''), await again(10000));
     s.touchOn = false;
   }
+  // (what its user does in the moment without a connection, in its order: a double click, a drag, the right button, the wheel,
+  // a finger, a key; all of it sent once the new one has its desktop, but the moves, and then the end of it told (message 23).
+  // Not after a cut by the hosting: only its keys, once it takes input, as before)
+  const kept = [];
+  for (const how of ['mend', 'cut', 'full']) {
+    Object.assign(s, { avc: true, soft: true, lostAt: Date.now(), disp: false, touchOn: true, connectedAt: Date.now() - 4000 });
+    if (how === 'cut') wk.onmessage({ data: { t: 'end' } });
+    else s.gfx.lost();
+    for (let i = 0; i < 100 && s.token; i++) await clock.advance(100);
+    const n = sent.length, press = (b, bits, x, y) => canvas.fire('pointerdown', { ...mouse(b, bits), clientX: x, clientY: y }), lift = (b, x, y) => canvas.fire('pointerup', { ...mouse(b, 0), clientX: x, clientY: y });
+    const wheel = () => canvas.fire('wheel', { deltaX: 0, deltaY: 100, deltaMode: 0, clientX: 9, clientY: 9 });
+    if (how === 'full') { press(0, 1, 9, 9); for (let i = 0; i < 500; i++) wheel(); lift(0, 9, 9); }   // (400 of them, and what lets go)
+    else {
+    for (let i = 0; i < 2; i++) { press(0, 1, 9, 9); lift(0, 9, 9); }
+    press(0, 1, 20, 20);
+    canvas.fire('pointermove', { ...mouse(-1, 1), clientX: 40, clientY: 40 });
+    lift(0, 60, 60);
+    press(2, 2, 9, 9);
+    lift(2, 9, 9);
+    wheel();
+    if (how !== 'cut') { canvas.fire('pointerdown', touch(1, 30, 30)); canvas.fire('pointerup', touch(1, 30, 30)); }
+    tap(keyboard, 'KeyA');
+    }
+    await tick();
+    const before = sent.length - n;
+    const w = await next(wk);
+    wk = w;
+    say(wk, { token: 't' });
+    await tick();
+    const token = events(n).length;
+    say(wk, { connected: true });
+    await tick();
+    const all = events(n).filter((x) => x !== 'msg3');
+    kept.push([how, before, token, how === 'full' ? `${all.length} ${all[0]} ${all.slice(-2).join(' ')}` : all.join(' ')].join('|'));
+    s.touchOn = false;
+  }
+  // (not back in 5 s: "Reconnecting" said, as always. What was done before it stays, and goes once there is a desktop, the
+  // gateway told of which computer and Windows session it is and what is left of its 30 s (it drops what is late, or another's);
+  // of what is done after it, only what lets go. The tries over, stopped, or the hosting's cut: nothing of it, then or later)
+  const late = {};
+  for (const [how, secs] of [['no answer', 6], ['refused', 12], ['no answer', 25], ['no answer', 31], ['its desktop late', 12], ['the hosting', 8], ['given up', 90], ['stopped', 8]]) {
+    say(wk, { connected: true, cert: 'c1', name: 'n1' });
+    wk.onmessage({ data: { t: 'frame', type: 18, d: new Uint8Array([7, 0, 0, 0]) } });
+    Object.assign(s, { avc: true, soft: true, lostAt: Date.now(), disp: false, touchOn: false, connectedAt: Date.now() - 4000, retries: how === 'given up' ? 3 : 10 });
+    if (how === 'the hosting') wk.onmessage({ data: { t: 'end' } });
+    else s.gfx.lost();
+    for (let i = 0; i < 100 && s.token; i++) await clock.advance(100);
+    const from = Date.now(), n = sent.length, st = seen.length, click = (type, b) => canvas.fire(type, { ...mouse(b, type === 'pointerdown' ? 1 : 0), clientX: 9, clientY: 9 });
+    tap(keyboard, 'KeyA');
+    click('pointerdown', 0);
+    let said = 0;
+    while (Date.now() - from < secs * 1000) {
+      await new Promise((r) => setTimeout(r, 0));
+      if (s.worker && s.worker !== wk) {
+        wk = s.worker;
+        if (how === 'refused' || how === 'given up') { say(wk, { token: 't' }); wk.onmessage({ data: { t: 'end' } }); }
+        if (how === 'its desktop late') say(wk, { token: 't' });
+      }
+      await clock.advance(250);
+      if (Date.now() - from >= 5500 && !said++) { click('pointerup', 0); tap(keyboard, 'KeyB'); click('pointerdown', 0); click('pointerup', 0); s.typeText('x'); }
+      if (how === 'stopped' && said) { s.stop(); break; }
+      if (how === 'given up' && seen.at(-1).startsWith('ended')) break;
+    }
+    if (how === 'given up' || how === 'stopped') s.start();
+    for (let i = 0; i < 80 && ['refused', 'given up', 'stopped'].includes(how) && (!s.worker || s.worker === wk); i++) { await clock.advance(250); await new Promise((r) => setTimeout(r, 0)); }
+    wk = s.worker;
+    const { kept: k } = JSON.parse(wk.msgs.find((m) => m.url).body);
+    say(wk, { token: 't' });
+    say(wk, { connected: true, cert: 'c1' });
+    await tick();
+    late[`${how} ${secs}`] = [seen.slice(st).filter((x) => !x.includes('quiet')).slice(0, 1).join(), k ? [k.cert, k.name, k.session, k.left > 20000 ? Math.round(k.left / 1000) : k.left > 0 ? 'less' : 'none'].join() : 'not told', events(n).filter((x) => x !== 'msg3').join(' ')].join(' | ');
+  }
+  // (its token come and its desktop not yet: Caps Lock changed then, after "Reconnecting"; a text of the clipboard history, behind
+  // the key before it; a key pressed in a try that did not get through and let go in the next one; a key behind a long wheel)
+  const own = [];
+  for (const how of ['locks', 'locks late', 'history', 'held', 'wheel']) {
+    say(wk, { connected: true, cert: 'c1' });
+    Object.assign(s, { avc: true, soft: true, lostAt: Date.now(), disp: false, touchOn: false, connectedAt: Date.now() - 4000, retries: 10 });
+    s.gfx.lost();
+    for (let i = 0; i < 100 && s.token; i++) await clock.advance(100);
+    const n = sent.length, other = async () => { for (let i = 0; i < 80 && (!s.worker || s.worker === wk); i++) { await clock.advance(250); await new Promise((r) => setTimeout(r, 0)); } wk = s.worker; };
+    await other();
+    if (how === 'locks') await clock.advance(6000);
+    if (how === 'held') {
+      key(keyboard, 'keydown', 'KeyA');
+      say(wk, { token: 't' });
+      wk.onmessage({ data: { t: 'end' } });
+      await other();
+      key(keyboard, 'keyup', 'KeyA');
+    }
+    say(wk, { token: 't' });
+    if (how.startsWith('locks')) keyboard.fire('keydown', { code: 'KeyB', key: 'B', keyCode: 0, getModifierState: (m) => m === 'CapsLock' });
+    if (how === 'locks late') await clock.advance(31000);
+    if (how === 'history') { tap(keyboard, 'KeyB'); s.pasteText('xy'); }
+    if (how === 'wheel') { for (let i = 0; i < 500; i++) canvas.fire('wheel', { deltaX: 0, deltaY: 100, deltaMode: 0, clientX: 9, clientY: 9 }); tap(keyboard, 'KeyA'); }
+    say(wk, { connected: true, cert: 'c1' });
+    await tick();
+    const locks = sent.slice(n).filter((r) => r.payload[0] === 1 && r.payload[2] >> 5 === 3).map((r) => r.payload[2] & 7);
+    own.push([how, ...locks, ...events(n).filter((x) => x !== 'msg3').slice(-4)].join(' '));
+    key(keyboard, 'keyup', 'KeyB');
+  }
+  // (a finger put down as the mouse, still there when the new connection has the multitouch: the mouse until it is lifted, or
+  // its button stayed pressed; the next one, a finger)
+  const down = sent.length;
+  canvas.fire('pointerdown', touch(1, 30, 30));
+  canvas.fire('pointermove', touch(1, 60, 30));
+  s.touchOn = true;
+  for (const [type, x] of [['pointermove', 90], ['pointerup', 90]]) canvas.fire(type, touch(1, x, 30));
+  await tick();
+  canvas.fire('pointerdown', touch(2, 30, 30));
+  await tick();
+  canvas.fire('pointerup', touch(2, 30, 30));
+  await tick();
+  s.touchOn = false;
+  const finger = events(down).filter((x) => x !== 'mouse:800').join(' ');
   // (H.264 sent all the same to a page that no longer takes it: not connected again and again)
   s.avc = false;
   s.gfx.blind(true);
@@ -2026,10 +2141,19 @@ const cutWatch = (s) => {
   check('H.264 decoder that fails: in software from the second time within 10 minutes, without H.264 in a new connection at the third',
     JSON.stringify(fails) === JSON.stringify(['no', 0, 'no', 0, 'no', 1, '0.5 without soft', 0, 'no', 0]), JSON.stringify(fails));
   check('H.264 decoder that failed with no picture since: connected again quietly, 16 s later where the monitors\' layout is sent again; not once it sees, nor by the connection before, nor a guest\'s page',
-    JSON.stringify(blinds) === JSON.stringify(['0.5', '16', 'no', false, null, 'no']) && asked === '6 6,1' && guest === 'true,1' && left === 0 && why.join('|') === "the H.264 decoder failed, in software too|the H.264 decoder failed|renewed before the hosting's cut",
+    JSON.stringify(blinds) === JSON.stringify(['0.5', '16', 'no', false, null, 'no']) && asked === '6 6,1' && guest === 'true,1' && left === 0 && why.join('|') === "the H.264 decoder failed, in software too|the H.264 decoder failed|renewed before the hosting's cut|stream ended",
     JSON.stringify({ blinds, asked, guest, left, why }));
   check('reconnection: for that decoder, not while its keyboard, mouse, wheel, touch, touchpad or a paste is in use: all of it goes to the computer, and 3 s after the last it connects',
     JSON.stringify(used) === JSON.stringify(['1111111111', '1 without soft', '1111111111', '1 soft']), JSON.stringify(used));
+  check('reconnection: for that decoder, the clicks, the wheel and the taps of the moment without a connection sent with the keys, in order, once there is a desktop; not after a hosting\'s cut',
+    JSON.stringify(kept) === JSON.stringify(['mend|0|0|' + ('mouse:9000 mouse:1000 '.repeat(3) + 'mouse:a000 mouse:2000 mouse:388 mouse:9000 mouse:1000 KeyA↓ KeyA↑ msg23'), 'cut|0|2|KeyA↓ KeyA↑', 'full|0|0|402 mouse:9000 mouse:1000 msg23']), JSON.stringify(kept));
+  check('reconnection: for that decoder, the state of the lock keys, a text of the clipboard history, a key held through a try that did not get through and one behind a long wheel, each in its place',
+    JSON.stringify(own) === JSON.stringify(['locks 4 msg23', 'locks late 4 msg23', 'history 0 KeyB↓ KeyB↑ msg12 msg23', 'held KeyA↓ KeyA↑ msg23', 'wheel mouse:388 KeyA↓ KeyA↑ msg23']), JSON.stringify(own));
+  const done = 'KeyA↓ KeyA↑ mouse:9000 mouse:1000 ', ups = 'KeyB↑ mouse:1000 msg23', gone = 'reconnecting 1 | not told | ';
+  check('reconnection: for that decoder, what was done before "Reconnecting" is kept 30 s, and goes once there is a desktop, told whose it is; of the rest, only what lets go; given up, stopped or cut by the hosting, nothing',
+    JSON.stringify(late).replaceAll('c1,n1,7', 'c1,7') === JSON.stringify({ 'no answer 6': `reconnecting 1 | c1,7,30 | ${done}${ups}`, 'refused 12': `reconnecting 1 | c1,7,less | ${done}${ups}`, 'no answer 25': `reconnecting 1 | c1,7,30 | ${done}${ups}`,
+      'no answer 31': `reconnecting 1 | c1,7,30 | KeyA↑ mouse:1000 ${ups}`, 'its desktop late 12': `connected | c1,7,30 | ${done}KeyB↓ KeyB↑ mouse:9000 mouse:1000 msg7 msg23`, 'the hosting 8': gone, 'given up 90': gone, 'stopped 8': gone }), JSON.stringify(late));
+  check('multitouch: a finger that was put down as the mouse is lifted as the mouse, though the multitouch is there by then', finger === 'mouse:9000 mouse:1000 msg16 msg16', finger);
   check('reconnection: never while guests watch; for that decoder, nor while something is printed, files go through the shared folder, or the microphone or the camera is in use, which the hosting\'s cut does not wait for',
     waits.join(' | ') === 'guests,no,1,no,1 | io,no,1,75,no | mic,no,1,75,no | cam,no,1,75,no', waits.join(' | '));
 }

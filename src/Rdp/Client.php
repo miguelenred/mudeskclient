@@ -4,7 +4,7 @@ declare(strict_types=1);
 
 namespace MuDesk\Rdp;
 
-use MuDesk\{Certificate, Config, Secret, Text};
+use MuDesk\{Certificate, Config, Crypto, Secret, Text};
 
 /**
  * RDP client core (MS-RDPBCGR): connection sequence, capabilities, fast-path I/O and static virtual channels.
@@ -35,6 +35,7 @@ final class Client
     public const F_RESET   = 14; // the connection made again (a guest joined a shared session): every decoder starts anew
     public const F_POINTER = 15; // to the guests only: u16 x, u16 y, where the owner's mouse is
     public const F_CAM     = 16; // camera: u8 1 + u16 width + u16 height + u8 pictures a second (send H.264 or JPEG pictures so), or u8 0 (stop)
+    public const F_SESSION = 18; // u32: Windows' number for the user's session, to its owner's page only (see keptComes)
     public const F_DRIVE   = 17; // this computer's folder: a Device I/O Request for it (from its DeviceId on), answered by the browser
 
     private const IO_SERVER = 0x03EA;
@@ -107,6 +108,23 @@ final class Client
     private array $added = [];
     /** @var list<array{0:string,1:int,2:int,3?:string}> input waiting behind typed text or a paste (see input(), pasteText()) */
     private array $inputQueue = [];
+    // ... for the user's desktop (holdUntil) no more than these (some 40 MB, of the longest): a mouse moved all the time gives
+    // 240 a second, 7,200 in 30 s; a hostile guest given control, as many as it can send
+    private const HELD_MAX = 16384;
+    // ... and, after each thing the mouse did there, a pause (ms): of the mouse events that reach it together, Windows gives its
+    // windows some 15, never the rest (Windows 11, Server 2022: 5 clicks of 40), or clicks elsewhere behind many moves; 20 ms,
+    // for a busy one that takes none for a while (10 lost 6 presses of 960, 20 none of 1,920)
+    private const HELD_GAP = 20;
+    // ... and from a button let go to the first key pressed behind it, at least this (its user took longer), the first times: that
+    // click may give another window the keyboard, and a busy computer took 0.4 s to do it (the key went to the one before)
+    private const HELD_FOCUS = 400, HELD_FOCUSES = 5;
+    private bool $heldClick = false;     // whether a button was let go there and no key pressed since
+    private int $heldFocuses = 0;        // how many of those pauses were given
+    /** Whether what input() and pasteText() are given comes from a guest: then it waits as it came, with no pause for others to wait. */
+    public bool $guestIn = false;
+    private const HELD_LINE = 40;        // ... and the points kept of the line a mouse draws there with a button down
+    private const EVENT = [2, 7, 7, 1, 3];   // bytes of an input event of each kind: key, mouse, its other buttons, locks, character
+    private int $heldDown = 0;           // the buttons down by the last thing kept there, a bit each
     private float $inputAt = 0.0;        // input waits until then: a typed character's pause, or INF while a paste is under way
     /**
      * Connected again after a cut: the input waits, this many seconds at most, until Windows says the user is in (Save Session
@@ -115,6 +133,8 @@ final class Client
      * typed during the cut, or right after it, was lost there.
      */
     public float $holdInput = 0.0;
+    /** What the page kept while it connected again for a decoder that failed, still to come or waiting (see keptComes). */
+    private ?array $kept = null;
     private float $holdSince = 0.0;
     private float $holdUntil = 0.0;
     /** pastes text through the remote clipboard (Cliprdr::typeText), which then calls inputDone() */
@@ -133,6 +153,8 @@ final class Client
     private ?array $serverSec = null;
     /** NLA made with Kerberos (else NTLM) */
     public bool $kerberos = false;
+    /** The name the computer gives itself in the NLA sign-in with NTLM ('': it said none), as it came */
+    public string $computer = '';
     /** @var string|null Standard RDP Security in use (no TLS: Windows XP, Server 2003): its encryption, for the audit */
     public ?string $rdpSecurity = null;
     private int $drawn = 0;              // screen updates received (fast-path or graphics pipeline)
@@ -397,7 +419,7 @@ final class Client
                 $this->trace?->log('nla', ['user_form' => str_contains($o['user'], '@') ? 'upn' : ($o['domain'] === '.' ? 'local' : ($o['domain'] !== '' ? 'domain' : 'plain'))]);
                 $this->serverVersion = CredSsp::authenticate($this->t, Der::subjectPublicKey($cert), $o['user'], $o['domain'], $o['password'], $o['host'],
                                                              true, !$this->ntlmOnly);
-                $this->kerberos      = CredSsp::$kerberos;
+                [$this->kerberos, $this->computer] = [CredSsp::$kerberos, CredSsp::$computer];
                 $this->trace?->log('nla ok', ['server' => $this->serverVersion ? implode('.', $this->serverVersion) : null, 'with' => $this->kerberos ? 'kerberos' : 'ntlm']);
             } catch (ProtocolException $e) {
                 if ($e->key === 'kerberos' && !$this->ntlmOnly) {
@@ -1131,14 +1153,52 @@ final class Client
                 }
                 break;
             case 0x26: // save session info (logon)
-                $this->trace?->log('save session info', ['infoType' => [0 => 'logon', 1 => 'logonLong', 2 => 'plainNotify', 3 => 'logonExtended'][$r->u32()] ?? '?']);
-                if ($this->holdSince > 0 && $this->holdUntil > 0) {   // (the moment more: longer on a computer that took longer)
-                    $now = microtime(true);
+                [$kind, $in, $session] = self::sessionInfo($r);
+                $this->trace?->log('save session info', ['infoType' => [0 => 'logon', 1 => 'logonLong', 2 => 'plainNotify', 3 => 'logonExtended'][$kind] ?? '?']);
+                $now = microtime(true);
+                if ($this->kept !== null) {
+                    $was = $this->kept['session'];
+                    $this->kept['goes'] = $was !== null && $session !== null && $was !== $session ? false      // (whatever it said first)
+                        : $this->kept['goes'] ?? ($in === null ? null : $in && $now <= $this->kept['until']);
+                }
+                // (the moment more: longer on a computer that took longer)
+                if ($this->holdSince > 0 && $this->holdUntil > 0 && ($this->kept === null || $this->kept['goes'] !== null)) {
                     [$this->holdUntil, $this->holdSince] = [$now + max(0.75, min(3, ($now - $this->holdSince) * 0.5)), 0.0];
+                }
+                if ($session !== null) {
+                    $this->emit(self::F_SESSION, pack('V', $session));
                 }
                 $this->emit(self::F_STATUS, '{"logon":true}');
                 break;
         }
+    }
+
+    /**
+     * What a Save Session Info says (MS-RDPBCGR 2.2.10.1.1): its kind, whether the user is in (false: Windows did not let them
+     * in, and shows why; null: neither yet), and Windows' number for the session (null: it says none, or not whole).
+     */
+    private static function sessionInfo(Reader $r): array
+    {
+        [$kind, $in, $session] = [$r->u32(), true, null];
+        if ($kind === 0 && $r->left() >= 576) {        // the domain and the name, in fields of 56 and 516 bytes, before it
+            $r->skip(572);
+            $session = $r->u32();
+        } elseif ($kind === 1 && $r->left() >= 10) {   // a version and a size
+            $r->skip(6);
+            $session = $r->u32();
+        } elseif ($kind === 3 && $r->left() >= 6) {    // the automatic reconnection cookie (the user is in), a sign-in's error
+            $r->skip(2);
+            $has = $r->u32();
+            if ($has & 1 && $r->left() >= 4) {
+                $cookie = $r->u32();
+                $r->skip(min($cookie, $r->left()));
+            }
+            if ($has & 2 && $r->left() >= 8) {
+                $r->skip(4);
+                $in = $r->u32() === 0xFFFFFFFE ? null : false;   // (LOGON_MSG_SESSION_CONTINUE: Windows goes on with it)
+            }
+        }
+        return [$kind, $in, $session];
     }
 
     private function fastPath(string $pdu): void
@@ -1294,16 +1354,27 @@ final class Client
         // whole events of the kinds the page sends, as many as it says (a guest given control sends them too): others dropped
         // (before, an unknown code ended the session with Standard RDP Security, and went to the server as it was with TLS)
         for ($o = 0, $n = 0, $len = strlen($events); $o < $len; $n++) {
-            $o += [2, 7, 7, 1, 3][ord($events[$o]) >> 5] ?? $len + 1;
+            $o += self::EVENT[ord($events[$o]) >> 5] ?? $len + 1;
         }
         if ($o !== $len || $n !== $count) {
             $this->trace?->once('input_bad', 'input dropped: not whole events', ['events' => $count, 'bytes' => $len]);
             return;
         }
         // a typed character's pause, a reactivation (Deactivate All; a key release dropped there left the key down), or the user's
-        // desktop not back yet (holdInput): wait in order, as what is still waiting then
-        if ($this->inputAt > 0 || !$this->active || $this->holdUntil > 0) {
-            $this->inputQueue[] = [$events, $count, $gapMs];
+        // desktop not back yet (holdInput, keptComes): wait in order, as what is still waiting then
+        $held = $this->holdUntil > 0 || ($this->kept !== null && $this->kept['all'] === null);
+        if ($this->inputAt > 0 || !$this->active || $held) {
+            if ($held && !$this->guestIn) {
+                $this->hold($events, $gapMs);
+            } else {
+                $this->inputQueue[] = [$events, $count, $gapMs];
+            }
+            if (count($this->inputQueue) > self::HELD_MAX) {
+                $this->holdUntil = min($this->holdUntil, 1.0);   // (that wait is over, as at its last moment: nothing left out)
+                if ($this->kept !== null) {
+                    $this->kept['wait'] = 0.0;
+                }
+            }
             $this->sendInput();
             return;
         }
@@ -1325,6 +1396,175 @@ final class Client
         if ($gapMs > 0) {
             $this->inputAt = microtime(true) + $gapMs / 1000;
         }
+    }
+
+    /**
+     * Keeps input until the user's desktop is back: the keys as they came, which Windows takes all together; each thing the
+     * mouse did on its own, with HELD_GAP after it (none behind a thousand waiting).
+     */
+    private function hold(string $events, int $gapMs): void
+    {
+        $gap = count($this->inputQueue) < 1000 ? self::HELD_GAP : 0;
+        $keys = ['', 0, $gapMs];
+        foreach (self::events($events) as $ev) {
+            $kind = ord($ev[0]) >> 5;
+            if ($kind !== 1 && $kind !== 2) {
+                if ($this->heldClick && $kind !== 3 && !(ord($ev[0]) & 1)) {   // (pressed: what lets go of one does not wait)
+                    if ($keys[1] > 0 && $this->heldFocuses < self::HELD_FOCUSES) {
+                        $this->inputQueue[] = $keys;
+                        $keys = ['', 0, $gapMs];
+                    }
+                    $this->heldFocus();
+                }
+                $keys = [$keys[0] . $ev, $keys[1] + 1, $gapMs];
+                continue;
+            }
+            if ($keys[1] > 0) {
+                $this->inputQueue[] = $keys;
+                $keys = ['', 0, $gapMs];
+            }
+            if (self::isMove([$ev, 1])) {
+                $this->holdMove($ev, $gap);
+                continue;
+            }
+            $button = self::button($ev);
+            $this->heldDown  = $button > 0 ? $this->heldDown | $button : $this->heldDown & ~-$button;
+            $this->heldClick = $button !== 0 ? $button < 0 : $this->heldClick;
+            if ($button === 0 && count($this->inputQueue) > ($this->kept['all'] ?? 0) && ($sum = self::turned(end($this->inputQueue), $ev)) !== null) {
+                array_pop($this->inputQueue);
+                $ev = $sum;
+            }
+            $this->inputQueue[] = [$ev, 1, $gap];
+        }
+        if ($keys[1] > 0) {
+            $this->inputQueue[] = $keys;
+        }
+    }
+
+    /** ... the first key pressed, or a text, behind a click: a longer pause before it (see HELD_FOCUS). */
+    private function heldFocus(): void
+    {
+        if ($this->heldClick && $this->inputQueue && $this->heldFocuses++ < self::HELD_FOCUSES) {
+            $this->inputQueue[array_key_last($this->inputQueue)][2] = self::HELD_FOCUS;
+        }
+        $this->heldClick = false;
+    }
+
+    /**
+     * ... a move: of a mouse that only moves, its last place; with a button down, the line it draws, in HELD_LINE points at
+     * most: past them, the one without which the line changes the least goes (its triangle with the two beside it).
+     */
+    private function holdMove(string $ev, int $gap): void
+    {
+        for ($n = 0, $all = count($this->inputQueue); $n < self::HELD_LINE && $n < $all && self::isMove($this->inputQueue[$all - 1 - $n]); $n++);
+        if ($this->heldDown === 0) {
+            if ($n > 0) {
+                array_pop($this->inputQueue);
+            }
+            $gap = 0;
+        } elseif ($n === self::HELD_LINE) {
+            $at = array_map(static fn (array $e): array => unpack('vx/vy', $e[0], 3), [...array_slice($this->inputQueue, -$n), [$ev]]);
+            for ($i = 1, $least = INF, $out = 1; $i < $n; $i++) {
+                [$a, $b, $c] = [$at[$i - 1], $at[$i], $at[$i + 1]];
+                $area = abs(($b['x'] - $a['x']) * ($c['y'] - $a['y']) - ($c['x'] - $a['x']) * ($b['y'] - $a['y']));
+                if ($area < $least) {
+                    [$least, $out] = [$area, $i];
+                }
+            }
+            array_splice($this->inputQueue, $all - $n + $out, 1);
+        }
+        $this->inputQueue[] = [$ev, 1, $gap];
+    }
+
+    /** Two turns of the wheel in a row, the same way at the same place, as one, when one event can say it (255 at most); else null. */
+    private static function turned(array $entry, string $ev): ?string
+    {
+        if ($entry[1] !== 1 || strlen($entry[0]) !== 7 || $entry[0][0] !== $ev[0] || substr($entry[0], 3) !== substr($ev, 3)) {
+            return null;
+        }
+        [$a, $b] = [unpack('v', $entry[0], 1)[1], unpack('v', $ev, 1)[1]];
+        $sum = ($a & 0xFF) + ($b & 0xFF);
+        if ($a & 0x100) {                              // (nine bits with their sign: down, or left)
+            $sum = 512 - ($a & 0x1FF) - ($b & 0x1FF) + 512;
+        }
+        return ($a & 0x0600) !== 0 && ($a & 0xFF00) === ($b & 0xFF00) && $sum <= 255
+            ? $ev[0] . pack('v', ($a & 0xFE00) | ($a & 0x100 ? 512 - $sum : $sum)) . substr($ev, 3) : null;
+    }
+
+    /** The button of the mouse an event presses (a bit of its own), or lets go of (that, negative); 0: none (a move, the wheel). */
+    private static function button(string $ev): int
+    {
+        $flags = unpack('v', $ev, 1)[1];
+        $bit   = ord($ev[0]) >> 5 === 2 ? $flags & 3 : ($flags >> 10) & 0x1C;
+        return $flags & 0x8000 ? $bit : -$bit;
+    }
+
+    /** Whole input events (see input), one by one. */
+    private static function events(string $events): array
+    {
+        for ($o = 0, $all = [], $len = strlen($events); $o < $len; $o += $size) {
+            $size  = self::EVENT[ord($events[$o]) >> 5];
+            $all[] = substr($events, $o, $size);
+        }
+        return $all;
+    }
+
+    /** Of something that waits, what lets go of a key or a button, and the locks' state: left out, one would stay pressed. */
+    private static function lettingGo(array $entry): array
+    {
+        $ups = array_filter(self::events($entry[0]), static fn (string $e): bool => match (ord($e[0]) >> 5) {
+            0       => (bool)(ord($e[0]) & 1),
+            1, 2    => self::button($e) < 0,
+            default => ord($e[0]) >> 5 === 3,
+        });
+        return [implode('', $ups), count($ups), 0];
+    }
+
+    /**
+     * The page connected again for a decoder that failed, and its user, who saw no cut, went on typing and clicking: what it
+     * kept comes first, until keptAll(). It was made for the computer and the Windows session $of says ('cert' and 'name':
+     * see nameMark; 'session': its number, if the server said it), and goes there only, once Windows says the user is in, 'left' ms from now at most.
+     * In another one, not let in or nothing said by then, only what lets go of a key or a button goes. $says: that server
+     * said it when the user came in before; one that never does has it at once, as without this.
+     */
+    public function keptComes(array $of, bool $says): void
+    {
+        [$session, $left] = [$of['session'] ?? null, $of['left'] ?? 0];
+        $this->kept = ['cert' => $of['cert'] ?? null, 'name' => $of['name'] ?? null, 'session' => is_int($session) ? $session : null, 'says' => $says, 'goes' => null,
+            'until' => microtime(true) + max(0, min(30000, is_int($left) ? $left : 0)) / 1000, 'all' => null, 'wait' => null];
+    }
+
+    /** All that the page kept is here (its message 23, waited for 10 s at most): what comes from now on is for the desktop there is. */
+    public function keptAll(): void
+    {
+        if ($this->kept !== null && $this->kept['all'] === null) {
+            $this->kept['all'] = count($this->inputQueue);
+            $this->sendInput();
+        }
+    }
+
+    /** The wait is over: what the page kept goes, or only what lets go (see keptComes). */
+    private function letKept(): void
+    {
+        ['cert' => $cert, 'name' => $name, 'says' => $says, 'goes' => $goes, 'until' => $until, 'all' => $all] = $this->kept;
+        $this->kept = null;
+        $other = $cert !== $this->certFingerprint || ($name !== null && $this->computer !== '' && $name !== $this->nameMark());
+        if ($other || !($goes ?? (!$says && microtime(true) <= $until))) {
+            $kept = array_map(self::lettingGo(...), array_splice($this->inputQueue, 0, $all ?? count($this->inputQueue)));
+            array_unshift($this->inputQueue, ...array_filter($kept, static fn (array $e): bool => $e[1] > 0));
+        }
+    }
+
+    /** The computer's own name, for its owner's page to tell it by (several may have one certificate) without saying it; null: not known. */
+    public function nameMark(): ?string
+    {
+        return $this->computer !== '' ? substr(hash_hmac('sha256', 'computer ' . $this->computer, Crypto::appKey()), 0, 32) : null;
+    }
+
+    /** Whether what waits is one move of the mouse, and nothing else. */
+    private static function isMove(array $entry): bool
+    {
+        return $entry[1] === 1 && str_starts_with($entry[0], "\x20\x00\x08");
     }
 
     /**
@@ -1353,10 +1593,17 @@ final class Client
     public function sendInput(): ?float
     {
         while ($this->inputQueue) {
-            if (!$this->active || $this->holdUntil > microtime(true)) {
+            $now = microtime(true);
+            if (!$this->active || $this->holdUntil > $now || ($this->kept !== null && $this->kept['all'] === null && $now < ($this->kept['wait'] ??= $now + 10))) {
                 return 0.05;                          // Deactivate All: it goes out after the next Demand Active
             }
             $this->holdUntil = 0.0;
+            if ($this->kept !== null) {
+                $this->letKept();
+                if (!$this->inputQueue) {
+                    break;
+                }
+            }
             if ($this->drawnBefore !== null && $this->drawn > $this->drawnBefore) {
                 $this->inputAt = 0.0;                 // the application has drawn the paste
             }
@@ -1391,6 +1638,7 @@ final class Client
      */
     public function pasteText(string $utf8, bool $paste = true): void
     {
+        $this->guestIn || $this->heldFocus();
         array_push($this->inputQueue, ...($paste ? [['', 0, 0, $utf8]] : self::unicodeText($utf8)));
         $this->sendInput();
     }

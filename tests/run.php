@@ -196,6 +196,7 @@ $sealed = $n->seal($u16('Plaintext'));
 check('NTLMv2 seal data', bin2hex(substr($sealed, 16)), '54e50165bf1936dc996020c1811b0f06fb5f');
 check('NTLMv2 seal signature', bin2hex(substr($sealed, 0, 16)), '010000007fb38ec5c55d497600000000');
 check('NTLM server version from the challenge', $n->serverVersion, [6, 1, 7600]);
+check('NTLM computer name from the challenge', $n->computer, MuDesk\Text::toUtf16('Server'));
 // a challenge without a timestamp (the test vectors': no MIC): the target name and the channel bindings still sent in the
 // answer's AV pairs (before, only with a timestamp); none of them without a name or bindings, as the vectors expect
 $ntPairs = static function (Ntlm $x) use ($chal): array {
@@ -6671,6 +6672,250 @@ $hiUntil->setValue($cl, microtime(true) - 1);                                   
 $cl->input("\x01\x30", 1);
 $hiSeen[] = $hiSent();
 check('input after a reconnection waits for the user to be in, in order, a few seconds at most', $hiSeen, ['', true, '', true, '0404001e0404011e0404003004040130']);
+// ... and no more kept than a page can give in that time (a hostile guest given control): then that wait is over, and all of
+// it goes, in order. Nothing is left out: a key let go that was, stayed pressed on the remote computer
+$hiUntil->setValue($cl, microtime(true) + 60);
+for ($i = 0; $i < 16384; $i++) {
+    $cl->input("\x00" . chr($i & 127), 1);
+}
+$hiSeen = [$cl->queued(), $hiSent()];
+$cl->input("[", 1);                                // (the Windows key, let go)
+$hiOut = $hiSent();
+check('input after a reconnection: over 16,384 inputs waiting, all of them sent at once, in order, none left out',
+    [...$hiSeen, $cl->queued(), strlen($hiOut), str_ends_with($hiOut, '0404007f' . '0404015b')], [16384, '', 0, 16385 * 8, true]);
+// ... what the mouse did, one by one with a pause after each (Windows gives its windows some 15 of the mouse events that arrive
+// together, and never the rest); the keys as they came, with none; the order kept; without that wait, all as it comes
+$hiEv    = static fn (int $flags, int $x, int $y = 5): string => "\x20" . pack('vvv', $flags, $x, $y);
+$hiQueue = new ReflectionProperty(Client::class, 'inputQueue');
+$hiWaits = static fn (): array => array_map(static fn (array $q): array => [bin2hex($q[0]), $q[1], $q[2]], $hiQueue->getValue($cl));
+$hiHold  = static function (float $s) use ($hiUntil, $hiQueue, $cl): void {
+    $hiQueue->setValue($cl, []);
+    $hiUntil->setValue($cl, $s === 0.0 ? 0.0 : microtime(true) + $s);
+};
+$hiAll = static function () use ($hiUntil, $cl, $hiSent): string {
+    $hiUntil->setValue($cl, microtime(true) - 1);
+    while (($wait = $cl->sendInput()) !== null) {
+        usleep((int)($wait * 1e6) + 1);
+    }
+    return $hiSent();
+};
+$hiPack = "\x00\x1d" . $hiEv(0x0800, 1) . $hiEv(0x9000, 1) . $hiEv(0x1000, 1) . "\x01\x1d\x00\x1e\x01\x1e" . $hiEv(0x0278, 1);
+$hiFocus = new ReflectionProperty(Client::class, 'heldFocuses');
+$hiFocus->setValue($cl, 5);                               // (the longer pause of a key behind a click: below)
+$hiHold(60);
+$cl->input($hiPack, 8);
+$hiSeen = [$hiWaits(), $hiSent()];
+$hiUntil->setValue($cl, microtime(true) - 1);
+$hiWait = [$cl->sendInput(), $hiSent()];
+$cl->input("\x00\x30", 1);                                 // (typed while they go: behind them)
+array_push($hiSeen, $hiWait[0] > 0 && $hiWait[0] <= 0.02, $hiWait[1], $hiAll());
+$hiHold(0);
+$cl->input($hiPack, 8);
+array_push($hiSeen, $hiSent(), $cl->queued());
+$hiHex = static fn (int $flags, int $x): string => bin2hex($hiEv($flags, $x));
+check('input after a reconnection: what the mouse did at a pace Windows takes, the keys with none, all in order', $hiSeen, [
+    [['001d', 1, 0], [$hiHex(0x0800, 1), 1, 0], [$hiHex(0x9000, 1), 1, 20], [$hiHex(0x1000, 1), 1, 20], ['011d001e011e', 3, 0], [$hiHex(0x0278, 1), 1, 20]], '',
+    true, '0404001d0409' . $hiHex(0x0800, 1) . '0409' . $hiHex(0x9000, 1), '0409' . $hiHex(0x1000, 1) . '0c08011d001e011e0409' . $hiHex(0x0278, 1) . '04040030',
+    '20' . sprintf('%02x', 2 + strlen($hiPack)) . bin2hex($hiPack), 0]);
+// ... of a mouse that only moves, its last place (hundreds of moves before a click took it elsewhere); with a button down, the
+// line it draws, its corners kept, in 40 points at most, and the button let go at its end; a hostile guest's thousands of
+// presses, a thousand pauses at most, and each let go
+$hiHold(60);
+for ($i = 0; $i < 300; $i++) {
+    $cl->input($hiEv(0x0800, $i), 1);
+}
+$hiSeen = [$hiWaits()];
+$cl->input($hiEv(0xA000, 299), 1);
+$hiSeen[] = count($hiWaits());
+$cl->input($hiEv(0x9000, 0, 0), 1);
+for ($i = 1; $i <= 1800; $i++) {                         // (a zigzag of 18 strokes, 100 moves each; the other button up)
+    $cl->input($hiEv(0x0800, $i, $i % 200 <= 100 ? $i % 200 : 200 - $i % 200), 1);
+    $i === 900 && $cl->input($hiEv(0x2000, 0), 1);
+}
+$cl->input($hiEv(0x1000, 1800, 0), 1);
+$cl->input($hiEv(0x0800, 7), 1);
+$cl->input($hiEv(0x0800, 8), 1);
+$hiLine = array_slice($hiQueue->getValue($cl), 3);
+$hiAt   = array_map(static fn (array $q): string => implode(',', unpack('v2', $q[0], 3)), $hiLine);
+array_push($hiSeen, count($hiLine), array_values(array_diff(array_map(static fn (int $k): string => $k * 100 . ',' . ($k % 2) * 100, range(1, 18)), $hiAt)),
+    array_unique(array_column(array_slice($hiLine, 0, -1), 2)), array_slice($hiAt, -2), bin2hex(substr($hiLine[count($hiLine) - 2][0], 0, 3)));
+$hiHold(60);
+for ($i = 0; $i < 3000; $i++) {
+    $cl->input($hiEv($i % 2 ? 0x1000 : 0x9000, $i), 1);
+}
+$hiSeen[] = array_count_values(array_column($hiQueue->getValue($cl), 2));
+$hiHold(0);
+check('input after a reconnection: a mouse that only moves, its last place; one that draws, its line with its corners; thousands of presses, a thousand pauses at most', $hiSeen,
+    [[[$hiHex(0x0800, 299), 1, 0]], 2, 83, [], [20], ['1800,0', '8,5'], '200010', [20 => 1000, 0 => 2000]]);
+// ... a key pressed, or a text, behind a click waits longer, as its user took: that click may be what gives another window the
+// keyboard, and a busy Windows 11 took 0.4 s to (the key went to the window before, or ahead of the clicks). What lets go of
+// a key does not wait (Ctrl and a click), nor the next key, and five times at most
+$hiHold(60);
+$hiFocus->setValue($cl, 0);
+$cl->input("\x00\x1d" . $hiEv(0x9000, 1) . $hiEv(0x1000, 1) . $hiEv(0x0800, 2) . "\x01\x1d\x00\x1e\x01\x1e\x00\x30", 8);
+$hiSeen = [$hiWaits()];
+$cl->input($hiEv(0x9000, 1) . $hiEv(0x1000, 1), 2);
+$cl->pasteText('ab');
+$hiSeen[] = array_column(array_slice($hiWaits(), -3), 2);
+for ($i = 0; $i < 20; $i++) {
+    $cl->input($hiEv(0x9000, 1) . $hiEv(0x1000, 1) . "\x00\x1e\x01\x1e", 4);
+}
+$hiSeen[] = count(array_keys(array_column($hiWaits(), 2), 400));
+check('input after a reconnection: a key pressed or a text behind a click, 0.4 s after it, five times at most; what lets go of one, at once', $hiSeen,
+    [[['001d', 1, 0], [$hiHex(0x9000, 1), 1, 20], [$hiHex(0x1000, 1), 1, 20], [$hiHex(0x0800, 2), 1, 0], ['011d', 1, 400], ['001e011e0030', 3, 0]], [20, 400, 0], 5]);
+// ... and what a guest given control does there goes as it came, with no pause: a thousand of its clicks held the owner's key
+// back 40 s, and its lines were gone through point by point
+$hiHold(60);
+$cl->input($hiEv(0x9000, 1) . $hiEv(0x1000, 1), 2);
+$hiPack  = str_repeat($hiEv(0x9000, 1) . $hiEv(0x1000, 1), 60) . str_repeat($hiEv(0x0800, 3), 100);
+$hiGuest = null;
+preg_match('/^ +\$type = ord\(\$m\[0\].*?guestIn[^;]*;/ms', (string)file_get_contents(__DIR__ . '/../public/rdp.php'), $hiAt);
+foreach ([...array_fill(0, 20, "\x22" . str_repeat('g', 16) . "\x01"), "\x01"] as $m) {
+    (static function (string $m) use ($hiAt, $cl): void { $client = $cl; eval($hiAt[0] ?? ''); })($m);   // (rdp.php's own lines)
+    $cl->input(...($cl->guestIn ? [$hiPack, 220] : ["\x00\x30", 1]));
+}
+$hiSeen = $hiWaits();
+check('input after a reconnection: a guest\'s as it came, with no pause for the owner to wait', [count($hiSeen), array_sum(array_column($hiSeen, 2)), $hiSeen[2], $hiSeen[21], $hiSeen[22]],
+    [23, 40, [bin2hex($hiPack), 220, 0], [bin2hex($hiPack), 220, 0], ['0030', 1, 0]]);
+// ... the wheel: turns in a row, the same way at the same place, in as few events as hold them (5 s of a touchpad, 300 turns,
+// were 6 s of pauses before a click behind them), none of what it turned lost; another way, place or wheel, apart
+$hiHold(60);
+for ($i = 0; $i < 300; $i++) {
+    $cl->input($hiEv(0x0300 | 256 - 36, 9), 1);
+}
+$hiDown = $hiWaits();
+foreach ([[0x0278, 9], [0x0278, 9], [0x0278, 9], [0x0388, 9], [0x0478, 9], [0x0278, 8], [0x0301, 8], [0x0300, 8], [0x9000, 8], [0x1000, 8]] as [$i, $x]) {
+    $cl->input($hiEv($i, $x), 1);
+}
+$hiSeen = array_column(array_slice($hiWaits(), count($hiDown)), 0);
+$hiHold(0);
+check('input after a reconnection: the wheel, its turns in a row summed in as few events as hold them, all it turned', [count($hiDown), array_unique(array_column($hiDown, 2)),
+    array_sum(array_map(static fn (array $q): int => 256 - (unpack('v', hex2bin($q[0]), 1)[1] & 0xFF), $hiDown)), $hiSeen],
+    [43, [20], 300 * 36, [$hiHex(0x02F0, 9), $hiHex(0x0278, 9), $hiHex(0x0388, 9), $hiHex(0x0478, 9), $hiHex(0x0278, 8), $hiHex(0x0301, 8), $hiHex(0x0300, 8), $hiHex(0x9000, 8), $hiHex(0x1000, 8)]]);
+// connected again for a decoder that failed: what the page kept (its user saw no cut) goes to the computer and the Windows
+// session it was made for only, once Windows says the user is in, and in its time; to another, a sign-in screen, or late, only
+// what lets go of a key or a button. What comes after the page's message 23 was made for the desktop there is: never left out
+$kpBody = [
+    'in7' => pack('VvVV', 1, 1, 18, 7) . str_repeat("\x00", 560), 'in8' => pack('VvVV', 1, 1, 18, 8) . str_repeat("\x00", 560),
+    'plain' => pack('V', 2) . str_repeat("\x00", 576), 'cookie' => pack('VvVV', 3, 38, 1, 28) . str_repeat("\x07", 28),
+    'refused' => pack('VvVVVV', 3, 18, 2, 8, 0xC000006D, 0), 'going' => pack('VvVVVV', 3, 18, 2, 8, 0xFFFFFFFE, 7),
+];
+$kpKept = "\x00\x1e\x01\x1e" . $hiEv(0x9000, 9) . $hiEv(0x1000, 9) . "\x01\x30" . $hiEv(0x0278, 9);
+$kpUps  = "\x01\x1e" . $hiEv(0x1000, 9) . "\x01\x30";
+$kpTold = [];
+$kpKeeps = new ReflectionProperty(Client::class, 'kept');
+$kpName = static function (string $name) use ($cl): ?string {
+    $cl->computer = $name;
+    return $cl->nameMark();
+};
+$kpCase = static function (?array $of, bool $says, float $hold, string $does) use ($kpKeeps, $hiFocus, $hiEv, $tr, $mem, $hiSent, $hiUntil, $kpBody, $kpKept, &$kpTold): string {
+    $hiSent();
+    $kpTold = [];
+    $c = new Client(['width' => 800, 'height' => 600, 'bpp' => 16, 'kbd' => 0x409, 'user' => 'user'], static function (int $t, string $p) use (&$kpTold): void {
+        $kpTold[] = $t . ' ' . ($t === Client::F_STATUS ? $p : bin2hex($p));
+    });
+    [$c->t, $c->active, $c->certFingerprint, $c->computer] = [$tr, true, 'c1', 'PC1'];
+    $hiFocus->setValue($c, 5);
+    if ($hold > 0) {
+        (new ReflectionProperty(Client::class, 'holdSince'))->setValue($c, microtime(true));
+        $hiUntil->setValue($c, microtime(true) + $hold);
+    }
+    $of === null || $c->keptComes($of + ['cert' => 'c1', 'session' => 7, 'left' => 30000], $says);
+    foreach (explode(' ', $does) as $do) {
+        match ($do) {
+            'kept'  => $c->input($kpKept, 6),
+            'text'  => $c->pasteText('ab'),
+            'all'   => $c->keptAll(),
+            'live'  => $c->input("\x00\x2e", 1),
+            'wheel' => $c->input($hiEv(0x0278, 9), 1),
+            'late'  => [$kpKeeps->setValue($c, ['wait' => 0.0] + $kpKeeps->getValue($c)), $c->sendInput()],
+            'send'  => $c->sendInput(),
+            'over'  => $hiUntil->setValue($c, min($hiUntil->getValue($c), microtime(true) - 1)),
+            default => (new ReflectionMethod(Client::class, 'dataPdu'))->invoke($c, new MuDesk\Rdp\Reader(str_repeat("\x00", 8) . "\x26\x00\x00\x00" . $kpBody[$do])),
+        };
+    }
+    for ($end = microtime(true) + 5; ($wait = $c->sendInput()) !== null && microtime(true) < $end;) {
+        usleep((int)($wait * 1e6) + 1);
+    }
+    for ($b = hex2bin($hiSent()), $p = 0, $sent = ''; $p < strlen($b); $p += $n) {   // (its events, out of their PDUs)
+        $n     = ord($b[$p + 1]);
+        $sent .= substr($b, $p + 2, $n - 2);
+    }
+    return strtr(bin2hex($sent), [bin2hex($kpKept) => 'kept ', bin2hex("\x00\x2e") => 'live ', bin2hex($GLOBALS['kpUps']) => 'let go ', bin2hex($hiEv(0x0278, 9)) => 'wheel ']);
+};
+$kpSeen = [];
+foreach ([
+    'the same session'                      => [[], true, 8, 'kept all live in7 cookie over live'],
+    'its number not known before'           => [['session' => null], true, 8, 'kept all live in8 over'],
+    'nor said now'                          => [[], true, 8, 'kept all live plain over'],
+    'nor said now, only its cookie'         => [[], true, 8, 'kept all live cookie over'],
+    'Windows still at it, then in'          => [[], true, 8, 'kept all live going in7 over'],
+    'a server that never says it'           => [['session' => null], false, 0, 'kept all live'],
+    'a slow page, the user in before'       => [[], true, 8, 'in7 over kept all live'],
+    'another session'                       => [[], true, 8, 'kept all live in8 cookie over live'],
+    'another session, a slow page'          => [[], true, 8, 'in8 over kept all live'],
+    'another session, text kept'            => [[], true, 8, 'kept text all live in8 over'],
+    'another session, said behind another'  => [[], true, 8, 'kept all live cookie in8 over'],
+    'another session, the wheel after it'   => [[], true, 8, 'kept all wheel live in8 over'],
+    'the same one, the wheel after it'      => [[], true, 8, 'kept all wheel live in7 over'],
+    'the sign-in refused'                   => [[], true, 8, 'kept all live refused over'],
+    'nothing said in its time'              => [[], true, 8, 'kept all live over'],
+    'the password typed by hand'            => [[], true, 0, 'kept all live live'],
+    'another computer'                      => [['cert' => 'c2'], true, 8, 'kept all live in7 over'],
+    'another one, the same certificate'     => [['name' => $kpName('PC2')], true, 8, 'kept all live in7 over'],
+    'the same one, by its name too'         => [['name' => $kpName('PC1')], true, 8, 'kept all live in7 over'],
+    'another computer that never says it'   => [['cert' => 'c2'], false, 0, 'kept all live'],
+    'past its 30 s'                         => [['left' => 0], true, 8, 'kept all live in7 over'],
+    'past them, never said'                 => [['left' => 0], false, 0, 'kept all live'],
+    'its values made up'                    => [['left' => '9e9', 'session' => ['x'], 'cert' => ['c1']], true, 8, 'kept all live in7 over'],
+    'the end told again, later'             => [[], true, 8, 'kept all live all all in8 over live all live'],
+    'the end told before it'                => [[], true, 8, 'all kept in8 over live'],
+    'the end never told'                    => [[], true, 8, 'kept in8 over late live'],
+    'half of it once Windows said it'       => [[], true, 8, 'kept in8 over send kept all live'],
+    'an ordinary connection'                => [null, true, 0, 'all live all live'],
+    'connected after a cut of the hosting'  => [null, true, 8, 'kept live all in8 over live'],
+] as $i => $case) {
+    $kpSeen[$i] = trim($kpCase(...$case));
+}
+check('input kept for a decoder that failed: to the computer and the session it was made for, in time; else only what lets go, and all that comes after it', $kpSeen, [
+    'the same session' => 'kept live live', 'its number not known before' => 'kept live', 'nor said now' => 'kept live', 'nor said now, only its cookie' => 'kept live',
+    'Windows still at it, then in' => 'kept live', 'a server that never says it' => 'kept live', 'a slow page, the user in before' => 'kept live',
+    'another session' => 'let go live live', 'another session, a slow page' => 'let go live', 'another session, text kept' => 'let go live', 'another session, said behind another' => 'let go live', 'another session, the wheel after it' => 'let go wheel live',
+    'the same one, the wheel after it' => 'kept wheel live', 'the sign-in refused' => 'let go live',
+    'nothing said in its time' => 'let go live', 'the password typed by hand' => 'let go live live', 'another computer' => 'let go live', 'another one, the same certificate' => 'let go live', 'the same one, by its name too' => 'kept live', 'another computer that never says it' => 'let go live',
+    'past its 30 s' => 'let go live', 'past them, never said' => 'let go live', 'its values made up' => 'let go live', 'the end told again, later' => 'let go live live live',
+    'the end told before it' => 'kept live', 'the end never told' => 'let go live', 'half of it once Windows said it' => 'let go let go live', 'an ordinary connection' => 'live live', 'connected after a cut of the hosting' => 'kept live live']);
+// (the session's number: to its owner's page only)
+$kpSeen = [];
+foreach (['in7 cookie', 'refused', 'plain'] as $i) {
+    $kpCase(null, true, 0, $i);
+    $kpSeen[] = $kpTold;
+}
+check("Windows' number for the session: said to its owner's page, not to guests nor in recordings; the end of what was kept, from the owner in its turn only", [
+    $kpSeen, isset(MuDesk\Sessions::GUEST_FRAMES[Client::F_SESSION]), (new ReflectionClassConstant(MuDesk\Recording::class, 'TYPES'))->getValue()[Client::F_SESSION] ?? null,
+    in_array(23, MuDesk\Sessions::GUEST_TYPES, true), MuDesk\Sessions::browserOk(pack('V', MuDesk\Sessions::OUT_OF_BAND) . "\x17"), MuDesk\Sessions::browserOk(pack('V', MuDesk\Sessions::GUEST_INPUT) . "\x17"), MuDesk\Sessions::browserOk(pack('V', 5) . "\x17")],
+    [[['18 07000000', '3 {"logon":true}', '3 {"logon":true}'], ['3 {"logon":true}'], ['3 {"logon":true}']], false, null, false, false, false, true]);
+// (what the server says of it cut short at any byte, or with a length that is none: no number, no notice, the session goes on)
+$kpInfo = static fn (string $b): array => (new ReflectionMethod(Client::class, 'sessionInfo'))->invoke(null, new MuDesk\Rdp\Reader($b));
+$kpSeen = [$kpInfo(pack('V', 0) . str_repeat("\x01", 572) . pack('V', 9)), $kpInfo(pack('VvVVV', 3, 38, 3, 0xFFFFFFFF, 8)), $kpInfo(pack('VvVVx28VVV', 3, 38, 3, 28, 8, 0, 0)), $kpInfo(pack('VvV', 3, 0, 0xFFFFFFFF))];
+$kpBad  = [];
+set_error_handler(static function (int $no, string $m) use (&$kpBad): bool {
+    $kpBad[$m] = true;
+    return true;
+});
+foreach ([...$kpBody, pack('V', 0) . str_repeat("\x01", 576)] as $i => $b) {
+    for ($n = 4; $n < min(strlen($b), 620); $n++) {
+        try {
+            [$kind, , $id] = $kpInfo(substr($b, 0, $n));
+            $id === null || ($kind === 1 && $n >= 14) || $kpBad["a number out of $i cut at $n"] = true;
+        } catch (Throwable $e) {
+            $kpBad[get_class($e) . " $i"] = true;
+        }
+    }
+}
+restore_error_handler();
+check("Windows' number for the session: each kind of message read to its length, cut short or made up", [$kpSeen, array_keys($kpBad)], [[[0, true, 9], [3, true, null], [3, false, null], [3, true, null]], []]);
+unset($hiFocus, $hiGuest, $kpName, $hiOut, $hiQueue, $hiPack, $hiLine, $hiAt, $hiDown, $kpBody, $kpKept, $kpUps, $kpTold, $kpCase, $kpSeen, $kpInfo, $kpBad);
 
 // text that cannot be pasted is typed at 100 ms per character with all input waiting behind it: limited (1 MB took hours and
 // exhausted the memory)

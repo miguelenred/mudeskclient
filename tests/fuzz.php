@@ -205,7 +205,7 @@ function dataPdu(?Closure $packets): string
             0x02    => pack('v', pick([0, 0, 1, 2, 3, rnd(8)])) . pack('vvv', 0, rnd(5), 0) . bytes(rnd(48)),
             0x1B    => pack('vv', pick([1, 3, 6, 7, 8, 9, rnd(16)]), 0) . (chance(50) ? pack('V', pick([0, 0x7F00])) : bytes(rnd(64))),
             0x2F    => pack('V', pick([0, 1, 0x1C, rnd(0x10000)])),
-            0x26    => pack('V', rnd(5)) . bytes(rnd(32)),
+            0x26    => pack('V', rnd(5)) . (chance(50) ? bytes(rnd(32)) : pack('vVV', rnd(65536), pick([1, 2, 3, rnd(65536)]), pick([0, 8, 28, 0xFFFFFFFF, rnd(700)])) . bytes(rnd(700))),
             default => bytes(rnd(24)),
         };
     }
@@ -571,6 +571,7 @@ function client(array $o): Client
     $t    = (new ReflectionClass(Transport::class))->newInstanceWithoutConstructor();
     $t->sock = fopen('php://memory', 'w+b');
     $c->t = $t;
+    chance(30) && $c->keptComes(['cert' => pick(['', 'x']), 'name' => pick([null, 'x']), 'session' => pick([null, 0, rnd(5)]), 'left' => rnd(40000)], chance(50));
     prop($c, 'channelIds', array_column(CHANNELS, 2, 0));
     prop($c, 'channelOpts', array_column(CHANNELS, 1, 0));
     if ($o['bulk'] ?? false) {

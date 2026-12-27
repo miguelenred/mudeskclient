@@ -31,6 +31,8 @@ final class Ntlm
     public string $sessionBaseKey = '';
     /** Server's Windows version from the challenge ([major, minor, build]), when the server sends it */
     public ?array $serverVersion = null;
+    /** The server's own (NetBIOS) name from the challenge, as it came; '' when it says none */
+    public string $computer = '';
     public string $exportedKey = '';
 
     /** MD5 of the channel bindings (RFC 5929 tls-server-end-point) when NTLM goes over TLS to an HTTP server; '' for none */
@@ -94,6 +96,9 @@ final class Ntlm
         $timestamp = null;
         $named     = match ($this->domain) { '.' => 1, null => 2, default => 0 };     // its NetBIOS name, or its domain's
         foreach ($pairs as [$id, $v]) {
+            if ($id === 1) {
+                $this->computer = $v;
+            }
             if ($id === 7) {
                 $timestamp = $v;
             } elseif ($id === $named) {

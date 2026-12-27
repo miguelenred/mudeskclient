@@ -707,7 +707,8 @@ $gwOpen = $gw === null ? null : static function (string $target, int $port) use 
 };
 $redirect = null;                             // a connection broker's redirection being followed: [info, host, ip, the others, TLS scope, addresses tried]
 $turn  = 0;                                   // the times it was connected again in this same session (see $anew)
-$build = static function () use (&$turn, &$client, &$dvc, &$rail, &$clip, &$snd, &$drive, &$size, &$redirect, &$localDir, &$watched, &$sharing, $sess, $tr, $conn, $ip, $gw, $gwOpen, $login, $domain, $password, $perf, $app, $in, $emit, $sid, $user, $scale): void {
+$kept  = isset($in['replaces']) && is_array($in['kept'] ?? null) ? $in['kept'] : null;   // (see Client::keptComes)
+$build = static function () use (&$turn, &$kept, &$client, &$dvc, &$rail, &$clip, &$snd, &$drive, &$size, &$redirect, &$localDir, &$watched, &$sharing, $sess, $tr, $conn, $ip, $gw, $gwOpen, $login, $domain, $password, $perf, $app, $in, $emit, $sid, $user, $scale): void {
     [$w, $h, $mons] = $size;
     $has      = static fn(string $k): bool => in_array($k, $sharing, true);
     $devices  = $has('server_folder') || $has('local_folder') || $has('printer');
@@ -746,6 +747,9 @@ $build = static function () use (&$turn, &$client, &$dvc, &$rail, &$clip, &$snd,
     // the same page connected again after a cut, to a computer that said when the user was in (the page saw it), with the
     // password (without one, it is typed on Windows' own screen)
     $client->holdInput = isset($in['replaces']) && !empty($in['logon']) && !$password->isEmpty() ? 8.0 : 0.0;
+    if ($kept !== null) {                          // (what the page kept while it connected again comes first)
+        $client->keptComes($kept, !empty($in['logon']));
+    }
     // the camera with the microphone (one option), if the browser has one; its name in Windows in the language of the page;
     // H.264 when the browser encodes it (about a tenth of the bytes of JPEG)
     $dvc = new Drdynvc($client, !empty($in['avc']), $has('mic'), $conn['touch'],
@@ -1073,7 +1077,8 @@ try {
         $k = max(1, ($client?->scale() ?? 100) / 100);
         return (int)ceil($size[0] * $size[1] * $k * $k);
     };
-    $status(['connected' => true, 'cert' => $client->certFingerprint, 'scale' => $client->scale(), 'area' => $area()]
+    $kept = null;                              // (once: not in the connections made again in this session)
+    $status(['connected' => true, 'cert' => $client->certFingerprint, 'name' => $client->nameMark(), 'scale' => $client->scale(), 'area' => $area()]
         + ($cutAt !== null ? ['renew_in' => max(0, (int)round($cutAt - (microtime(true) - (float)($_SERVER['REQUEST_TIME_FLOAT'] ?? microtime(true)))))] : []));
 
     // a recording started in the session (an administrator from the active sessions, or its user when allowed: see
@@ -1182,6 +1187,7 @@ try {
         $pointer = null;
         foreach ([...array_splice($held, 0), ...$sess->read($r)] as $m) {   // (those kept during a consent first)
             $type = ord($m[0] ?? "\0");
+            $client->guestIn = $type === 0x22;
             if ($type >= 0x20) {                    // not from the owner's page (see Sessions::read)
                 if ($type === 0x22 && in_array(ord($m[17] ?? "\0"), Sessions::GUEST_TYPES, true)) {
                     $controlAt[substr($m, 1, 16)] = time();   // (its control used now)
@@ -1273,6 +1279,8 @@ try {
                     $dvc->again($size[2]);
                 }
                 $client->refresh();
+            } elseif ($type === 23) {               // (all that the page kept while it connected again is before this)
+                $client->keptAll();
             } elseif ($type === 10 && strlen($m) >= 9) {
                 $dvc->gfxAck(substr($m, 1, 9));
             } elseif ($type === 16 && strlen($m) <= 62) {   // multitouch: a frame of the fingers on the screen (Rdpei)

@@ -79,7 +79,7 @@ final class CredSsp
                                         bool $delegate = true, bool $kerberos = true): ?array
     {
         $password = Secret::from($password);
-        self::$kerberos = false;
+        [self::$kerberos, self::$computer] = [false, ''];
         // Kerberos first (as Windows' Negotiate), when this server can get a ticket for TERMSRV/<host>; else NTLM. The
         // server refusing the ticket throws 'kerberos': the caller connects again and signs in with NTLM ($kerberos false)
         if ($kerberos && $domain !== null && ($krb = Kerberos::forService($user, $domain, $password, 'TERMSRV', $host)) !== null) {
@@ -94,6 +94,7 @@ final class CredSsp
         $version = self::version($f);
         self::refuseUnpatched($version);
         self::bindKey($t, $version, $ntlm->authenticate(self::token($f)), $pubKey, $ntlm->seal(...), $ntlm->unseal(...));
+        self::$computer = $ntlm->computer;
         if (!$delegate) {
             return $ntlm->serverVersion;
         }
@@ -157,6 +158,8 @@ final class CredSsp
 
     /** Whether the last authenticate() signed in with Kerberos (it gives no Windows version, as NTLM's challenge does). */
     public static bool $kerberos = false;
+    /** The name the computer of the last authenticate() gives itself in NTLM's challenge; '' with Kerberos. */
+    public static string $computer = '';
 
     /**
      * CredSSP with Kerberos (MS-CSSP 3.1.5): the SPNEGO token with the AP-REP, the server's AP-REP (and mechListMIC) checked,

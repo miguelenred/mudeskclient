@@ -3847,13 +3847,30 @@ const cutWatch = (s) => {
     for (let i = 0; i < 3; i++) { s.key('KeyR', false); await advance(30); }
     c.fire('pointerdown', mouse(0, 1)); await advance(0);
   });
+  c.fire('pointerup', mouse(0, 0)); s.key('KeyR', true); await advance(0);
+  // ... nor a button pressed and let go again since, its release still waiting to go (four requests on their way)
+  const between = await from(async () => {
+    c.fire('pointerdown', mouse(0, 1)); await advance(0); answer = () => 'hold';
+    c.fire('pointerup', mouse(0, 0)); await advance(0); answer = () => 204; tap(k, 'KeyR'); await advance(700); answer = () => 'hold';
+    tap(k, 'KeyA'); await advance(0); tap(k, 'KeyB'); await advance(0);
+    c.fire('pointerdown', mouse(0, 1)); await advance(0); c.fire('pointerup', mouse(0, 0)); await advance(0);
+    pend.shift()(); await advance(0);
+  });
+  // ... nor a key pressed again behind more events than a request takes (255): in the next one, not in that same
+  const far = await from(async () => {
+    s.key('KeyR', false); await advance(0); answer = (m) => (/^01ff0113/.test(m) ? 403 : 204);
+    s.key('KeyR', true); for (let i = 0; i < 260; i++) c.fire('wheel', { deltaX: 0, deltaY: 100, deltaMode: 0, clientX: 9, clientY: 9 });
+    s.key('KeyR', false); await advance(0);
+  });
+  s.key('KeyR', true); await advance(0);
   s.stop(); clock.restore(); globalThis.fetch = fetch0;
   const tapR = '010200130113', win = '0101025b', kept = again.split(' 0102001e011e ')[1];   // (what went after the A)
   check('a key or a button let go in a request that comes too late, or never, let go again; not one in time, only slow, pressed again since or in that request',
     late === [win, winUp, tapR, winUp].join(' ') && inTime === [win, winUp, tapR].join(' ') && slow === [win, winUp].join(' ') && since === [win, winUp, tapR, win].join(' ')
       && refused === [win, ...Array(6).fill(winUp)].join(' ') && gone === [win, winUp].join(' ') && whole === tapR && /^\S+90\S{8}( \S*200010\S{8}){6}$/.test(button)
-      && /^(01010013 ){3}\S*200090\S{8}$/.test(kept),
-    JSON.stringify({ late, inTime, slow, since, refused, gone, whole, button, again }));
+      && /^(01010013 ){3}\S*200090\S{8}$/.test(kept) && (between.match(/2000[19]0/g) || []).join() === '200090,200010,200090,200010'
+      && /0013( 0100)?$/.test(far) && !far.includes('01010113'),
+    JSON.stringify({ late, inTime, slow, since, refused, gone, whole, button, again, between, far: far.slice(-60) }));
 }
 
 // ------------------------------------------------------------ keys and buttons held, a paste, the end of a session

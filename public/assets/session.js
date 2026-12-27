@@ -313,7 +313,7 @@ export class RdpSession {
     // autoShift, cmd: a new connection's computer has no key held, so a Shift still held is pressed there again by the next
     // key's own state, see #syncShift: kept, Shift+Arrow went as Arrow)
     Object.assign(this, { sid: null, token: null, viaWs: false, seq: 0, inflight: 0, gen: (this.gen || 0) + 1, outbox: [], events: [], move: null, ack: null, ackOwed: false,
-      pressed: new Set(), arrived: -1, locks: -1, inView: true, disp: false, ended: null, again: 0, down: new Set(), autoShift: false, cmd: null, bcache: new Map(), gcache: new Map(),
+      pressed: new Map(), packs: 0, arrived: -1, locks: -1, inView: true, disp: false, ended: null, again: 0, down: new Set(), autoShift: false, cmd: null, bcache: new Map(), gcache: new Map(),
       lane: newLane(), lateSize: null });
     if (this.rail) {                                     // the server sends its windows again
       clearTimeout(this.rail.closing);
@@ -1779,7 +1779,7 @@ export class RdpSession {
       new DataView(body.buffer).setUint32(0, this.seq++, true);
       body.set(payload, 4);
       this.inflight++;
-      this.#send(body, gen, 0, payload.again || 0);
+      this.#send(body, gen, 0, payload);
     }
   }
 
@@ -1790,10 +1790,10 @@ export class RdpSession {
    * released in it stayed pressed on the remote computer. Lost on the way (no answer, a proxy's 502 or 504) it goes again
    * too, but not a guest's: the gateway takes the owner's by their number (a copy of one that got there is left out), a
    * guest's as they come (a copy would type twice). A session gone (410) or a request refused by the gateway (404): not again.
-   * What it lets go is let go again when it never got there, or so late that the gateway went on without it (#letGoAgain,
-   * again: times done already).
+   * What it lets go is let go again when it never got there, or so late that the gateway went on without it (#letGoAgain;
+   * payload: the message of #packEvents).
    */
-  #send(body, gen, tries, again, first = performance.now()) {
+  #send(body, gen, tries, payload, first = performance.now()) {
     // the WebSocket service: in order, on the session's own connection. Not the goodbye (QUIT): the page ends the worker at
     // once after it (dispose), before the worker sent it, and the gateway took the end for a network drop; over HTTP, as on
     // that path, it gets there (the gateway takes it by its number, and from a page closing too)
@@ -1816,13 +1816,13 @@ export class RdpSession {
         if ((refused || (!this.guest && (status === 0 || status === 502 || status === 504))) && tries < INPUT_RETRY.length && this.token) {
           setTimeout(() => {
             if (gen !== this.gen) return;
-            if (this.token) this.#send(body, gen, tries + 1, again, first);
+            if (this.token) this.#send(body, gen, tries + 1, payload, first);
             else this.inflight--;                        // (the session ended meanwhile)
           }, INPUT_RETRY[tries]);
           return;
         }
         const seq = new DataView(body.buffer).getUint32(0, true), lost = status === 0 || status >= 300;
-        if (body[4] === MSG.INPUT && again < INPUT_RETRY.length && (lost ? status !== 410 : seq < this.arrived && performance.now() - first > INPUT_LATE)) this.#letGoAgain(body, again);
+        if (body[4] === MSG.INPUT && (payload.again || 0) < INPUT_RETRY.length && (lost ? status !== 410 : seq < this.arrived && performance.now() - first > INPUT_LATE)) this.#letGoAgain(body, payload);
         if (!lost) this.arrived = Math.max(this.arrived, seq);
         if (status !== 0 && !refused) { const c = this.counts, d = performance.now() - t0; c.rtt = c.rtt ? c.rtt * 0.8 + d * 0.2 : d; }
         this.inflight--;
@@ -1833,30 +1833,36 @@ export class RdpSession {
   /**
    * The keys and mouse buttons let go in input request body let go again, in a message of their own: before, one lost, or that
    * got there over 0.5 s after a later one (a busy server), left them pressed on the remote computer until pressed again: the
-   * Windows key, say, and the next L locked it. Not those pressed in that same request, nor any pressed again since. One let
-   * go twice does nothing more there.
+   * Windows key, say, and the next L locked it. Not those pressed in that same request, nor any pressed again in a later one
+   * (pressed: in which, the last time), though let go since: gone before that release, it ended the new click elsewhere, as a
+   * drag. One let go twice does nothing more there.
    */
-  #letGoAgain(body, again) {
+  #letGoAgain(body, { again = 0, pack }) {
     const here = new Set(), m = [MSG.INPUT, 0];
     for (let o = 6, n; o < body.length; o += n) {
       n = ev.size(body, o);
       const p = ev.press(body, o);
       if (p < 0) continue;
       if (!(p & 1)) here.add(p >> 1);
-      else if (!here.has(p >> 1) && !this.pressed.has(p >> 1)) { m[1]++; m.push(...body.subarray(o, o + n)); }
+      else if (!here.has(p >> 1) && !(this.pressed.get(p >> 1) > pack)) { m[1]++; m.push(...body.subarray(o, o + n)); }
     }
-    if (m[1]) this.outbox.push(Object.assign(new Uint8Array(m), { again: again + 1 }));
+    if (m[1]) this.outbox.push(Object.assign(new Uint8Array(m), { again: again + 1, pack }));
   }
 
   #packEvents() {
     if (this.move) { this.events.push(this.move); this.move = null; }
     const batch = this.events.splice(0, 255);
     const size = batch.reduce((n, e) => n + e.length, 2);
-    const m = new Uint8Array(size);
+    const m = Object.assign(new Uint8Array(size), { pack: this.packs++ });
     m[0] = MSG.INPUT;
     m[1] = batch.length;
     let o = 2;
-    for (const e of batch) { m.set(e, o); o += e.length; }
+    for (const e of batch) {
+      const p = ev.press(e);
+      if (p >= 0 && !(p & 1)) this.pressed.set(p >> 1, m.pack);   // (see #letGoAgain)
+      m.set(e, o);
+      o += e.length;
+    }
     this.outbox.push(m);
   }
 
@@ -1866,8 +1872,6 @@ export class RdpSession {
     this.inputAt = Date.now();                           // (in use: not connected again before the hosting's cut now, see #planRenew)
     if (isMove) this.move = e;
     else {
-      const p = ev.press(e);
-      if (p >= 0) this.pressed[p & 1 ? 'delete' : 'add'](p >> 1);   // (see #letGoAgain)
       if (this.move) { this.events.push(this.move); this.move = null; }
       this.events.push(e);
     }

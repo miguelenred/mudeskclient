@@ -105,6 +105,42 @@ function notRun(array $src, array $ran, array $notHere): array
         array_values(array_diff($checks, array_map($of, array_keys($ran)))));
 }
 
+/**
+ * A client over TLS of port $p of 127.0.0.1 (its certificate not checked), opened again, $secs at most, only while the
+ * system has no room for its bytes: a Mac's, with those of a test's clients that take nothing. Any other failure, or no room
+ * in that time: one whose other end is closed, for what is checked with it to fail and the tests after it to run. $said: how
+ * many times it was opened again ('again'), and why it could not be ('failed'). $open: what opens it (a test's own)
+ */
+function tlsClient(int $p, array &$said, float $secs = 5.0, ?callable $open = null): mixed
+{
+    $open ??= static fn(): mixed => stream_socket_client("tls://127.0.0.1:$p", $en, $es, 5, STREAM_CLIENT_CONNECT,
+        stream_context_create(['ssl' => ['verify_peer' => false, 'verify_peer_name' => false]]));
+    for ($end = microtime(true) + $secs;; usleep(100000)) {
+        $why = [];
+        set_error_handler(static function (int $no, string $msg) use (&$why): bool {
+            $why[] = $msg;
+            return true;
+        });
+        try {
+            $s = $open();
+        } finally {
+            restore_error_handler();
+        }
+        if ($s !== false) {
+            return $s;
+        }
+        $why = implode('; ', $why);
+        if (!str_contains($why, 'No buffer space available') || microtime(true) >= $end) {
+            break;
+        }
+        $said['again'] = ($said['again'] ?? 0) + 1;
+    }
+    $said['failed'][] = $why;
+    [$s, $other]      = stream_socket_pair(PHP_OS_FAMILY === 'Windows' ? STREAM_PF_INET : STREAM_PF_UNIX, STREAM_SOCK_STREAM, STREAM_IPPROTO_IP);
+    fclose($other);
+    return $s;
+}
+
 $webServers = [];   // PHP's web servers of these tests: port => [process, its log]
 /**
  * PHP's own web server on a free port of 127.0.0.1, seen to answer there: [its process, its port]. $args: its options and its
@@ -2684,6 +2720,7 @@ $anHour = static function () use ($tmp): void {
 array_map('unlink', glob("$tmp/data/run/omitted-*") ?: []);
 $anSet([], []);
 $anFrom = count($anLog('audit_limited', []));
+$anWere = count($anLog('audit_omitted', []));          // (what the checks before left out, said by now if the hour changed since)
 $_SERVER['REMOTE_ADDR'] = '203.0.113.77';
 for ($i = 0; $i < 103; $i++) {
     MuDesk\Audit::refused('access_denied', ['reason' => 'csrf'], $i < 101 ? 'uno' : 'dos');
@@ -2699,15 +2736,15 @@ check('audit: at most 100 lines an hour about someone not signed in, of each rea
 // another's refusal), with neither its address nor its program; those beyond the bytes kept of it counted all the same
 $anKept = glob("$tmp/data/run/omitted-*") ?: [];
 MuDesk\Audit::omitted();
-$anSeen = [count($anKept), $anLog('audit_omitted', [])];
+$anSeen = [count($anKept), count($anLog('audit_omitted', [])) - $anWere];
 $anHour();
 $_SERVER['HTTP_USER_AGENT'] = 'the-next-one';
 MuDesk\Audit::refused('access_denied', ['reason' => 'csrf']);
-$anSeen[] = count($anLog('audit_omitted', []));
+$anSeen[] = count($anLog('audit_omitted', [])) - $anWere;
 MuDesk\Audit::omitted();
 unset($_SERVER['HTTP_USER_AGENT']);
 $anRow  = MuDesk\Audit::search(['event' => 'audit_omitted'])['rows'];
-$anSeen = [...$anSeen, count($anRow), array_diff_key($anRow[0] ?? [], ['t' => 0, 'hour' => 0, 'p' => 0, 'h' => 0, '_d' => 0, '_n' => 0]), strtotime($anRow[0]['hour'] ?? '') === (intdiv(time(), 3600) - 1) * 3600,
+$anSeen = [...$anSeen, count($anRow) - $anWere, array_diff_key($anRow[0] ?? [], ['t' => 0, 'hour' => 0, 'p' => 0, 'h' => 0, '_d' => 0, '_n' => 0]), strtotime($anRow[0]['hour'] ?? '') === (intdiv(time(), 3600) - 1) * 3600,
     glob("$tmp/data/run/omitted-*") ?: []];
 $anFile = "$tmp/data/run/omitted-" . (intdiv(time(), 3600) - 1) . '-access_denied-csrf';
 file_put_contents($anFile, str_repeat('["203.0.113.9","' . str_repeat('x', 60) . "\",1]\n", 14000) . str_repeat("\n", 500000));
@@ -2716,7 +2753,7 @@ $anBig = $anLog('audit_omitted', ['lines', 'at_least', 'from'])[0];
 file_put_contents($anFile, str_repeat("\n", 2 << 20));
 MuDesk\Audit::omitted();
 check('audit: what the limit left out said once the hour is over: how many, of what, whose, whatever they were', [...$anSeen, $anBig, $anLog('audit_omitted', ['lines', 'at_least', 'from'])[0]],
-    [1, [], 1, 1, ['ip' => '', 'user' => '', 'event' => 'audit_omitted', 'ok' => false, 'of' => 'access_denied', 'reason' => 'csrf', 'lines' => 3, 'from' => ['203.0.113.77' => 3],
+    [1, 0, 1, 1, ['ip' => '', 'user' => '', 'event' => 'audit_omitted', 'ok' => false, 'of' => 'access_denied', 'reason' => 'csrf', 'lines' => 3, 'from' => ['203.0.113.77' => 3],
         'users' => ['dos' => 2, 'uno' => 1], 'ua' => '', 'ws' => ''], true, [], ['lines' => 514000, 'from' => ['203.0.113.9' => 14000]], ['lines' => 2 << 20, 'at_least' => true]]);
 // ... what is kept of them to say it bounded too: 2 MB an hour of each event and reason
 $anFile = "$tmp/data/run/omitted-" . intdiv(time(), 3600) . '-access_denied-csrf';
@@ -13157,9 +13194,9 @@ if (here(!$wsWin, 'not on Windows: the service starts it on Linux and macOS')) {
     // fair shares (the front's memory_limit here 40M: BUFFERS 8 MB): ten tunnels whose clients take nothing, their service
     // sending until the front takes no more. Past half of BUFFERS each one is read up to its share only, so an eleventh
     // still goes both ways (with the total alone, they would fill BUFFERS, and no one would be read)
-    $hogs = [];
+    $hogs = $frRoom = [];                                      // ($frRoom: what tlsClient() says)
     for ($i = 0; $i < 10; $i++) {
-        $h = stream_socket_client("tls://127.0.0.1:$tlsPort", $en, $es, 5, STREAM_CLIENT_CONNECT, $tlsCtx());
+        $h = tlsClient($tlsPort, $frRoom);
         fwrite($h, "RDG_OUT_DATA /remoteDesktopGateway/ HTTP/1.1\r\nHost: gw.test\r\n\r\n");
         if (($hb = stream_socket_accept($fb, 5)) === false) {
             break;
@@ -13174,7 +13211,7 @@ if (here(!$wsWin, 'not on Windows: the service starts it on Linux and macOS')) {
             (int)@fwrite($hb, $fill) > 0 && $moved = microtime(true);
         }
     }
-    $cl = stream_socket_client("tls://127.0.0.1:$tlsPort", $en, $es, 5, STREAM_CLIENT_CONNECT, $tlsCtx());
+    $cl = tlsClient($tlsPort, $frRoom);
     fwrite($cl, "RDG_OUT_DATA /remoteDesktopGateway/ HTTP/1.1\r\nHost: gw.test\r\n\r\n");
     $bk = stream_socket_accept($fb, 5);
     $bk !== false && $fbRead($bk, strlen($fbHead), 3.0);
@@ -13192,7 +13229,7 @@ if (here(!$wsWin, 'not on Windows: the service starts it on Linux and macOS')) {
     // ways. Before 1.6.0 was released, nothing reached it for as long as those clients were there
     $hogs = [];
     for ($i = 0; $i < 12; $i++) {
-        $h = stream_socket_client("tls://127.0.0.1:$tlsPort", $en, $es, 5, STREAM_CLIENT_CONNECT, $tlsCtx());
+        $h = tlsClient($tlsPort, $frRoom);
         fwrite($h, "RDG_OUT_DATA /remoteDesktopGateway/ HTTP/1.1\r\nHost: gw.test\r\n\r\n");
         if (($hb = stream_socket_accept($fb, 5)) === false) {
             break;
@@ -13205,7 +13242,7 @@ if (here(!$wsWin, 'not on Windows: the service starts it on Linux and macOS')) {
         fclose($hb);
         $hogs[] = $h;
     }
-    $cl = stream_socket_client("tls://127.0.0.1:$tlsPort", $en, $es, 5, STREAM_CLIENT_CONNECT, $tlsCtx());
+    $cl = tlsClient($tlsPort, $frRoom);
     fwrite($cl, "RDG_OUT_DATA /remoteDesktopGateway/ HTTP/1.1\r\nHost: gw.test\r\n\r\n");
     $bk = stream_socket_accept($fb, 5);
     $bk !== false && $fbRead($bk, strlen($fbHead), 3.0);
@@ -13355,7 +13392,8 @@ if (here(!$wsWin, 'not on Windows: the service starts it on Linux and macOS')) {
             'drain_max' => [true, true], 'office' => [40], 'gone' => $frGone, 'sign_in' => [true, $sOk, true, true, [$fbNo('404 Not Found'), ''], [$fbNo('400 Bad Request'), '']],
             'shares' => [10, 'ping', 'pong'], 'filled' => [12, 'ping', true],
             'refused_held' => $tlsLinux ? 'ping' : 'no other loopback addresses here', 'no_service' => 'HTTP/1.1 503',
-            'ended' => true, 'slow' => true, 'stalled' => [true, true, true], 'full' => [[true, true, false], [true, true, false, false]]], $frLast . @file_get_contents("$tmp/ws-tls.log"));
+            'ended' => true, 'slow' => true, 'stalled' => [true, true, true], 'full' => [[true, true, false], [true, true, false, false]]], ($frRoom === [] ? '' : 'clients of the test: ' . note($frRoom) . '; ') . $frLast . @file_get_contents("$tmp/ws-tls.log"));
+    isset($frRoom['again']) && print("     (no room in the system for clients of this test: opened again {$frRoom['again']} times)\n");
     @unlink("$tmp/ws-tls.log");
     // websocket_listen not on this computer: the front does not start (the service would believe no address it passed)
     $tlsKeep = (string)file_get_contents("$app/config.php");
@@ -20926,6 +20964,27 @@ check('the tests that did not run told with why, one left out in silence told ap
 $nrSrc = ['if (here($a &&', "    \$b, 'no z')) {", '    if ($c) {', '    }', '    check' . "('five', 1, 1);", '}'];
 check('one that did not run for a reason of several lines told with it, whichever of them PHP says (8.1 the last one)',
     [notRun($nrSrc, [], [[1, 'no z', '']]), notRun($nrSrc, [], [[2, 'no z', '']])], [[[5, 'five', 'no z']], [[5, 'five', 'no z']]]);
+// ... and a client of theirs that the system has no room for opened again until there is, that and nothing else; the one that
+// never opens is said with why, and what follows still runs (before, a TypeError at its first use ended the tests there).
+// (Its time over only for that one, however slow this computer: the others open, or fail, long before theirs)
+$tcSeen = [];
+foreach ([['SSL: No buffer space available', 2, 30.0], ['SSL: No buffer space available', PHP_INT_MAX, 2.0], ['SSL: Connection reset by peer', 1, 30.0]] as [$tcWhy, $tcTimes, $tcSecs]) {
+    [$tcTried, $tcSaid] = [0, []];
+    $tcS = tlsClient(0, $tcSaid, $tcSecs, static function () use (&$tcTried, $tcWhy, $tcTimes): mixed {
+        if (++$tcTried > $tcTimes) {
+            return fopen('php://memory', 'r+');
+        }
+        trigger_error("stream_socket_client(): $tcWhy", E_USER_WARNING);
+        trigger_error('stream_socket_client(): Failed to enable crypto', E_USER_WARNING);
+        return false;
+    });
+    @fwrite($tcS, 'x');
+    $tcSeen[] = [$tcTimes === PHP_INT_MAX ? $tcTried > 1 : $tcTried, ($tcSaid['again'] ?? 0) === $tcTried - 1, $tcSaid['failed'] ?? null, stream_get_contents($tcS), feof($tcS)];
+    fclose($tcS);
+}
+check('the tests: a client that the system has no room for opened again, for a while; one that fails otherwise, once; what never opens said with why, the tests going on', $tcSeen,
+    [[3, true, null, '', true], [true, true, ['stream_socket_client(): SSL: No buffer space available; stream_socket_client(): Failed to enable crypto'], '', true],
+     [1, true, ['stream_socket_client(): SSL: Connection reset by peer; stream_socket_client(): Failed to enable crypto'], '', true]]);
 $left = notRun(array_slice((array)file(__FILE__), 0, __LINE__ - 1), $ran, $notHere);
 check('every check of these tests ran, or said why not', array_values(array_filter($left, static fn(array $l): bool => $l[2] === null)), []);
 $whys = [];

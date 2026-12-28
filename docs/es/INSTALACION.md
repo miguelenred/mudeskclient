@@ -215,7 +215,7 @@ Entre el servidor de MuDeskClient y cada equipo remoto puede haber varios cortaf
 | **El del router** de la oficina o de casa (si MuDeskClient está en un hosting de Internet) | Crea una regla de *reenvío de puertos* (NAT) del puerto 3389 hacia la IP del equipo. Por seguridad, permite solo la **IP del hosting** como origen; nunca dejes el puerto abierto a todo Internet |
 | **El de la red de la empresa** | Pide al responsable de la red que permita al servidor de MuDeskClient llegar al puerto RDP de los equipos |
 | **El de salida del hosting** | Algunos proveedores bloquean las conexiones salientes a otros puertos. Compruébalo con `check.php` ([apartado 3.6](#36-comprobar-que-el-hosting-llega-a-tus-equipos)) y, si falla, pide al proveedor que abra la salida a ese puerto |
-| **El del propio servidor** de MuDeskClient (red local) | Tiene que dejar **entrar** HTTPS (puerto 443) desde los ordenadores que lo usan: XAMPP lo pregunta al arrancar Apache; en Linux, `sudo ufw allow 443/tcp` |
+| **El del propio servidor** de MuDeskClient (red local) | Tiene que dejar **entrar** HTTPS (puerto 443) desde los ordenadores que lo usan: XAMPP lo pregunta al arrancar Apache; en Linux, `sudo ufw allow 443/tcp`. El servicio WebSocket no necesita otro puerto ([Puertos y cortafuegos](WEBSOCKET.md#puertos-y-cortafuegos)) |
 
 Si una conexión falla con «No se puede conectar con el equipo remoto», casi siempre es uno de estos cortafuegos, la dirección o el puerto.
 

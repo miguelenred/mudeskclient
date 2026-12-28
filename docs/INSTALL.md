@@ -215,7 +215,7 @@ There may be several firewalls between the MuDeskClient server and each remote c
 | **The router's**, at the office or at home (when MuDeskClient is on an Internet hosting) | Add a *port forwarding* (NAT) rule from port 3389 to the computer's address. For safety allow only the **hosting's IP address** as the source; never leave the port open to the whole Internet |
 | **The company network's** | Ask whoever runs the network to let the MuDeskClient server reach the RDP port of the computers |
 | **The hosting's outgoing one** | Some providers block outgoing connections to other ports. Check it with `check.php` ([section 3.6](#36-check-that-the-hosting-reaches-your-computers)) and, if it fails, ask the provider to open the way out to that port |
-| **The MuDeskClient server's own** (local network) | It must let HTTPS **in** (port 443) from the computers that use it: XAMPP asks when Apache starts; on Linux, `sudo ufw allow 443/tcp` |
+| **The MuDeskClient server's own** (local network) | It must let HTTPS **in** (port 443) from the computers that use it: XAMPP asks when Apache starts; on Linux, `sudo ufw allow 443/tcp`. The WebSocket service needs no other port ([Ports and firewall](WEBSOCKET.md#ports-and-firewall)) |
 
 When a connection fails with "Cannot reach the remote computer", it is almost always one of these firewalls, the address or the port.
 

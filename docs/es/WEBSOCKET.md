@@ -41,6 +41,58 @@ Si ya sabes qué servidor web tienes, aquí está lo suyo. En todos es lo mismo:
 
 *Probado*: una sesión en el navegador a través del servicio (todas las actualizaciones de pantalla por él, ninguna por HTTP) y, a través de la puerta de enlace, Conexión a Escritorio remoto de Windows Server 2022 (su transporte WebSocket) y de Windows 8.1 (el antiguo, como el de Windows Server 2012 R2) hasta la pantalla de inicio de sesión del equipo remoto. La puerta de enlace solo hace falta si la activas ([RD-GATEWAY](RD-GATEWAY.md)), y su ruta es la suya.
 
+## Puertos y cortafuegos
+
+**El WebSocket no necesita nada nuevo en el cortafuegos.** El navegador entra por el mismo HTTPS de la página, que ya hacía falta dejar entrar sin él. La única excepción es el puerto 8443 de la puerta de enlace para Conexión a Escritorio remoto, y solo con OpenLiteSpeed, LiteSpeed Enterprise o `gateway_tls`.
+
+| Puerto | De dónde a dónde | ¿Se abre? |
+|---|---|---|
+| TCP 443, o el de la página (8443 con `compose.yaml` y con el instalador del Mac) | Del navegador al servidor web | Sí, de entrada: igual que sin WebSocket |
+| TCP 8091 (`websocket_listen`) | Del servidor web al servicio, dentro del mismo equipo (`127.0.0.1`) | **No, nunca hacia fuera** |
+| Puertos al azar de `127.0.0.1` | Entre el servicio y sus propios procesos, dentro del mismo equipo | No |
+| TCP 443, el de la página | De Conexión a Escritorio remoto a la puerta de enlace, con Apache, Nginx, IIS o XAMPP | El mismo, ninguno más |
+| TCP 8443 (`gateway_tls`) | De Conexión a Escritorio remoto al servicio, solo con OpenLiteSpeed, LiteSpeed Enterprise o `gateway_tls`, y solo con la puerta de enlace activada | Sí, de entrada |
+| TCP 3389, o el de cada equipo | Del servidor a los equipos remotos | De salida, igual que sin WebSocket; nunca abierto a todo Internet ([manual de instalación](INSTALACION.md#7-cortafuegos-que-hay-que-dejar-pasar)) |
+
+Ni el WebSocket ni la puerta de enlace usan UDP. El servidor web y el servicio van en el mismo equipo: el servicio solo acepta la dirección del navegador y su HTTPS de un servidor web de su propio equipo, y rechaza (403) las páginas HTTPS que le pase otro, cuyas sesiones van entonces por HTTP.
+
+| Dónde está instalado MuDeskClient | ¿Hay que tocar el cortafuegos? | Qué hacer |
+|---|---|---|
+| La imagen de Docker o `compose.yaml` | Solo por el puerto que publicas | `compose.yaml` publica el 8443 (el 443 del contenedor); el 8091 se queda dentro del contenedor. Docker deja entrar por su cuenta los puertos publicados, [sin pasar por las reglas de `ufw`](https://docs.docker.com/engine/network/packet-filtering-firewalls/) |
+| El chart de Kubernetes | Solo por el puerto del servicio o del Ingress (443) | Nada por el WebSocket: el 8091 se queda dentro del pod |
+| El contenedor de Proxmox VE o `deploy/lxc/install.sh` | Solo por el 443, si hay cortafuegos | El script no cambia ningún cortafuegos. También el puerto 80, si quieres que las direcciones `http://` lleven a HTTPS |
+| Un servidor propio con Linux, o un VPS | Solo por el 443 | Las órdenes de abajo; en un VPS, también en el cortafuegos del panel de tu proveedor. Desde Internet hacia una red propia, también en su router |
+| Un servidor administrado | No | Si falta algo, lo hace tu proveedor |
+| Windows con IIS o XAMPP | Solo por el 443 | `INSTALL.cmd` no cambia el cortafuegos. XAMPP: si Windows pregunta al arrancar Apache, permítelo en **redes privadas**. IIS: mira que el cortafuegos de Windows deje entrar el puerto HTTPS del sitio |
+| Un hosting compartido | No | No hay WebSocket: todo va por HTTPS como siempre |
+| Un Mac | Solo si su firewall está activado | Añade Apache (`httpd`) en *Ajustes del Sistema → Red → Firewall → Opciones*, como dice el instalador con su ruta |
+
+En Linux, con el cortafuegos que trae tu distribución:
+
+```bash
+# Debian y Ubuntu
+sudo ufw allow 443/tcp
+# AlmaLinux, Rocky Linux y Red Hat
+sudo firewall-cmd --permanent --add-service=https && sudo firewall-cmd --reload
+```
+
+Y **solo** para la puerta de enlace para Conexión a Escritorio remoto con OpenLiteSpeed, LiteSpeed Enterprise o `gateway_tls`:
+
+```bash
+# Debian y Ubuntu
+sudo ufw allow 8443/tcp
+# AlmaLinux, Rocky Linux y Red Hat
+sudo firewall-cmd --permanent --add-port=8443/tcp && sudo firewall-cmd --reload
+```
+
+**¿Es el cortafuegos?**
+
+- La página no se abre desde otro equipo, y en el propio servidor sí: sí, el puerto 443 (o el de la página).
+- La página se abre, pero el WebSocket no contesta (el rayo sale tachado): **no**. Es el servicio o la regla del servidor web: [apartado 2.5](#25-comprobar-que-funciona) y [apartado 8](#8-problemas-frecuentes).
+- La página se abre, pero Conexión a Escritorio remoto no llega a la puerta de enlace en el puerto 8443: sí, ese puerto.
+
+En AlmaLinux, Rocky Linux y Red Hat, **SELinux** puede parecer un cortafuegos: tal como viene, puede impedir que el servidor web se conecte al puerto 8091 y a los equipos remotos. Se permite, según la [documentación de Red Hat](https://docs.redhat.com/en/documentation/red_hat_enterprise_linux/7/html/selinux_users_and_administrators_guide/sect-managing_confined_services-the_apache_http_server-booleans), con `sudo setsebool -P httpd_can_network_connect on`. MuDeskClient no se ha probado con SELinux.
+
 ## 1. Docker, Kubernetes, Proxmox VE e `install.sh`: ya viene activado
 
 - **Docker:** la imagen arranca el servicio junto a Apache y lo vuelve a arrancar si se para; Apache le pasa `/ws`.
@@ -133,7 +185,7 @@ No tiene un número de conexiones propio. Cada uno de sus procesos acepta 240 (l
 
 La ruta es **la dirección de la página de MuDeskClient seguida de `ws`**: mira la barra de direcciones del navegador. Si es `https://servidor/mudesk/`, la ruta es `/mudesk/ws`; si MuDeskClient es la raíz del sitio (`https://servidor/`), es `/ws`.
 
-Busca tu servidor web, pon su regla y compruébala ([apartado 2.5](#25-comprobar-que-funciona)). No hay que abrir ningún puerto en el cortafuegos: el servicio solo escucha en `127.0.0.1`, y el navegador llega por el mismo HTTPS de siempre.
+Busca tu servidor web, pon su regla y compruébala ([apartado 2.5](#25-comprobar-que-funciona)). No hay que abrir ningún puerto en el cortafuegos: el servicio solo escucha en `127.0.0.1`, y el navegador llega por el mismo HTTPS de siempre ([Puertos y cortafuegos](#puertos-y-cortafuegos)).
 
 #### Apache
 
@@ -310,7 +362,7 @@ SupplementaryGroups=nogroup
 'gateway_tls' => ['cert' => '/etc/mudesk-gateway/gateway.pem', 'listen' => '0.0.0.0:8443'],
 ```
 
-6. Reinicia el servicio, y abre el puerto 8443 en el cortafuegos del servidor:
+6. Reinicia el servicio, y abre el puerto 8443 en el cortafuegos del servidor ([sus órdenes](#puertos-y-cortafuegos)):
 
 ```bash
 sudo systemctl daemon-reload && sudo systemctl restart mudesk-ws
@@ -470,6 +522,7 @@ Si delante de MuDeskClient hay otro proxy (un CDN, el proxy inverso de un NAS o 
 | `curl` da `502` o `503` | El servicio no está en marcha (un `503` también mientras rechaza las conexiones nuevas como ocupado, con poca memoria libre: [apartado 2.3](#23-crear-el-servicio), [apartado 4](#4-windows-iis-o-xampp)) | `systemctl status mudesk-ws` y `journalctl -u mudesk-ws`; en Windows, *services.msc* y el registro de eventos del [apartado 4.1](#41-instalar-el-servicio) |
 | El registro dice `websocket_listen (…) must be an address of this computer only` | Otra dirección en `websocket_listen` (Windows) | `127.0.0.1:<puerto>` en `websocket_listen` |
 | El registro dice `cannot listen on 127.0.0.1:8091` | Otro programa usa ese puerto (en Windows, el registro dice cuál) | Otro puerto en `websocket_listen` y en la regla del proxy ([apartado 7](#7-actualizar-reiniciar-o-desactivar)) |
+| La página no se abre desde otro equipo, o Conexión a Escritorio remoto no llega a la puerta de enlace en el puerto 8443 | Un cortafuegos, no el servicio | [Puertos y cortafuegos](#puertos-y-cortafuegos) |
 | Errores de permisos en `data` | El servicio funciona con otro usuario | Linux: el usuario del [apartado 2.2](#22-saber-con-qué-usuario-funciona-php) en `User=` y `Group=`; Windows: vuelve a instalarlo (da a su cuenta los permisos) |
 | Las sesiones se cortan a los pocos minutos | Un tiempo de espera del proxy | Tiempos de horas (`proxy_read_timeout`, el proxy de delante); el servicio manda una señal cada 2 s, que reinicia la mayoría de esperas por inactividad |
 | `curl` contra el servidor da 101, pero las sesiones van por HTTP | Un proxy delante no deja pasar WebSocket (repite el `curl` contra la dirección pública), o uno de los procesos del servicio ya tiene 60 conexiones desde esa dirección, o ha arrancado 120 sesiones desde ella en el último minuto (600 desde todas) | [Apartado 6](#6-un-proxy-delante); pasados esos límites, las sesiones van por HTTP |

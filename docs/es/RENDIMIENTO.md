@@ -312,18 +312,24 @@ La sesión tiene ahora ella misma la conexión de su navegador: un proceso menos
 
 ## La 1.6.0 frente a la 1.5.0
 
-Medido en un equipo de dos procesadores con Windows 11, que era también el equipo remoto. Las dos versiones son iguales, dentro de lo que cambia de una ronda a otra, salvo en la memoria de la página, que es menos:
+Medido en un equipo de dos procesadores con Windows 11, que era también el equipo remoto. Las dos versiones son iguales, dentro de lo que cambia de una ronda a otra, salvo en la memoria: la página ocupa menos y una sesión de la pasarela, en un PHP sin OPcache, más:
 
 | Qué | 1.5.0 | 1.6.0 |
 |---|---:|---:|
 | Arrancar el proceso de una sesión, copia del servicio WebSocket (Linux en WSL 1, PHP 8.3): desde la petición de la página, con su WebSocket abierto, hasta el primer mensaje de ese proceso; el equipo remoto, un puerto de prueba que acepta la conexión y no dice nada (medianas de tres rondas de 12 conexiones) | 38 / 34 / 34 ms | 36 / 35 / 35 ms |
 | Lo mismo, el proceso un PHP arrancado para la sesión | 81 / 87 / 81 ms | 79 / 104 / 83 ms |
-| La CPU de la pasarela (`tests/bench.mjs`, mediana de tres rondas): texto desplazándose | 1,9 % de un núcleo | 1,7 % |
-| Lo mismo: una ventana arrastrada | 1,6 % | 1,2 % |
-| Lo mismo: una animación con el canal gráfico | 3,3 % | 3,5 % |
-| La memoria de la pasarela, en los tres | 4 MB | 4 MB |
-| La memoria de los decodificadores de la página, mediana / máximo: los mismos bytes de una animación con el canal gráfico (1024 × 768, 1324 mensajes; la misma imagen final), con la basura recogida antes de cada lectura | 27,53 / 30,23 MB | 27,58 / 30,30 MB |
+| La CPU de la pasarela (`tests/bench.mjs`, mediana, y de la menor a la mayor; lo que manda Windows cambia de una ronda a otra): texto desplazándose, 6 rondas | 2,1 % de un núcleo (1,6–2,9) con 3,2 MB/s | 2,3 % (1,7–3,4) con 3,4 MB/s |
+| El mismo texto, por cada MB | 5,9 ms (5,2–9,1) | 6,6 ms (5,6–10,5) |
+| Por cada MB con los mismos bytes en las dos (600 MB de imágenes hechas por la prueba, por el bucle de la propia sesión), 8 rondas por turnos | 9,9 ms (8,9–11,3) | 9,8 ms (8,9–10,2) |
+| `tests/bench.mjs`, una ventana arrastrada, 3 rondas | 1,6 % (1,5–1,8) con 0,6 MB/s | 1,7 % (1,6–2,4) con 0,6 MB/s |
+| Lo mismo, una animación con el canal gráfico | 3,5 % (3,3–4,2) con 0,4 MB/s | 3,5 % (2,4–3,6) con 0,4 MB/s |
+| La memoria que pidió PHP como mucho, en los tres | 4 MB | 4 MB (6 en 2 de las 6 rondas de texto) |
+| Lo que dice una sesión por HTTP de su propia memoria, cuando ya nada se mueve, en un PHP sin OPcache: sin carpeta compartida ni impresora / con la carpeta | 4.866 / 5.094 KB | 4.955 / 5.523 KB |
+| Lo mismo, con OPcache | 575 / 546 KB | 561 / 563 KB |
+| Lo que Windows dice que ocupa para sí el proceso de esa sesión tras 25 s de texto desplazándose (y como mucho): sin OPcache / con él | 9,9 (11,9) / 10,4 (10,4) MB | 9,9 (11,9) / 10,5 (10,5) MB |
+| La memoria de los decodificadores de la página, mediana / máximo: los mismos bytes de una animación con el canal gráfico (1024 × 768, 1324 mensajes; la misma imagen final), con la basura recogida antes de cada lectura | 27,53 / 30,23 MB | 24,35 / 27,07 MB |
+| Lo que tardan esos decodificadores con los mismos bytes, 6 veces cada versión, por turnos (mediana) | 11,1 s | 11,1 s |
 | La memoria de la página entera en Chrome con una animación por el canal gráfico (1024 × 768), con la de su worker: su JavaScript, el texto de sus ficheros y sus búferes, con la basura recogida antes de cada lectura | 26,5–28,0 MB | 17,4–17,5 MB |
 | Lo mismo, con las imágenes de una sesión larga, que llenan las cachés de ClearCodec: Chrome / Edge / Firefox | 30,6–31,3 / 30,9 / 18,2 MB | 27,5 / 27,8 / 15,4 MB |
-| La página en Chrome, con el flujo grabado de una pestaña que se vuelve a mostrar (7680 × 2160, el canal gráfico, 34 MB, 122 imágenes; la misma imagen final), 5 veces cada versión, por turnos: su última imagen (mediana), dado todo de golpe | 11,1 s | 10,9 s |
-| Lo mismo (sus primeras 117 imágenes), dado a la velocidad a la que llegó | 25,1 s | 25,1 s |
+| La página en Chrome, con el flujo grabado de una pestaña que se vuelve a mostrar (7680 × 2160, el canal gráfico, 34 MB, 122 imágenes; la misma imagen final), 10 veces cada versión, por turnos: su última imagen (mediana, y de la menor a la mayor), dado todo de golpe | 17,0 s (13,1–20,0) | 15,7 s (13,6–34,7) |
+| Lo mismo (sus primeras 117 imágenes), dado a la velocidad a la que llegó, 5 veces | 25,1 s | 25,1 s |

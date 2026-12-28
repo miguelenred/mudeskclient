@@ -41,6 +41,58 @@ If you already know which web server you have, here is what it needs. It is the 
 
 *Tested*: a session in the browser through the service (every screen update over it, none over HTTP) and, through the gateway, Remote Desktop Connection of Windows Server 2022 (its WebSocket transport) and of Windows 8.1 (the older one, as Windows Server 2012 R2's) up to the remote computer's sign-in screen. The gateway is only needed if you turn it on ([RD-GATEWAY](RD-GATEWAY.md)), and its path is its own.
 
+## Ports and firewall
+
+**The WebSocket needs nothing new in the firewall.** The browser comes in through the page's own HTTPS, which already had to be let in without it. The only exception is port 8443 of the gateway for Remote Desktop Connection, and only with OpenLiteSpeed, LiteSpeed Enterprise or `gateway_tls`.
+
+| Port | From where to where | Open it? |
+|---|---|---|
+| TCP 443, or the page's (8443 with `compose.yaml` and with the Mac's installer) | From the browser to the web server | Yes, incoming: the same as without WebSocket |
+| TCP 8091 (`websocket_listen`) | From the web server to the service, inside the same computer (`127.0.0.1`) | **No, never to the outside** |
+| Ports taken at random on `127.0.0.1` | Between the service and its own processes, inside the same computer | No |
+| TCP 443, the page's | From Remote Desktop Connection to the gateway, with Apache, Nginx, IIS or XAMPP | The same one, nothing more |
+| TCP 8443 (`gateway_tls`) | From Remote Desktop Connection to the service, only with OpenLiteSpeed, LiteSpeed Enterprise or `gateway_tls`, and only with the gateway turned on | Yes, incoming |
+| TCP 3389, or each computer's | From the server to the remote computers | Outgoing, the same as without WebSocket; never open to the whole Internet ([installation manual](INSTALL.md#7-firewalls-that-must-let-it-through)) |
+
+Neither the WebSocket nor the gateway uses UDP. The web server and the service go on the same computer: the service takes the browser's address and its HTTPS only from a web server of its own computer, and refuses (403) the HTTPS pages passed on by another one, whose sessions then go over HTTP.
+
+| Where MuDeskClient is installed | Is the firewall to be touched? | What to do |
+|---|---|---|
+| The Docker image or `compose.yaml` | Only for the port you publish | `compose.yaml` publishes 8443 (the container's 443); 8091 stays inside the container. Docker lets published ports in by itself, [without going through `ufw`'s rules](https://docs.docker.com/engine/network/packet-filtering-firewalls/) |
+| The Kubernetes chart | Only for the service's or the Ingress's port (443) | Nothing for the WebSocket: 8091 stays inside the pod |
+| The Proxmox VE container or `deploy/lxc/install.sh` | Only for 443, if there is a firewall | The script changes no firewall. Port 80 too, if you want `http://` addresses to be sent to HTTPS |
+| A Linux server of your own, or a VPS | Only for 443 | The commands below; on a VPS, also in the firewall of your provider's panel. From the Internet to a network of your own, also in its router |
+| A managed server | No | If something is missing, your provider does it |
+| Windows with IIS or XAMPP | Only for 443 | `INSTALL.cmd` changes no firewall. XAMPP: if Windows asks when Apache starts, allow it on **private networks**. IIS: see that Windows' firewall lets the site's HTTPS port in |
+| A shared hosting | No | There is no WebSocket: everything goes over HTTPS as always |
+| A Mac | Only if its firewall is on | Add Apache (`httpd`) in *System Settings → Network → Firewall → Options*, as the installer says with its path |
+
+On Linux, with the firewall your distribution brings:
+
+```bash
+# Debian and Ubuntu
+sudo ufw allow 443/tcp
+# AlmaLinux, Rocky Linux and Red Hat
+sudo firewall-cmd --permanent --add-service=https && sudo firewall-cmd --reload
+```
+
+And **only** for the gateway for Remote Desktop Connection with OpenLiteSpeed, LiteSpeed Enterprise or `gateway_tls`:
+
+```bash
+# Debian and Ubuntu
+sudo ufw allow 8443/tcp
+# AlmaLinux, Rocky Linux and Red Hat
+sudo firewall-cmd --permanent --add-port=8443/tcp && sudo firewall-cmd --reload
+```
+
+**Is it the firewall?**
+
+- The page does not open from another computer, and it does on the server itself: yes, port 443 (or the page's).
+- The page opens, but the WebSocket does not answer (the lightning bolt crossed out): **no**. It is the service or the web server's rule: [section 2.5](#25-check-that-it-works) and [section 8](#8-common-problems).
+- The page opens, but Remote Desktop Connection does not reach the gateway at port 8443: yes, that port.
+
+On AlmaLinux, Rocky Linux and Red Hat, **SELinux** can look like a firewall: as it comes, it may keep the web server from connecting to port 8091 and to the remote computers. According to [Red Hat's documentation](https://docs.redhat.com/en/documentation/red_hat_enterprise_linux/7/html/selinux_users_and_administrators_guide/sect-managing_confined_services-the_apache_http_server-booleans), `sudo setsebool -P httpd_can_network_connect on` allows it. MuDeskClient has not been tested with SELinux.
+
 ## 1. Docker, Kubernetes, Proxmox VE and `install.sh`: already on
 
 - **Docker:** the image starts the service next to Apache and starts it again when it stops; Apache passes `/ws` to it.
@@ -133,7 +185,7 @@ It has no number of connections of its own. Each of its processes takes 240 (wha
 
 The path is **the address of MuDeskClient's page followed by `ws`**: look at the browser's address bar. If it is `https://server/mudesk/`, the path is `/mudesk/ws`; if MuDeskClient is the site's root (`https://server/`), it is `/ws`.
 
-Find your web server, add its rule and check it ([section 2.5](#25-check-that-it-works)). No port has to be opened in the firewall: the service listens on `127.0.0.1` only, and the browser comes in through the same HTTPS as always.
+Find your web server, add its rule and check it ([section 2.5](#25-check-that-it-works)). No port has to be opened in the firewall: the service listens on `127.0.0.1` only, and the browser comes in through the same HTTPS as always ([Ports and firewall](#ports-and-firewall)).
 
 #### Apache
 
@@ -310,7 +362,7 @@ SupplementaryGroups=nogroup
 'gateway_tls' => ['cert' => '/etc/mudesk-gateway/gateway.pem', 'listen' => '0.0.0.0:8443'],
 ```
 
-6. Restart the service, and let port 8443 in through the server's firewall:
+6. Restart the service, and let port 8443 in through the server's firewall ([its commands](#ports-and-firewall)):
 
 ```bash
 sudo systemctl daemon-reload && sudo systemctl restart mudesk-ws
@@ -470,6 +522,7 @@ If there is another proxy in front of MuDeskClient (a CDN, the reverse proxy of 
 | `curl` gives `502` or `503` | The service is not running (a `503` also while it refuses new connections as busy, with little memory left: [section 2.3](#23-create-the-service), [section 4](#4-windows-iis-or-xampp)) | `systemctl status mudesk-ws` and `journalctl -u mudesk-ws`; on Windows, *services.msc* and the event log of [section 4.1](#41-install-the-service) |
 | The log says `websocket_listen (…) must be an address of this computer only` | Another address in `websocket_listen` (Windows) | `127.0.0.1:<port>` in `websocket_listen` |
 | The log says `cannot listen on 127.0.0.1:8091` | Another program uses that port (on Windows, the log says which) | Another port in `websocket_listen` and in the proxy rule ([section 7](#7-updating-restarting-or-turning-it-off)) |
+| The page does not open from another computer, or Remote Desktop Connection does not reach the gateway at port 8443 | A firewall, not the service | [Ports and firewall](#ports-and-firewall) |
 | Permission errors in `data` | The service runs as another user | Linux: the user of [section 2.2](#22-find-the-user-php-runs-as) in `User=` and `Group=`; Windows: install it again (it gives its account the permissions) |
 | Sessions are cut after a few minutes | A proxy timeout | Timeouts of hours (`proxy_read_timeout`, the proxy in front); the service sends a keep-alive every 2 s, which resets most idle timers |
 | `curl` against the server gives 101, but sessions go over HTTP | A proxy in front does not pass WebSockets on (repeat the `curl` against the public address), or one of the service's processes already has 60 connections from that address, or started 120 sessions from it in the last minute (600 from all addresses) | [Section 6](#6-a-proxy-in-front); past those limits, sessions go over HTTP |
